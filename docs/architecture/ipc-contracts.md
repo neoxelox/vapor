@@ -150,6 +150,7 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   "mirror": { "reverts": 0, "deletes": 0 },
   "waitingForWriter": { "local": 1, "cloud": 0 },
   "restartRequired": null,
+  "keepsAwake": false,
   "resources": {
     "cpu": { "limitPercent": 15, "usedPercent": 2 },
     "memory": { "limitPercent": 10, "usedPercent": 1 },
@@ -286,6 +287,10 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
 
   Why it counts this way:
   `docs/specs/2026-12-29-numbers-of-a-long-sync.md`.
+- `keepsAwake: true` means that Vapor holds off the sleep of the device now:
+  files move, it is plugged in, and `keepAwake` is on (`data-flow.md` §Awake
+  while files move). It is always `false` on Linux and Windows, and absent
+  from a daemon of an older build.
 - `suspended: true` means the profile is not syncing: it was stopped by
   its configuration or by repeated failures, or its local root is
   missing and Vapor waits for it (`run.reason` says which). A profile

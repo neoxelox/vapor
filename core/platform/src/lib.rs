@@ -31,6 +31,7 @@ pub mod fs_caps;
 pub mod fs_ops;
 pub mod fs_watch;
 pub mod idle;
+pub mod keep_awake;
 pub mod metrics;
 pub mod mounts;
 pub mod open_files;
@@ -55,6 +56,7 @@ pub use idle::{
     AlwaysIdleNotifier, IdleNotifier, ManualIdleNotifier, NativeIdleNotifier, SharedUserActivity,
     UserActivity, UserActivitySetting,
 };
+pub use keep_awake::{AwakeHold, InMemoryKeepAwake, KeepAwake, NativeKeepAwake};
 pub use metrics::{
     InMemoryPlatformMetricsSampler, NativePlatformMetricsSampler, PlatformMetricsSampler,
     StaticPlatformMetricsSampler, ThrottleInputs,

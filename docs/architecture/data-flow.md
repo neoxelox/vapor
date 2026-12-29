@@ -822,6 +822,45 @@ Idle-boost and the throttle controller update asynchronously on the same 1s cade
 4. **Config reload mid-ramp.** Lowering `resourceLimits.*Percent` mid-ramp immediately clamps the current ramped value to the new (lower) base ceiling; raising it does not retroactively raise the ramp target, which remains the original `boost*Percent`. Changing `boost*Percent` or `rampUpSeconds` mid-ramp snaps the in-progress ramp to the new targets on the next tick (no restart, no glitch).
 5. **In-flight work during snap-down.** When the effective ceiling drops below current in-flight concurrency as a result of any of the above, no new work is admitted but running work proceeds to its next slice checkpoint before yielding: same discipline as §"Invariants" above.
 
+## Awake while files move
+
+A device on its charger goes to sleep soon after its screen goes off, and a
+long first sync would stand still for the night. While files move, the daemon
+holds off that sleep (`core/daemon/src/awake_for_files.rs`, the `KeepAwake`
+platform trait). One hold serves every profile. Each tick decides it anew from
+the memory of the daemon.
+
+- **Only a long sync holds** (`SyncRound::is_worth_staying_awake`): work that
+  came in at least 30 seconds ago (`LONG_SYNC_AFTER_SECONDS`) runs or is due. The
+  scan of a first sync is long from its first moment. A saved file is done in
+  a moment, so it holds nothing, and neither does a program that saves a file
+  every few seconds. Work that waits for something else is no old work
+  (`DurableStateDb::has_old_work`): for room in the cloud or here, for other
+  work, or for a program to stop writing the file. Such a program can write
+  for days, and each upload of its file ends with nothing in the cloud. The
+  look for old work runs every 5 seconds at most. It reads the rows that run,
+  and 1,000 of the due ones at most, those that were due first. After its last
+  old work a sync stays a long one for 45 seconds, so that the last files of a
+  scan come of age.
+- **It has to get further.** In the last 3 minutes a file ended, or a byte
+  moved. In a first sync a folder that a scan compared counts too, because a
+  scan of a large folder in the cloud can take many minutes until it finds the
+  next file. In any other sync a scan alone never counts, so the daily scan
+  and `vapor reconcile` hold nothing. So a device whose cloud is away can
+  sleep after 3 minutes.
+- **The hold ends at once** on battery, with `keepAwake` off, under
+  `Suspended`, and when something holds the whole profile (§What stops a
+  whole profile): a pause, a question about a root, a sign-in that is
+  missing. A cloud with no room is no such hold, because downloads go on.
+  After the last file it ends in 10 seconds, when the sync is at rest.
+- A file that failed several times is tried again minutes apart. It holds the
+  device while its bytes move and for 10 seconds after.
+- When the system gives no hold, the daemon logs one line and asks again each
+  minute.
+
+A sleep that comes anyway, as by a closed lid, needs nothing special: the sync
+goes on at the wake.
+
 ## Directory and symlink semantics
 
 This section owns the "what syncs" contract: Vapor syncs file content,

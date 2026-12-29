@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use vapor_shared::constants::{self, profile::DEFAULT_PROFILE_ID};
 
@@ -343,6 +343,22 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: numbers_of_a_first_sync,
+        },
+        Scenario {
+            id: "S353",
+            name: "a-long-sync-keeps-the-device-awake",
+            proves: "on a Mac, vapor status --json says that the device stays awake while files move; a pause and keepAwake off each end that at once while files are left, and so does the end of the sync; on another system it never says so",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: a_long_sync_keeps_the_device_awake,
+        },
+        Scenario {
+            id: "S354",
+            name: "a-file-that-is-always-written-lets-the-device-sleep",
+            proves: "a program changes a large file during each of its uploads, so its bytes go up again and again and the file never arrives: the device stays awake for the other files of the first sync and not for that one, which arrives once the program stops",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: a_file_that_is_always_written_lets_the_device_sleep,
         },
         Scenario {
             id: "S352",
@@ -3181,6 +3197,130 @@ fn numbers_of_a_first_sync(ctx: &mut Ctx) -> Result<(), Failure> {
         !later.first && later.files == 1,
         "a later change is a round of its own: {later:?}"
     );
+    ctx.settle(CONVERGE_TIMEOUT)
+}
+
+fn a_long_sync_keeps_the_device_awake(ctx: &mut Ctx) -> Result<(), Failure> {
+    const FILES: u64 = 24;
+    const FILE_BYTES: usize = 1024 * 1024;
+    const SOON: Duration = Duration::from_secs(10);
+    let can_hold = cfg!(target_os = "macos");
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    for number in 0..FILES {
+        let payload = vec![number as u8 + 1; FILE_BYTES];
+        write_file(&home.local.join(format!("{number:02}.bin")), payload)?;
+    }
+    let cli = ctx.cli();
+    // Slow enough for each step of the scenario.
+    cli.config_set("resourceLimits", r#"{"bandwidthPercent": 1}"#)?;
+    ctx.start_daemon()?;
+
+    // The files that are left, and whether the device stays awake.
+    let now = || {
+        let status = cli.status()?;
+        let round = status.profiles.first()?.round.as_ref()?;
+        Some((round.files - round.done, status.keeps_awake))
+    };
+    let awake = |wanted: bool, why: &str| {
+        let mut last = None;
+        ctx.wait_until(SOON, why, || {
+            last = now();
+            last.is_some_and(|(_, awake)| awake == (wanted && can_hold))
+        })?;
+        let (left, _) = last.expect("the wait ended with it");
+        ensure!(left > 0, "the sync ended too early for: {why}");
+        Ok(())
+    };
+    ctx.wait_until(CONVERGE_TIMEOUT, "the first file to move", || {
+        now().is_some_and(|(left, awake)| left > 0 && awake == can_hold)
+    })?;
+    cli.pause()?;
+    awake(false, "sleep in a pause")?;
+    cli.resume()?;
+    awake(true, "awake after the pause")?;
+    cli.config_set(constants::config::KEY_KEEP_AWAKE, "false")?;
+    awake(false, "sleep with the setting off")?;
+    cli.config_set(constants::config::KEY_KEEP_AWAKE, "true")?;
+    awake(true, "awake with the setting on")?;
+
+    cli.config_set("resourceLimits", r#"{"bandwidthPercent": 80}"#)?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "sleep after the last file", || {
+        let status = cli.status();
+        status.is_some_and(|status| status.profiles[0].round.is_none() && !status.keeps_awake)
+    })?;
+    ctx.settle(CONVERGE_TIMEOUT)
+}
+
+fn a_file_that_is_always_written_lets_the_device_sleep(ctx: &mut Ctx) -> Result<(), Failure> {
+    use std::io::Write;
+    const FILES: usize = 10;
+    const FILE_BYTES: usize = 1024 * 1024;
+    /// Longer than the quiet window of a text, and much shorter than one
+    /// upload of the database takes.
+    const WRITES_EVERY: Duration = Duration::from_secs(5);
+    let can_hold = cfg!(target_os = "macos");
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    let file = home.local.join("database.txt");
+    write_file(&file, vec![b'a'; 40 * FILE_BYTES])?;
+    for number in 0..FILES {
+        let payload = vec![number as u8 + 1; FILE_BYTES];
+        write_file(&home.local.join(format!("{number:02}.bin")), payload)?;
+    }
+    throttle_bandwidth(ctx)?;
+    let cli = ctx.cli();
+    ctx.start_daemon()?;
+
+    // The database is written for all that time. `looks` ends it.
+    let mut writes = 0_u8;
+    let mut write_while = |limit: Duration, looks: &mut dyn FnMut(bool, u64) -> bool| {
+        let (begin, mut written_at) = (Instant::now(), None::<Instant>);
+        while begin.elapsed() < limit {
+            if written_at.is_none_or(|at| at.elapsed() >= WRITES_EVERY) {
+                writes += 1;
+                let mut database = fs::OpenOptions::new().write(true).open(&file)?;
+                database.write_all(&[writes])?;
+                written_at = Some(Instant::now());
+            }
+            let status = cli.status().unwrap_or_default();
+            let round = status.profiles.first().and_then(|row| row.round.as_ref());
+            if looks(
+                status.keeps_awake,
+                round.map_or(0, |round| round.bytes_left),
+            ) {
+                return Ok(true);
+            }
+            std::thread::sleep(wait::POLL_INTERVAL);
+        }
+        Ok::<_, Failure>(false)
+    };
+    let mut held = false;
+    let others_are_up = write_while(Duration::from_secs(120), &mut |awake, _| {
+        held |= awake;
+        (0..FILES).all(|number| home.cloud.join(format!("{number:02}.bin")).is_file())
+    })?;
+    ensure!(others_are_up, "the other files did not all arrive");
+    ensure!(
+        held == can_hold,
+        "the hold for the other files: {held}, wanted {can_hold}"
+    );
+    let ended = write_while(Duration::from_secs(90), &mut |awake, _| !awake)?;
+    ensure!(ended, "the device stays awake for the database alone");
+    // The bytes of the database go up again and again.
+    let mut seen = std::collections::BTreeSet::new();
+    let held_again = write_while(Duration::from_secs(20), &mut |awake, bytes| {
+        seen.insert(bytes);
+        awake
+    })?;
+    ensure!(!held_again, "the database took the hold again");
+    ensure!(
+        seen.len() > 5 && !home.cloud.join("database.txt").exists(),
+        "the database did not go up again and again: {seen:?} bytes were left"
+    );
+
+    cli.config_set("resourceLimits", r#"{"bandwidthPercent": 80}"#)?;
+    ctx.wait_same_content(&file, &home.cloud.join("database.txt"), CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)
 }
 

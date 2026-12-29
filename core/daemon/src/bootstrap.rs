@@ -254,6 +254,7 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
             user_activity,
         )),
     );
+    runtime.keep_awake_for_files(Arc::new(vapor_platform::NativeKeepAwake), config.keep_awake);
     match &inputs_source {
         ThrottleInputsSource::Static => {
             runtime.set_idle_notifier(Arc::new(vapor_platform::ManualIdleNotifier::new(

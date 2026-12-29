@@ -165,6 +165,14 @@ impl ProfileSlot {
         numbers
     }
 
+    /// A long sync of the profile gets further now. What holds the whole
+    /// profile ends that at once.
+    fn wants_the_device_awake(&self, now: Instant) -> bool {
+        self.failed.is_none()
+            && self.round.is_worth_staying_awake(now)
+            && self.runtime.work_can_go_on()
+    }
+
     /// The user signed the profile out, or in again. The looks of a held
     /// profile use a provider of their own, with the sign-in in memory.
     fn note_sign_in_change(&mut self, now: Instant) {
@@ -386,6 +394,9 @@ pub struct MultiProfileRuntime {
     /// The `userActivity` setting that the idle sources of this host
     /// read; a live change of the key sets it.
     user_activity: Arc<vapor_platform::SharedUserActivity>,
+    /// Keeps the device awake while files move, once the daemon asks for
+    /// it.
+    awake_for_files: Option<crate::awake_for_files::AwakeForFiles>,
 }
 
 /// The removal of a profile that this daemon took up. Its order is
@@ -607,6 +618,18 @@ impl MultiProfileRuntime {
         self.user_activity = user_activity;
     }
 
+    /// From now on the device stays awake while files move, when `is_on`
+    /// (the `keepAwake` setting) says so.
+    pub fn keep_awake_for_files(
+        &mut self,
+        keep_awake: Arc<dyn vapor_platform::KeepAwake>,
+        is_on: bool,
+    ) {
+        self.awake_for_files = Some(crate::awake_for_files::AwakeForFiles::new(
+            keep_awake, is_on,
+        ));
+    }
+
     /// Applies the `trash` config group to every profile's trash.
     pub fn configure_trash(&mut self, settings: crate::trash::TrashSettings) {
         self.composer.trash_settings = settings;
@@ -777,6 +800,7 @@ impl MultiProfileRuntime {
             local_roots,
             cloud_folders,
             user_activity: Arc::default(),
+            awake_for_files: None,
         })
     }
 
@@ -2179,6 +2203,11 @@ impl MultiProfileRuntime {
                 ],
             );
         }
+        if change.live.contains(&keys::KEY_KEEP_AWAKE)
+            && let Some(awake) = &mut self.awake_for_files
+        {
+            awake.set_on(config.keep_awake);
+        }
         if !live_keys.is_empty() {
             logging::info(
                 "Applied a live configuration change",
@@ -2502,6 +2531,12 @@ impl MultiProfileRuntime {
         self.hold_profiles_whose_cloud_roots_hold_each_other(now);
 
         let now_inst = self.clock.now();
+        let awake_changed = self.awake_for_files.as_mut().is_some_and(|awake| {
+            let wanted = (self.slots.iter()).any(|slot| slot.wants_the_device_awake(now_inst));
+            awake.update(wanted, now_inst, || {
+                self.composer.metrics_sampler.sample().on_battery
+            })
+        });
         // Publish a fresh status snapshot only when something observable
         // could have changed: building one runs per-profile SQL (depths,
         // failed counts, diagnostics rows), which a fully idle daemon
@@ -2542,6 +2577,7 @@ impl MultiProfileRuntime {
                 || work_ended
                 || control_forwarded
                 || heartbeat_due
+                || awake_changed
                 || self.slots.iter().any(|slot| slot.round.is_over(now_inst))
                 || slot_states != self.last_published_slot_states
                 || self.config_generation != self.last_published_config_generation;
@@ -2912,6 +2948,7 @@ impl MultiProfileRuntime {
                 self.restart_required.join(", ")
             )
         });
+        snapshot.keeps_awake = (self.awake_for_files.as_ref()).is_some_and(|awake| awake.is_held());
         snapshot.run_state = slot_effective_run_state(worst).wire_name().to_string();
         snapshot.resources = self
             .slots
@@ -4275,6 +4312,14 @@ mod tests {
         /// [`Self::new`], with `prepare` run on the fixture's directory
         /// before the daemon composes its profiles.
         fn new_after(specs: &[(&str, SyncMode, bool)], prepare: impl FnOnce(&Path)) -> Self {
+            Self::new_sampling(specs, Arc::new(StaticMetricsSampler::default()), prepare)
+        }
+
+        fn new_sampling(
+            specs: &[(&str, SyncMode, bool)],
+            sampler: Arc<dyn MetricsSampler>,
+            prepare: impl FnOnce(&Path),
+        ) -> Self {
             let temp = TempDir::new().expect("temp dir");
             let clock = Arc::new(ManualClock::at_now());
             prepare(temp.path());
@@ -4320,7 +4365,7 @@ mod tests {
             let mut multi = MultiProfileRuntime::start_with_state_root(
                 profiles,
                 EventPathFilterOptions::default(),
-                Arc::new(StaticMetricsSampler::default()),
+                sampler,
                 clock.clone(),
                 DeviceId::stored("testdev"),
                 false,
@@ -4574,6 +4619,139 @@ mod tests {
         let status = status.0.lock().expect("status");
         let profile = &status.as_ref().expect("a status").profiles[0];
         assert_eq!((profile.queued, profile.failed, profile.blocked), (0, 0, 0));
+    }
+
+    /// Inputs that a test changes while the daemon runs.
+    #[derive(Default)]
+    struct ChangingInputs(std::sync::Mutex<vapor_shared::ThrottleInputs>);
+
+    impl MetricsSampler for ChangingInputs {
+        fn sample(&self) -> vapor_shared::ThrottleInputs {
+            *self.0.lock().expect("inputs")
+        }
+    }
+
+    impl ChangingInputs {
+        fn change(&self, change: impl FnOnce(&mut vapor_shared::ThrottleInputs)) {
+            change(&mut self.0.lock().expect("inputs"));
+        }
+    }
+
+    /// Each file of the test ends in one tick. So a file waits in a pause
+    /// until it is old work, and what holds the device is the rest of 10
+    /// seconds after it.
+    #[test]
+    fn a_long_sync_keeps_the_device_awake_and_each_end_of_it_lets_it_sleep() {
+        let inputs = Arc::new(ChangingInputs::default());
+        let specs = [("work", SyncMode::TwoWay, false)];
+        let mut fixture = MultiFixture::new_sampling(&specs, inputs.clone(), |_| {});
+        let status = Arc::new(LastStatus::default());
+        fixture.multi.attach_status_publisher(status.clone());
+        let device = vapor_platform::InMemoryKeepAwake::default();
+        fixture
+            .multi
+            .keep_awake_for_files(Arc::new(device.clone()), true);
+        fixture.converge(8);
+        for _ in 0..8 {
+            fixture.tick(5_000);
+        }
+        assert!(!device.is_held(), "at rest");
+
+        let mut number = 0;
+        let mut save = |fixture: &mut MultiFixture| {
+            number += 1;
+            let path = fixture.local_roots["work"].join(format!("{number}.txt"));
+            std::fs::write(&path, b"text").expect("a file");
+            fixture.record_local_event("work", &path, WatchEventKind::Created);
+            fixture.cloud_roots["work"].join(format!("{number}.txt"))
+        };
+        // A program that saves one file every 5 seconds, for ten minutes.
+        let database = fixture.local_roots["work"].join("database.txt");
+        for version in 0..120 {
+            let text = format!("version {version}");
+            std::fs::write(&database, &text).expect("a save");
+            fixture.record_local_event("work", &database, WatchEventKind::Modified);
+            for _ in 0..10 {
+                fixture.tick(500);
+                assert!(!device.is_held(), "each save is up in a moment");
+            }
+            let arrived = std::fs::read_to_string(fixture.cloud_roots["work"].join("database.txt"));
+            assert_eq!(arrived.expect("the cloud file"), text);
+        }
+        // The daily scan of everything, and Sync Now, find nothing.
+        fixture.multi.slots[0].control.request_reconcile();
+        for _ in 0..40 {
+            fixture.tick(300);
+            assert!(!device.is_held(), "a scan of a profile that is in sync");
+        }
+
+        let mut long_sync = |fixture: &mut MultiFixture| {
+            fixture.multi.slots[0].control.request_pause();
+            fixture.tick(300);
+            let arrives = save(fixture);
+            for _ in 0..8 {
+                fixture.tick(5_000);
+            }
+            assert!(!device.is_held() && !arrives.exists(), "a pause");
+            fixture.multi.slots[0].control.request_resume();
+            let held = (0..40).any(|_| {
+                fixture.tick(300);
+                device.is_held()
+            });
+            assert!(held && arrives.is_file(), "{arrives:?} moved");
+        };
+        let says_awake = |status: &LastStatus| {
+            let status = status.0.lock().expect("status");
+            status.as_ref().expect("a status").keeps_awake
+        };
+        long_sync(&mut fixture);
+        assert!(says_awake(&status));
+        for _ in 0..5 {
+            fixture.tick(3_000);
+        }
+        assert!(!device.is_held(), "the sync is over");
+        assert!(!says_awake(&status));
+
+        long_sync(&mut fixture);
+        inputs.change(|inputs| inputs.on_battery = true);
+        fixture.tick(300);
+        assert!(!device.is_held(), "on battery");
+        inputs.change(|inputs| inputs.on_battery = false);
+
+        long_sync(&mut fixture);
+        inputs.change(|inputs| {
+            inputs.thermal_pressure = vapor_shared::ThermalPressure::Critical;
+        });
+        // The daemon samples once a second.
+        fixture.tick(1_000);
+        assert!(!device.is_held(), "too hot to sync");
+        inputs.change(|inputs| *inputs = vapor_shared::ThrottleInputs::default());
+        for _ in 0..4 {
+            fixture.tick(60_000);
+        }
+
+        long_sync(&mut fixture);
+        fixture.multi.slots[0].control.request_pause();
+        fixture.tick(300);
+        assert!(!device.is_held(), "paused");
+        fixture.multi.slots[0].control.request_resume();
+
+        long_sync(&mut fixture);
+        fixture
+            .multi
+            .keep_awake_for_files(Arc::new(device.clone()), false);
+        fixture.tick(300);
+        assert!(!device.is_held(), "switched off");
+        fixture
+            .multi
+            .keep_awake_for_files(Arc::new(device.clone()), true);
+
+        long_sync(&mut fixture);
+        let waker = fixture.multi.tick_waker.clone();
+        let fault = "a fault of the test".to_string();
+        suspend_profile(&mut fixture.multi.slots[0], fault, &waker);
+        fixture.tick(300);
+        assert!(!device.is_held(), "the profile stopped");
     }
 
     /// The runtime tells the statistics why it is slow, and that a pause is

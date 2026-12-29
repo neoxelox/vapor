@@ -1732,6 +1732,29 @@ impl DurableStateDb {
         })
     }
 
+    /// Whether work that came in by `came_in_by` runs, or is due at `now` and
+    /// waits for nothing else: for room, for other work, or for the rules of
+    /// its folder. A file that a program changed during its last try is no
+    /// such work, also while it runs. The program can write for days, and
+    /// each try sends the same bytes again.
+    pub fn has_old_work(
+        &self,
+        came_in_by: SystemTime,
+        now: SystemTime,
+    ) -> Result<bool, StateDbError> {
+        self.connection
+            .prepare_cached(&old_work_query())?
+            .query_row(
+                params![
+                    intent_kind_label(PendingIntentKind::ReconcileSubtree),
+                    system_time_to_millis(came_in_by)?,
+                    system_time_to_millis(now)?,
+                ],
+                |row| row.get(0),
+            )
+            .map_err(StateDbError::from)
+    }
+
     /// Whether the first sync of the profile goes on: from its first contact
     /// until it came to rest one time. A database of a version that did not
     /// store it cannot say whether its first scan ended. With rows of synced
@@ -7687,6 +7710,50 @@ fn cannot_sync() -> String {
     // Nor is a deletion that waits for the cloud to stop removing, for
     // a transfer of its size, or for a walk, nor work that waits for
     // its folder: each wait ends by itself.
+    format!(
+        "last_error IS NOT NULL
+         AND ({} OR (attempt_count + wait_count >= {tries}
+                     AND (attempt_count >= {tries}
+                          OR available_at_ms - enqueued_at_ms >= {})
+                     AND {}))",
+        waits_for_unknown_rules(),
+        constants::state::BLOCKED_AFTER_WAIT_SECONDS * 1_000,
+        is_no_wait(),
+        tries = constants::state::BLOCKED_AFTER_ATTEMPTS,
+    )
+}
+
+/// [`DurableStateDb::has_old_work`], as SQL. Few rows run at one time. A row
+/// that runs keeps the reason of its last wait, and only the one of a file
+/// that changed says that this try can fail the same way. The rows that were
+/// due first came in first, so the look at the others ends at the first of
+/// them, or after so many that wait. A request that came in while the file
+/// is sent has a row of its own, which says nothing more than the first.
+fn old_work_query() -> String {
+    const ROWS: usize = 1_000;
+    format!(
+        "SELECT EXISTS (
+             SELECT 1 FROM queue_intents
+             WHERE state = '{STATE_LEASED}' AND kind <> ?1 AND enqueued_at_ms <= ?2
+               AND (last_error IS NULL OR {}))
+         OR EXISTS (
+             SELECT 1 FROM (
+                 SELECT path_text, kind, state, last_error, enqueued_at_ms FROM queue_intents
+                 WHERE available_at_ms <= ?3
+                 ORDER BY available_at_ms, id LIMIT {ROWS}) AS due
+             WHERE state = '{STATE_PENDING}' AND kind <> ?1 AND enqueued_at_ms <= ?2
+               AND (last_error IS NULL OR ({} AND NOT {}))
+               AND NOT EXISTS (
+                   SELECT 1 FROM queue_intents AS runs
+                   WHERE runs.path_text = due.path_text AND runs.state = '{STATE_LEASED}'))",
+        without_prefix(constants::engine::SOURCE_CHANGED_WAIT_PREFIX),
+        is_no_wait(),
+        waits_for_unknown_rules()
+    )
+}
+
+/// SQL that holds for a stored error that marks no wait ([`is_wait_mark`]).
+fn is_no_wait() -> String {
     let waits: Vec<String> = ROOM_WAIT_PREFIXES
         .iter()
         .chain([&constants::engine::SOURCE_CHANGED_WAIT_PREFIX])
@@ -7697,17 +7764,7 @@ fn cannot_sync() -> String {
                 .map(|reason| format!("last_error <> '{}'", reason.replace('\'', "''"))),
         )
         .collect();
-    format!(
-        "last_error IS NOT NULL
-         AND ({} OR (attempt_count + wait_count >= {tries}
-                     AND (attempt_count >= {tries}
-                          OR available_at_ms - enqueued_at_ms >= {})
-                     AND {}))",
-        waits_for_unknown_rules(),
-        constants::state::BLOCKED_AFTER_WAIT_SECONDS * 1_000,
-        waits.join(" AND "),
-        tries = constants::state::BLOCKED_AFTER_ATTEMPTS,
-    )
+    waits.join(" AND ")
 }
 
 /// Rows that wait in a retry backoff, as SQL: pending, not due, failed
@@ -10779,6 +10836,149 @@ mod tests {
             .expect("queue");
             assert_eq!(count_at(&mut db, at).bytes, 0, "try {tries}");
         }
+    }
+
+    #[test]
+    fn old_work_came_in_a_while_ago_and_waits_for_nothing() {
+        let mut db = DurableStateDb::open_in_memory().expect("open");
+        let has_old = |db: &DurableStateDb, by, now| {
+            db.has_old_work(timestamp_ms(by), timestamp_ms(now))
+                .expect("ask")
+        };
+        db.enqueue_intent(
+            Path::new("/v/folder"),
+            PendingIntentKind::ReconcileSubtree,
+            timestamp_ms(1),
+        )
+        .expect("a scan");
+        assert!(!has_old(&db, 9_000, 9_000), "a scan is no file");
+        db.enqueue_intent(
+            Path::new("/v/file"),
+            PendingIntentKind::Upload,
+            timestamp_ms(5_000),
+        )
+        .expect("a file");
+        assert!(!has_old(&db, 4_999, 9_000), "it came in just now");
+        assert!(has_old(&db, 5_000, 9_000));
+
+        let full = format!("{}no room", constants::engine::CLOUD_FULL_WAIT_PREFIX);
+        let changes = format!(
+            "{}(3) it changed",
+            constants::engine::SOURCE_CHANGED_WAIT_PREFIX
+        );
+        let unknown = format!("{}no permission", UNKNOWN_RULES_PREFIXES[0]);
+        // Each reason, with whether the row is old work while it is due and
+        // while it runs. One that runs has what it waited for.
+        for (reason, due, runs) in [
+            ("no answer", true, true),
+            (&*unknown, false, true),
+            (&*changes, false, false),
+            (&*full, false, true),
+            (SELF_ENDING_WAIT_REASONS[1], false, true),
+        ] {
+            for (state, is_old) in [(STATE_LEASED, runs), (STATE_PENDING, due)] {
+                db.connection
+                    .execute(
+                        "UPDATE queue_intents
+                         SET last_error = ?1, state = ?2, available_at_ms = 7000
+                         WHERE kind = 'upload'",
+                        params![reason, state],
+                    )
+                    .expect("a try that failed");
+                assert_eq!(has_old(&db, 6_000, 7_000), is_old, "{reason}, {state}");
+                assert!(!has_old(&db, 4_999, 9_000), "it came in just now");
+            }
+            assert!(!has_old(&db, 6_000, 6_999), "the next try is not due yet");
+        }
+
+        // A file that a program always writes says nothing of the others, and
+        // neither does the row that a save during its upload makes.
+        db.connection
+            .execute(
+                "UPDATE queue_intents SET last_error = ?1, state = ?2 WHERE kind = 'upload'",
+                [&*changes, STATE_LEASED],
+            )
+            .expect("the database");
+        db.enqueue_intent(
+            Path::new("/v/file"),
+            PendingIntentKind::Upload,
+            timestamp_ms(5_000),
+        )
+        .expect("a save during the upload");
+        assert!(!has_old(&db, 6_000, 9_000));
+        db.enqueue_intent(
+            Path::new("/v/large"),
+            PendingIntentKind::Upload,
+            timestamp_ms(5_000),
+        )
+        .expect("a file that nobody changes");
+        assert!(has_old(&db, 6_000, 9_000));
+        db.connection
+            .execute(
+                "DELETE FROM queue_intents WHERE path_text = ?1",
+                [path_to_text(Path::new("/v/large")).expect("a path")],
+            )
+            .expect("it is up");
+        assert!(!has_old(&db, 6_000, 9_000), "only the database is left");
+    }
+
+    #[test]
+    fn the_look_for_old_work_reads_few_rows_of_a_deep_queue() {
+        let mut db = DurableStateDb::open_in_memory().expect("open");
+        let files: Vec<_> = (0..10_000)
+            .map(|file| {
+                let path = PathBuf::from(format!("/v/{file}"));
+                (path, PendingIntentKind::Upload, timestamp_ms(5_000))
+            })
+            .collect();
+        db.enqueue_intents_coalesced(&files, crate::safeguards::IntentSource::Fresh)
+            .expect("queue");
+        let ask = |db: &DurableStateDb, by| {
+            db.has_old_work(timestamp_ms(by), timestamp_ms(9_000))
+                .expect("ask")
+        };
+        let began = Instant::now();
+        for _ in 0..100 {
+            assert!(!ask(&db, 4_999), "all of it is new");
+        }
+        let one = began.elapsed() / 100;
+        println!("one look at {} new rows takes {one:?}", files.len());
+        assert!(ask(&db, 5_000));
+
+        // What runs shows also behind many files that wait for room.
+        let full = format!("{}no room", constants::engine::CLOUD_FULL_WAIT_PREFIX);
+        db.connection
+            .execute("UPDATE queue_intents SET last_error = ?1", [&full])
+            .expect("a full cloud");
+        assert!(!ask(&db, 5_000));
+        db.connection
+            .execute(
+                "UPDATE queue_intents SET state = 'leased', last_error = NULL WHERE id = 9000",
+                [],
+            )
+            .expect("a download");
+        assert!(ask(&db, 5_000));
+
+        let plan: Vec<String> = db
+            .connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", old_work_query()))
+            .expect("prepare")
+            .query_map(params!["reconcile_subtree", 1, 1], |row| row.get(3))
+            .expect("plan")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("USING INDEX idx_queue_intents_order")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| {
+                step.contains("TEMP B-TREE")
+                    || (step.contains("queue_intents") && !step.contains("USING"))
+            }),
+            "{plan:?}"
+        );
     }
 
     #[test]

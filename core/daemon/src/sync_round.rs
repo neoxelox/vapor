@@ -20,6 +20,10 @@ use crate::queue_tally::{FirstSyncCount, QueueCount};
 
 const REST: Duration = Duration::from_secs(constants::engine::SYNC_ROUND_REST_SECONDS);
 const STANDS_STILL: Duration = Duration::from_secs(constants::engine::SYNC_STANDS_STILL_SECONDS);
+/// A sync stays a long one for this time after its old work. The last files
+/// of a scan have to come of age in it, and the look for old work comes only
+/// every few seconds.
+const STAYS_LONG: Duration = Duration::from_secs(constants::engine::LONG_SYNC_AFTER_SECONDS + 15);
 /// The speed of now is the one of this time.
 const SPEED_WINDOW: Duration = Duration::from_secs(300);
 /// Less time than this gives no speed that means something.
@@ -36,6 +40,11 @@ pub struct Work {
     pub first_contacts: u64,
     /// A scan waits or runs, and it can still find files.
     pub scans: bool,
+    /// The folders that the scan of now compared.
+    pub folders_compared: u64,
+    /// Work is left that came in a while ago
+    /// ([`crate::state_db::DurableStateDb::has_old_work`]).
+    pub old_work: bool,
     /// The bytes of the queued files, less what the transfers that run moved
     /// of theirs.
     pub bytes_left: u64,
@@ -82,6 +91,13 @@ struct Round {
 #[derive(Debug, Default)]
 pub struct SyncRound {
     round: Option<Round>,
+    /// The bytes that had moved, and the folders that the scan had compared,
+    /// at the last look.
+    seen: Option<(u64, u64)>,
+    /// The last time that the sync got further.
+    advanced_at: Option<Instant>,
+    /// The last time that it was a long one.
+    long_at: Option<Instant>,
 }
 
 impl SyncRound {
@@ -96,6 +112,30 @@ impl SyncRound {
         since.is_some_and(|since| now.saturating_duration_since(since) >= REST)
     }
 
+    /// The sync goes on and got further in the last minutes: a file ended, or
+    /// a byte moved. In a first sync a folder that a scan compared counts
+    /// too. It can take many minutes until such a scan finds the next file.
+    /// With no round, the file that moves is one that failed before and is
+    /// tried again. It counts while it moves.
+    pub fn advances(&self, now: Instant) -> bool {
+        let counts_for = if self.goes_on() && !self.is_over(now) {
+            STANDS_STILL
+        } else {
+            REST
+        };
+        self.advanced_at
+            .is_some_and(|at| now.saturating_duration_since(at) < counts_for)
+    }
+
+    /// A long sync gets further, and it would stand still while the device
+    /// sleeps. The scan of a first sync is long from its first moment.
+    pub fn is_worth_staying_awake(&self, now: Instant) -> bool {
+        let is_long = self
+            .long_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= STAYS_LONG);
+        is_long && self.advances(now)
+    }
+
     /// The numbers of now, `None` at rest and for a scan that found nothing
     /// to sync. `reason` says why nothing moves, and it is asked only then.
     pub fn look(
@@ -105,6 +145,19 @@ impl SyncRound {
         now: Instant,
         at: SystemTime,
     ) -> Option<vapor_ipc::SyncRoundStatus> {
+        let now_seen = (work.moved, work.folders_compared);
+        if self
+            .seen
+            .replace(now_seen)
+            .is_some_and(|(moved, compared)| {
+                work.moved != moved || (work.first.is_some() && work.folders_compared > compared)
+            })
+        {
+            self.advanced_at = Some(now);
+        }
+        if work.old_work || (work.first.is_some() && work.scans) {
+            self.long_at = Some(now);
+        }
         // Nothing of the files before is in the other folder.
         if (self.round.as_ref()).is_some_and(|round| round.first_contacts != work.first_contacts) {
             self.round = None;
@@ -148,10 +201,11 @@ impl SyncRound {
         round.done = round.done.max(done);
         let (files, done) = (round.files, round.done);
 
-        let moved = round
-            .samples
-            .back()
-            .is_none_or(|last| last.done != done || last.moved != work.moved);
+        let last = round.samples.back();
+        if last.is_some_and(|last| last.done != done) {
+            self.advanced_at = Some(now);
+        }
+        let moved = last.is_none_or(|last| last.done != done || last.moved != work.moved);
         // A scan with no file to sync does not stand still.
         if moved || work.goes_on() == 0 {
             round.moved_at = (now, at);
@@ -443,6 +497,157 @@ mod tests {
             assert_eq!(fixture.after(1).and_then(|s| s.still_since_ms), None);
         }
         assert!(fixture.after(1).is_some_and(|s| s.still_since_ms.is_some()));
+    }
+
+    #[test]
+    fn a_sync_gets_further_while_files_end_or_bytes_move_and_for_three_minutes_after() {
+        let mut fixture = Fixture::new();
+        let advances = |fixture: &Fixture| fixture.round.advances(fixture.now);
+        fixture.comes(10, 5);
+        fixture.after(0);
+        fixture.after(10);
+        assert!(!advances(&fixture), "files only wait: the cloud is away");
+        fixture.work.moved += 1;
+        fixture.after(1);
+        assert!(advances(&fixture), "a byte moved");
+        fixture.after(179);
+        assert!(advances(&fixture));
+        fixture.after(1);
+        assert!(!advances(&fixture), "it stands still");
+        // Files that come make a sync that stands still no better.
+        fixture.comes(5, 5);
+        fixture.after(1);
+        assert!(!advances(&fixture));
+        fixture.ends(15, 5);
+        fixture.after(1);
+        assert!(advances(&fixture), "files ended");
+        fixture.after(9);
+        assert!(advances(&fixture));
+        fixture.after(1);
+        assert!(!advances(&fixture), "the sync is over");
+        // A file that cannot sync for now holds no round open. While it is
+        // tried again, its bytes move.
+        fixture.comes(1, 0);
+        fixture.work.queue.blocked = 1;
+        fixture.after(60);
+        assert!(!advances(&fixture));
+        for _ in 0..100 {
+            fixture.work.moved += 1_000;
+            assert_eq!(fixture.after(2), None);
+            assert!(advances(&fixture));
+        }
+        fixture.after(9);
+        assert!(advances(&fixture));
+        fixture.after(1);
+        assert!(!advances(&fixture), "the try ended");
+    }
+
+    /// A scan of a large folder in the cloud can take many minutes and find
+    /// no file.
+    #[test]
+    fn a_scan_gets_a_first_sync_further_while_it_compares_folders_and_no_other_sync() {
+        for is_first in [false, true] {
+            let mut fixture = Fixture::new();
+            fixture.work.first = is_first.then(FirstSyncCount::default);
+            fixture.work.scans = true;
+            fixture.after(0);
+            assert!(!fixture.round.advances(fixture.now));
+            for _ in 0..20 {
+                fixture.work.folders_compared += 3;
+                fixture.after(170);
+                assert_eq!(fixture.round.advances(fixture.now), is_first);
+            }
+            fixture.after(179);
+            assert_eq!(fixture.round.advances(fixture.now), is_first);
+            fixture.after(1);
+            assert!(
+                !fixture.round.advances(fixture.now),
+                "the scan stands still"
+            );
+            // Another scan counts from its own first folder.
+            fixture.work.folders_compared = 0;
+            fixture.after(1);
+            assert!(!fixture.round.advances(fixture.now));
+            fixture.work.folders_compared = 1;
+            fixture.after(1);
+            assert_eq!(fixture.round.advances(fixture.now), is_first);
+        }
+    }
+
+    /// A program that saves a file every few seconds makes a sync that never
+    /// rests, and each of its files is done in a moment.
+    #[test]
+    fn only_a_long_sync_is_worth_staying_awake() {
+        let mut fixture = Fixture::new();
+        let awake = |fixture: &Fixture| fixture.round.is_worth_staying_awake(fixture.now);
+        let save = |fixture: &mut Fixture| {
+            fixture.comes(1, 5);
+            fixture.after(1);
+            fixture.ends(1, 5);
+            fixture.after(4);
+        };
+        for _ in 0..100 {
+            save(&mut fixture);
+            assert!(fixture.round.advances(fixture.now) && !awake(&fixture));
+        }
+
+        fixture.comes(100, 5);
+        fixture.work.old_work = true;
+        fixture.after(1);
+        fixture.ends(99, 5);
+        fixture.after(1);
+        assert!(awake(&fixture), "a long one, and it gets further");
+        // The last file came in late: the sync stays a long one for so long
+        // that the file is old work then.
+        fixture.work.old_work = false;
+        for _ in 0..9 {
+            save(&mut fixture);
+            assert!(awake(&fixture));
+        }
+        save(&mut fixture);
+        assert!(!awake(&fixture), "what comes now is done in a moment");
+
+        // Old work that stands still, and its end.
+        fixture.work.old_work = true;
+        fixture.after(300);
+        assert!(!awake(&fixture));
+        fixture.work.moved += 1;
+        fixture.after(1);
+        assert!(awake(&fixture));
+        fixture.work.old_work = false;
+        fixture.ends(1, 5);
+        fixture.after(0);
+        fixture.after(9);
+        assert!(awake(&fixture));
+        fixture.after(1);
+        assert!(!awake(&fixture), "the sync is over");
+
+        // One large file that nobody changes, 1 MB a second.
+        let mut fixture = Fixture::new();
+        fixture.comes(1, 600_000_000);
+        for second in 0..600_u64 {
+            fixture.work.moved += 1_000_000;
+            fixture.work.old_work = second >= 30;
+            fixture.after(1);
+            assert_eq!(awake(&fixture), second >= 30, "{second}");
+        }
+        fixture.work.bytes_left = 0;
+        fixture.work.old_work = false;
+        fixture.ends(1, 0);
+        fixture.after(0);
+        fixture.after(9);
+        assert!(awake(&fixture));
+        fixture.after(1);
+        assert!(!awake(&fixture), "it is up");
+
+        // The scan of a first sync has no file yet.
+        let mut fixture = Fixture::new();
+        fixture.work.scans = true;
+        fixture.work.first = Some(FirstSyncCount::default());
+        fixture.after(0);
+        fixture.work.folders_compared = 1;
+        fixture.after(1);
+        assert!(awake(&fixture));
     }
 
     /// The folders of an answer are other ones, and nothing is done in them.

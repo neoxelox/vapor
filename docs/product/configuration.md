@@ -52,8 +52,8 @@ setting changed in one place survives a save in another.
 
 - **Within a few seconds**, with the daemon running: `useGitignore`,
   `useVaporignore`, `preIgnoreRules`, `postIgnoreRules`,
-  `timelineLimit`, `userActivity`, and the `resourceLimits`,
-  `idleBoost`, and `trash` groups.
+  `timelineLimit`, `keepAwake`, `userActivity`, and the
+  `resourceLimits`, `idleBoost`, and `trash` groups.
 - **Within a few seconds too**: which profiles there are, and the
   folders, the provider, and the mode of each one (`localRoot`,
   `cloudRoot`, `provider`, `syncMode`, at the top level or in its
@@ -596,6 +596,25 @@ rest. With `enabled: false` a deletion there is for good. For
 a Google Drive profile, `vapor trash` covers the trash of this device
 only: what Vapor removes in Google Drive is in the trash of Google
 Drive, which Vapor never lists or empties.
+
+### `keepAwake`
+
+Whether a Mac stays awake while files move. Default `true`. A Mac on its
+charger goes to sleep soon after its screen goes off, and a long first sync
+would stop there for the night. Vapor holds off that sleep during a long sync,
+one with files that wait for more than 30 seconds, while files move and the
+Mac is plugged in. The screen can turn off, a closed lid puts the Mac
+to sleep as always, and no setting of macOS changes.
+
+The Mac can sleep as soon as the sync is over, on battery, while Vapor is
+paused, and while a question or a missing sign-in holds the profile. It can
+also sleep when nothing moved for 3 minutes, for example because the network
+is away. The sync goes on when the Mac wakes. `vapor status` says when Vapor
+keeps the Mac awake. In macOS, `pmset -g assertions` lists it as "Vapor is
+syncing files".
+
+A running daemon applies a change within a few seconds. On Linux and Windows
+the key changes nothing yet.
 
 ### `userActivity`
 

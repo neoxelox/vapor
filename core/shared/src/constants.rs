@@ -413,6 +413,9 @@ pub mod config {
     /// input signal: `auto`, `always`, or `never`. See
     /// `user_activity::*`.
     pub const KEY_USER_ACTIVITY: &str = "userActivity";
+    /// Whether the device stays awake while files move and it is plugged
+    /// in. The screen can go off, and a closed lid still means sleep.
+    pub const KEY_KEEP_AWAKE: &str = "keepAwake";
 
     /// Keys a running daemon applies at its first tick after the file
     /// changed, without a restart. The CLI tells the user which class a
@@ -427,6 +430,7 @@ pub mod config {
         KEY_IDLE_BOOST,
         KEY_TRASH,
         KEY_USER_ACTIVITY,
+        KEY_KEEP_AWAKE,
         // The profile set and the scope of each profile: roots,
         // provider, direction. A profile that is added, removed,
         // enabled, disabled, or renamed is started, ended, or renamed.
@@ -464,6 +468,7 @@ pub mod config {
         KEY_IDLE_BOOST,
         KEY_TRASH,
         KEY_USER_ACTIVITY,
+        KEY_KEEP_AWAKE,
     ];
 
     /// Default values for the config keys whose defaults are not already
@@ -476,6 +481,7 @@ pub mod config {
     pub const DEFAULT_USE_VAPORIGNORE: bool = true;
     pub const DEFAULT_LANGUAGE: &str = "en";
     pub const DEFAULT_TIMELINE_LIMIT: i64 = 1_000;
+    pub const DEFAULT_KEEP_AWAKE: bool = true;
     /// The most entries that each list of the timeline keeps: the
     /// events, and the synced files of one profile. The timeline
     /// answers `vapor timeline` in one IPC frame, and a frame has a
@@ -2493,6 +2499,10 @@ pub mod engine {
     /// The status says that a sync stands still, and why, when no file ended
     /// and no byte moved for this long.
     pub const SYNC_STANDS_STILL_SECONDS: u64 = 180;
+    /// A sync is a long one while work is left that came in this long ago.
+    /// Only a long sync keeps the device awake: a program that saves a file
+    /// every few seconds would keep it awake for good.
+    pub const LONG_SYNC_AFTER_SECONDS: u64 = 30;
     /// Fallback cadence for re-publishing the IPC status snapshot while
     /// idle. Control requests and per-profile state flips publish
     /// immediately; this heartbeat only bounds the staleness of

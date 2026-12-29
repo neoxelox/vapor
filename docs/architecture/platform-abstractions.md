@@ -747,6 +747,26 @@ native one run the same contract body (`app_messages/contract.rs`), with a
 listener of each: it hears its own topic, not the other one and not
 another install, and a burst never loses the last message.
 
+### `KeepAwake`
+
+Holds off the sleep that comes when nobody uses the device. `hold` gives a
+value, and the hold ends when that value drops. Two holds are independent. A
+hold does not keep the screen on, and it does not stop the sleep that a person
+asks for (a closed lid, the menu of the system) or the one of an empty
+battery. It changes no setting, and it ends with the process, also after a
+kill.
+
+| OS | Mechanism | Status |
+|---|---|---|
+| macOS | A power assertion of IOKit, `PreventUserIdleSystemSleep`, with the name "Vapor is syncing files" | Shipped. |
+| Linux | An inhibitor lock of `logind` | Planned. Answers `Unsupported` today. |
+| Windows | A power request | Planned. Answers `Unsupported` today. |
+
+The daemon decides when to hold (`core/daemon/src/awake_for_files.rs`,
+`data-flow.md` §Awake while files move). The fake (`InMemoryKeepAwake`) and
+the native one run the same contract body (`keep_awake/contract.rs`). The
+native one asks macOS which assertions this process has.
+
 ## Parity matrix
 
 Every trait must deliver the same contract on an OS before that OS
@@ -768,6 +788,7 @@ ships a surface (`AGENTS.md` §1). Where each one stands:
 | `VolumeSpace` | shipped (`statfs`) | shipped (`statvfs`) | stub |
 | `AppInstall` | shipped (`.pkg` install) | refuses: no package yet | refuses: no package yet |
 | `AppMessages` | shipped (`notify`) | sends none: no app yet | sends none: no app yet |
+| `KeepAwake` | shipped (IOKit) | cannot hold yet | cannot hold yet |
 
 macOS is the one shipping OS today. Linux has its native
 implementations and no app or release lane yet. The stubs compile, so

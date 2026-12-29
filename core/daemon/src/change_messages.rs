@@ -73,6 +73,7 @@ impl Seen {
             throttle_reason: _,
             resources: _,
             // For a person who looks for a fault, and reads again.
+            keeps_awake: _,
             suppressed_echoes: _,
             dropped_events: _,
             work_items: _,

@@ -403,6 +403,10 @@ pub struct StatusResponse {
     /// running daemon; names the keys and the command to run.
     #[serde(default)]
     pub restart_required: Option<String>,
+    /// Vapor keeps the device awake now: files move, it is plugged in, and
+    /// `keepAwake` is on.
+    #[serde(default)]
+    pub keeps_awake: bool,
     /// Ceilings, measured use, and idle boost. `None` until the daemon
     /// has sampled once.
     #[serde(default)]

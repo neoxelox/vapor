@@ -48,6 +48,7 @@ when its area is next changed; there is no backfill.
 
 | Spec | What it decides |
 |---|---|
+| `2026-12-29-the-first-sync-ends-soon.md` | How a first sync gets through the night and does not wait for the person at the device: when Vapor keeps the device awake, what ends that, and which limits hold for a first sync. |
 | `2026-12-29-message-from-the-daemon.md` | How the app learns of a change at once: what the daemon counts as a change, how often it says so, what the app reads then, and why the 30-second timer stays. |
 | `2026-12-29-numbers-of-a-long-sync.md` | What the numbers of a sync count (files done, files in all, bytes and time left), when they claim no total, when they say that nothing moves, and when a first sync is over. |
 | `2026-12-29-updates-keep-state.md` | That Vapor has real users from `1.0.0-alpha.2` on, and that an update keeps their files, their settings, and their sync state: what the rule covers, the oldest version to update from, and what each release proves. |

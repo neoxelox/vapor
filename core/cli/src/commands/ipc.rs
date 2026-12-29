@@ -378,6 +378,9 @@ pub fn render_status(status: &StatusResponse) -> String {
     if let Some(notice) = &status.restart_required {
         rendered.push_str(&format!("\nRestart required: {notice}"));
     }
+    if status.keeps_awake {
+        rendered.push_str("\nAwake: this device does not go to sleep while files sync");
+    }
     if status.decisions > 0 {
         rendered.push_str(&format!(
             "\nDecisions waiting for you: {} (vapor decisions list)",
@@ -983,6 +986,7 @@ mod tests {
     "cloud": 0
   },
   "restartRequired": null,
+  "keepsAwake": false,
   "resources": {
     "cpu": {
       "limitPercent": 15,
