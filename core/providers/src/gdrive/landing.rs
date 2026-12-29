@@ -24,14 +24,15 @@
 //! ([`GoogleDriveProvider::look_up`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use vapor_shared::ProviderErrorKind;
 
 use super::{
-    API_BASE, FOLDER_MIME, GdFile, GdFileList, GoogleDriveProvider, ProviderHandle, escape_query,
-    oauth,
+    API_BASE, FOLDER_ID_TRUST, GdFile, GdFileList, GoogleDriveProvider, ProviderHandle,
+    escape_query, is_google_native_non_folder, oauth,
 };
 use crate::{ProviderError, RemotePath};
 
@@ -91,6 +92,18 @@ pub(super) struct Landings {
     /// Held by the one write that asks. The writes that wait for it find its
     /// answer.
     asking: Mutex<()>,
+    /// The count of the provider that moves when a folder loses its trust
+    /// ([`GoogleDriveProvider::trust_folder`]).
+    trust_changes: Arc<AtomicU64>,
+}
+
+/// The folders on one way that a question found there, from the top down, each with
+/// its name and its id.
+struct Confirmed {
+    /// What the count of the lost trusts was before the question went out.
+    seen: u64,
+    way: Vec<(String, String)>,
+    asked_at: Instant,
 }
 
 #[derive(Default)]
@@ -108,6 +121,8 @@ struct LandingState {
     /// The paths under which a write found no folder, or got no answer. The
     /// cache of the provider still trusts the folders on their way.
     doubts: Vec<RemotePath>,
+    /// The folders that the last questions found, for the cache of the provider.
+    confirmed: Vec<Confirmed>,
     /// The op-ids of the writes that got no answer, in this run or before the start of
     /// the daemon. One that landed leaves when a look finds it, and one that Drive
     /// never made stays. There is no limit: without its op-id a write in the trash
@@ -172,6 +187,13 @@ fn no_outcome(error: ProviderError) -> ProviderError {
 }
 
 impl Landings {
+    pub(super) fn new(trust_changes: Arc<AtomicU64>) -> Self {
+        Self {
+            trust_changes,
+            ..Self::default()
+        }
+    }
+
     fn state(&self) -> MutexGuard<'_, LandingState> {
         self.state
             .lock()
@@ -290,15 +312,29 @@ impl Landings {
     ) -> Result<bool, ProviderError> {
         let (places, folders) = self.state().take_those_that_fit(place);
         let asked_at = crate::time::instant();
+        let seen = self.trust_changes.load(Ordering::SeqCst);
         match the_list_shows(handle, &folders) {
-            Ok(shown) => {
+            Ok((shown, in_doubt)) => {
                 let mut state = self.state();
                 (state.there).retain(|_, at| asked_at.saturating_duration_since(*at) < KEPT_FOR);
+                let mut ways = BTreeSet::new();
                 for there in places.iter().filter(|place| place.is_in(&shown)) {
-                    for folder in there.on_the_way.iter().flatten() {
+                    let folders = there.on_the_way.iter().flatten();
+                    for folder in folders.clone() {
                         state.there.insert(folder.id.clone(), asked_at);
                     }
+                    let named = folders.take_while(|folder| !in_doubt.contains(folder));
+                    ways.insert(
+                        named
+                            .map(|folder| (folder.name.clone(), folder.id.clone()))
+                            .collect::<Vec<_>>(),
+                    );
                 }
+                (state.confirmed).extend(ways.into_iter().map(|way| Confirmed {
+                    seen,
+                    way,
+                    asked_at,
+                }));
                 if place.is_in(&shown) {
                     return Ok(true);
                 }
@@ -327,13 +363,15 @@ impl Landings {
     }
 }
 
-/// Those of `folders` that are live in the folder that the cache has them in.
-/// One list asks for [`FOLDERS_IN_ONE_LIST`] of them.
+/// Those of `folders` that are live in the folder that the cache has them in, and
+/// those whose name says too little of them: another object there has it too, or
+/// their own one has another spelling. One list asks for [`FOLDERS_IN_ONE_LIST`] of
+/// them.
 fn the_list_shows(
     handle: &ProviderHandle,
     folders: &[FolderOnTheWay],
-) -> Result<BTreeSet<FolderOnTheWay>, ProviderError> {
-    let mut there = BTreeSet::new();
+) -> Result<(BTreeSet<FolderOnTheWay>, BTreeSet<FolderOnTheWay>), ProviderError> {
+    let (mut there, mut in_doubt) = (BTreeSet::new(), BTreeSet::new());
     for folders in folders.chunks(FOLDERS_IN_ONE_LIST) {
         let each: Vec<String> = (folders.iter())
             .map(|folder| {
@@ -344,23 +382,30 @@ fn the_list_shows(
                 )
             })
             .collect();
-        let query = format!(
-            "trashed = false and mimeType = '{FOLDER_MIME}' and ({})",
-            each.join(" or ")
-        );
+        let query = format!("trashed = false and ({})", each.join(" or "));
         let url = format!(
-            "{API_BASE}/files?q={}&fields=files(id,name,parents)&pageSize=1000",
+            "{API_BASE}/files?q={}&fields=files(id,name,mimeType,parents)&pageSize=1000",
             oauth::url_encode(&query)
         );
         let shown: GdFileList = handle.api_json("GET", url, None)?;
-        let is_shown = |folder: &&FolderOnTheWay| {
-            let is_it =
-                |file: &GdFile| file.id == folder.id && file.parents.contains(&folder.above);
-            shown.files.iter().any(is_it)
-        };
-        there.extend(folders.iter().filter(is_shown).cloned());
+        for folder in folders {
+            let in_its_place = |file: &&GdFile| file.parents.contains(&folder.above);
+            for file in shown.files.iter().filter(in_its_place) {
+                // No path names a Google Doc, as in a lookup.
+                if is_google_native_non_folder(&file.mime_type) {
+                    continue;
+                }
+                let is_it = file.id == folder.id;
+                if is_it {
+                    there.insert(folder.clone());
+                }
+                if is_it != (file.name == folder.name) {
+                    in_doubt.insert(folder.clone());
+                }
+            }
+        }
     }
-    Ok(there)
+    Ok((there, in_doubt))
 }
 
 impl GoogleDriveProvider {
@@ -414,12 +459,43 @@ impl GoogleDriveProvider {
 
     /// Ends the trust in the folders above each write that found no folder or
     /// got no answer: a look that trusted them would find the object in the
-    /// trash and call it live.
-    pub(super) fn drop_what_a_landing_doubts(&self) {
-        let doubts = std::mem::take(&mut self.landings.state().doubts);
+    /// trash and call it live. The folders that the other questions found are
+    /// trusted from their time on, so the next upload walks no path that the last
+    /// one just showed. A folder that lost its trust since the question, by the
+    /// feed or by a look, stays without it.
+    pub(super) fn take_in_what_landings_found(&self) {
+        let (doubts, confirmed) = {
+            let mut state = self.landings.state();
+            (
+                std::mem::take(&mut state.doubts),
+                std::mem::take(&mut state.confirmed),
+            )
+        };
         for object in doubts {
             if let Some(top) = object.as_str().split('/').next() {
                 self.distrust_folders_at(top);
+            }
+        }
+        for found in confirmed {
+            let mut path = String::new();
+            for (name, id) in found.way {
+                if !path.is_empty() {
+                    path.push('/');
+                }
+                path.push_str(&name);
+                let bound = (self.id_by_path.lock())
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&path)
+                    .cloned();
+                // Another folder can have the name by now, and what is below it is
+                // no part of this way then. The name of a folder just made can stand
+                // for another one too, which only a walk finds.
+                if bound.as_ref() != Some(&id)
+                    || self.trust_of_a_folder(&path) != Some(FOLDER_ID_TRUST)
+                {
+                    break;
+                }
+                self.trust_folder(found.seen, &path, &id, found.asked_at);
             }
         }
     }

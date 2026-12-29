@@ -26,6 +26,7 @@ are in files of their own under `.changelogs/` until the next version.
 - A short text under a title in the Mac app has no full stop at its end, and the logo of Vapor has smooth edges.
 - An edit in a folder whose name you just changed from `docs` to `Docs` keeps its place. It could become a conflict copy next to the old text, and a file that you removed there could come back.
 - A file whose folder cannot be read for a moment comes down some seconds later. Its download could fail for good, and the file came with the next scan of everything.
+- Many small files go up to Google Drive faster and with fewer requests, when their folders are there already. Vapor no longer looks for the way to a folder again for each file, and in `two-way` a file that did not change since its upload asks nothing when macOS reports it again. In new folders the gain is small.
 - A folder that another device removed goes here within seconds, also while this device is busy. It could stay, empty, for a quarter of an hour.
 - Files that you save in a renamed folder, while a large file in it still goes up, no longer hold a first sync back. The other files stood still until the large one was done.
 - A file or a folder that you remove in a folder that came back a moment ago leaves the cloud at once. It could stay there until the next scan of everything.

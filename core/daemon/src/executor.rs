@@ -12500,6 +12500,18 @@ fn apply_local_move(
         plan.remote_op_id.as_deref().unwrap_or(""),
         now,
     );
+    // A new name says nothing of a content that nobody compared.
+    if !row.was_compared
+        && let Err(error) = state_db.note_as_not_compared(&plan.local_path)
+    {
+        crate::logging::warning(
+            "Could not note that nobody compared a file that got another name",
+            &[
+                ("path", plan.local_path.display().to_string()),
+                ("error", error.to_string()),
+            ],
+        );
+    }
     if !is_as_synced
         && let Err(error) = state_db.enqueue_intents_coalesced(
             &[(
@@ -26281,6 +26293,7 @@ mod tests {
             local_modified_at: None,
             local_number: None,
             local_changed_at: None,
+            was_compared: true,
             remote_modified_at: Some(at),
             last_op_id: String::new(),
             updated_at: at,
@@ -36518,6 +36531,7 @@ mod tests {
                 .ok(),
             local_number: None,
             local_changed_at: None,
+            was_compared: true,
             remote_modified_at: None,
             last_op_id: "op-past".to_string(),
             updated_at: timestamp_ms(0),

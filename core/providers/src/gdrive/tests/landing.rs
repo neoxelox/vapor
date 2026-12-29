@@ -796,3 +796,137 @@ fn the_end_of_an_upload_notes_the_path_of_the_new_file() {
         }
     }
 }
+
+/// One small file into `t/p`, as the engine sends it. The folder is trusted, so the
+/// first request looks for the file itself.
+fn uploads_one(provider: &GoogleDriveProvider, transport: &ScriptedHttpTransport, name: &str) {
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let before = transport.recorded_requests().len();
+    transport.push_response(200, NONE);
+    transport.push_response(200, committed(name, false));
+    transport.push_response(200, BOTH_FOLDERS);
+    let path = format!("t/p/{name}");
+    let request = an_upload_into(&scratch, &path, Some("t/p"), RemotePrecondition::Absent);
+    let mut session = provider.begin_upload(request).expect("the upload begins");
+    end_of(&mut session).expect("the file landed");
+    let asked = last_requests(transport, before);
+    assert_eq!(
+        asked.len(),
+        3,
+        "the file, its commit, the folders: {asked:?}"
+    );
+}
+
+fn the_time_is(seconds: u64) {
+    crate::time::run_ahead_by(crate::time::Ahead {
+        by: Duration::from_secs(seconds),
+        asleep: Duration::ZERO,
+    });
+}
+
+#[test]
+fn the_check_after_an_upload_confirms_the_folders_for_the_next_one() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_that_asks(&transport);
+    // Each file comes 3 seconds after the one before, and the first walk is
+    // too old for a write by then. The path is never walked again.
+    for number in 0..5 {
+        the_time_is(number * 3);
+        uploads_one(&provider, &transport, &format!("{number}.txt"));
+    }
+    // Without one, the next write walks it after some seconds, and the next read
+    // after a minute.
+    provider.take_in_what_landings_found();
+    for (later, for_a_write, for_a_read) in [(3, true, true), (7, false, true), (62, false, false)]
+    {
+        the_time_is(4 * 3 + later);
+        let trusts = |within| provider.confirmed_folder("t/p", within).is_some();
+        assert_eq!(
+            trusts(super::super::FOLDER_WRITE_TRUST),
+            for_a_write,
+            "{later}"
+        );
+        assert_eq!(trusts(FOLDER_ID_TRUST), for_a_read, "{later}");
+    }
+    the_time_is(0);
+}
+
+/// While a file is on its way into `t/p`, an older folder gets the name `t` next to
+/// the one of the file. The feed can tell of it before the check after the upload, and
+/// that check shows both, or only the one that it asked for. Or the folder of the file
+/// got another spelling. The file landed, and the path stands for no folder, or for
+/// another one.
+#[test]
+fn a_folder_that_lost_its_name_to_another_one_is_not_confirmed_by_the_answer() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let another = r#"{"files":[{"id":"another-t","name":"t","parents":["root-folder"]},"#;
+    let shows_both = BOTH_FOLDERS.replacen(r#"{"files":["#, another, 1);
+    // No path names a Google Doc, so one with the name puts nothing in doubt.
+    let a_doc = r#"{"files":[{"id":"doc","name":"t","mimeType":"application/vnd.google-apps.document","parents":["root-folder"]},"#;
+    let with_a_doc = BOTH_FOLDERS.replacen(r#"{"files":["#, a_doc, 1);
+    let respelled = BOTH_FOLDERS.replace(r#""name":"t""#, r#""name":"T""#);
+    assert!(shows_both != BOTH_FOLDERS && respelled != BOTH_FOLDERS);
+    for (the_feed_told, shown) in [
+        (true, BOTH_FOLDERS),
+        (false, &shows_both),
+        (true, &shows_both),
+        (false, &respelled),
+        (false, &with_a_doc),
+    ] {
+        let provider = provider_that_asks(&transport);
+        let scratch = tempfile::TempDir::new().expect("scratch");
+        transport.push_response(200, NONE);
+        let request = an_upload_into(
+            &scratch,
+            "t/p/a.txt",
+            Some("t/p"),
+            RemotePrecondition::Absent,
+        );
+        let mut session = provider.begin_upload(request).expect("the upload begins");
+        if the_feed_told {
+            provider.distrust_folders_at("t");
+            provider.cache_mapping("t", "another-t");
+        }
+        transport.push_response(200, committed("a", false));
+        transport.push_response(200, shown);
+        the_time_is(40);
+        end_of(&mut session).expect("the file landed");
+        // The walk before the upload is too old by now, and the check is not.
+        the_time_is(61);
+        provider.take_in_what_landings_found();
+        let trusted = provider.trusted_folder_id("t/p").is_some();
+        assert_eq!(trusted, shown == with_a_doc, "{shown}");
+        for path in ["t", "t/p"].into_iter().filter(|_| !trusted) {
+            assert_eq!(
+                provider.trusted_folder_id(path),
+                None,
+                "{path}, {the_feed_told}"
+            );
+        }
+        the_time_is(0);
+    }
+}
+
+#[test]
+fn a_folder_that_lost_its_trust_after_the_question_is_not_confirmed_by_the_answer() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    for path_that_changed in [None, Some("t"), Some("t/p"), Some("elsewhere")] {
+        let provider = provider_that_asks(&transport);
+        the_time_is(3);
+        uploads_one(&provider, &transport, "a.txt");
+        // The feed, or a look, says that a folder has another place.
+        if let Some(path) = path_that_changed {
+            provider.distrust_folders_at(path);
+        }
+        // The walk before the first upload is too old by now.
+        the_time_is(61);
+        provider.take_in_what_landings_found();
+        let trusted = provider.trusted_folder_id("t/p");
+        assert_eq!(
+            trusted.is_some(),
+            path_that_changed.is_none(),
+            "{path_that_changed:?}"
+        );
+        the_time_is(0);
+    }
+}

@@ -788,15 +788,16 @@ fn a_rename_from_the_cloud_reads_no_more_for_the_new_time() {
     ];
     let mut reads = Vec::new();
     for no_time in [true, false] {
+        // Each round has its own disk from the first sync on.
+        crate::root_identity::NO_CHANGE_TIMES.set(no_time);
         let Some(mut device) = file_numbers::device_with(3, SyncMode::TwoWay, false) else {
             return;
         };
-        if !a_write_shows(&device) {
+        if !no_time && !a_write_shows(&device) {
             return;
         }
         let large = ".".repeat(constants::engine::HASH_STAGE_STEP_BYTES as usize + 1);
         std::fs::write(device.local("pkg/movie.bin"), large).expect("a large file");
-        crate::root_identity::NO_CHANGE_TIMES.set(no_time);
         device.start();
         device.converge();
         device.scan();
@@ -811,7 +812,12 @@ fn a_rename_from_the_cloud_reads_no_more_for_the_new_time() {
         }
     }
     let (with_no_time, with_the_time) = reads.split_at(RENAMES.len());
-    assert_eq!(with_the_time, with_no_time);
+    let reads_no_more =
+        |((_, with), (_, without)): (&(&str, usize), &(&str, usize))| with <= without;
+    assert!(
+        with_the_time.iter().zip(with_no_time).all(reads_no_more),
+        "{with_the_time:?} {with_no_time:?}"
+    );
 }
 
 /// iCloud takes the content of a file off the disk to save room, and that moves
@@ -969,6 +975,74 @@ fn a_file_that_a_program_always_touches_is_read_one_time_for_each_scan() {
         let reads = crate::local_hash::content_reads_on_this_thread() - before;
         assert_eq!(reads, 1);
         assert_eq!(device.runtime().state_db().queue_depth().expect("depth"), 0);
+    }
+}
+
+/// After the restore of a disk the rows hold no number, and the scan gives each row the
+/// one of the file that it finds, and the time of its last change. A program wrote into
+/// one of them a moment before, with the old size and the old date. The report of it
+/// comes after the scan passed the file. Or Vapor starts again before that, or another
+/// device gave the file another name, and the user opens the file some time later.
+#[test]
+fn a_write_that_a_scan_passes_before_its_report_goes_up() {
+    for then in ["its report comes", "a start", "a rename in the cloud"] {
+        // With no ids the new name is found by the content of the file.
+        let without_ids = then == "a rename in the cloud";
+        let Some(mut device) = file_numbers::device_with(3, SyncMode::TwoWay, without_ids) else {
+            return;
+        };
+        if !a_write_shows(&device) {
+            return;
+        }
+        device.start();
+        device.converge();
+        let state_db = device.running().runtime.state_db_mut();
+        assert!(state_db.forget_the_numbers_of_files().expect("the rows") > 0);
+        let mut file = device.local("pkg/0.js");
+        let date = std::fs::metadata(&file).and_then(|known| known.modified());
+        let mut content = std::fs::read(&file).expect("the file");
+        content[0] ^= 1;
+        std::fs::write(&file, &content).expect("the write");
+        let written = std::fs::File::options().write(true).open(&file);
+        (written.and_then(|written| written.set_modified(date.expect("its date"))))
+            .expect("the old date");
+        let now_there = local_tree_state(&device.watch_root);
+        device.running().watched = now_there;
+        let mut there = device.cloud.root.join("pkg/0.js");
+        if then == "a rename in the cloud" {
+            device.cloud.rename("pkg/0.js", "pkg/9.js");
+            (file, there) = (device.local("pkg/9.js"), device.cloud.root.join("pkg/9.js"));
+        }
+        device.scan();
+        if then == "a start" {
+            device.stop();
+            device.start();
+            device.converge();
+        }
+        let report = match then {
+            "its report comes" => FsEventKind::Modified,
+            _ => FsEventKind::Attributes,
+        };
+        device.report_local_event(&file, report);
+        device.converge();
+        assert_eq!(
+            std::fs::read(there).expect("the cloud file"),
+            content,
+            "{then}"
+        );
+
+        // The files were compared or read since, or a report of them asks one time.
+        let other = device.local("pkg/1.js");
+        device.report_local_event(&other, FsEventKind::Attributes);
+        device.converge();
+        let runtime = device.runtime();
+        let asked_about = runtime.paths_asked_about();
+        for file in [&file, &other] {
+            assert!(
+                runtime.is_as_it_synced(file, asked_about.as_ref()),
+                "{file:?}"
+            );
+        }
     }
 }
 

@@ -377,6 +377,7 @@ mod tests {
             local_modified_at,
             local_number: None,
             local_changed_at: None,
+            was_compared: true,
             remote_modified_at: None,
             last_op_id: String::new(),
             updated_at: SystemTime::UNIX_EPOCH,

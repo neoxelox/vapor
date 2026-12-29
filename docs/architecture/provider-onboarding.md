@@ -460,12 +460,20 @@ things do not map. Each one is skipped and reported, never forced:
   whose name is exactly the name asked for.
 - Two uploads into one new folder at the same time: the lookup and the
   creation of a folder run one at a time, so the folder is made one
-  time. A folder id found in the cache is confirmed with Drive before
-  an upload goes into it when the last confirmation is older than 5
-  seconds, so a folder that was trashed or moved out does not take the
-  file. A look for a path starts at the deepest folder on the way that
-  a request confirmed. A read, a listing, and the id of a folder take
-  one confirmed within 60 seconds, and a write one within 5 seconds.
+  time. A look for a path starts at the deepest folder on the way that
+  a request confirmed within 60 seconds, and for a write within 5 seconds: a
+  folder that was moved in this time takes the file along. After each upload
+  one list asks whether every folder above it is still there, because Drive
+  takes an upload into a folder in the trash. The answer confirms these folders
+  for the next upload, so while files go into a folder one after the other, its
+  path is not walked again as a rule. It is when the next file comes more than 5
+  seconds after the last answer, when a folder
+  in the cache lost its trust meanwhile, when another object has the name of a
+  folder on the way, and for a folder that this device just made. A small file then costs
+  two lists, one for its plan and one for its upload, and a share of that
+  list, however deep its folder is. When the looks of many files start
+  together in a folder that nobody confirmed for a while, one of them reads
+  each folder on the way and the others wait for that answer.
   The window of a path counts from the oldest request on its way: a
   folder that a walk finds takes the time of the folder where the walk
   started, and a folder read by its id takes the time of the folder
@@ -480,10 +488,12 @@ things do not map. Each one is skipped and reported, never forced:
   The check holds for the whole cache, so the deletion of any file
   also costs the walks in flight what they would have kept. While
   this device owes the check of a new folder, its name can stand for a
-  folder that another device made first: a look lists that name in the
-  folder above it, so it starts no deeper than that folder, and it
-  confirms no folder at or under that name. Within
-  the 5 seconds of a write, a `push-only` upload, which sends no
+  folder that another device made first. That folder and what is under it
+  are trusted for 5 seconds at most, and not at all when the name stands for
+  that other folder already. The answer after an upload makes that time
+  no longer. A file that goes into the later one of two folders in these
+  seconds moves with the merge, as one that went up before the check does.
+  Within the 5 seconds of a write, a `push-only` upload, which sends no
   precondition, can write over a file in a folder that moved away.
   The mirror then brings the cloud to the state of this device all the
   same. A deletion in the cloud, the removal of what no listing shows,

@@ -247,7 +247,12 @@ fn a_scan_follows_when_another_disk_gives_the_numbers() {
         numbers(&device).iter().all(|(row, _)| row.is_none())
     });
     assert!(forgot, "{:?}", numbers(&device));
+    // The files have their times from before, so nobody reads them for the new numbers.
+    let before = crate::local_hash::content_reads_on_this_thread();
     device.converge();
+    device.scan();
+    let reads = crate::local_hash::content_reads_on_this_thread() - before;
+    assert_eq!(reads, 0);
     assert!(all_numbers_are_known(&device), "{:?}", numbers(&device));
 }
 

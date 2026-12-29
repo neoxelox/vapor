@@ -2238,7 +2238,7 @@ const FOLDER_B: &str =
     r#"{"files":[{"id":"id-b","name":"b","mimeType":"application/vnd.google-apps.folder"}]}"#;
 
 #[test]
-fn a_folder_that_a_look_finds_from_an_older_folder_gives_a_write_no_newer_trust() {
+fn a_folder_that_a_look_finds_from_an_older_folder_gets_no_newer_trust() {
     let transport = Arc::new(ScriptedHttpTransport::new());
     let provider = ensured_provider(transport.clone());
     transport.push_response(200, FOLDER_A);
@@ -2266,16 +2266,14 @@ fn a_folder_that_a_look_finds_from_an_older_folder_gives_a_write_no_newer_trust(
         None
     );
     assert_eq!(sent_since(&provider, &before), [(RequestKind::List, 2)]);
-    assert_eq!(
-        provider.folder_id_confirmed_within("a/b", FOLDER_ID_TRUST),
-        Some("id-b".to_string())
-    );
-    assert_eq!(
-        provider.folder_id_confirmed_within("a/b", FOLDER_WRITE_TRUST),
-        None
-    );
+    let confirmed = provider.folder_confirmed_at.lock().expect("lock").clone();
+    assert_eq!(confirmed["a/b"].0, "id-b");
+    assert_eq!(confirmed["a/b"].1, confirmed["a"].1);
 
-    // An upload into `a/b` confirms the way from the root.
+    // When that read is too old, an upload into `a/b` confirms the way from
+    // the root.
+    confirmed_ago(&provider, "a", FOLDER_ID_TRUST + Duration::from_secs(1));
+    confirmed_ago(&provider, "a/b", FOLDER_ID_TRUST + Duration::from_secs(1));
     let first = transport.recorded_requests().len();
     let before = provider.request_counts();
     transport.push_response(200, FOLDER_A);
@@ -2338,10 +2336,7 @@ fn a_time_that_a_path_kept_from_a_folder_that_left_it_confirms_no_folder_bound_t
     // binds `a` to another folder with no request that confirms it.
     provider.cache_mapping("b", "id-a");
     provider.cache_mapping("a", "id-a2");
-    assert_eq!(
-        provider.folder_id_confirmed_within("a", FOLDER_ID_TRUST),
-        None
-    );
+    assert_eq!(provider.trusted_folder_id("a"), None);
     let first = transport.recorded_requests().len();
     transport.push_response(
         200,
@@ -2427,7 +2422,8 @@ fn a_walk_from_a_confirmed_folder_keeps_nothing_under_it_when_the_feed_moved_it_
         &transport,
         1,
         ("id-p", "p2", "id-t"),
-        vec![r#"{"files":[]}"#],
+        // `t/p` moved, so the look is made again, from the root.
+        vec![r#"{"files":[]}"#, r#"{"files":[]}"#],
     );
     let before = transport.recorded_requests().len();
     assert_eq!(
@@ -2529,6 +2525,8 @@ fn a_walk_keeps_nothing_under_a_folder_that_a_look_found_elsewhere_while_it_ran(
             .expect("the provider")
             .cache_mapping("t/p2", "id-p");
     });
+    // The look is made again then, from the root.
+    transport.push_response(200, r#"{"files":[]}"#);
     assert_eq!(
         provider
             .stat(&RemotePath::new("t/p/q/x.txt").expect("path"))
@@ -2592,13 +2590,10 @@ fn a_read_of_a_folder_by_its_id_stands_no_longer_than_the_folder_above_it() {
         [(RequestKind::Get, 2)],
         "the file and its folder by id; `t` stands for a read"
     );
+    let confirmed = provider.folder_confirmed_at.lock().expect("lock").clone();
+    assert_eq!(confirmed["t/p"].0, "id-p");
     assert_eq!(
-        provider.folder_id_confirmed_within("t/p", FOLDER_ID_TRUST),
-        Some("id-p".to_string())
-    );
-    assert_eq!(
-        provider.folder_id_confirmed_within("t/p", FOLDER_WRITE_TRUST),
-        None,
+        confirmed["t/p"].1, confirmed["t"].1,
         "the place of `p` rests on the read of `t`, 50 seconds old"
     );
 }
@@ -2640,10 +2635,7 @@ fn a_removal_of_a_known_path_reads_each_folder_by_its_id_up_to_the_root() {
         assert!(asked.contains(&format!("/files/{id}?")), "{asked}");
     }
     // The reads confirmed the way now: a write takes it.
-    assert_eq!(
-        provider.folder_id_confirmed_within("t/p", FOLDER_WRITE_TRUST),
-        Some("id-p".to_string())
-    );
+    assert_eq!(provider.trusted_folder_id("t/p"), Some("id-p".to_string()));
 }
 
 #[test]
@@ -2697,11 +2689,7 @@ fn a_read_of_a_folder_that_left_its_place_confirms_nothing_for_a_removal() {
             [(RequestKind::List, 4), (RequestKind::Get, gets)],
             "{case}: nothing goes to the trash"
         );
-        assert_eq!(
-            provider.folder_id_confirmed_within("t/p", FOLDER_ID_TRUST),
-            None,
-            "{case}"
-        );
+        assert_eq!(provider.trusted_folder_id("t/p"), None, "{case}");
     }
 }
 
@@ -2771,11 +2759,12 @@ fn a_walk_confirms_no_folder_that_it_found_in_a_folder_that_joins() {
         "the root and five lists"
     );
     assert_eq!(
-        provider.folder_id_confirmed_within("t/p", FOLDER_ID_TRUST),
-        Some("id-p".to_string())
+        provider.trusted_folder_id("t/p"),
+        None,
+        "a walk from there would not read the own `p`, which joins it"
     );
     assert_eq!(
-        provider.folder_id_confirmed_within("t/p/q", FOLDER_ID_TRUST),
+        provider.trusted_folder_id("t/p/q"),
         None,
         "the walk did not bind the path, so it confirms nothing there"
     );
@@ -2785,7 +2774,8 @@ fn a_walk_confirms_no_folder_that_it_found_in_a_folder_that_joins() {
 fn a_look_under_a_new_folder_of_this_device_starts_at_the_confirmed_folder_above_it() {
     // This device made `q` and owes its check: `q` can stand for a
     // folder that another device made first. The folders above it join
-    // none, so the look lists `q` in the confirmed `t/p`.
+    // none, so the look lists `q` in the confirmed `t/p`, and again some
+    // seconds later.
     let transport = Arc::new(ScriptedHttpTransport::new());
     let provider = provider_with_a_confirmed_folder(&transport);
     super::twins::NewObjectReport::of_a_folder(
@@ -2798,6 +2788,7 @@ fn a_look_under_a_new_folder_of_this_device_starts_at_the_confirmed_folder_above
     .landed(Some("id-q"));
     let folder_q = r#"{"files":[{"id":"id-q","name":"q","mimeType":"application/vnd.google-apps.folder","parents":["id-p"]}]}"#;
     for name in ["f.txt", "g.txt"] {
+        confirmed_ago(&provider, "t/p", Duration::from_secs(6));
         let first = transport.recorded_requests().len();
         let before = provider.request_counts();
         transport.push_response(200, folder_q);
@@ -2812,15 +2803,15 @@ fn a_look_under_a_new_folder_of_this_device_starts_at_the_confirmed_folder_above
         let asked = &transport.recorded_requests()[first].url;
         assert!(asked.contains("id-p"), "{asked}");
         assert_eq!(
-            provider.folder_id_confirmed_within("t/p/q", FOLDER_ID_TRUST),
+            provider.trusted_folder_id("t/p/q"),
             None,
-            "a folder whose check is owed confirms nothing"
+            "it stands from the read of the folder above, and for a short time"
         );
     }
 }
 
 #[test]
-fn a_walk_confirms_the_folders_above_a_new_folder_of_this_device_and_not_that_one() {
+fn a_walk_confirms_a_new_folder_of_this_device_for_some_seconds_only() {
     let transport = Arc::new(ScriptedHttpTransport::new());
     let provider = ensured_provider(transport.clone());
     super::twins::NewObjectReport::of_a_folder(
@@ -2848,20 +2839,19 @@ fn a_walk_confirms_the_folders_above_a_new_folder_of_this_device_and_not_that_on
         None
     );
     assert_eq!(sent_since(&provider, &before), [(RequestKind::List, 4)]);
+    // For some seconds the next file in `q` costs one list.
     assert_eq!(
-        provider.folder_id_confirmed_within("t", FOLDER_ID_TRUST),
-        Some("id-t".to_string())
+        provider.trusted_folder_id("t/p/q"),
+        Some("id-q".to_string())
     );
-    assert_eq!(
-        provider.folder_id_confirmed_within("t/p", FOLDER_ID_TRUST),
-        None
-    );
-    assert_eq!(
-        provider.folder_id_confirmed_within("t/p/q", FOLDER_ID_TRUST),
-        None
-    );
+    for path in ["t", "t/p", "t/p/q"] {
+        confirmed_ago(&provider, path, Duration::from_secs(6));
+    }
+    assert_eq!(provider.trusted_folder_id("t"), Some("id-t".to_string()));
+    assert_eq!(provider.trusted_folder_id("t/p"), None);
+    assert_eq!(provider.trusted_folder_id("t/p/q"), None);
 
-    // The next look starts at `t`, and reads from there which `p` the
+    // A look after that starts at `t`, and reads from there which `p` the
     // name stands for.
     let first = transport.recorded_requests().len();
     let before = provider.request_counts();
@@ -6442,8 +6432,7 @@ fn a_folder_found_under_its_new_name_leaves_the_cache_under_the_folder_that_took
     ]);
     look_at_the_old_name(&provider, &transport);
     save_under_the_old_name(&provider, &transport);
-    // A look at the file in the new folder.
-    transport.push_response(200, folder_listed("d7", "Reports", "root-folder"));
+    // A look at the file in the new folder, which is trusted.
     transport.push_response(200, file_listed("f7", "new.pdf", "d7"));
     assert!(
         provider

@@ -328,6 +328,11 @@ impl WaitingFiles {
         self.files().is_empty()
     }
 
+    /// Whether a file waits that had the path `original`.
+    pub fn holds_one_of(&self, original: &Path) -> bool {
+        (self.files().values()).any(|file| file.original == original)
+    }
+
     fn len(&self) -> usize {
         self.files().len()
     }

@@ -9327,6 +9327,7 @@ impl DaemonRuntime {
         // The names that the user was asked about because the cloud
         // folder holds another spelling of them, read the same way.
         let mut names_taken = None;
+        let mut asked_about = None;
         let mut places_before = crate::state_db::PlacesBefore::new(watch_root);
         for mut event in stabilized {
             // A folder above the path holds an ignore file that the
@@ -9464,12 +9465,19 @@ impl DaemonRuntime {
                 accepted += 1;
                 continue;
             }
+            let says_nothing_new = intent_kind != PendingIntentKind::Delete && {
+                let asked_about = asked_about.get_or_insert_with(|| self.paths_asked_about());
+                self.is_as_it_synced(&event.path, asked_about.as_ref())
+            };
             // The user changed the file. The row says what the last sync held,
             // and a change can keep the size, the time, and the number of the
             // file. So the row loses the time until the content was compared:
             // the cloud can have another version, and the file or its folder
             // can get another path before the upload of the file runs.
-            let noted = match new_content_by(&event, self.sync_scope.sync_mode) {
+            let new_content = (!says_nothing_new)
+                .then(|| new_content_by(&event, self.sync_scope.sync_mode))
+                .flatten();
+            let noted = match new_content {
                 Some(NewContent::Written) => self
                     .state_db
                     .compare_a_changed_file(&event.path, &mut places_before),
@@ -9588,6 +9596,13 @@ impl DaemonRuntime {
             if intent_kind != PendingIntentKind::Delete {
                 self.unreported_removals.a_file_came(&event.path, now);
             }
+            if says_nothing_new {
+                logging::debug(
+                    "A report names a file that is as it synced; nothing to do",
+                    &[("path", event.path.display().to_string())],
+                );
+                continue;
+            }
             if self.sync_scope.sync_mode == vapor_shared::SyncMode::PullOnly {
                 // Pull-only: local events never produce
                 // local-to-remote intents. A local change is divergence
@@ -9612,6 +9627,50 @@ impl DaemonRuntime {
             accepted += 1;
         }
         (accepted, suppressed)
+    }
+
+    /// The paths that the user is asked about. `None` when a question is about the
+    /// whole profile, or when the questions cannot be read.
+    fn paths_asked_about(&self) -> Option<std::collections::HashSet<PathBuf>> {
+        self.state_db.paths_asked_about().ok().flatten()
+    }
+
+    /// Whether the file at `path` is exactly the one that synced, and nothing
+    /// that waits, failed, or is asked tells more about it. A report of it says
+    /// nothing new then. The watcher can report a file one more time after its
+    /// upload, and each file of a folder that came or changed is reported
+    /// ([`Self::synthesize_subtree_events`]). A plan for each would ask the cloud
+    /// for the object and for the folders above it. What the cloud did meanwhile,
+    /// the feed tells. A mirror asks the cloud all the same: the other side can be
+    /// what differs.
+    fn is_as_it_synced(
+        &self,
+        path: &Path,
+        asked_about: Option<&std::collections::HashSet<PathBuf>>,
+    ) -> bool {
+        let (Some(root), Some(asked_about)) = (&self.sync_scope.local_root, asked_about) else {
+            return false;
+        };
+        if self.sync_scope.sync_mode != vapor_shared::SyncMode::TwoWay
+            || self.files_aside.files().holds_one_of(path)
+            || (path.ancestors()).any(|at| asked_about.contains(at))
+            || (path.ancestors()).any(|at| self.scheduler.scheduled_intent(at).is_some())
+        {
+            return false;
+        }
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        // A row that cannot be read says nothing, and the report counts.
+        (self.state_db.synced_row(path)).is_ok_and(|row| {
+            row.is_some_and(|row| {
+                metadata.is_file()
+                    && row.is_untouched(&metadata)
+                    && !row.content_hash.is_empty()
+                    && row.remote_modified_at.is_some()
+                    && (self.state_db.only_its_row_is_known(&row, root)).unwrap_or(false)
+            })
+        })
     }
 
     /// The objects of git repositories that are gone, and whose removal the
@@ -43291,7 +43350,13 @@ mod tests {
         // children again. A file that is already synced and unchanged
         // must not be uploaded a second time: a rewrite races any
         // cloud-side change of the same moment, and the changes feed
-        // reads the rewrite's own events as echoes.
+        // reads the rewrite's own events as echoes. A volume that keeps no
+        // time of the last change gives a plan that does nothing.
+        a_repeated_create_event_rewrites_nothing(true);
+        a_repeated_create_event_rewrites_nothing(false);
+    }
+
+    fn a_repeated_create_event_rewrites_nothing(the_volume_tells: bool) {
         let mut fixture = BidirectionalFixture::new();
         fixture.tick(6_000);
         let local = fixture.watch_root.join("docs/keep.txt");
@@ -43301,6 +43366,10 @@ mod tests {
         fixture.converge(20);
         let cloud = fixture.cloud_root.join("docs/keep.txt");
         let before = std::fs::metadata(&cloud).expect("cloud copy");
+        if !the_volume_tells {
+            let state_db = fixture.runtime.state_db_mut();
+            state_db.forget_the_numbers_of_files().expect("the index");
+        }
 
         // The directory is reported again, and with it the file.
         let docs = fixture.watch_root.join("docs");
@@ -43309,7 +43378,8 @@ mod tests {
         for _ in 0..8 {
             completed += fixture.tick(6_000).completed_intents;
         }
-        assert!(completed >= 1, "the repeated event is worked, as a no-op");
+        assert!(completed <= 1, "{completed} plans for one report");
+        assert!(the_volume_tells || completed == 1, "the report counts");
         let after = std::fs::metadata(&cloud).expect("cloud copy");
         #[cfg(unix)]
         {
@@ -43326,11 +43396,18 @@ mod tests {
     #[test]
     fn a_repeated_create_event_for_a_file_the_cloud_just_deleted_applies_the_deletion() {
         // The same late directory report, but the cloud copy was
-        // deleted a moment earlier and the feed has not said so yet.
-        // The local copy is exactly what was last synced, so this is
+        // deleted a moment earlier, and the feed says so later. The
+        // local copy is exactly what was last synced, so this is
         // the cloud's deletion to apply here, not a modification to
         // re-upload; a re-upload would undo the deletion and the feed
-        // would read its own events as echoes.
+        // would read its own events as echoes. On a volume that keeps no
+        // time of the last change the plan of the file finds the deletion,
+        // before the feed tells of it.
+        the_deletion_applies_after_a_repeated_create_event(true);
+        the_deletion_applies_after_a_repeated_create_event(false);
+    }
+
+    fn the_deletion_applies_after_a_repeated_create_event(the_volume_tells: bool) {
         let mut fixture = BidirectionalFixture::new();
         let trash_root = fixture._temp.path().join("trash/default");
         fixture.runtime.attach_trash(crate::trash::LocalTrash::new(
@@ -43348,10 +43425,22 @@ mod tests {
         let cloud = fixture.cloud_root.join("docs/keep.txt");
         assert!(cloud.is_file());
 
+        if !the_volume_tells {
+            let state_db = fixture.runtime.state_db_mut();
+            state_db.forget_the_numbers_of_files().expect("the index");
+        }
         std::fs::remove_file(&cloud).expect("cloud delete");
         let docs = fixture.watch_root.join("docs");
         fixture.record_local_event(&docs, FsEventKind::Created, fixture.now_ms);
-        for _ in 0..12 {
+        for _ in 0..6 {
+            fixture.tick(6_000);
+        }
+        assert!(!cloud.exists(), "the deletion is not undone by a re-upload");
+        assert!(the_volume_tells || !local.exists(), "the plan found it");
+        fixture
+            .feed
+            .emit_removed(cloud.clone(), timestamp_ms(fixture.now_ms));
+        for _ in 0..6 {
             fixture.tick(6_000);
         }
         assert!(!cloud.exists(), "the deletion is not undone by a re-upload");

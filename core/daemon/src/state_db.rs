@@ -1105,6 +1105,67 @@ impl DurableStateDb {
         Ok(false)
     }
 
+    /// The paths of the questions that wait for their answer. `None` while one is
+    /// about the whole profile.
+    pub(crate) fn paths_asked_about(
+        &self,
+    ) -> Result<Option<std::collections::HashSet<PathBuf>>, StateDbError> {
+        self.connection
+            .prepare_cached(
+                "SELECT CASE scope WHEN 'profile' THEN NULL ELSE path_text END
+                 FROM pending_decisions WHERE applied_at_ms IS NULL",
+            )?
+            .query_map([], |row| {
+                Ok(row.get::<_, Option<String>>(0)?.map(path_from_text))
+            })?
+            .collect::<Result<_, _>>()
+            .map_err(StateDbError::from)
+    }
+
+    /// Whether nothing in the database but its row, and the questions
+    /// ([`Self::paths_asked_about`]), tells of the file of `row`, in the folder
+    /// `root`. Work that waits or runs there does, and so does work that removes
+    /// or moves a folder above it, a failure, and an upload whose outcome nobody
+    /// recorded. A row that a rule or a disk hid, or that is of another entry than
+    /// the one there, is no evidence. While the cloud is owed a move in a folder
+    /// above, a plan of the file is what finds that the folder left there.
+    pub(crate) fn only_its_row_is_known(
+        &self,
+        row: &SyncIndexEntry,
+        root: &Path,
+    ) -> Result<bool, StateDbError> {
+        let path = &row.path;
+        let mut work = self.connection.prepare_cached(
+            "SELECT 1 FROM queue_intents
+             WHERE path_text = ?1 AND (?2 OR kind IN (?3, ?4, ?5))",
+        )?;
+        let removes_or_moves = [
+            PendingIntentKind::Delete,
+            PendingIntentKind::ApplyRemoteDelete,
+            PendingIntentKind::Rename,
+        ];
+        let [delete, removal, rename] = removes_or_moves.map(intent_kind_label);
+        for at in path.ancestors().take_while(|at| at.starts_with(root)) {
+            let text = path_to_text(at)?;
+            if work.exists(params![text, at == path, delete, removal, rename])? {
+                return Ok(false);
+            }
+        }
+        let has_a_move_next_to_it = (self.name_carries()?.iter())
+            .flat_map(|carry| [&carry.new, &carry.rows_at])
+            .any(|moved| (moved.parent()).is_some_and(|folder| path.starts_with(folder)));
+        let failed = (self.connection)
+            .prepare_cached("SELECT 1 FROM failed_intents WHERE path_text = ?1")?
+            .exists(params![path_to_text(path)?])?;
+        let is_out = |record: UploadRecord| record.recorded_at >= row.updated_at;
+        Ok(!failed
+            && !has_a_move_next_to_it
+            && !self.upload_record(path)?.is_some_and(is_out)
+            && !self.sync_index_was_hidden(path)?
+            && !self.is_displaced(path)?
+            && self.row_behind_a_cloud_removal(path)?.is_some())
+    }
+
     /// Number of queued intents (pending or leased) whose path lies
     /// strictly under `directory`, excluding `except_id`. A directory
     /// delete uses it to tell "children still being worked on" from
@@ -3836,6 +3897,9 @@ pub struct SyncIndexEntry {
     /// The time of the last change of that file ([`LocalVersion::changed_at`]).
     /// `None` like the number: the row has none yet, or the volume keeps none.
     pub local_changed_at: Option<SystemTime>,
+    /// Whether a transfer or a comparison gave the row that time
+    /// ([`DurableStateDb::note_as_not_compared`]). `false` for a row with no time.
+    pub was_compared: bool,
     /// The remote object's mtime as the provider reported it when the
     /// transfer completed; the same quick check for the cloud side.
     pub remote_modified_at: Option<SystemTime>,
@@ -4185,6 +4249,18 @@ impl SyncIndexEntry {
         self.is_the_version(metadata.len(), LocalVersion::of(metadata))
     }
 
+    /// Whether nothing touched the file since it synced: not its content, not its
+    /// name, not its mode. Only the time of its last change says that, which no
+    /// program can set back. `false` where the volume keeps none, and where nobody
+    /// compared the file since its row took that time.
+    pub fn is_untouched(&self, metadata: &std::fs::Metadata) -> bool {
+        let version = LocalVersion::of(metadata);
+        self.is_the_version(metadata.len(), version)
+            && self.has_the_number_of(version)
+            && self.was_compared
+            && self.local_changed_at == version.and_then(|version| version.changed_at)
+    }
+
     /// Whether the file is the one of this row, with its size and its time.
     /// Something can have changed it since: a file that got another name says
     /// here which one it is, and [`Self::is_the_file`] whether its content needs
@@ -4491,8 +4567,9 @@ impl DurableStateDb {
         let [before, after] = [before, after].map(|local| self.change_time_to_keep(Some(local)));
         self.connection
             .prepare_cached(
-                "UPDATE sync_index SET local_changed_at_ns = ?
-                 WHERE path_text = ? AND local_changed_at_ns = ?",
+                "UPDATE sync_index SET local_changed_at_ns =
+                     CASE WHEN local_changed_at_ns < 0 THEN -?1 ELSE ?1 END
+                 WHERE path_text = ?2 AND ABS(local_changed_at_ns) = ?3",
             )?
             .execute(params![after, path_to_text(path)?, before])?;
         Ok(())
@@ -4537,6 +4614,20 @@ impl DurableStateDb {
     /// on: only on a volume that keeps it with the numbers.
     pub fn keep_the_change_times_of_files(&mut self, keep: bool) {
         self.keeps_change_times = keep;
+    }
+
+    /// Notes that the row of `path` took the time of the last change of its file from a
+    /// look that did not compare the content. The row holds the time as a negative
+    /// number. A scan compares with it as with any other one, and it is no word that
+    /// the file is as it synced ([`SyncIndexEntry::is_untouched`]).
+    pub(crate) fn note_as_not_compared(&mut self, path: &Path) -> Result<(), StateDbError> {
+        self.connection
+            .prepare_cached(
+                "UPDATE sync_index SET local_changed_at_ns = -ABS(local_changed_at_ns)
+                 WHERE path_text = ?",
+            )?
+            .execute(params![path_to_text(path)?])?;
+        Ok(())
     }
 
     /// Takes the number and the time of the last change off each row. After the
@@ -4646,6 +4737,7 @@ impl DurableStateDb {
                         .transpose()?,
                     local_number: local_number.map(number_from_row),
                     local_changed_at: local_changed_at_ns.and_then(change_time_from_row),
+                    was_compared: local_changed_at_ns.is_some_and(|since| since > 0),
                     remote_modified_at: remote_modified_at_ms
                         .map(millis_to_system_time)
                         .transpose()?,
@@ -6134,6 +6226,7 @@ impl DurableStateDb {
                     .transpose()?,
                 local_number: local_number.map(number_from_row),
                 local_changed_at: local_changed_at_ns.and_then(change_time_from_row),
+                was_compared: local_changed_at_ns.is_some_and(|since| since > 0),
                 remote_modified_at: remote_modified_at_ms
                     .map(millis_to_system_time)
                     .transpose()?,
@@ -10083,7 +10176,7 @@ fn number_from_row(number: i64) -> u64 {
 }
 
 fn change_time_from_row(since_ns: i64) -> Option<SystemTime> {
-    let since = Duration::from_nanos(u64::try_from(since_ns).ok()?);
+    let since = Duration::from_nanos(since_ns.unsigned_abs());
     SystemTime::UNIX_EPOCH.checked_add(since)
 }
 

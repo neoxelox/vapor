@@ -133,6 +133,22 @@ says "design first" has more than one good answer: it goes through the
       file. Done when a burst of small files in deep folders costs 3 lists for each file or fewer
       with every lane in use, more lanes give more files a second, and a file sent into a folder
       that just went to the trash still lands right. 2026-12-28.
+- [ ] P-362 (speed) Make the folders of a first sync at the same time. Vapor makes one folder at a
+      time in Google Drive (`ensure_folders` in `core/providers/src/gdrive/mod.rs` holds one lock
+      for the whole way). On the test account, 600 files in 165 new folders took 183 seconds, and
+      the folders 152 of them. One request took 0.42 seconds, 77 seconds went between two requests,
+      45 of these for the look before each folder, and 27 workers waited for the lock on average.
+      With a user at the device, 85 folders took 85 of 90 seconds (2026-12-29). So siblings and
+      different branches of the tree at the same time, and a child when its parent has its id.
+      There are never two requests for one name, because Google Drive takes two folders of one
+      name. A lost answer keeps the look before the second try. And a small file gives its lane
+      away while another upload makes its folder: with a user at the device, the files of one
+      folder fill every lane. Count the refusals with more requests at once. It comes before P-334,
+      because more lanes help little until then. Done when the three cases are measured again (all
+      lanes, a user at the device, one lane), more lanes give clearly more files a second in new
+      folders, no order of the requests, no lost answer, and no stop in the middle leaves a second
+      folder of a name, and a file sent into a folder that just went to the trash still lands
+      right. 2026-12-29.
 - [ ] P-334 (improvement) Give the first sync of a profile much higher limits, so that it ends as
       soon as possible, and later changes are few (owner, 2026-12-28). Today one upload place is
       open while the user is at the device, with up to five more for small files, also in a first
