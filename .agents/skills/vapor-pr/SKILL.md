@@ -279,7 +279,10 @@ git fetch origin main && git merge-base --is-ancestor origin/main HEAD; echo "up
 ```
 
 **CI.** Nine checks must pass: `lint`, `test`, and `build`, each on
-macOS, Ubuntu, and Windows. A job runs only what the change touches, so
+macOS, Ubuntu, and Windows. Count them. `test (macos-latest)` adds up the
+two macOS test jobs, and GitHub shows it only when both have ended. Until
+then the list holds eight green checks and looks complete, also in a
+message such as "all required checks passed". A job runs only what the change touches, so
 a check of a job with nothing to do is green in seconds
 (`scripts/scope.sh`). A push that keeps the code of a green run, such as
 a rebase over a `main` that moved in other files, gives `test` and

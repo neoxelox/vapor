@@ -761,7 +761,9 @@ With the permission:
 1. Merge only a PR that passed your own check ("Ready" above).
 2. Read the PR on GitHub at the moment of the merge
    (`pull_request_read` with `include:["checks","threads","comments"]`):
-   open, no conflict, nine green checks on the head, no open review
+   open, no conflict, nine green checks on the head (`test (macos-latest)`
+   comes last and is missing until then, and a merge with admin rights does
+   not wait for it), no open review
    thread, no human comment without an answer, and no changes
    requested. The rules of "The order and the test of a merge" hold
    too. A local run counts only for the head that it merged.
