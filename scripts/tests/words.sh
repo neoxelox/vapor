@@ -32,7 +32,7 @@ prepare() {
   mkdir -p "$here/scripts" "$here.home"
   cp "$ROOT_DIR/scripts/hooks.sh" "$ROOT_DIR/scripts/words.sh" "$here/scripts/"
   export HOME="$here.home" VAPOR_PRIVATE_WORDS="$here.list"
-  printf '# invented\nplum-harbor\n\nQuiet Lantern\nibis\ncafé verde\nsam@example.org\n' >"$here.list"
+  printf '# invented\nplum-harbor\n\nQuiet Lantern\nibis\ncafé verde\nsam@example.org\n@plum.example\n/plum/\n' >"$here.list"
   git init --quiet --bare "$here.git"
   git init --quiet --initial-branch=main "$here"
   cd "$here"
@@ -120,6 +120,13 @@ case_each_place_of_a_commit_is_looked_at() {
   commit
   is_refused "the name of a file of commit" "a file whose name holds one, line 1, in commit"
 
+  # Git writes such a name in quotes, with a letter for the tab.
+  prepare quotes
+  echo "an ibis" >"$(printf 'a\tibis "x".txt')"
+  echo "an ibis" >"$(printf 'b\t\303\251.txt')"
+  commit
+  is_refused "the name of a file of commit" "a file whose name holds one, line 1, in commit" "b?é.txt, line 1, in commit"
+
   prepare picture
   printf 'P\0\1\2 plum-harbor \0\377' >picture.png
   commit
@@ -149,6 +156,13 @@ case_the_names_of_a_push_are_looked_at() {
   git tag -a v1 -m "for the ibis"
   ! git push origin v1 >"$out" 2>&1 || fail "the tag went through"
   grep -q 'the message of the tag, line' "$out" || fail "$(cat "$out")"
+  # A tag of a tag, and one of a file.
+  git tag -a v2 -m fine v1
+  ! git push origin v2 >"$out" 2>&1 || fail "the tag of a tag went through"
+  grep -q 'the message of the tag, line' "$out" || fail "$(cat "$out")"
+  git tag -a v3 -m fine HEAD:new.txt
+  ! git push origin v3 >"$out" 2>&1 || fail "the tag of a file went through"
+  grep -q 'something that is no commit' "$out" || fail "$(cat "$out")"
   is_pushed
   git push origin :refs/heads/work >"$out" 2>&1 || fail "a removal is refused: $(cat "$out")"
 }
@@ -161,6 +175,73 @@ case_a_word_counts_in_each_form() {
   printf 'xibis ibisx\n(ibis)\nibis_2\n' >next.txt
   commit
   is_refused "accent.txt, line 1" "next.txt, line 2" "next.txt, line 3"
+
+  # A phrase that goes on in the next line, and a word that ends with no
+  # letter, where a letter can follow.
+  prepare lines
+  printf 'the quiet\nlantern, a quiet  lantern\n' >phrase.txt
+  echo "to lee@plum.example.org" >address.txt
+  echo "in a/plum/b" >path.txt
+  commit $'work\n\na quiet\nlantern'
+  is_refused "phrase.txt, line 1" "phrase.txt, line 2" "address.txt, line 1" "path.txt, line 1" "the message of commit $(git rev-parse --short=12 HEAD), line 3"
+
+  # Other encodings: UTF-16, and Latin-1.
+  prepare encodings
+  printf 'i\0b\0i\0s\0\n\0' >utf-16.txt
+  printf 'caf\351 verde\n' >latin-1.txt
+  commit
+  is_refused "utf-16.txt, line 1" "latin-1.txt, line 1"
+}
+
+# What another branch of the remote has is public, and what another remote
+# has is not.
+case_only_the_commits_of_this_remote_are_public() {
+  prepare remotes
+  echo "an ibis" >new.txt
+  commit
+  git remote add private "$here.private.git"
+  git init --quiet --bare "$here.private.git"
+  git -c core.hooksPath=/dev/null push --quiet private HEAD:refs/heads/work
+  is_refused "new.txt, line 1, in commit"
+  # Somebody published it, and the next commit is fine.
+  git -c core.hooksPath=/dev/null push --quiet origin HEAD:refs/heads/a/branch
+  echo fine >new.txt
+  commit
+  is_pushed
+  grep -q 'new commits: 1' "$out" || fail "$(cat "$out")"
+  # The hook asks about the remote of the push.
+  git remote add second "$here.second.git"
+  git init --quiet --bare "$here.second.git"
+  ! git push second HEAD:refs/heads/work >"$out" 2>&1 || fail "the push to the second one went through: $(cat "$out")"
+  grep -q 'a private word is in new.txt' "$out" || fail "$(cat "$out")"
+}
+
+# A merge brings lines that are public already. What it wrote itself counts.
+case_a_merge_counts_for_what_it_wrote() {
+  local public
+  prepare merge
+  git switch --quiet main
+  mkdir ibis
+  echo "an ibis" >ibis/public.txt
+  echo "from main" >both.txt
+  commit
+  git -c core.hooksPath=/dev/null push --quiet origin HEAD:refs/heads/main
+  public="$(git rev-parse HEAD)"
+  git switch --quiet work
+  echo "from work" >both.txt
+  commit
+  ! git merge --quiet "$public" >/dev/null 2>&1 || fail "no conflict"
+  printf 'both\nand plum-harbor\n' >both.txt
+  commit merge
+  is_refused "both.txt, line 2, in commit $(git rev-parse --short=12 HEAD)"
+  echo both >both.txt
+  git add -A
+  git commit --quiet --amend -m merge
+  is_pushed
+  # A change of a public file keeps its public name.
+  echo "one more line" >>ibis/public.txt
+  commit
+  is_pushed
 }
 
 case_a_file_is_looked_at_before_it_goes_up() {
@@ -204,6 +285,9 @@ case_a_list_that_cannot_be_read_stops_the_push() {
   mkdir "$here.folder"
   ! VAPOR_PRIVATE_WORDS="$here.folder" git push origin HEAD:refs/heads/work >"$out" 2>&1 || fail "a folder passes"
   grep -q 'cannot be read' "$out" || fail "$(cat "$out")"
+  ln -s nowhere "$here.link"
+  ! VAPOR_PRIVATE_WORDS="$here.link" git push origin HEAD:refs/heads/work >"$out" 2>&1 || fail "a link to nothing passes"
+  grep -q 'cannot be read' "$out" || fail "$(cat "$out")"
 }
 
 case_the_hooks_are_installed_and_removed() {
@@ -225,6 +309,22 @@ case_the_hooks_are_installed_and_removed() {
   echo mine >"$hooks/pre-commit"
   ! scripts/hooks.sh install >"$out" || fail "a second one is lost"
   [[ "$(cat "$hooks/pre-push" "$hooks/pre-commit")" == $'second\nmine' ]] || fail "a refusal changed something"
+  # The same when the kept one, or the hook, is a link that leads nowhere.
+  mv "$hooks/pre-push.bak" "$here.theirs"
+  ln -s nowhere "$hooks/pre-push.bak"
+  ! scripts/hooks.sh install >"$out" || fail "a kept link is lost"
+  mv "$hooks/pre-push.bak" "$here.link"
+  mv "$hooks/pre-push" "$here.second"
+  ln -s "$here.outside" "$hooks/pre-push"
+  scripts/hooks.sh install >"$out"
+  [[ -L "$hooks/pre-push.bak" && ! -L "$hooks/pre-push" && ! -e "$here.outside" ]] || fail "$(ls -l "$hooks")"
+  # A link to a hook of ours that the person keeps elsewhere: the file stays.
+  mv "$hooks/pre-push.bak" "$here.link-2"
+  mv "$hooks/pre-push" "$here.elsewhere"
+  echo "# more" >>"$here.elsewhere"
+  ln -s "$here.elsewhere" "$hooks/pre-push"
+  scripts/hooks.sh install >"$out"
+  [[ "$(tail -1 "$here.elsewhere")" == "# more" && ! -L "$hooks/pre-push" ]] || fail "the file behind the link changed"
 }
 
 # The worktrees of a clone share the hook.
@@ -243,6 +343,8 @@ cases=(
   case_a_word_that_a_later_commit_takes_out_is_found
   case_the_names_of_a_push_are_looked_at
   case_a_word_counts_in_each_form
+  case_only_the_commits_of_this_remote_are_public
+  case_a_merge_counts_for_what_it_wrote
   case_a_file_is_looked_at_before_it_goes_up
   case_with_no_list_the_push_goes_and_says_so
   case_a_list_that_cannot_be_read_stops_the_push

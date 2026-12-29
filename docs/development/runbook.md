@@ -246,11 +246,13 @@ the repository, one word or phrase on a line, and a line that starts with
 `#` is a comment. The default place is `~/.config/vapor/private-words.txt`,
 and `VAPOR_PRIVATE_WORDS` names another one.
 
-Before each push the hook runs `./scripts/words.sh push`. It looks at every
-commit that is not on GitHub yet: the lines that it adds, the names of its
-files, its message, and its author. It also looks at the name of the branch
-or the tag. A word that a later commit takes out again is found too, because
-the older commit goes public with it. One hit refuses the push:
+Before each push the hook runs `./scripts/words.sh push <remote>`. It looks
+at every commit that no branch of that remote has, as far as this clone
+knows: the lines and the names of files that it adds, its message, and its
+author. Of a merge it looks at what the merge itself wrote. It also looks at
+the name of the branch or the tag. A word that a later commit takes out again
+is found too, because the older commit goes public with it. One hit refuses
+the push:
 
 ```
 [words] a private word is in docs/example.md, line 12, in commit 0123456789ab (line 3 of the list)
@@ -260,9 +262,11 @@ the older commit goes public with it. One hit refuses the push:
 The output names the place and the line of the list, and never the word. A
 file whose name holds one has no name in the output.
 
-- Case does not matter. A letter next to the word does: `idem` is not in
-  `idempotent`, and it is in `idem-2`. Put each other form of a word on a
-  line of its own.
+- Case does not matter. Next to a word that begins or ends with a letter,
+  another letter does: `idem` is not in `idempotent`, and it is in `idem-2`.
+  An entry such as `@example.org` or `/folder/` is found wherever it stands.
+  A phrase can go on in the next line. Put each other form of a word on a line
+  of its own.
 - Text in a picture is not read. Only the bytes of the file are, such as
   a path in its metadata.
 - The text of a pull request and a comment are no part of a push. Check

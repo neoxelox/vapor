@@ -21,11 +21,14 @@ fi
 
 mkdir -p "$HOOKS_DIR"
 
-is_ours() { grep -qF "# vapor-managed-hook: $1" "$HOOKS_DIR/$1"; }
+# A link can lead anywhere, so it is never ours, and one that leads nowhere
+# is there too.
+is_there() { [[ -e "$HOOKS_DIR/$1" || -L "$HOOKS_DIR/$1" ]]; }
+is_ours() { [[ -f "$HOOKS_DIR/$1" && ! -L "$HOOKS_DIR/$1" ]] && grep -qF "# vapor-managed-hook: $1" "$HOOKS_DIR/$1"; }
 
 if [[ "$MODE" == "uninstall" ]]; then
   for name in pre-commit pre-push; do
-    if [[ -f "$HOOKS_DIR/$name" ]] && is_ours "$name"; then
+    if is_ours "$name"; then
       rm "${HOOKS_DIR:?}/${name:?}"
       echo "[hooks] removed vapor-managed $name hook"
     else
@@ -37,14 +40,14 @@ fi
 
 # Both before the first one changes, so a refusal changes nothing.
 for name in pre-commit pre-push; do
-  if [[ -f "$HOOKS_DIR/$name" && -e "$HOOKS_DIR/$name.bak" ]] && ! is_ours "$name"; then
+  if is_there "$name" && is_there "$name.bak" && ! is_ours "$name"; then
     echo "[hooks] refusing to overwrite existing $HOOKS_DIR/$name; $HOOKS_DIR/$name.bak already taken"
     echo "[hooks] move or delete one of those files and retry"
     exit 1
   fi
 done
 for name in pre-commit pre-push; do
-  if [[ -f "$HOOKS_DIR/$name" ]] && ! is_ours "$name"; then
+  if is_there "$name" && ! is_ours "$name"; then
     mv "$HOOKS_DIR/$name" "$HOOKS_DIR/$name.bak"
     echo "[hooks] preserved existing $name hook at $HOOKS_DIR/$name.bak"
   fi
@@ -119,7 +122,7 @@ if [[ ! -f "$REPO_ROOT/scripts/words.sh" ]]; then
   echo "[words] this branch has no scripts/words.sh: nothing was checked" >&2
   exit 0
 fi
-exec "$REPO_ROOT/scripts/words.sh" push
+exec "$REPO_ROOT/scripts/words.sh" push "$1"
 PUSH
 
 chmod +x "$HOOKS_DIR/pre-commit" "$HOOKS_DIR/pre-push"
