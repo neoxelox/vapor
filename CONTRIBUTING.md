@@ -74,7 +74,7 @@ belongs to your change:
 ./scripts/format.sh
 ./scripts/lint.sh --changed            # the hook does this and the next one
 ./scripts/test.sh --changed --no-run   # compiles, and runs no test
-./scripts/test.sh --changed            # the tests of what you changed
+./scripts/rust/test.sh run <crate> -- <name>   # the tests that you wrote, by a part of their names
 ```
 
 If your change alters behaviour a user would observe through the daemon

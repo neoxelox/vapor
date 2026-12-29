@@ -118,10 +118,10 @@ accepted them. D32 is the owner's, from 2026-11-29.
 
 | # | Decision |
 |---|---|
-| D25 | A pull request opens when the stage is built and `format`, `lint`, Tier 1, and Tier E2E were green one time. CI and the review start then. |
+| D25 | A pull request opens when the stage is built and `format`, `lint`, Tier 1, and Tier E2E were green one time. CI and the review start then. The local runs are replaced by D6 and D7 of `2026-12-27-fast-tests.md`: GitHub runs the tests. |
 | D26 | The long runs that a change needs (Tier VM, a soak, a check with the Google Drive test account) start after the pull request opens, and run next to CI and the review. A red run stops the merge. |
 | D27 | No stage waits for the merge of another stage before it builds. A stage that needs the code of an open stage builds on the head of that pull request, after the coordinator checked that head. After the merge it moves to `main` with `git rebase --onto`, and then opens its own pull request. D27 changes D13: a stage can start from the head of another stage. A pull request still opens against `main` and holds one stage. |
-| D28 | After a rebase with no conflict, nothing runs again on the machine of the worker. After a conflict in code, Tier 1 and the scenarios of the files with the conflict run. The `lint` job of CI compiles the rebased tree, and `main` tests it at the merge. The coordinator reads that run after every merge, and a red `main` gets its fix before the next merge. |
+| D28 | After a rebase with no conflict, nothing runs again on the machine of the worker. After a conflict in code, Tier 1 and the scenarios of the files with the conflict run (Tier 1 no longer, by D7 of `2026-12-27-fast-tests.md`). The `lint` job of CI compiles the rebased tree, and `main` tests it at the merge. The coordinator reads that run after every merge, and a red `main` gets its fix before the next merge. |
 | D29 | The whole Tier VM suite runs only for a stage that changes the app or its install. Another stage runs the scenarios that it adds or changes. |
 | D30 | A pull request gets one reviewer. A large or risky change gets one for each area, three at most. D30 narrows D18. |
 | D31 | A fault that a stage finds outside the functions that it changes is fixed in a small pull request of its own, right after, in the same thread, with no task. An open pull request does not grow. |
