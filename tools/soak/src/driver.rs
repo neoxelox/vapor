@@ -621,9 +621,8 @@ impl Driver {
     /// A profile in a one-way mode holds until the user confirms the
     /// mode. The run chose the mode, so the driver says yes at the first
     /// start: the daemon remembers the answer for this mode and these two
-    /// roots. The run starts with two empty folders, so the daemon asks
-    /// one more time when it looked into the one that the mirror copies
-    /// from, and the driver answers until the profile runs.
+    /// roots. The driver answers until the profile runs, because a yes can
+    /// be refused.
     fn confirm_one_way_mode(&mut self) -> Result<(), Failure> {
         if self.cfg.mode.authority().is_none() || self.one_way_confirmed {
             return Ok(());

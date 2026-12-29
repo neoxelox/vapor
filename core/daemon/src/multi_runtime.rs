@@ -10226,6 +10226,61 @@ mod tests {
         }
     }
 
+    /// The daemon composes a new mirror before anybody looked into the
+    /// folder that it copies from, as after an edit of `vapor.json`. The
+    /// question says what is in the folder, so it comes after the look.
+    #[test]
+    fn a_new_mirror_asks_one_question_and_not_before_it_looked_into_its_source() {
+        for (mode, source, target) in [
+            ("push-only", "home", "cloud"),
+            ("pull-only", "cloud", "home"),
+        ] {
+            for (is_empty, reason) in [(true, Some("nothing-syncs")), (false, None)] {
+                let row = format!("{mode}, {reason:?}");
+                let temp = TempDir::new().expect("temp dir");
+                for folder in [source, target] {
+                    std::fs::create_dir_all(temp.path().join(folder)).expect("folder");
+                }
+                std::fs::write(temp.path().join(target).join("kept.txt"), b"kept").expect("file");
+                if !is_empty {
+                    std::fs::write(temp.path().join(source).join("new.txt"), b"new").expect("file");
+                }
+                let config = ChangingProfile::config(temp.path(), "home", "cloud", mode);
+                let mut profile = ChangingProfile::composed(temp, &config, false);
+                assert_eq!(
+                    profile.open_questions(),
+                    Vec::<String>::new(),
+                    "{row}: it asked before the first look"
+                );
+
+                assert!(
+                    profile.tick_until(|profile| profile.asks(ASKS_FOR_THE_MIRROR)),
+                    "{row}: {:?}",
+                    profile.open_questions()
+                );
+                for _ in 0..10 {
+                    profile.tick();
+                }
+                let asked = profile.database().decisions(false).expect("decisions");
+                // A question that went before keeps its number.
+                assert_eq!(asked[0].id, 1, "{row}: another question came first");
+                assert_eq!(asked[0].evidence["asksAgain"].as_str(), reason, "{row}");
+                assert!(profile.path(target).join("kept.txt").is_file(), "{row}");
+
+                profile.answer(crate::one_way::DECISION_KIND, crate::one_way::OPTION_ENABLE);
+                assert!(
+                    profile.tick_until(|profile| {
+                        !profile.path(target).join("kept.txt").exists()
+                            && profile.path(target).join("new.txt").exists() != is_empty
+                    }),
+                    "{row}: the mirror runs: {}",
+                    profile.reason()
+                );
+                assert!(profile.open_questions().is_empty(), "{row}");
+            }
+        }
+    }
+
     /// The disk of the folder leaves after the daemon composed the
     /// profile on it, and before a worker looked at it.
     #[test]

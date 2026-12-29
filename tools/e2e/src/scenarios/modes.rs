@@ -390,7 +390,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S314",
             name: "one-question-for-an-empty-source",
-            proves: "a pull-only profile on an empty cloud folder, set up before the daemon starts, and a push-only one on an empty local folder, set up while it runs, ask one time each: the question that the setup gives says that nothing is in the folder, one yes to it is enough, also when the daemon took the folder before the yes, the mirror makes the other side a copy, and nothing asks again, also after a restart; when another empty folder is at the path at the first start, the daemon asks and removes nothing",
+            proves: "a pull-only profile on an empty cloud folder, set up before the daemon starts, and a push-only one on an empty local folder, set up while it runs, ask one time each: the question that the setup gives says that nothing is in the folder, one yes to it is enough, also when the daemon took the folder before the yes, the mirror makes the other side a copy, and nothing asks again, also after a restart; a push-only profile on an empty folder that an edit of vapor.json adds asks one time too, with the same words; when another empty folder is at the path at the first start, the daemon asks and removes nothing",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: one_question_for_an_empty_source,
@@ -2259,9 +2259,32 @@ fn one_question_for_an_empty_source(ctx: &mut Ctx) -> Result<(), Failure> {
 
     // The daemon takes the folder while the user reads the question.
     let push = set_up("push", PUSH_ONLY)?;
+    // No setup looked into this folder: the daemon is the first to ask.
+    fs::create_dir_all(folder("local", "edited"))?;
+    for name in FILES {
+        write_file(&folder("cloud", "edited").join(name), "kept\n")?;
+    }
+    let mut config: serde_json::Value = serde_json::from_str(&read_string(&home.config_path())?)
+        .map_err(|error| Failure::new(format!("vapor.json does not parse: {error}")))?;
+    config["profiles"]
+        .as_array_mut()
+        .ok_or_else(|| Failure::new("vapor.json has no list of profiles"))?
+        .push(serde_json::json!({
+            "id": "edited",
+            "provider": constants::provider::FILESYSTEM,
+            "localRoot": folder("local", "edited").to_string_lossy(),
+            "cloudRoot": folder("cloud", "edited").to_string_lossy(),
+            "syncMode": PUSH_ONLY,
+        }));
+    write_file(&home.config_path(), config.to_string())?;
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the question about the edited file",
+        || asked_by("edited").is_ok_and(|asked| !asked.is_empty()),
+    )?;
     std::thread::sleep(Duration::from_secs(8));
     ensure!(
-        has_its_files(&folder("cloud", "push")),
+        has_its_files(&folder("cloud", "push")) && has_its_files(&folder("cloud", "edited")),
         "the mirror ran before the user said yes"
     );
     yes("push", &push)?;
@@ -2284,6 +2307,14 @@ fn one_question_for_an_empty_source(ctx: &mut Ctx) -> Result<(), Failure> {
             "the question of {id} does not say that nothing is in the folder: {question}"
         );
     }
+    // The first question of a profile has the number 1, also when it went.
+    let asked = asked_by("edited")?;
+    ensure!(
+        asked.len() == 1
+            && asked[0]["id"] == 1
+            && asked[0]["evidence"]["asksAgain"] == "nothing-syncs",
+        "the mirror of the edited file asked more than one question: {asked:?}"
+    );
     ensure!(
         asks_again()? && has_its_files(&cloud_of_swapped),
         "a restart ran the mirror of the other folder, or closed its question"

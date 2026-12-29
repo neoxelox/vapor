@@ -272,13 +272,16 @@ fn take_the_root(
     Ok(Taken::Another(found))
 }
 
-/// The hold of a mirror at a first contact that found no folder to copy
-/// from.
-fn waits_for_the_source(mode: vapor_shared::SyncMode) -> String {
-    format!(
-        "{} waits for the folder that it copies from",
-        mode.as_config_value()
-    )
+/// What a profile in a one-way mode holds for.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum OneWayHold {
+    /// The answer of the user, with the reason for status.
+    ForTheUser(String),
+    /// The first look into the folder that the mirror copies from. The
+    /// question comes after it, because it says what is in the folder. Until
+    /// then the status names what the look waits for: the folder, the cloud,
+    /// or a sign-in.
+    ForTheSource,
 }
 
 /// What a runtime does on its own while it is built.
@@ -1546,8 +1549,8 @@ pub struct DaemonRuntime {
     /// question is answered.
     root_holds: RootHolds,
     /// Set while the profile is in a one-way mode that the user did
-    /// not acknowledge yet: the reason for status. Nothing syncs.
-    one_way_hold: Option<String>,
+    /// not acknowledge yet. Nothing syncs.
+    one_way_hold: Option<OneWayHold>,
     /// The root whose new folder still owes the one-way question: its
     /// write failed, and the next tick tries again.
     one_way_question_owed: Option<crate::root_identity::RootSide>,
@@ -2999,7 +3002,7 @@ impl DaemonRuntime {
     /// that does not answer: both end with no user.
     fn waits_for_the_user(&self) -> bool {
         self.sign_in_hold
-            || self.one_way_hold.is_some()
+            || matches!(self.one_way_hold, Some(OneWayHold::ForTheUser(_)))
             || self
                 .root_holds
                 .any()
@@ -6538,8 +6541,8 @@ impl DaemonRuntime {
             self.app.set_run_state(state, reason);
             return;
         }
-        if let Some(reason) = self.one_way_hold.clone() {
-            self.app.set_run_state(RunState::Error, reason);
+        if let Some(OneWayHold::ForTheUser(reason)) = &self.one_way_hold {
+            self.app.set_run_state(RunState::Error, reason.clone());
             return;
         }
         if !self.cloud_root_ready {
@@ -6721,14 +6724,15 @@ impl DaemonRuntime {
         if mode == vapor_shared::SyncMode::TwoWay {
             return Ok(());
         }
-        // A question about a folder that is not there says nothing that
-        // the user could judge. It opens when the profile adopted the
-        // folder that came.
+        // The question says what is in the folder that the mirror copies
+        // from. One that opened before the first look would go a moment
+        // later, for another one. It opens when the profile adopted the
+        // folder, with what the look found.
         if open.is_none()
             && self.waits_for_its_source()?
             && !one_way::confirmed(&self.state_db, mode, &local_root, provider, &cloud_root)?
         {
-            self.one_way_hold = Some(waits_for_the_source(mode));
+            self.one_way_hold = Some(OneWayHold::ForTheSource);
             return Ok(());
         }
         let Some(asked) = one_way::ask(
@@ -6765,7 +6769,7 @@ impl DaemonRuntime {
         if self.app.snapshot().run_state != RunState::Paused {
             self.app.set_run_state(RunState::Error, reason.clone());
         }
-        self.one_way_hold = Some(reason);
+        self.one_way_hold = Some(OneWayHold::ForTheUser(reason));
         Ok(())
     }
 
@@ -6795,21 +6799,15 @@ impl DaemonRuntime {
         (side == crate::root_identity::RootSide::Local).then(|| filter.options())
     }
 
-    /// Whether the folder that this mirror copies from was not there at
-    /// the last look, and the profile never had one: the question about
-    /// the missing folder is open.
+    /// Whether no look found the folder that this mirror copies from yet:
+    /// the write that records the first look adopts the folder.
     fn waits_for_its_source(&self) -> Result<bool, StateDbError> {
-        let Some(side) = crate::root_identity::source_of_the_mirror(self.sync_scope.sync_mode)
-        else {
-            return Ok(false);
-        };
-        Ok(
-            crate::root_identity::recorded_identity(&self.state_db, side)?.is_none()
-                && self.state_db.decisions(false)?.iter().any(|decision| {
-                    decision.kind == crate::root_identity::MISSING_DECISION_KIND
-                        && decision.evidence["side"] == side.label()
-                }),
-        )
+        match crate::root_identity::source_of_the_mirror(self.sync_scope.sync_mode) {
+            Some(side) => {
+                crate::root_identity::recorded_identity(&self.state_db, side).map(|id| id.is_none())
+            }
+            None => Ok(false),
+        }
     }
 
     /// A write that adopted another folder as a root ended the
@@ -6840,7 +6838,7 @@ impl DaemonRuntime {
                 if self.app.snapshot().run_state != RunState::Paused {
                     self.app.set_run_state(RunState::Error, reason.clone());
                 }
-                self.one_way_hold = Some(reason);
+                self.one_way_hold = Some(OneWayHold::ForTheUser(reason));
             }
         }
     }
@@ -7264,7 +7262,7 @@ impl DaemonRuntime {
                 .state_db
                 .withdraw_open_questions_of_kind(crate::one_way::DECISION_KIND, now)?
                 as u64;
-            self.one_way_hold = Some(waits_for_the_source(mode));
+            self.one_way_hold = Some(OneWayHold::ForTheSource);
         }
         self.note_a_root_merge_that_stopped(side, "waits for the folder");
         self.stop_cloud_only_removals_at_a_hold(side);
@@ -32710,6 +32708,84 @@ mod tests {
     }
 
     // ---- A one-way mode asks before it runs ----
+
+    /// A mirror that copies from the cloud asks after its first look into the
+    /// cloud folder. While the cloud gives no answer there is no question,
+    /// and the status names what the profile waits for.
+    #[test]
+    fn a_mirror_whose_cloud_gives_no_answer_says_so_and_asks_once_it_does() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (signed_out, offline) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let switches = (signed_out.clone(), offline.clone());
+        let mut fixture = BidirectionalFixture::new_with_provider(
+            vapor_shared::SyncMode::PullOnly,
+            move |provider| {
+                Box::new(SwitchedProvider {
+                    inner: provider,
+                    signed_out: switches.0,
+                    downloads_fail: Arc::default(),
+                    device_full: Arc::default(),
+                    cloud_full: Arc::default(),
+                    offline: switches.1,
+                    listings_held: Arc::default(),
+                    root_calls: Arc::default(),
+                    owed_copies: Arc::default(),
+                    held_upload: Arc::default(),
+                })
+            },
+        );
+        let kept = fixture.watch_root.join("kept.txt");
+        std::fs::write(&kept, b"kept").expect("a file of the device");
+        let asked = |fixture: &BidirectionalFixture| {
+            let all = fixture.runtime.state_db().decisions(true);
+            all.expect("decisions")
+        };
+
+        for _ in 0..10 {
+            fixture.tick(6_000);
+        }
+        let away = fixture.runtime.app().snapshot().clone();
+        assert_eq!(away.run_state, RunState::Starting, "{}", away.reason);
+        assert!(
+            away.reason.contains("it cannot be reached now"),
+            "{}",
+            away.reason
+        );
+        assert_eq!(asked(&fixture), vec![]);
+        // The wait for a cloud ends with no user.
+        assert!(!fixture.runtime.waits_for_the_user());
+
+        signed_out.store(true, Ordering::SeqCst);
+        for _ in 0..10 {
+            fixture.tick(6_000);
+        }
+        let signed_out_now = fixture.runtime.app().snapshot().clone();
+        assert_eq!(signed_out_now.run_state, RunState::Error);
+        assert!(
+            signed_out_now.reason.contains("needs to sign in"),
+            "{}",
+            signed_out_now.reason
+        );
+        assert_eq!(asked(&fixture), vec![]);
+
+        signed_out.store(false, Ordering::SeqCst);
+        offline.store(false, Ordering::SeqCst);
+        for _ in 0..10 {
+            fixture.tick(6_000);
+        }
+        assert!(
+            held_for_the_mirror(&fixture),
+            "{}",
+            fixture.runtime.app().snapshot().reason
+        );
+        let questions = asked(&fixture);
+        assert_eq!(questions.len(), 1, "{questions:?}");
+        assert_eq!(questions[0].evidence["asksAgain"], "nothing-syncs");
+        assert!(kept.is_file(), "nothing goes before the answer");
+    }
 
     #[test]
     fn a_one_way_profile_syncs_nothing_until_the_user_confirms_the_mode() {
