@@ -92,7 +92,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S270",
             name: "ignore-rules-take-capitals-as-the-volume-does",
-            proves: "on a disk that ignores capitals, the rule `*.KEY` hides `id.key`, a rule with an accent hides the file in the other Unicode form, and the ignore file can be named `.GitIgnore`; in the three sync modes, synced folders `Build` and `Vendor` that the built-in rules hide from now on stay on both sides, with no removal and no trash, and `!Build/` brings `Build` back with the edit made in between",
+            proves: "on a disk that ignores capitals, the rule `*.KEY` hides `id.key`, a rule with an accent hides the file in the other Unicode form, and the ignore file can be named `.GitIgnore`; in the three sync modes, synced folders `Build` and `Target` that the built-in rules hide from now on stay on both sides, with no removal and no trash, and `!Build/` brings `Build` back with the edit made in between",
             needs: &[
                 Need::NativeWatcher,
                 Need::Filesystem,
@@ -1249,7 +1249,7 @@ fn ignore_rules_take_capitals_as_the_volume_does(ctx: &mut Ctx) -> Result<(), Fa
     Ok(())
 }
 
-/// `Build` and `Vendor` sync in `mode` while two rules show them. The rules
+/// `Build` and `Target` sync in `mode` while two rules show them. The rules
 /// go, as in an update that brings rules which hide the folders.
 fn synced_folders_that_the_built_in_rules_hide_stay(
     ctx: &mut Ctx,
@@ -1259,7 +1259,7 @@ fn synced_folders_that_the_built_in_rules_hide_stay(
     ctx.configure_scope(&home)?;
     let cli = ctx.cli_for(&home);
     let show = |rules: &str| cli.config_set("postIgnoreRules", rules);
-    show("[\"!Build/\",\"!Vendor/\"]")?;
+    show("[\"!Build/\",\"!Target/\"]")?;
     cli.config_set("syncMode", mode)?;
     let decides = if mode == "pull-only" {
         &home.cloud
@@ -1267,7 +1267,7 @@ fn synced_folders_that_the_built_in_rules_hide_stay(
         &home.local
     };
     let app = PathBuf::from("Build/app.txt");
-    let contract = PathBuf::from("Vendor/contract.txt");
+    let contract = PathBuf::from("Target/contract.txt");
     write_file(&decides.join(&app), "one\n")?;
     write_file(&decides.join(&contract), "signed\n")?;
     let kind = ctx.paths.daemon_kind;
@@ -1293,7 +1293,7 @@ fn synced_folders_that_the_built_in_rules_hide_stay(
             .is_ok_and(|report| report.to_string().contains(rule))
     };
     ctx.wait_until(CONVERGE_TIMEOUT, "the built-in rules hide Build", || {
-        hides("build/") && hides("vendor/")
+        hides("build/") && hides("target/")
     })?;
     write_file(&decides.join("control.txt"), "control\n")?;
     arrives(ctx, &PathBuf::from("control.txt"))?;

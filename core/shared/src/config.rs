@@ -919,6 +919,7 @@ mod tests {
         assert!(has("node_modules/"));
         assert!(has("target/"));
         assert!(has("__pycache__/"));
+        assert!(!has("vendor/"), "a person can write the code in it");
         assert!(has("._*"), "the files of macOS for extended attributes");
         assert!(
             !(rules.iter()).any(|rule| rule.trim_end_matches('/').ends_with(".git")),

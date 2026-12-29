@@ -40,9 +40,13 @@ says "design first" has more than one good answer: it goes through the
       files at once, and an old pack must not leave the cloud before the new one is there. An
       empty folder that git needs is missing in the copy (P-343). (5) Linked worktrees,
       submodules, and a `.git` that is a file. (6) A bare repository (`project.git/`): the ignore
-      rules count in it, and `HEAD`, `objects/`, and `refs/` in it tell what it is. Design with
-      the owner: whether Vapor treats a repository as one thing that it sends when it is at rest,
-      as a snapshot, or file by file with a fixed order. Look at Mercurial, Jujutsu, and
+      rules count in it, and `HEAD`, `objects/`, and `refs/` in it tell what it is. (7) The
+      checkpoints of coding agents (`refs/t3/`, `refs/conductor-*/`) and `.git/worktrees/` sync,
+      and thousands of small refs cost work: when the old ones go, or `git pack-refs` takes them
+      into one file, Vapor scans `.git/refs`. No rule may hide them while their objects sync: a
+      `git gc` on another device then removes the objects, and Vapor carries that here. Design
+      with the owner: whether Vapor treats a repository as one thing that it sends when it is at
+      rest, as a snapshot, or file by file with a fixed order. Look at Mercurial, Jujutsu, and
       Subversion after git. It takes TR-39 as its proof. Done when each point has its answer in
       the spec, each fault that was found has a test, and TR-39 is green. 2026-12-29.
 - [ ] TR-39 (test) Prove that very active git repositories survive the sync (owner, 2026-12-29).
@@ -165,39 +169,12 @@ says "design first" has more than one good answer: it goes through the
       git repository on both sides gets one question for the whole folder. No time decides about a
       deletion. It holds `1.0.0-alpha.3`: that update sends the parts of `.git` that a rule such as
       `build/` hid before, and an older version of one in the cloud takes its name here. S327 of
-      Tier E2E is a known gap for it. 2026-12-29.
+      Tier E2E is a known gap for it. The same goes for a folder `vendor`, which that update no
+      longer hides. 2026-12-29.
 - [ ] P-338 (fault) Find why the daemon uses 600 to 700 MB of memory in a large first sync. About
       100 000 files waited in the queue. `vapor stats` itself said "Vapor used more memory than it
       should". Not looked at yet. Done when the cause is known, and the daemon stays inside the
       budget of `docs/performance/` with 100 000 files in the queue. 2026-12-28.
-- [ ] P-339 (improvement) Bring the built-in ignore rules up to date (owner, 2026-12-28 and
-      2026-12-29). It replaces D20 of `docs/specs/2026-11-14-full-review.md`, so the new decision
-      goes there. The rules stay generic and simple: one plain name that a well-known tool makes
-      and can make again, that no person gives to a folder of their own, and never a rule for the
-      folders of one user (owner, 2026-12-29). (1) `vendor/` leaves the list: a folder of that
-      name often holds code that a person wrote, and a `.gitignore` still hides the one of a
-      package tool. (2) These join it: `site-packages/` (Python packages, also in an environment
-      that is not named `venv`), `.vs/` and `ipch/` (Visual Studio and VS Code; the folder and
-      not `*.ipch`, because it has other files too), `~$*` and `.~lock.*` (a document that is
-      open in Office or LibreOffice), and `.claude/worktrees/`. (3) So do the parts of `.git`
-      that only this device can use: `worktrees/`, `rr-cache/`, the `*.lock` files, and what
-      agents write there, `refs/t3/` with `logs/refs/t3/` and `t3-checkpoint-indexes/` (T3 Code),
-      `refs/conductor-*/` (Conductor), and `cursor/` (Cursor). Also the names that live some
-      seconds: `t3-checkpoint-index-*` and `objects/tmp_objdir-*`, which is a folder of git
-      itself. Each turn of an agent in a synced project made Vapor scan the whole `.git` again.
-      The commits still sync. Codex, Factory, and the Conductor of today keep their worktrees in
-      the home folder. Look up the other tools first. (4) A built-in rule with a `/` inside works
-      at the top of the synced folder only, so `.yarn/cache/` and `.yarn/unplugged/` do nothing
-      for a project in a folder below (`expand_glob_patterns` in
-      `core/daemon/src/path_filter.rs`). Each such rule needs `**/` before it, and a test puts
-      each one three folders deep. Left out on purpose, because the name can be a person's own:
-      `Lib/`, `db/`, `Debug/`, `Release/`, `cache/`, and `*.obj`, which is also a 3D model. A
-      tool that few people use gets no rule. A person puts such a rule into a `.vaporignore`,
-      which syncs. The constant, its Swift mirror, `docs/product/ignore-rules.md`, and the e2e
-      scenarios change together. A user who saved a list of their own keeps it. A file that
-      synced before a rule came stays on both sides. Done when a new install syncs a folder
-      `vendor`, leaves the others out at each depth, and a commit in a project with 5 000
-      checkpoints makes no scan of its whole `.git`. 2026-12-29.
 - [ ] P-340 (gap) Give the numbers of a long sync: files done, files in all, bytes left, and the
       time left at the speed of now. The status has only the queue, which grows while the scan
       still finds files, so a first sync looks as if it went backwards. It also says "running"

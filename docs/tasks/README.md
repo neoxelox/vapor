@@ -98,8 +98,7 @@ to develop and to release. Updates from inside Vapor (`core.md` P-345) come in
    With the same weight: git repositories stay whole, on the device and in
    the cloud (P-346, its proof TR-39, and P-337, which holds this version).
    Then a sync that moves: P-331 (fewer questions to Google Drive for
-   each file), P-340 (the numbers of a long sync), P-339 (the built-in
-   ignore rules).
+   each file), and P-340 (the numbers of a long sync).
 2. The first sync ends soon: `core.md` P-333 (no sleep), P-334 with
    `macos.md` M3-43 (higher limits), P-344, P-338.
 3. Fewer and better questions: `core.md` P-335, P-336, P-342, `macos.md`

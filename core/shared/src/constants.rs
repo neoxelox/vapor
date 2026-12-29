@@ -1896,17 +1896,24 @@ pub mod filtering {
         "*.part",
         "*.crdownload",
         "*.log",
+        // A document that is open in Office or in LibreOffice
+        "~$*",
+        ".~lock.*",
         // Generic build & cache outputs
         "dist/",
         "build/",
         "out/",
         "coverage/",
         ".cache/",
+        // The worktrees of coding agents, inside the project
+        "**/.claude/worktrees/",
+        "**/.gemini/worktrees/",
+        "**/.kilo/worktrees/",
         // JavaScript / TypeScript
         "node_modules/",
         ".pnpm-store/",
-        ".yarn/cache/",
-        ".yarn/unplugged/",
+        "**/.yarn/cache/",
+        "**/.yarn/unplugged/",
         ".npm/",
         ".next/",
         ".nuxt/",
@@ -1929,6 +1936,7 @@ pub mod filtering {
         "*.pyc",
         ".venv/",
         "venv/",
+        "site-packages/",
         ".tox/",
         ".mypy_cache/",
         ".pytest_cache/",
@@ -1936,11 +1944,12 @@ pub mod filtering {
         ".ipynb_checkpoints/",
         "*.egg-info/",
         ".eggs/",
-        // Vendored dependencies (Go / PHP / Ruby)
-        "vendor/",
+        // Ruby
         ".bundle/",
-        // .NET intermediate output
+        // .NET, Visual Studio, and the C++ tools of VS Code
         "obj/",
+        ".vs/",
+        "ipch/",
         // Elixir
         "_build/",
         "deps/",
@@ -1962,6 +1971,15 @@ pub mod filtering {
         "zig-out/",
         // Terraform
         ".terraform/",
+        // In a `.git`, only what names no object that git still needs. With a
+        // ref or `worktrees/` hidden, a `git gc` on another device throws the
+        // objects away, and that removal would come back here.
+        "**/.git/rr-cache/",
+        "**/.git/**/*.lock",
+        "**/.git/objects/tmp_objdir-*/",
+        "**/.git/t3-checkpoint-indexes/",
+        "**/.git/t3-checkpoint-index-*",
+        "**/.git/cursor/",
     ];
 }
 

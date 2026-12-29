@@ -42,6 +42,14 @@ pub fn scenarios() -> Vec<Scenario> {
             ),
             run: an_older_branch_in_the_cloud_does_not_come_back,
         },
+        Scenario {
+            id: "S328",
+            name: "what-no-other-device-can-use-stays-here",
+            proves: "a new install syncs a folder `vendor`, and leaves out at each depth what the tools make: the packages of Python and Yarn, the lock of an open document, the worktree of a coding agent, and the index of its checkpoint in `.git`, at the start and for a turn of the agent made meanwhile; the checkpoints themselves are refs, and they sync; `git fsck` is clean in the copy",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: what_no_other_device_can_use_stays_here,
+        },
     ]
 }
 
@@ -65,6 +73,10 @@ impl<'a> Repository<'a> {
     }
 
     fn git(&self, args: &[&str]) -> Result<String, Failure> {
+        self.git_with(&[], args)
+    }
+
+    fn git_with(&self, variables: &[(&str, &str)], args: &[&str]) -> Result<String, Failure> {
         let mut command = Command::new("git");
         if let Some(user_home) = &self.home.user_home {
             pin_home(&mut command, user_home);
@@ -77,6 +89,7 @@ impl<'a> Repository<'a> {
         let output = command
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_OPTIONAL_LOCKS", "0")
+            .envs(variables.iter().copied())
             .arg("-C")
             .arg(&self.folder)
             .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
@@ -352,4 +365,75 @@ fn an_older_branch_in_the_cloud_does_not_come_back(ctx: &mut Ctx) -> Result<(), 
         last.trim()
     );
     Ok(())
+}
+
+fn what_no_other_device_can_use_stays_here(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    let here = Repository::init(&home, home.local.join("code/team/app"))?;
+    let there = Repository::at(&home, home.cloud.join("code/team/app"));
+    write_file(&here.folder.join("vendor/lib/lib.go"), "package lib\n")?;
+    write_file(&here.folder.join("main.go"), "package main\n")?;
+    here.commit("first")?;
+    here.git(&["worktree", "add", "--quiet", ".claude/worktrees/task"])?;
+    for path in [
+        "env/lib/python3.14/site-packages/six.py",
+        "web/.yarn/cache/six.zip",
+        "~$plan.docx",
+        ".~lock.plan.odt#",
+        ".git/t3-checkpoint-indexes/thread/index.1",
+    ] {
+        write_file(&here.folder.join(path), "made by a tool\n")?;
+    }
+    here.git(&["update-ref", "refs/t3/checkpoints/one/1", "HEAD"])?;
+    let is_whole_there = || -> Result<(), Failure> {
+        for hidden in [
+            "env",
+            "web",
+            "~$plan.docx",
+            ".~lock.plan.odt#",
+            ".claude/worktrees",
+            ".git/t3-checkpoint-indexes",
+            ".git/t3-checkpoint-index-2",
+        ] {
+            ensure!(
+                !there.folder.join(hidden).exists(),
+                "{hidden} went to the cloud"
+            );
+        }
+        let checked = there.git(&["fsck", "--full", "--strict"])?;
+        ensure!(checked.is_empty(), "git fsck says of the copy: {checked}");
+        let refs = ["for-each-ref"];
+        ensure!(
+            here.git(&refs)? == there.git(&refs)?,
+            "the refs differ in the copy"
+        );
+        Ok(())
+    };
+    let arrives = |ctx: &Ctx, name: &str| {
+        let (here, there) = (here.folder.join(name), there.folder.join(name));
+        ctx.wait_same_content(&here, &there, CONVERGE_TIMEOUT)
+    };
+    ctx.start_daemon()?;
+    arrives(ctx, "vendor/lib/lib.go")?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    is_whole_there()?;
+
+    // A turn of the agent makes its checkpoint with an index of its own.
+    write_file(&here.folder.join("src/turn.go"), "package main\n")?;
+    let index = here.folder.join(".git/t3-checkpoint-index-2");
+    fs::copy(here.folder.join(".git/index"), &index)?;
+    let variables = [("GIT_INDEX_FILE", index.to_str().expect("a UTF-8 path"))];
+    here.git_with(&variables, &["add", "--all"])?;
+    let tree = here.git_with(&variables, &["write-tree"])?;
+    let turn = here.git(&["commit-tree", "-m", "a turn", tree.trim()])?;
+    here.git(&["update-ref", "refs/t3/checkpoints/one/2", turn.trim()])?;
+    arrives(ctx, "src/turn.go")?;
+    arrives(ctx, ".git/refs/t3/checkpoints/one/2")?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        index.exists(),
+        "the index of the checkpoint left this device"
+    );
+    is_whole_there()
 }
