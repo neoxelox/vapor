@@ -175,7 +175,7 @@ A rule takes a name as the disk of the local folder does.
 
 - On a disk that ignores capitals, as the disk of a Mac does by default,
   so do the rules, the built-in ones too. `*.LOG` hides `app.log`, and
-  the built-in `build/` and `vendor/` hide `Build` and `Vendor`. git does
+  the built-in `build/` and `target/` hide `Build` and `Target`. git does
   the same there. A class such as `[a-c]` ignores capitals too, and the
   ignore file can be named `.GitIgnore`.
 - On a disk that keeps capitals apart, as most disks of Linux do, they
@@ -208,10 +208,22 @@ and `[!A]x` hides both.
 `preIgnoreRules` starts as a list of paths that a machine can make
 again and that would otherwise dominate the sync:
 
-- dependency folders: `node_modules/`, `vendor/`, `Pods/`, and the
+- dependency folders: `node_modules/`, `site-packages/`, `Pods/`, and the
   like;
 - build output: `dist/`, `build/`, `out/`, `target/`, `_build/`;
-- tool caches: `__pycache__/`, `.gradle/`, `.terraform/`, `.cache/`;
+- tool caches: `__pycache__/`, `.gradle/`, `.terraform/`, `.vs/`,
+  `.cache/`;
+- the worktrees that Claude Code, Gemini CLI, and Kilo Code make inside a
+  project, as in `.claude/worktrees/`;
+- the file that Office or LibreOffice writes next to an open document:
+  `~$*` and `.~lock.*`;
+- a few parts of a `.git` that only this device can use: `rr-cache/`, the
+  `*.lock` files, `objects/tmp_objdir-*/`, the indexes that T3 Code writes
+  for a checkpoint, and the search index of Cursor. Every ref syncs, also
+  the checkpoints of an agent. Do not hide a ref or `.git/worktrees/` with
+  a rule of your own when you use the repository on two devices: git on
+  the other one then throws away the commits that it names, and that
+  removal comes back to this device;
 - OS and editor junk: `.DS_Store`, `Thumbs.db`, `desktop.ini`,
   `.directory`, swap, temporary and partial files, logs;
 - `._*`, the files that macOS writes next to a file on a disk that keeps
@@ -220,8 +232,20 @@ again and that would otherwise dominate the sync:
 - what an OS keeps at the root of a volume: `.fseventsd/`,
   `.Spotlight-V100/`, `System Volume Information/`.
 
-Two things are left in on purpose: repositories (`.git/`) and dotenv
-files sync like any other content.
+Three things are left in on purpose. Repositories (`.git/`) and dotenv
+files sync like any other content. So does a folder `vendor`, which often
+holds code that a person wrote. A `.gitignore` hides the one of a package
+tool.
+
+The list has only names that a tool makes and can make again, and that no
+person gives to a folder of their own. For a tool that few people use, or
+for a name such as `Debug/` or `db/`, write the rule into a `.vaporignore`.
+
+The list is in the program and not in `vapor.json`, so an update can bring a
+new one. A rule that comes or goes this way does what every rule does
+(§When a rule changes): a file that synced before stays on both sides, and
+a file that is free now goes up. A list that you saved yourself stays as it
+is.
 
 A file or a folder of your own whose name starts with `._` is hidden too,
 the folder with all that is in it. To sync them, take `._*` out of

@@ -2479,7 +2479,7 @@ mod tests {
     /// file of that folder would have its turn.
     #[test]
     fn an_ignore_file_counts_in_each_folder_that_the_rules_let_sync() {
-        for folder in ["build", "node_modules", "vendor", "app/target"] {
+        for folder in ["build", "node_modules", "Pods", "app/target"] {
             let name = folder.rsplit('/').next().expect("a name");
             let show = format!("!{name}/\n");
             for place in [".gitignore", ".vaporignore", "vapor.json"] {
@@ -2740,6 +2740,95 @@ mod tests {
                 "app/lib/.git/HEAD",
             );
             assert_eq!(hidden.as_deref(), Some(rule));
+        }
+    }
+
+    /// A rule with a `/` inside names only the folder at the top of the sync
+    /// folder, unless it starts with `**/`.
+    #[test]
+    fn a_built_in_rule_counts_at_each_depth() {
+        let (_guard, root) = create_test_directory();
+        for rule in constants::filtering::DEFAULT_PRE_IGNORE_RULES {
+            let is_folder = rule.ends_with('/');
+            let name = rule.trim_start_matches("**/").trim_end_matches('/');
+            let name = name.replace("/**/", "/x/").replace('*', "x");
+            let filter = filter_with_rules(&root, &[rule]);
+            for above in ["", "a/", "a/b/c/"] {
+                let path = root.join(format!("{above}{name}"));
+                assert!(
+                    filter.should_ignore_kind(&path, is_folder),
+                    "{rule}: {path:?}"
+                );
+                assert!(
+                    filter.should_ignore_kind(&path.join("file"), false),
+                    "{rule}: in {path:?}"
+                );
+            }
+        }
+    }
+
+    /// The names as git and the tools write them.
+    #[test]
+    fn what_only_this_device_can_use_in_a_repository_is_hidden() {
+        let (_guard, root) = create_test_directory();
+        for path in [
+            "app/.claude/worktrees/one/main.rs",
+            "app/.git/index.lock",
+            "app/.git/refs/heads/main.lock",
+            "app/.git/rr-cache/aa/preimage",
+            "app/.git/objects/tmp_objdir-bulk-fsync-a1b2c3/aa/bb",
+            "app/.git/t3-checkpoint-indexes/aa/index.bb",
+            "app/.git/t3-checkpoint-index-aa",
+            "app/.git/cursor/crepe/aa/index.bin",
+        ] {
+            let hidden = hidden_by(&root, &EventPathFilterOptions::default(), path);
+            assert!(hidden.is_some(), "{path}");
+        }
+    }
+
+    /// The built-in list hides no name that a person gives to a folder or a
+    /// file of their own, and no part of a repository that another device
+    /// needs.
+    #[test]
+    fn the_built_in_rules_let_the_names_of_a_person_sync() {
+        let (_guard, root) = create_test_directory();
+        for path in [
+            "vendor/lib/lib.go",
+            "Lib/a.py",
+            "db/schema.sql",
+            "Debug/notes.txt",
+            "cache/a.txt",
+            "chair.obj",
+            "Cargo.lock",
+            "yarn/cache/a.txt",
+            "worktrees/notes.txt",
+            ".claude/settings.json",
+            ".cursor/worktrees.json",
+            ".vscode/settings.json",
+            "app/.git/HEAD",
+            "app/.git/index",
+            "app/.git/packed-refs",
+            "app/.git/refs/heads/worktrees/one",
+            "app/.git/refs/heads/t3/one",
+            "app/.git/refs/heads/cursor/one",
+            "app/.git/logs/refs/heads/conductor-one/two",
+            "app/.git/objects/aa/bb",
+            "app/.git/modules/cursor/HEAD",
+            // What names an object: with one of these hidden, git on another
+            // device throws the object away.
+            "app/.git/refs/t3/checkpoints/one",
+            "app/.git/logs/refs/t3/checkpoints/one",
+            "app/.git/refs/conductor-checkpoints/one",
+            "app/.git/worktrees/one/HEAD",
+            "app/.bare/worktrees/one/HEAD",
+            "app/.repo/worktrees/one.git/HEAD",
+        ] {
+            let hidden = hidden_by(
+                &root,
+                &EventPathFilterOptions::default(),
+                &format!("a/{path}"),
+            );
+            assert_eq!(hidden, None, "{path}");
         }
     }
 
