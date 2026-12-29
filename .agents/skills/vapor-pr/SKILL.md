@@ -127,7 +127,7 @@ the branch.
 
 **What runs after a rebase** (owner, 2026-12-05 and 2026-12-29). This
 holds for a change whose tests were green before the rebase. A change
-whose tests have not run yet runs them in step 3.
+whose tests have not run yet gets them from GitHub, in its draft.
 
 - No conflict, and the study above found no overlap: nothing runs
   again on this machine. Go to the push of step 3.
@@ -217,7 +217,7 @@ change with nothing to see.
   The text after `#` is the alt text of an image:
 
 ```sh
-gh pr create --base main --head <branch> --title "<commit subject>" \
+gh pr create --draft --base main --head <branch> --title "<commit subject>" \
   --label <type> --body-file .context/pr-body.md \
   --attach '.context/menu.png#The menu of the menu bar item'
 gh pr edit <number> --body-file .context/pr-body.md \
@@ -279,13 +279,20 @@ hold:
 - each finding of the review is fixed or declined, and the short review of
   a fix, when step 5 asks for one, is done;
 - every check of Linux and Windows is green on the head;
-- the branch stands on the newest `main`, so that the Macs test what `main`
-  gets. When that needs a rebase, push it to the draft first.
+- the branch was rebased one time onto the newest `main`, directly before
+  this step, when `main` moved since the draft opened. So the Macs test what
+  `main` gets. When `main` moves after that, do nothing: "Conflicts and base"
+  below holds.
 
 It starts the three workflows again. The Mac jobs run in full. Linux and
 Windows repeat nothing when the draft was tested on exactly the tree that the
-newest `main` gives, and are green in seconds. With another `main` they run in
-full, next to the Macs.
+newest `main` gives, and are green in seconds. In each other case, also after a
+rebase that changed no code, they run in full, next to the Macs.
+
+"Ready" a second time with no push leaves the old green checks of the head
+there until the new ones report, `test (macos-latest)` last of all. So nine
+green names count only when no run of the head goes on (`gh run list --commit
+<head SHA>`).
 
 The reviewers read this worktree. Leave it alone until they return: no
 rebase, no fix, no format. Note what CI and the base check show, and

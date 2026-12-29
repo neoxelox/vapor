@@ -85,7 +85,7 @@ jobs:
     if: ${{ !cancelled() }}
     # A run again takes the runner of its system, because the answer is
     # the one of the first attempt.
-    runs-on: ${{ github.run_attempt == 1 && needs.scope.outputs[format('{0}-runner', matrix.os)] || matrix.os }}
+    runs-on: ${{ (github.run_attempt == 1 || needs.scope.outputs[format('{0}-mode', matrix.os)] == 'later') && needs.scope.outputs[format('{0}-runner', matrix.os)] || matrix.os }}
     timeout-minutes: 30
 
     strategy:

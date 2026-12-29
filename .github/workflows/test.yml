@@ -296,7 +296,7 @@ jobs:
     name: daemon (macos-latest)
     needs: scope
     if: ${{ !cancelled() }}
-    runs-on: ${{ github.run_attempt == 1 && needs.scope.outputs.macos-latest-daemon-runner || 'macos-latest' }}
+    runs-on: ${{ (github.run_attempt == 1 || needs.scope.outputs.macos-latest-mode == 'later') && needs.scope.outputs.macos-latest-daemon-runner || 'macos-latest' }}
     timeout-minutes: 45
 
     steps:
@@ -416,7 +416,7 @@ jobs:
     name: others (macos-latest)
     needs: scope
     if: ${{ !cancelled() }}
-    runs-on: ${{ github.run_attempt == 1 && needs.scope.outputs.macos-latest-runner || 'macos-latest' }}
+    runs-on: ${{ (github.run_attempt == 1 || needs.scope.outputs.macos-latest-mode == 'later') && needs.scope.outputs.macos-latest-runner || 'macos-latest' }}
     timeout-minutes: 45
 
     steps:

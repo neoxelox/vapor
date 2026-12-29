@@ -915,7 +915,8 @@ If a test's failure mode is "I typo'd a default value", skip it.
   every `test.yml` OS job that runs for a PR (macOS adds `--full`, which
   installs a real LaunchAgent and is for disposable runners only;
   scenarios whose needs the host cannot meet skip by name). Locally the
-  contributor runs the scenarios of the change, by name. Contract in §9.8; procedure
+  contributor runs, by name, the scenarios of the change that only a Mac
+  shows (§8.4). Contract in §9.8; procedure
   in the `vapor-e2e` skill.
 - **Tier VM**: `./scripts/vm.sh` (the `tools/vm` harness), run by the
   contributor: required for a change to the Mac app or its install,
@@ -929,7 +930,8 @@ to documents runs the text checks of lint. A change to the app of one
 system runs the jobs of that system: macOS, Windows, or Linux. A
 change to the core, the CLI, or anything that the systems share runs
 everything, and so does a release. Each required check still reports
-on every PR (`scripts/scope.sh`, `docs/ci/overview.md`).
+on every PR that is ready for review; a draft waits with the three of
+macOS (`scripts/scope.sh`, `docs/ci/overview.md`).
 A push that keeps the code of a green run of the same PR, on a `main`
 that changed none of its files of code, does not repeat `test` and
 `build`: `lint` and the macOS `test` job compile the rebased tree, and
@@ -999,9 +1001,9 @@ work once, end to end. Procedure: the `vapor-e2e` skill and
   default path cannot reach the real home.
 - Required for features or fixes in `core/*` that change
   daemon/CLI-observable behavior, startup/shutdown/IPC/schema changes,
-  and build changes to the shipping binaries. The contributor runs the
-  scenarios of the change by name, and the pull request runs the whole
-  suite (owner, 2026-12-29). Not required for doc-only, UI-only, or
+  and build changes to the shipping binaries. The pull request runs the
+  whole suite, and the contributor runs, by name, the scenarios of the
+  change that only a Mac shows (§8.4; owner, 2026-12-29). Not required for doc-only, UI-only, or
   test-only changes.
 - When a change adds e2e-observable behavior, add a scenario for it
   under `tools/e2e/src/scenarios/` in the same change set, and run it

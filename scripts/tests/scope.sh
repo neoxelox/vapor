@@ -830,6 +830,9 @@ case_a_draft_waits_with_macos() {
   done
   [[ "$(output_of macos-latest-daemon-runner "$(with_runs test "" VAPOR_SCOPE_DRAFT=true)")" == ubuntu-latest ]] ||
     fail "the tests of the daemon take a Mac for a draft"
+  # A run again of a draft takes no Mac either.
+  expect_runners "a run again of a draft" "$(with_runs test "" VAPOR_SCOPE_DRAFT=true GITHUB_RUN_ATTEMPT=2)" \
+    later:ubuntu-latest full:ubuntu-latest full:windows-latest
   # The next push of a draft: the Swift tests wait too, and the record of a
   # pass that a Mac made before stays for later.
   expect_runners "test of a draft with code that passed" "$(with_runs test "$pass" VAPOR_SCOPE_DRAFT=true)" \
@@ -923,6 +926,16 @@ case_a_mac_that_waits_has_another_name() {
   done
   name="    name: \${{ needs.scope.outputs.macos-latest-mode == 'later' && 'test (macOS waits for \"ready\")' || 'test (macos-latest)' }}"
   grep -Fxq -- "$name" "$ROOT_DIR/.github/workflows/test.yml" || fail "test.yml names the sum in another way"
+  # A run again of one job does not ask scope.sh again, so the runner is in the
+  # workflow: the one of the system, but no Mac for a job that waits.
+  for workflow in lint build; do
+    name="    runs-on: \${{ (github.run_attempt == 1 || needs.scope.outputs[format('{0}-mode', matrix.os)] == 'later') && needs.scope.outputs[format('{0}-runner', matrix.os)] || matrix.os }}"
+    grep -Fxq -- "$name" "$ROOT_DIR/.github/workflows/$workflow.yml" || fail "a run again of $workflow.yml takes another runner"
+  done
+  for name in macos-latest-daemon-runner macos-latest-runner; do
+    grep -Fxq -- "    runs-on: \${{ (github.run_attempt == 1 || needs.scope.outputs.macos-latest-mode == 'later') && needs.scope.outputs.$name || 'macos-latest' }}" \
+      "$ROOT_DIR/.github/workflows/test.yml" || fail "a run again of test.yml takes another runner for $name"
+  done
   for workflow in lint test build; do
     file="$ROOT_DIR/.github/workflows/$workflow.yml"
     grep -Fxq '    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]' "$file" ||
@@ -931,7 +944,7 @@ case_a_mac_that_waits_has_another_name() {
     grep -Fxq '          VAPOR_SCOPE_ACTION: ${{ github.event.action }}' "$file" || fail "$workflow.yml does not say what happened"
     grep -Fxq '          VAPOR_SCOPE_HEAD_REF: ${{ github.head_ref }}' "$file" || fail "$workflow.yml does not name the branch"
     # No step works for a mode that this test does not know.
-    if grep -n "mode == 'later'" "$file" | grep -v '    name: '; then fail "a step of $workflow.yml works in a draft"; fi
+    if grep -n "mode == 'later'" "$file" | grep -vE '    (name|runs-on): '; then fail "a step of $workflow.yml works in a draft"; fi
   done
 }
 

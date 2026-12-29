@@ -767,7 +767,9 @@ With the permission:
    (`pull_request_read` with `include:["checks","threads","comments"]`):
    open, no conflict, nine green checks on the head (`test (macos-latest)`
    comes last and is missing until then, and a merge with admin rights does
-   not wait for it), no open review
+   not wait for it), no run of that head that still goes on or is red after
+   the green one (`gh run list --commit <head SHA>`: a second "ready" leaves
+   the old checks there until the new ones report), no draft, no open review
    thread, no human comment without an answer, and no changes
    requested. The rules of "The order and the test of a merge" hold
    too. A local run counts only for the head that it merged.

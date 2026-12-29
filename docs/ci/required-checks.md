@@ -29,7 +29,8 @@ Linux and Windows run only the Rust workspace (Swift wrappers skip on
 non-Darwin); macOS runs both stacks. A regression on any host fails the PR
 because `fail-fast` is disabled in the matrix.
 
-Each of the nine checks reports on every pull request, and a job runs
+Each of the nine checks reports on every pull request that is ready for
+review (a draft waits with macOS, below), and a job runs
 only what the change touches: with nothing to check, it passes in
 seconds (`scripts/scope.sh`; `overview.md`, "What a job runs for a
 change"). A push that keeps the code of an earlier green run of the

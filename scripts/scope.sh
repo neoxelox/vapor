@@ -523,6 +523,11 @@ say() {
 # in full, so it never skips its work for such an answer.
 MODE="$(decide)"
 [[ -n "$MODE" ]] || MODE=full
+# Only the word `true` makes a job wait: with no answer it runs.
+if [[ "$OS:${GITHUB_EVENT_NAME:-}:${VAPOR_SCOPE_DRAFT:-}" == macos:pull_request:true && "$MODE" == full ]]; then
+  MODE=later
+  say "$WORKFLOW on $OS: later. This pull request is a draft, and no Mac works for one. \`gh pr ready\` starts this job."
+fi
 RECORD=""
 AT_READY=false
 [[ "${GITHUB_EVENT_NAME:-}:${VAPOR_SCOPE_ACTION:-}" != pull_request:ready_for_review ]] || AT_READY=true
@@ -534,7 +539,7 @@ if [[ "$MODE" == full ]] && reuses_a_pass; then
       RUN="${PASS%%"$TAB"*}"
       HEAD="${PASS#*"$TAB"}"
       say "$WORKFLOW on $OS: passed. Run ${GITHUB_SERVER_URL:-https://github.com}/$GITHUB_REPOSITORY/actions/runs/$RUN ran this job in full on head ${HEAD:0:12}, on the same code, and it was green. This run does not repeat it (record $RECORD)."
-    else
+    elif [[ "$AT_READY" == false ]]; then
       say "$WORKFLOW on $OS: full. No earlier pass of this code is known. A green run records one as $RECORD."
     fi
   fi
@@ -549,12 +554,9 @@ if [[ "$MODE:$AT_READY" == full:true ]]; then
   if RUN="$(tested_on_this_head "$2")" && [[ -n "$RUN" ]]; then
     MODE=tested
     say "$WORKFLOW on $OS: tested. Run ${GITHUB_SERVER_URL:-https://github.com}/$GITHUB_REPOSITORY/actions/runs/$RUN did all the work of this job on this head, on exactly this tree. This run does not repeat it."
+  else
+    say "$WORKFLOW on $OS: full. No run of this head did all the work of this job on exactly this tree."
   fi
-fi
-# Only the word `true` makes a job wait: with no answer it runs.
-if [[ "$OS:${GITHUB_EVENT_NAME:-}:${VAPOR_SCOPE_DRAFT:-}" == macos:pull_request:true && "$MODE" != skip && "$MODE" != docs ]]; then
-  MODE=later
-  say "$WORKFLOW on $OS: later. This pull request is a draft, and no Mac works for one. \`gh pr ready\` starts this job."
 fi
 echo "[scope] $WORKFLOW on $OS: $MODE" >&2
 echo "mode=$MODE"

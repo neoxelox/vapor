@@ -125,7 +125,8 @@ Three things about when a run exists, and what it tests:
   touches code, and a red run can come from an earlier pull request.
 - A run of a pull request tests the merge with the `main` of the moment
   that the run started. A run starts when the pull request is opened or
-  reopened, and at each push. A later merge that makes a job shorter or
+  reopened, at each push, and when it becomes ready for review or a draft
+  again. A later merge that makes a job shorter or
   repairs a test reaches the pull request with a new run only: the next
   push, or a pull request that is closed and reopened. `test` and `build`
   do not repeat there when the same code passed already ("A push with
@@ -295,7 +296,7 @@ Macs.
 
 | | In a draft | At "ready for review" |
 |---|---|---|
-| macOS, every workflow | the mode `later`: some seconds on Ubuntu | `full` |
+| macOS, every workflow | the mode `later`: some seconds on Ubuntu, also in a run again | `full`, and `tested` at a second "ready" on the same tree |
 | Linux and Windows, every workflow | `full` | `tested`, when a green run of this head did all of its work on exactly this tree, and `full` otherwise |
 
 - **The tree is the merge into the newest `main`.** With the same head and
@@ -313,6 +314,9 @@ Macs.
 - A change with nothing to do on macOS does not wait: its three checks are green
   in the draft, as for each pull request.
 - Only the word `true` of GitHub makes a Mac wait. With any other answer it runs.
+- A second "ready" with no push leaves the older green checks of the head there
+  until the new ones report, and `test (macos-latest)` reports last. So nine green
+  names count only when no run of the head goes on.
 - `gh pr ready --undo <number>` makes a draft again, and ends the Mac jobs that
   run.
 - After a merge, `main` finds the run of the draft for Linux and Windows and the
