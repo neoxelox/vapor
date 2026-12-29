@@ -2496,6 +2496,18 @@ Vapor's trash off, such a file is gone at once.
       source is not there, and waits for the news, as an upload does
       (`FolderWaits::found_gone`). Done when the three files stay in their place
       in that test, with no download. 2026-12-29.
+- [ ] P-357 (system) Keep a tick from waiting for the file event service of
+      macOS. When a watch of a folder starts or ends while the daemon runs (a
+      profile that comes or goes, a folder that is back), the tick thread
+      waits for an answer of `fseventsd` with no limit. While that service
+      gives none, the sync of every profile stands still. From reading the
+      code. The same wait at the end of the daemon was measured with the
+      service stopped by hand. The watch of a cloud folder on a disk ends on
+      the thread of a profile that leaves, and a stop of the daemon waits for
+      that thread for 4 seconds at most. The end of a watch can go to a thread of its
+      own with a few lines. The start cannot: the tick needs to know if the
+      watch is there before it scans. Done when a daemon whose service gives
+      no answer syncs its other profiles, with a test in a guest. 2026-12-29.
 
 ### A question, the status, or an ignore rule is not right
 

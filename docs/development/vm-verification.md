@@ -751,6 +751,7 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V100 `open-vapor-comes-to-the-front` | shared | Open Vapor shows the main window in front of the other apps, also when another app takes the front before the window is there. The scenario stops the app between its request for the front and its window, and puts Finder in front. |
 | V12 `settings` | shared | A setting changed in Settings reaches `vapor.json`, and the Settings item of the app menu shows Settings in the main window. |
 | V13 `quit` | shared | Quit Vapor stops the daemon and ends the app, and nothing starts them again. |
+| V180 `quit-with-no-answer-of-macos` | shared | While `fseventsd`, the service of macOS that tells of changed files, gives no answer, Quit Vapor ends the daemon within its limit, and nothing is left behind. The next daemon uploads a file that comes right after its first scan. |
 | V20 `state-unconfigured` | shared | With no sync profile Home and the menu say Welcome to Vapor, and Help has the daemon's reason in its tooltip. |
 | V21 `state-idle` | shared | With a profile and nothing to do the app says Up to date in the menu and on Home, and Help has the daemon's own words for it in its tooltip. |
 | V22 `state-syncing` | shared | Files that change in the local folder reach the cloud folder. While the daemon works at the pace of an idle Mac the menu bar item, with no window open, says Vapor, Syncing, and Home says that it syncs, and nothing of its pace. With the files there the item and Home say Up to date again. |

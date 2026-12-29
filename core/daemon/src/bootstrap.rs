@@ -335,8 +335,11 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
             );
             if limit.recv_timeout(wait) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
                 logging::warning(
-                    "A worker did not end within the shutdown limit; exiting without it",
-                    &[("limit_seconds", wait.as_secs().to_string())],
+                    "The daemon did not end within the shutdown limit; exiting without what still runs",
+                    &[
+                        ("limit_seconds", wait.as_secs().to_string()),
+                        ("still_runs", vapor_shared::waits::text()),
+                    ],
                 );
                 let _ = messages_at_the_limit.send(Topic::State);
                 std::process::exit(0);
@@ -346,8 +349,7 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
     // Drop the IPC handle explicitly so the socket file is removed on
     // clean shutdown even if drop order is later modified.
     drop(ipc_handle);
-    runtime.end_statistics();
-    drop(runtime);
+    runtime.end();
     drop(workers_done);
     // The last act, so that an app that reads now finds no daemon. A
     // message that does not go out leaves the change to its timer.

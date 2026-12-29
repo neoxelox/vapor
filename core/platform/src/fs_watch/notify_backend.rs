@@ -50,13 +50,23 @@ static LOGGER: GlobalComponentLogger =
     GlobalComponentLogger::new("platform", constants::runtime::DAEMON_LOG_FILE_NAME);
 
 pub struct NativeFsWatcher {
-    _watcher: Arc<Mutex<RecommendedWatcher>>,
+    /// `None` only while this is dropped.
+    watcher: Option<Arc<Mutex<RecommendedWatcher>>>,
     watch_root: PathBuf,
     /// Ends with the watcher.
     #[cfg(target_os = "linux")]
     _mounts: super::linux::MountWatch,
     #[cfg(all(test, target_os = "linux"))]
     by_hand: Arc<Mutex<ByHand>>,
+}
+
+impl Drop for NativeFsWatcher {
+    fn drop(&mut self) {
+        let watcher = self.watcher.take();
+        if super::keeps_watches() {
+            std::mem::forget(watcher);
+        }
+    }
 }
 
 impl std::fmt::Debug for NativeFsWatcher {
@@ -178,7 +188,7 @@ impl NativeFsWatcher {
         }
 
         Ok(Self {
-            _watcher: watcher,
+            watcher: Some(watcher),
             watch_root,
             #[cfg(target_os = "linux")]
             _mounts: mounts,
@@ -366,7 +376,8 @@ fn note_a_folder_to_watch_by_hand(
 /// one is reported again once it has its watch: a file that was made in
 /// it before that gave no event. A `watch` call waits for the thread of `notify` that runs the callback, so the
 /// callback cannot make it. The thread ends when the watcher is dropped:
-/// the callback, which holds the other end of the channel, goes with it.
+/// the callback, which holds the other end of the channel, goes with it. A
+/// watch that is kept ends with the process, and this thread too.
 fn watch_folders_by_hand(
     watcher: Weak<Mutex<RecommendedWatcher>>,
     by_hand: Arc<Mutex<ByHand>>,
@@ -657,7 +668,12 @@ mod tests {
         let watcher = NativeFsWatcher::start(base.join("alias"), tx).expect("start watcher");
         let by_hand = Mutex::default();
         watch_tree(
-            &mut watcher._watcher.lock().expect("watcher"),
+            &mut watcher
+                .watcher
+                .as_ref()
+                .expect("it runs")
+                .lock()
+                .expect("watcher"),
             &link,
             &mut Adding::new(&by_hand, Vec::new()),
         )
@@ -751,7 +767,7 @@ mod tests {
 
         std::fs::write(base.join("mounted"), b"").expect("the disk comes");
         take_back_a_folder(
-            &watcher._watcher,
+            watcher.watcher.as_ref().expect("it runs"),
             &mut Adding::new(&watcher.by_hand, vec![root.join("a/disk")]),
             &tx,
             None,

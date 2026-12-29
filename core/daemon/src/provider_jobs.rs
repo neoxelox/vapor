@@ -38,6 +38,7 @@ use vapor_providers::{
     DownloadRequest, Provider, ProviderError, RemoteEntry, RemotePath, TransferOutcome,
     TransferSession, TransferStep, UploadRequest,
 };
+use vapor_shared::waits;
 
 use crate::clock::Clock;
 use crate::runtime::TickWaker;
@@ -756,6 +757,25 @@ pub(crate) enum ProviderJobKind {
     LocalWork(Box<dyn FnOnce() -> Result<(), LocalWorkError> + Send>),
 }
 
+impl ProviderJobKind {
+    /// What the log calls the work of a worker that holds the end of the
+    /// daemon.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Probe(_) => "a look at a cloud file",
+            Self::RemoteDelete { .. } => "a deletion in the cloud",
+            Self::Move { .. } => "a move in the cloud",
+            Self::Upload(_) => "an upload",
+            Self::Download { .. } => "a download",
+            Self::ResumeTransfer { .. } => "the rest of a transfer",
+            Self::DisplacedRead { .. } => "a read of the file that a download replaces",
+            Self::OwedTransfer(_) => "a transfer that a write left to do",
+            Self::Hash(_) => "a read of a local file",
+            Self::LocalWork(_) => "a copy or a move of local files",
+        }
+    }
+}
+
 /// Why a [`ProviderJobKind::LocalWork`] job did not finish.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LocalWorkError {
@@ -1380,6 +1400,7 @@ impl Drop for ProviderJobPool {
             // workers exit their recv loop.
             let (dead_tx, _) = channel();
             *job_tx = dead_tx;
+            let _waits = waits::begin("the workers of a profile");
             for worker in workers.drain(..) {
                 let _ = worker.join();
             }
@@ -1409,6 +1430,7 @@ fn worker_main(
         };
         let (intent_id, generation) = (job.intent_id, job.generation);
         let runs = gates.job_starts();
+        let works = waits::begin(job.kind.name());
         let completed =
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(job, &gates))) {
                 Ok(completed) => completed,
@@ -1419,6 +1441,7 @@ fn worker_main(
                     generation,
                 },
             };
+        drop(works);
         drop(runs);
         if results_tx.send(completed).is_err() {
             return;
@@ -3542,6 +3565,35 @@ mod tests {
 
     fn removal_failed(kind: vapor_shared::ProviderErrorKind) -> ProviderJobOutcome {
         ProviderJobOutcome::RemoteDelete(Err(ProviderError::new(kind, "no")))
+    }
+
+    /// The end of the pool waits for the worker, so the worker looks at what
+    /// the log would say then.
+    #[test]
+    fn the_end_of_the_pool_names_the_worker_that_it_waits_for() {
+        let (says, said) = channel();
+        let (begins, begun) = channel();
+        let mut pool = ProviderJobPool::threaded(1, None);
+        pool.dispatch(
+            1,
+            context(Arc::new(StubProvider::new())),
+            ProviderJobKind::LocalWork(Box::new(move || {
+                begins.send(()).expect("the test listens");
+                let limit = Instant::now() + Duration::from_secs(20);
+                let mut text = waits::text();
+                while !text.contains("the workers of a profile (") && Instant::now() < limit {
+                    std::thread::yield_now();
+                    text = waits::text();
+                }
+                says.send(text).expect("the test listens");
+                Ok(())
+            })),
+        );
+        begun.recv().expect("the worker begins");
+        drop(pool);
+        let text = said.recv().expect("the worker ran");
+        assert!(text.contains("a copy or a move of local files ("), "{text}");
+        assert!(text.contains("the workers of a profile ("), "{text}");
     }
 
     #[test]

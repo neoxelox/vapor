@@ -9,7 +9,7 @@ use std::sync::mpsc::Receiver;
 use std::time::SystemTime;
 
 use vapor_platform::fs_watch::{
-    FsWatcher, FsWatcherError, WatchErrorHandler, WatchEvent, WatchEventKind,
+    FsWatcher, FsWatcherError, WatchErrorHandler, WatchEvent, WatchEventKind, keeps_watches,
     start_native_watcher_with_error_handler,
 };
 use vapor_shared::constants;
@@ -1051,7 +1051,8 @@ impl SharedEventPathFilter {
 /// on the bridge.
 pub struct FsEventsWatcher {
     /// Dropped before the bridge joins so the event channel disconnects
-    /// and the bridge exits.
+    /// and the bridge exits. With a watch that is kept, both go on until the
+    /// process ends.
     watcher: Option<Box<dyn FsWatcher>>,
     bridge: Option<std::thread::JoinHandle<()>>,
     watch_root: PathBuf,
@@ -1144,14 +1145,18 @@ impl Drop for FsEventsWatcher {
         // Drop the platform watcher first: its callback sender closes,
         // the bridge's recv() disconnects, and the thread exits.
         self.watcher = None;
-        if let Some(bridge) = self.bridge.take() {
+        // A watcher that keeps its watch keeps the sender too, so this
+        // thread ends with the process.
+        if let Some(bridge) = self.bridge.take()
+            && !keeps_watches()
+        {
             let _ = bridge.join();
         }
     }
 }
 
-/// Drains platform watch events until the watcher (the only sender) is
-/// dropped.
+/// Drains platform watch events until the watcher (the only sender) ends
+/// its watch.
 fn bridge_watch_events(
     events: Receiver<WatchEvent>,
     watch_root: &Path,

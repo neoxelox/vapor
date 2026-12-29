@@ -56,6 +56,10 @@ normalization, ignore filtering, and the recorder on a dedicated
 thread) and the filesystem provider's changes feed, so there is exactly
 one OS-event→kind mapping to test and fix per OS.
 
+A watcher that is dropped ends its watch. In a process that ends it keeps
+the watch (`keep_watches`), because macOS can be late with its answer to
+that end, and the watch goes with the process anyway.
+
 macOS and Linux share one `notify`-backed watcher
 (`fs_watch/notify_backend.rs`): FSEvents on macOS, inotify on Linux.
 When the kernel drops events (an inotify queue overflow, an FSEvents
