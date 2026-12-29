@@ -52,6 +52,8 @@ pub struct DaemonStatusSnapshot {
     /// Set when a restart-required configuration key changed under the
     /// running daemon; names the keys and the command to run.
     pub restart_required: Option<String>,
+    /// The daemon keeps the device awake now, because files move.
+    pub keeps_awake: bool,
 }
 
 impl Default for DaemonStatusSnapshot {
@@ -80,6 +82,7 @@ impl Default for DaemonStatusSnapshot {
             diagnostics_truncated: false,
             resources: None,
             restart_required: None,
+            keeps_awake: false,
         }
     }
 }
@@ -268,6 +271,7 @@ impl Service for DaemonIpcService {
             mirror: snapshot.mirror,
             waiting_for_writer: snapshot.waiting_for_writer,
             restart_required: snapshot.restart_required,
+            keeps_awake: snapshot.keeps_awake,
             resources: snapshot.resources,
             profiles: snapshot.profiles,
         }

@@ -7,6 +7,7 @@ use crate::scenario::Scenario;
 pub mod activity;
 pub mod analytics;
 pub mod app;
+pub mod awake;
 pub mod click;
 pub mod configuration;
 pub mod decisions;
@@ -64,6 +65,7 @@ pub fn all() -> Vec<Scenario> {
     let mut list = Vec::new();
     list.extend(install::scenarios());
     list.extend(app::scenarios());
+    list.extend(awake::scenarios());
     list.extend(activity::scenarios());
     list.extend(analytics::scenarios());
     list.extend(click::scenarios());

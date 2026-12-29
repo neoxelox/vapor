@@ -36,6 +36,7 @@ in its pull request and in the documents under `docs/`.
 - A folder named `vendor` syncs, because it often holds code that a person wrote. What only one device can use stays on it: Python's `site-packages`, the worktrees that coding agents make inside a project, and the lock file of an open Office document. The rules for the cache of Yarn work in each project, and not only at the top of your folder.
 - Quitting Vapor no longer waits up to 5 seconds for an answer of macOS that Vapor does not need.
 - Old packs leave the cloud soon after a `git gc` or a `git repack` on a Mac. macOS does not report that git removed them, so they stayed there until the next scan of everything.
+- A long sync goes on through the night. A Mac on its charger went to sleep in the middle of it. Vapor now keeps it awake while files move. The screen still turns off, a closed lid still means sleep, and on battery nothing changes. `vapor config set keepAwake false` turns it off.
 
 ## [1.0.0-alpha.2] - 2026-12-27
 

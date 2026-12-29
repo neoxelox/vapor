@@ -133,14 +133,6 @@ says "design first" has more than one good answer: it goes through the
       file. Done when a burst of small files in deep folders costs 3 lists for each file or fewer
       with every lane in use, more lanes give more files a second, and a file sent into a folder
       that just went to the trash still lands right. 2026-12-28.
-- [ ] P-333 (gap) Keep the device awake while Vapor syncs. A Mac on its charger sleeps soon after
-      its screen goes off, and a first sync stops there for the night. The owner wants that
-      Vapor keeps the Mac from sleep while a sync is in progress (owner, 2026-12-28). Design
-      first: on battery, with the lid closed, for how long, whether a small sync counts, and a
-      setting to turn it off. The screen may still go off. It is a new trait in `core/platform`,
-      and no command that writes a setting of the system. Done when a Tier VM guest stays awake
-      while files move and sleeps after the last one, and the hold ends when the daemon ends in
-      any way. 2026-12-28.
 - [ ] P-334 (improvement) Give the first sync of a profile much higher limits, so that it ends as
       soon as possible, and later changes are few (owner, 2026-12-28). Today one upload place is
       open while the user is at the device, with up to five more for small files, also in a first
@@ -261,6 +253,12 @@ the primary path is blocked by it. See `docs/tasks/README.md`.
       no content that tells the app to read again. Today it sends nothing.
       Done when the contract body passes on Windows and the app shows a
       change with no timer. 2026-12-29.
+- [ ] P-360 The Windows form of `KeepAwake` (`core/platform/src/keep_awake`):
+      the device does not go to sleep while files move and it is plugged in,
+      and the screen can go off (`SetThreadExecutionState` or a power
+      request). Today it says that it cannot. Done when the contract body
+      passes on Windows and the hold ends with the process, also after a
+      kill. 2026-12-29.
 - [ ] C6-3 `core/platform/secrets/windows.rs`: Credential Manager via
       `keyring` or `windows` crate (`CredWriteW` / `CredReadW`). Windows
       also reads `VAPOR_SECRETS_COMMAND` then, as macOS and Linux do
@@ -419,6 +417,12 @@ runners. What remains before Linux ships a surface:
       and a host with no session has no app that would listen. Today it sends
       nothing. Done when the contract body passes on Linux and the app shows
       a change with no timer. 2026-12-29.
+- [ ] P-359 The Linux form of `KeepAwake` (`core/platform/src/keep_awake`):
+      the device does not go to sleep while files move and it is plugged in,
+      and the screen can go off. An inhibitor lock of `logind` on idle ends
+      with the process that holds its file. A host with no `logind` gets no
+      hold. Today it says that it cannot. Done when the contract body passes
+      on Linux and the hold ends after a kill. 2026-12-29.
 - [ ] C7-7 Linux distribution trust chain doc:
       `docs/operations/linux/distribution-trust-chain.md` + systemd unit
       policy in `docs/operations/linux/systemd-unit-policy.md`.

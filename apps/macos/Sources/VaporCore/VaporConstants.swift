@@ -49,6 +49,7 @@ public enum VaporConstants {
     public static let postIgnoreRules: [String] = []
     public static let language = VaporConstants.Localization.defaultLanguageCode
     public static let timelineLimit = 1000
+    public static let keepAwake = true
     /// Mirrors `constants.rs::provider::DEFAULT` / `sync_mode::DEFAULT`.
     public static let provider = "filesystem"
     public static let syncMode = "two-way"
@@ -277,6 +278,7 @@ public enum VaporConstants {
     public static let idleBoost = "idleBoost"
     public static let trash = "trash"
     public static let userActivity = "userActivity"
+    public static let keepAwake = "keepAwake"
   }
 
   /// Keys of an entry of the `profiles` list that the app reads.

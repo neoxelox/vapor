@@ -1399,6 +1399,8 @@ pub struct DaemonRuntime {
     last_whole_scope_scan_at: Option<SystemTime>,
     /// The last count of the first sync, and when the next one may come.
     first_sync_counted: Option<FirstSyncCounted>,
+    /// Whether old work was left at the last look, and when to look again.
+    old_work_seen: Option<(bool, Instant)>,
     /// The names that cannot be synced which the whole-scope walk
     /// under way has met so far, over all of its slices.
     unsyncable_seen_by_walk: Vec<crate::unsyncable::UnsyncableName>,
@@ -1976,7 +1978,7 @@ impl DaemonRuntime {
         // A deferred scan is work to come back for only while it can be
         // released. Held, it would keep the loop at the working cadence
         // for as long as the hold lasts.
-        let scans_can_be_released = self.deferred_scans_can_be_released();
+        let scans_can_be_released = self.work_can_go_on();
         self.recorder
             .as_ref()
             .map(|recorder| {
@@ -1989,10 +1991,11 @@ impl DaemonRuntime {
             .unwrap_or(false)
     }
 
-    /// Whether a scan that was put off can start when its time comes:
-    /// not during a pause, a hold of the profile, or a `Suspended`
-    /// throttle.
-    fn deferred_scans_can_be_released(&self) -> bool {
+    /// Whether nothing holds the whole profile: no pause, no hold of a
+    /// root, of the sign-in, or of the ignore rules, and no `Suspended`
+    /// throttle. The run state does not say that. It is `error` for a
+    /// cloud with no room too, and downloads go on then.
+    pub(crate) fn work_can_go_on(&self) -> bool {
         let snapshot = self.app.snapshot();
         snapshot.run_state != RunState::Paused
             && snapshot.throttle_state != vapor_shared::ThrottleState::Suspended
@@ -4639,6 +4642,7 @@ impl DaemonRuntime {
             last_stale_lease_sweep_inst: None,
             last_whole_scope_scan_at: None,
             first_sync_counted: None,
+            old_work_seen: None,
             unsyncable_seen_by_walk: Vec::new(),
             walk_in_doubt: None,
             names_taken: std::collections::BTreeMap::new(),
@@ -5143,15 +5147,37 @@ impl DaemonRuntime {
         let bytes_left = running.iter().fold(queue.bytes, |bytes, (id, left)| {
             bytes.saturating_sub(state_db.queued_size(*id)) + left
         });
+        let old_work = queue.waiting > 0 && self.has_old_work(now)?;
         Ok(crate::sync_round::Work {
             queue,
             failed: status.failed,
             first_contacts: self.state_db.first_contacts(),
             scans: queue.scans > 0 || scan_waits,
+            folders_compared: (self.reconcile_walker.as_ref())
+                .map_or(0, |walker| walker.stats().directories_compared as u64),
+            old_work,
             bytes_left,
             moved: self.staged_executor.transfer_meter().moved(),
             first: self.first_sync_count(queue.waiting <= queue.blocked, now)?,
         })
+    }
+
+    /// Whether work is left that makes a sync a long one. It is asked every
+    /// few seconds.
+    fn has_old_work(&mut self, now: SystemTime) -> Result<bool, StateDbError> {
+        const EVERY: Duration = Duration::from_secs(5);
+        let now_inst = self.clock.now();
+        if let Some((has_some, next_at)) = self.old_work_seen
+            && now_inst < next_at
+        {
+            return Ok(has_some);
+        }
+        let age = Duration::from_secs(constants::engine::LONG_SYNC_AFTER_SECONDS);
+        let epoch = SystemTime::UNIX_EPOCH;
+        let came_in_by = now.checked_sub(age).unwrap_or(epoch).max(epoch);
+        let has_some = self.state_db.has_old_work(came_in_by, now)?;
+        self.old_work_seen = Some((has_some, now_inst + EVERY));
+        Ok(has_some)
     }
 
     /// How far the first sync is, while it goes on. The count looks at each
@@ -5819,7 +5845,7 @@ impl DaemonRuntime {
             1 => shown,
             more => format!("{shown} and {} more", more - 1),
         };
-        if !self.deferred_scans_can_be_released() {
+        if !self.work_can_go_on() {
             return Some(format!(
                 "{changes} change(s) in {place} wait for one scan, which starts when sync runs again"
             ));
@@ -17389,6 +17415,73 @@ mod tests {
         );
     }
 
+    /// The device may sleep while the cloud is away, also in the middle of a
+    /// first sync: the tries that fail get the sync no further.
+    #[test]
+    fn a_sync_gets_no_further_while_the_cloud_is_away() {
+        use crate::clock::Clock as _;
+        let offline = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let switch = offline.clone();
+        let mut fixture = BidirectionalFixture::new_with_provider(
+            vapor_shared::SyncMode::TwoWay,
+            move |provider| {
+                Box::new(SwitchedProvider {
+                    inner: provider,
+                    signed_out: Arc::default(),
+                    downloads_fail: Arc::default(),
+                    device_full: Arc::default(),
+                    cloud_full: Arc::default(),
+                    offline: switch,
+                    listings_held: Arc::default(),
+                    root_calls: Arc::default(),
+                    owed_copies: Arc::default(),
+                    held_upload: Arc::default(),
+                })
+            },
+        );
+        let mut round = crate::sync_round::SyncRound::default();
+        let mut advances_after = |fixture: &mut BidirectionalFixture, millis: u64| {
+            fixture.tick(millis);
+            let db = fixture.runtime.state_db();
+            let blocked = db.blocked_depth().expect("blocked") as u64;
+            let status = vapor_ipc::ProfileStatus {
+                queued: db.queue_depth().expect("depth") as u64 - blocked,
+                failed: db.failed_depth().expect("failed") as u64,
+                blocked,
+                ..vapor_ipc::ProfileStatus::default()
+            };
+            let at = timestamp_ms(fixture.now_ms);
+            let now = fixture.clock.now();
+            let work = fixture.runtime.sync_work(&status, at).expect("the work");
+            assert!(work.first.is_some(), "the first sync goes on");
+            round.look(&work, String::new, now, at);
+            (round.advances(now), work.queue.waiting)
+        };
+        let save = |fixture: &mut BidirectionalFixture, name: &str| {
+            let path = fixture.watch_root.join(name);
+            std::fs::write(&path, b"text").expect("a file");
+            fixture.record_local_event(&path, FsEventKind::Created, fixture.now_ms);
+        };
+        save(&mut fixture, "before.txt");
+        assert!((0..40).any(|_| advances_after(&mut fixture, 300).0));
+
+        offline.store(true, std::sync::atomic::Ordering::SeqCst);
+        for file in 0..20 {
+            save(&mut fixture, &format!("{file}.txt"));
+        }
+        let still = constants::engine::SYNC_STANDS_STILL_SECONDS;
+        for _ in 0..=still {
+            advances_after(&mut fixture, 1_000);
+        }
+        for second in 0..600 {
+            let (advances, waiting) = advances_after(&mut fixture, 1_000);
+            assert!(!advances && waiting >= 20, "second {second}: {waiting}");
+        }
+
+        offline.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!((0..600).any(|_| advances_after(&mut fixture, 1_000).0));
+    }
+
     #[test]
     fn a_sign_in_given_while_the_cloud_is_away_stops_the_ask_for_one() {
         let offline = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -17412,6 +17505,7 @@ mod tests {
             },
         );
         assert!(fixture.runtime.sign_in_required());
+        assert!(!fixture.runtime.work_can_go_on());
 
         // The user signs in on a device with no route to the cloud.
         offline.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -36308,6 +36402,7 @@ mod tests {
         let snapshot = fixture.runtime.app().snapshot();
         assert_eq!(snapshot.run_state, RunState::Error, "{snapshot:?}");
         assert!(snapshot.reason.contains("uploads wait"), "{snapshot:?}");
+        assert!(fixture.runtime.work_can_go_on(), "downloads go on");
         // The upload is queued, not failed, and no attempt was spent.
         assert_eq!(
             fixture.runtime.state_db().failed_depth().expect("failed"),
@@ -43358,7 +43453,7 @@ mod tests {
             );
             let open = fixture.runtime.state_db().decisions(false).expect("read");
             assert!(open.is_empty(), "{case}: nobody is asked: {open:?}");
-            assert!(!fixture.runtime.deferred_scans_can_be_released(), "{case}");
+            assert!(!fixture.runtime.work_can_go_on(), "{case}");
 
             mode(0o644);
             let sent = fixture.cloud_root.join("new.txt");
