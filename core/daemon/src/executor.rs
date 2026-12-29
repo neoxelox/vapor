@@ -1731,6 +1731,14 @@ impl StagedExecutor {
         self.owed_transfer_waits_for_cloud_room
     }
 
+    /// The profile has another cloud folder: a transfer that the provider owes
+    /// no longer waits for room, so the next tick tries it.
+    pub fn forget_the_wait_for_cloud_room(&mut self) {
+        if std::mem::take(&mut self.owed_transfer_waits_for_cloud_room) {
+            self.owed_transfer_waits_until = None;
+        }
+    }
+
     /// Counts a failed owed transfer and returns how long the next one
     /// waits: a full cloud as long as an upload waits for room, any
     /// other failure by the retry policy.

@@ -2150,6 +2150,25 @@ impl DurableStateDb {
         self.end_wait_with_prefix(constants::engine::CLOUD_FULL_WAIT_PREFIX, now)
     }
 
+    /// The profile takes another cloud folder, and what its work waited for in
+    /// the one before is over: each upload that waits for room there, and all
+    /// work that waits for its next try, is due at `now`. A row no longer says
+    /// that the cloud is full. Its tries stay. A folder with no room either
+    /// says so at the first upload.
+    pub(crate) fn end_the_waits_for_the_cloud_before(
+        &mut self,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        let prefix = constants::engine::CLOUD_FULL_WAIT_PREFIX;
+        self.end_wait_for_cloud_room(now)?;
+        self.connection.execute(
+            "UPDATE queue_intents SET last_error = NULL WHERE substr(last_error, 1, ?) = ?",
+            params![prefix.len() as i64, prefix],
+        )?;
+        self.wake_all_retries(now)?;
+        Ok(())
+    }
+
     /// Ends the wait of every download that found no room on this
     /// device before it wrote: each one that is due later than `now` is
     /// due now. A read of the room that holds them calls it. A download

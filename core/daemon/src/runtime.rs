@@ -4461,13 +4461,15 @@ impl DaemonRuntime {
                             now,
                         )?;
                     }
-                    None => crate::root_identity::note_cloud_place(
-                        &mut state_db,
-                        provider_name,
-                        sync_scope.cloud_root.as_str(),
-                        names,
-                        now,
-                    )?,
+                    None => {
+                        crate::root_identity::note_cloud_place(
+                            &mut state_db,
+                            provider_name,
+                            sync_scope.cloud_root.as_str(),
+                            names,
+                            now,
+                        )?;
+                    }
                 }
                 true
             }
@@ -5616,6 +5618,26 @@ impl DaemonRuntime {
         Ok(())
     }
 
+    /// The profile has another cloud folder. That the one before had no room
+    /// says nothing about it, also not for a transfer that the provider owes:
+    /// the account can be another one too. What finds no room says so again.
+    fn forget_the_full_cloud_before(&mut self, now: SystemTime) {
+        self.staged_executor.forget_the_wait_for_cloud_room();
+        if self.cloud_full.take().is_none() {
+            return;
+        }
+        const SAID: &str = "The uploads no longer wait for room in the cloud folder before";
+        logging::info(SAID, &[("profile_id", self.profile_id.clone())]);
+        if let Some(timeline) = &self.timeline {
+            timeline.push(
+                constants::timeline::KIND_CLOUD_FULL,
+                self.profile_id.clone(),
+                SAID,
+                now,
+            );
+        }
+    }
+
     /// Holds the profile because the provider refused the sign-in (an
     /// expired or revoked token, no token at all). Admission and the
     /// changes poll stop; the root check keeps probing, and the first
@@ -6079,6 +6101,8 @@ impl DaemonRuntime {
             } => {
                 let mirror = self.mirror_that_copies_from(crate::root_identity::RootSide::Cloud);
                 let cloud_root = self.sync_scope.cloud_root.as_str();
+                // Whether the profile had another folder, and whether the
+                // folder is at another place than before.
                 let recorded = match adopted {
                     Some(identity) => crate::root_identity::adopt_cloud_on(
                         &mut self.state_db,
@@ -6088,7 +6112,8 @@ impl DaemonRuntime {
                         &names,
                         mirror.as_deref().zip(source.as_ref()),
                         now,
-                    ),
+                    )
+                    .map(|another| (another, another)),
                     None => crate::root_identity::note_cloud_place(
                         &mut self.state_db,
                         provider_name,
@@ -6096,10 +6121,10 @@ impl DaemonRuntime {
                         names,
                         now,
                     )
-                    .map(|()| false),
+                    .map(|moved| (false, moved)),
                 };
-                let another_folder = match recorded {
-                    Ok(another_folder) => another_folder,
+                let (another_folder, another_place) = match recorded {
+                    Ok(recorded) => recorded,
                     Err(error) => {
                         // Nothing syncs with a root that has no record:
                         // the next probe finds the folder and records
@@ -6122,6 +6147,9 @@ impl DaemonRuntime {
                 self.release_sign_in_hold(now);
                 self.release_root_hold(crate::root_identity::RootSide::Cloud, now);
                 self.withdraw_root_questions(crate::root_identity::RootSide::Cloud, now)?;
+                if another_place {
+                    self.forget_the_full_cloud_before(now);
+                }
                 if another_folder {
                     self.left_cloud_folders.look_soon();
                     // The adoption withdrew the questions about paths.
@@ -12169,6 +12197,7 @@ impl DaemonRuntime {
         if side == RootSide::Cloud {
             self.cloud_answer_taken = None;
             self.cloud_root_ready = true;
+            self.forget_the_full_cloud_before(now);
             self.left_cloud_folders.look_soon();
         }
         self.local_root_changed |= side == RootSide::Local;
@@ -22907,6 +22936,129 @@ mod tests {
                 .is_file(),
             "the reattached folder carries a marker now"
         );
+    }
+
+    /// The cloud folder has no room, and the user gives the profile another
+    /// one: a path that names no folder, the same folder that they moved to a
+    /// larger disk, or another folder at its path, which asks first. What the
+    /// uploads waited for is over with the place of before.
+    #[test]
+    fn another_cloud_folder_ends_the_wait_for_room_in_the_one_before() {
+        use crate::root_identity::{DECISION_KIND, RootSide};
+        use std::sync::atomic::Ordering::SeqCst;
+        let row_waits = |fixture: &BidirectionalFixture| {
+            let message = fixture.runtime.state_db().wait_for_cloud_room_message();
+            message.expect("read").is_some()
+        };
+        let says_it = |fixture: &BidirectionalFixture| {
+            let shown = fixture.runtime.app().snapshot();
+            fixture.runtime.cloud_full.is_some() && shown.reason.contains("uploads wait")
+        };
+        let ways = ["no folder", "the folder moved", "an answer"];
+        for (way, is_full_too) in ways.iter().flat_map(|way| [(*way, false), (*way, true)]) {
+            let (mut fixture, cloud_full) = BidirectionalFixture::new_with_cloud_full_switch();
+            fixture.tick(6_000);
+            cloud_full.store(true, SeqCst);
+            let photo = fixture.watch_root.join("photo.jpg");
+            std::fs::write(&photo, b"a photo").expect("a file");
+            fixture.record_local_event(&photo, FsEventKind::Created, fixture.now_ms);
+            assert!(fixture.tick_until(1_000, |fixture| says_it(fixture) && row_waits(fixture)));
+
+            let timeline = crate::timeline::TimelineBuffer::new(64);
+            if way == "an answer" {
+                // The folder leaves and comes back. It is the same one, so it
+                // is as full as before.
+                let parked = fixture._temp.path().join("parked");
+                std::fs::rename(&fixture.cloud_root, &parked).expect("it leaves");
+                assert!(fixture.tick_until(6_000, |fixture| !fixture.runtime.cloud_root_ready));
+                std::fs::rename(&parked, &fixture.cloud_root).expect("it comes back");
+                assert!(fixture.tick_until(1_000, |fixture| fixture.runtime.cloud_root_ready));
+                assert!(row_waits(&fixture) && says_it(&fixture));
+
+                // Another folder is at its path, and the user takes it.
+                std::fs::rename(&fixture.cloud_root, &parked).expect("it leaves");
+                std::fs::create_dir_all(&fixture.cloud_root).expect("another folder");
+                let question = |fixture: &BidirectionalFixture| {
+                    fixture.open_root_question(DECISION_KIND, RootSide::Cloud)
+                };
+                assert!(fixture.tick_until(6_000, |fixture| question(fixture).is_some()));
+                assert!(row_waits(&fixture), "nobody took the other folder yet");
+                cloud_full.store(is_full_too, SeqCst);
+                let asked = question(&fixture).expect("the question").id;
+                let now = timestamp_ms(fixture.now_ms);
+                let state_db = fixture.runtime.state_db_mut();
+                (state_db.resolve_decision(asked, "reattach", now)).expect("resolve");
+            } else {
+                cloud_full.store(is_full_too, SeqCst);
+                let other = fixture._temp.path().join("other-cloud");
+                if way == "the folder moved" {
+                    std::fs::rename(&fixture.cloud_root, &other).expect("it moves");
+                }
+                fixture.cloud_root = other;
+                // The adoption takes its time from here, and a row its own
+                // from the ticks.
+                fixture.clock.set_system(timestamp_ms(fixture.now_ms));
+                let full = cloud_full.clone();
+                fixture = fixture.restarted_in_the_daemon(move |provider| {
+                    Box::new(SwitchedProvider {
+                        inner: provider,
+                        signed_out: Arc::default(),
+                        downloads_fail: Arc::default(),
+                        device_full: Arc::default(),
+                        cloud_full: full,
+                        offline: Arc::default(),
+                        listings_held: Arc::default(),
+                        root_calls: Arc::default(),
+                        owed_copies: Arc::default(),
+                        held_upload: Arc::default(),
+                    })
+                });
+                if way == "no folder" {
+                    // The provider of the fixture made it.
+                    std::fs::remove_dir_all(&fixture.cloud_root).expect("nothing is there");
+                }
+                let still = fixture.runtime.cloud_full.is_some();
+                assert!(still, "the start reads the wait from the queue");
+            }
+            fixture.runtime.attach_timeline(timeline.clone());
+            let said = |text: &str| {
+                let all = timeline.snapshot(None);
+                all.iter().filter(|it| it.message.contains(text)).count()
+            };
+            let case = format!("{way}, full too: {is_full_too}");
+            assert!(
+                fixture.tick_until(100, |fixture| fixture.runtime.cloud_root_ready),
+                "{case}: {:?}",
+                fixture.runtime.app().snapshot()
+            );
+            assert!(
+                !row_waits(&fixture),
+                "{case}: a row waits for the folder before"
+            );
+            assert!(
+                !says_it(&fixture),
+                "{case}: the state is about the folder before"
+            );
+            assert_eq!(said("no longer wait for room"), 1, "{case}");
+
+            if is_full_too {
+                // The first upload finds that out, and says so again.
+                assert!(
+                    fixture.tick_until(100, |fixture| says_it(fixture)),
+                    "{case}"
+                );
+            } else {
+                let there = fixture.cloud_root.join("photo.jpg");
+                assert!(
+                    fixture.tick_until(100, |_| there.is_file()),
+                    "{case}: {:?}, {:?}",
+                    fixture.runtime.app().snapshot(),
+                    fixture.runtime.state_db().list_queue_intents(4)
+                );
+            }
+            // Nobody saw a full cloud get room.
+            assert_eq!(said("has room again"), 0, "{case}");
+        }
     }
 
     /// A card comes back: the system makes the folder of the mount point, and

@@ -1287,6 +1287,7 @@ pub fn adopt_cloud_on(
             state_db.set_state(constants::state::MERGE_WITHOUT_DELETIONS_KEY, "1", now)?;
             dropped = Some((rows, state_db.withdraw_path_questions(now)?));
             state_db.forget_what_was_out_in_the_folder_before()?;
+            state_db.end_the_waits_for_the_cloud_before(now)?;
         }
         crate::left_cloud_folders::note_the_one_before(
             state_db, provider, cloud_root, identity, now,
@@ -1341,16 +1342,23 @@ pub fn adopt_cloud(
 /// or names another place: a root that an older build adopted, and the
 /// adopted folder under a path that the user gave it. The folder at
 /// `cloud_root` carries the recorded identity when this is called, on a disk
-/// that takes names as `names` says.
+/// that takes names as `names` says. Returns whether the folder is at another
+/// place than before, which can be another disk: what waited for room at the
+/// place before is due then.
 pub fn note_cloud_place(
     state_db: &mut DurableStateDb,
     provider: &str,
     cloud_root: &str,
     names: DiskNames,
     now: SystemTime,
-) -> Result<(), StateDbError> {
+) -> Result<bool, StateDbError> {
     let place = cloud_place(provider, cloud_root);
-    if recorded_place(state_db, RootSide::Cloud)?.as_deref() != Some(place.as_str()) {
+    let before = recorded_place(state_db, RootSide::Cloud)?;
+    let moved = before.as_ref().is_some_and(|before| *before != place);
+    if moved {
+        state_db.end_the_waits_for_the_cloud_before(now)?;
+    }
+    if before.as_ref() != Some(&place) {
         state_db.set_state(RootSide::Cloud.place_key(), &place, now)?;
     }
     if state_db
@@ -1360,7 +1368,7 @@ pub fn note_cloud_place(
         forget_cloud_creation(state_db)?;
     }
     settle_cloud_names(state_db, cloud_root, names, now)?;
-    Ok(())
+    Ok(moved)
 }
 
 /// What a worker read of the marker of the local root: the identity in
@@ -5119,6 +5127,66 @@ mod tests {
             CloudCreation::None,
             "an identity with no record made one"
         );
+    }
+
+    /// An upload can wait for room in the cloud folder, or for its next try
+    /// after that folder failed. Neither says a thing about another folder, or
+    /// about the same one that the user copied to a larger disk.
+    #[test]
+    fn another_cloud_folder_ends_each_wait_for_the_one_before() {
+        for (place, identity) in [("/cloud/Other", "xyz"), ("/larger/Vapor", "abc")] {
+            let temp = TempDir::new().expect("temp");
+            let mut state_db = db(&temp);
+            adopt_cloud(&mut state_db, "filesystem", "/cloud/Vapor", "abc", at(0)).expect("adopt");
+            let full = format!("{}it is full", constants::engine::CLOUD_FULL_WAIT_PREFIX);
+            for name in ["room.bin", "retry.bin"] {
+                let kind = crate::event_intents::PendingIntentKind::Upload;
+                let path = temp.path().join("local").join(name);
+                state_db.enqueue_intent(&path, kind, at(1)).expect("queue");
+                let leased = state_db
+                    .lease_next_ready(at(1))
+                    .expect("lease")
+                    .expect("a row");
+                let failure = vapor_shared::RetryFailureKind::Transient;
+                state_db
+                    .schedule_retry(leased.id, failure, "the disk gave an error", at(1))
+                    .expect("a failed try");
+                if name == "room.bin" {
+                    let again = state_db.lease_next_ready(at(3_600_000)).expect("lease");
+                    let later = at(7_200_000);
+                    state_db
+                        .requeue_leased(again.expect("a row").id, later, Some(&full))
+                        .expect("it waits for room");
+                }
+            }
+            let rows = |state_db: &DurableStateDb| {
+                let mut rows = state_db.list_queue_intents(4).expect("rows");
+                rows.sort_by(|a, b| a.path.cmp(&b.path));
+                rows
+            };
+            let before = rows(&state_db);
+            assert_eq!(before.len(), 2);
+
+            // The same folder at its place, seen again.
+            let seen = |state_db: &mut DurableStateDb, place| {
+                let names = DiskNames::default();
+                note_cloud_place(state_db, "filesystem", place, names, at(1)).expect("note")
+            };
+            assert!(!seen(&mut state_db, "/cloud/Vapor"));
+            assert_eq!(rows(&state_db), before);
+
+            if identity == "abc" {
+                assert!(seen(&mut state_db, place));
+            } else {
+                adopt_cloud(&mut state_db, "filesystem", place, identity, at(1)).expect("adopt");
+            }
+            assert_eq!(state_db.wait_for_cloud_room_message().expect("read"), None);
+            for (row, before) in rows(&state_db).iter().zip(&before) {
+                assert!(before.available_at > at(1), "it waited");
+                assert_eq!(row.available_at, at(1), "{}", row.path.display());
+                assert_eq!(row.attempt_count, before.attempt_count, "its tries stay");
+            }
+        }
     }
 
     #[test]
