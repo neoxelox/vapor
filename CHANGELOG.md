@@ -13,7 +13,7 @@ in its pull request and in the documents under `docs/`.
 
 - An edit in a folder whose name you just changed from `docs` to `Docs` keeps its place. It could become a conflict copy next to the old text, and a file that you removed there could come back.
 - Sync no longer stops for a moment, with a warning about `deviceId` in the log, when another program saves `vapor.json` at the moment that Vapor reads it.
-- The copy of a git repository in the cloud is whole. An ignore rule such as `logs/` or `build/` also hid the reflogs and a branch `build/x` in `.git`. These parts go up after the update. A rule that names `.git` still counts.
+- The copy of a git repository in the cloud is whole. An ignore rule such as `logs/` or `build/` also hid the reflogs and a branch `build/x` in `.git`. These parts go up after the update. So does the whole `.git` of a project whose `.gitignore` has `*`. A rule that names `.git` still counts, and `*` in a `.vaporignore` too.
 
 ## [1.0.0-alpha.2] - 2026-12-27
 

@@ -18,7 +18,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S325",
             name: "ignore-rules-stay-out-of-a-repository",
-            proves: "in a project that ignores `logs/`, `build/`, and `local_*`, every file of `.git` is in the cloud, with the reflogs, the branches `build/first` and `local_try`, and the submodule `deps/library`, at the start and for a commit made meanwhile; `git fsck` is clean there; the files that the rules hide in the project stay on this device, and so do a folder of `.git` that a rule names and a `.git` that a `.vaporignore` leaves out",
+            proves: "in a project that ignores `logs/`, `build/`, and `local_*`, every file of `.git` is in the cloud, with the reflogs, the branches `build/first` and `local_try`, and the submodule `deps/library`, at the start and for a commit made meanwhile; `git fsck` is clean there; the files that the rules hide in the project stay on this device, and so do a folder of `.git` that a rule names and a `.git` that a `.vaporignore` leaves out; `/*` in the `.gitignore` of a project hides its files and not its repository",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: ignore_rules_stay_out_of_a_repository,
@@ -194,7 +194,19 @@ fn ignore_rules_stay_out_of_a_repository(ctx: &mut Ctx) -> Result<(), Failure> {
     write_file(&left_out.folder.join(".vaporignore"), ".git\n")?;
     write_file(&left_out.folder.join("notes.txt"), "a note\n")?;
     left_out.commit("first")?;
-    for rule in ["**/.git/hooks/", "left-out/.git", "logs/", "local_*"] {
+    // A project that lists what it keeps. git still has its repository.
+    let few = Repository::init(&home, home.local.join("few"))?;
+    write_file(&few.folder.join(".gitignore"), "/*\n!/src/\n")?;
+    write_file(&few.folder.join("src/lib.c"), "int few;\n")?;
+    write_file(&few.folder.join("notes.txt"), "for this device\n")?;
+    few.commit("first")?;
+    for rule in [
+        "**/.git/hooks/",
+        "left-out/.git",
+        "logs/",
+        "local_*",
+        "few/*.*",
+    ] {
         ctx.oracle_ignore(rule);
     }
 
@@ -202,6 +214,11 @@ fn ignore_rules_stay_out_of_a_repository(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.wait_exists(&home.cloud.join("left-out/notes.txt"), CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
     here.is_whole_in(&there, Some("hooks/"))?;
+    few.is_whole_in(&Repository::at(&home, home.cloud.join("few")), None)?;
+    ensure!(
+        !home.cloud.join("few/notes.txt").exists(),
+        "`/*` in a `.gitignore` hides this file, and it went to the cloud"
+    );
 
     // The watcher decides as the scan does.
     let mark = ctx.mark();

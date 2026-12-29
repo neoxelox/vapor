@@ -64,7 +64,7 @@ struct CompiledRule {
     action: RuleAction,
     globs: Vec<RuleGlob>,
     wildcards: Wildcards,
-    names_what_is_in_git: bool,
+    of_a_repository: OfARepository,
     /// The rule as it was written (`build/`, `*.log`), for the list of
     /// what the rules hide.
     pattern: String,
@@ -95,7 +95,7 @@ impl CompiledRule {
                 action: self.action,
                 reach: glob.reach,
                 has_written,
-                names_what_is_in_git: self.names_what_is_in_git,
+                of_a_repository: self.of_a_repository,
             };
             (&glob.glob, owner)
         })
@@ -193,16 +193,35 @@ fn git_folder_above<'p>(path: &'p str, key: &str) -> Option<&'p str> {
         .find_map(|(folder, name)| (name == GIT_FOLDER_NAME).then_some(folder))
 }
 
-/// Whether the rule `pattern` names something in the `.git` of a repository,
-/// as `.git/hooks/` does. `.git/` names the folder itself.
+/// What a rule decides of a git repository.
 ///
-/// git asks its rules about no file of `.git`, so a rule of a project is not
-/// written for one: `logs/` would hide the reflogs, and `build/` a branch
-/// `build/x`. So in a `.git` only the rules that name it count.
-fn names_what_is_in_git(pattern: &str, fold: NameFold) -> bool {
-    let key = fold.widest(pattern.trim_end_matches('/'));
-    key.rsplit_once('/')
-        .is_some_and(|(above, _)| above.split('/').any(|name| name == GIT_FOLDER_NAME))
+/// git asks its rules about no `.git` and about no file in one, so a rule of
+/// a project is not written for them: `logs/` would hide the reflogs,
+/// `build/` a branch `build/x`, and `*` the repository.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OfARepository {
+    /// Nothing: a rule of a `.gitignore` that does not name a `.git`.
+    Nothing,
+    /// The `.git` as a whole.
+    TheFolder,
+    /// What it names in the `.git`: `.git/hooks/`.
+    WhatIsInIt,
+}
+
+impl OfARepository {
+    /// For the rule `pattern`. `is_for_git` says that a `.gitignore` holds it.
+    fn decided_by(pattern: &str, is_for_git: bool, fold: NameFold) -> Self {
+        let key = fold.widest(pattern.trim_end_matches('/'));
+        let mut names = key.rsplit('/');
+        let last = names.next();
+        if names.any(|name| name == GIT_FOLDER_NAME) {
+            Self::WhatIsInIt
+        } else if is_for_git && last != Some(GIT_FOLDER_NAME) {
+            Self::Nothing
+        } else {
+            Self::TheFolder
+        }
+    }
 }
 
 /// What a glob says about a path that it matches.
@@ -227,8 +246,7 @@ struct GlobOwner {
     /// The rule also has globs for a path that is not ASCII as it is
     /// written.
     has_written: bool,
-    /// See [`names_what_is_in_git`].
-    names_what_is_in_git: bool,
+    of_a_repository: OfARepository,
 }
 
 #[derive(Debug)]
@@ -500,8 +518,10 @@ fn each_match(sets: &GlobSets, path: &str, mut found: impl FnMut(GlobOwner)) {
 /// The last rules that match one path.
 #[derive(Clone, Copy, Debug, Default)]
 struct LastMatches {
-    /// The path is in a `.git`, where only the rules that name it count.
+    /// The path is in a `.git`.
     is_in_git: bool,
+    /// The path is a `.git`.
+    is_git: bool,
     /// The last rule that names the path when it is a file.
     as_file: Option<usize>,
     /// The last rule that names the path when it is a folder.
@@ -514,7 +534,15 @@ struct LastMatches {
 
 impl LastMatches {
     fn add(&mut self, owner: GlobOwner) {
-        if self.is_in_git && !owner.names_what_is_in_git {
+        let counts = match owner.of_a_repository {
+            OfARepository::WhatIsInIt => true,
+            OfARepository::TheFolder => !self.is_in_git,
+            // A hidden folder hides the repository in it too.
+            OfARepository::Nothing => {
+                !self.is_in_git && (!self.is_git || owner.reach == GlobReach::Below)
+            }
+        };
+        if !counts {
             return;
         }
         let rule = Some(owner.rule);
@@ -581,6 +609,7 @@ impl RuleMatcher {
     fn last_matches(&self, path: &AskedPath<'_>) -> LastMatches {
         let mut last = LastMatches {
             is_in_git: path.git_folder.is_some(),
+            is_git: path.hides.rsplit('/').next() == Some(GIT_FOLDER_NAME),
             ..Default::default()
         };
         let is_ascii = path.written.is_ascii();
@@ -673,7 +702,7 @@ fn ignoring_rule(
     path: &AskedPath<'_>,
     is_folder: &dyn Fn() -> bool,
 ) -> Option<usize> {
-    // Every rule counts for a `.git` itself and for the folders above it.
+    // A `.git` that is hidden, or that is in a hidden folder.
     if let Some(git_folder) = path.git_folder {
         let git_folder = AskedPath::new(git_folder, fold);
         let hidden = ignoring_rule(rules, matcher, fold, &git_folder, &|| true);
@@ -1677,9 +1706,14 @@ fn append_rule_line(
     base_directory: Option<&Path>,
     fold: NameFold,
 ) {
+    let is_for_git = origin
+        .and_then(|(path, _)| path.file_name())
+        .is_some_and(|name| fold.finds(name, constants::filtering::GIT_IGNORE_FILE_NAME));
     let rule = trim_rule(raw_line).and_then(|rule| {
         parse_rule_line(rule)
-            .map(|(action, pattern)| compile_rule(action, &pattern, base_directory, fold))
+            .map(|(action, pattern)| {
+                compile_rule(action, &pattern, is_for_git, base_directory, fold)
+            })
             .transpose()
     });
     match rule {
@@ -1771,6 +1805,7 @@ fn parse_rule_line(trimmed: &str) -> Option<(RuleAction, String)> {
 fn compile_rule(
     action: RuleAction,
     raw_pattern: &str,
+    is_for_git: bool,
     base_directory: Option<&Path>,
     fold: NameFold,
 ) -> Result<CompiledRule, String> {
@@ -1808,7 +1843,7 @@ fn compile_rule(
         action,
         globs,
         wildcards,
-        names_what_is_in_git: names_what_is_in_git(raw_pattern, fold),
+        of_a_repository: OfARepository::decided_by(raw_pattern, is_for_git, fold),
         pattern: match action {
             RuleAction::Ignore => raw_pattern.to_string(),
             RuleAction::Allow => format!("!{raw_pattern}"),
@@ -2642,6 +2677,45 @@ mod tests {
         ];
         for (path, rule) in cases {
             assert_eq!(hidden_by(&root, &options, path).as_deref(), rule, "{path}");
+        }
+    }
+
+    /// With `*` in a `.gitignore`, git shows no file that is not asked for, and
+    /// the repository is there. In the places that are for the sync, such a
+    /// rule leaves the repository out.
+    #[test]
+    fn a_gitignore_hides_a_repository_only_when_it_names_it() {
+        for rule in [
+            "*", "/*", ".*", ".g*", "*/", ".git", ".git/", "/.git", "**/.git/",
+        ] {
+            let names_it = rule.trim_end_matches('/').ends_with(".git");
+            for (place, hides) in [(".gitignore", names_it), (".vaporignore", true)] {
+                let (_guard, root) = create_test_directory();
+                write_files(&root, &[(&format!("app/{place}"), rule)]);
+                for path in ["app/.git/HEAD", "app/.git/logs/HEAD"] {
+                    let hidden = hidden_by(&root, &EventPathFilterOptions::default(), path);
+                    assert_eq!(hidden.is_some(), hides, "{path} with {rule} in {place}");
+                }
+                // The `.git` of a submodule or of a linked worktree is a file.
+                let filter =
+                    EventPathFilter::for_watch_root(&root, &EventPathFilterOptions::default());
+                assert_eq!(
+                    filter.should_ignore_kind(&root.join("app/.git"), false),
+                    hides && !rule.ends_with('/'),
+                    "a file, with {rule} in {place}"
+                );
+            }
+        }
+        // The rule hides the folder that the repository is in.
+        for rule in ["*", "lib/", "/app/*"] {
+            let (_guard, root) = create_test_directory();
+            write_files(&root, &[(".gitignore", rule)]);
+            let hidden = hidden_by(
+                &root,
+                &EventPathFilterOptions::default(),
+                "app/lib/.git/HEAD",
+            );
+            assert_eq!(hidden.as_deref(), Some(rule));
         }
     }
 

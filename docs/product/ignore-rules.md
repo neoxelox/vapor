@@ -87,6 +87,10 @@ written in the rule. That goes for all four sources, the built-in list too.
   list names these files there, because git takes them for damage.
 - `.git` or `.git/` in a `.vaporignore` leaves the whole folder out, and so
   does a rule for a folder above it.
+- A `.gitignore` hides a `.git` only when it names `.git`. With `*` or `/*`
+  in it, as in a project that lists only what it keeps, the repository is
+  still there for git, and it syncs. The same rule in a `.vaporignore` or in
+  the settings is for the sync, and it leaves the repository out.
 - A `.git` that is a file, as in a submodule or a linked worktree, is a
   file like any other. The repository of a submodule is under
   `.git/modules` of the project, and it is whole too.

@@ -314,7 +314,7 @@ change it.
 
 | # | Decision |
 |---|---|
-| D64 | The built-in ignore list stays generic and simple. A rule is a plain name that a well-known tool makes and can make again, and that no person gives to a folder of their own. No rule is for the folders of one user. `vendor/` leaves the list. A rule with a `/` inside works at each depth (owner, 2026-12-28 and 2026-12-29). In a `.git`, only a rule that names something in it counts (coordinator, 2026-12-29). `vapor status` still counts the ignored paths, and `vapor ignored` lists them. Replaces D20. |
+| D64 | The built-in ignore list stays generic and simple. A rule is a plain name that a well-known tool makes and can make again, and that no person gives to a folder of their own. No rule is for the folders of one user. `vendor/` leaves the list. A rule with a `/` inside works at each depth (owner, 2026-12-28 and 2026-12-29). In a `.git`, only a rule that names something in it counts (coordinator, 2026-12-29). A `.gitignore` hides a `.git` only when it names `.git` (coordinator, 2026-12-29). `vapor status` still counts the ignored paths, and `vapor ignored` lists them. Replaces D20. |
 
 ## Design
 
