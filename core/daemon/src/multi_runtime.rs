@@ -4249,15 +4249,7 @@ mod tests {
             // instead the fixture drives remote changes through real
             // files + the per-profile provider's native feed being off;
             // remote propagation tests use the feed handles below.
-            for (id, mode, _) in specs {
-                // A one-way profile is confirmed the way the user
-                // confirms it, so it runs.
-                if *mode != SyncMode::TwoWay {
-                    multi
-                        .runtime_for(id)
-                        .expect("runtime")
-                        .acknowledge_one_way_mode(timestamp_ms(0));
-                }
+            for (id, _, _) in specs {
                 let cloud = cloud_roots.get(*id).expect("cloud root").clone();
                 let caps: Arc<dyn vapor_platform::fs_caps::FilesystemCapabilities> = Arc::new(
                     vapor_platform::fs_caps::NativeFilesystemCapabilities::for_current_host(),
@@ -6055,10 +6047,8 @@ mod tests {
             ("normal", SyncMode::TwoWay, false),
             ("mirror", SyncMode::PullOnly, false),
         ]);
-        // A mirror with nothing to copy asks before it runs.
         std::fs::write(fixture.cloud_roots["mirror"].join("cloud.txt"), b"cloud").expect("seed");
-        fixture.tick(6_000); // baseline
-        // The yes of the fixture came before the folder held a file.
+        fixture.tick(6_000); // baseline, with the first look of the mirror
         let now = timestamp_ms(fixture.now_ms);
         fixture
             .multi

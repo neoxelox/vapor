@@ -32711,80 +32711,112 @@ mod tests {
 
     /// A mirror that copies from the cloud asks after its first look into the
     /// cloud folder. While the cloud gives no answer there is no question,
-    /// and the status names what the profile waits for.
+    /// and the status names what the profile waits for, also after a restart
+    /// and a pause. The daemon makes its first call to the cloud in a tick, and
+    /// a runtime on its own in its build.
     #[test]
     fn a_mirror_whose_cloud_gives_no_answer_says_so_and_asks_once_it_does() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        let (signed_out, offline) = (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(true)),
-        );
-        let switches = (signed_out.clone(), offline.clone());
-        let mut fixture = BidirectionalFixture::new_with_provider(
-            vapor_shared::SyncMode::PullOnly,
-            move |provider| {
-                Box::new(SwitchedProvider {
-                    inner: provider,
-                    signed_out: switches.0,
+        let of_the_daemon = || Startup::DaemonProfile {
+            neighbour_mirror: None,
+        };
+        let on_its_own = || Startup::Standalone {
+            start_watcher: false,
+        };
+        for startup in [&of_the_daemon as &dyn Fn() -> Startup, &on_its_own] {
+            let row = format!("{:?}", startup());
+            let temp = TempDir::new().expect("temp dir");
+            let (local, cloud) = (temp.path().join("watch"), temp.path().join("cloud"));
+            std::fs::create_dir_all(&local).expect("local folder");
+            std::fs::create_dir_all(&cloud).expect("cloud folder");
+            let kept = local.join("kept.txt");
+            std::fs::write(&kept, b"kept").expect("a file of the device");
+            let clock = Arc::new(crate::clock::ManualClock::at_now());
+            let (signed_out, offline) = (
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(true)),
+            );
+            let start = || {
+                let provider = SwitchedProvider {
+                    inner: vapor_providers::FilesystemProvider::new(),
+                    signed_out: signed_out.clone(),
                     downloads_fail: Arc::default(),
                     device_full: Arc::default(),
                     cloud_full: Arc::default(),
-                    offline: switches.1,
+                    offline: offline.clone(),
                     listings_held: Arc::default(),
                     root_calls: Arc::default(),
                     owed_copies: Arc::default(),
                     held_upload: Arc::default(),
-                })
-            },
-        );
-        let kept = fixture.watch_root.join("kept.txt");
-        std::fs::write(&kept, b"kept").expect("a file of the device");
-        let asked = |fixture: &BidirectionalFixture| {
-            let all = fixture.runtime.state_db().decisions(true);
-            all.expect("decisions")
-        };
+                };
+                DaemonRuntime::build_with_app(
+                    SyncScope {
+                        local_root: Some(local.clone()),
+                        cloud_root: cloud.to_string_lossy().into_owned(),
+                        sync_mode: vapor_shared::SyncMode::PullOnly,
+                    },
+                    EventPathFilterOptions::default(),
+                    DurableStateDb::open(temp.path().join("state/vapor.sqlite")).expect("open"),
+                    DaemonApp::new_with_clock(Box::new(provider), clock.clone()),
+                    Arc::new(StaticMetricsSampler::default()),
+                    clock.clone(),
+                    startup(),
+                )
+                .expect("runtime")
+            };
+            let ticks = |runtime: &mut DaemonRuntime| {
+                use crate::clock::Clock as _;
+                for _ in 0..10 {
+                    clock.advance(Duration::from_secs(6));
+                    clock.advance_system(Duration::from_secs(6));
+                    runtime.tick(clock.now_system()).expect("tick");
+                    runtime.wait_for_a_worker(Duration::from_millis(5));
+                }
+            };
+            let asked = |runtime: &DaemonRuntime| {
+                let all = runtime.state_db().decisions(true);
+                all.expect("decisions")
+            };
+            let says = |runtime: &DaemonRuntime, state: RunState, words: &str| {
+                let now = runtime.app().snapshot();
+                assert_eq!(now.run_state, state, "{row}: {}", now.reason);
+                assert!(now.reason.contains(words), "{row}: {}", now.reason);
+            };
 
-        for _ in 0..10 {
-            fixture.tick(6_000);
-        }
-        let away = fixture.runtime.app().snapshot().clone();
-        assert_eq!(away.run_state, RunState::Starting, "{}", away.reason);
-        assert!(
-            away.reason.contains("it cannot be reached now"),
-            "{}",
-            away.reason
-        );
-        assert_eq!(asked(&fixture), vec![]);
-        // The wait for a cloud ends with no user.
-        assert!(!fixture.runtime.waits_for_the_user());
+            let mut runtime = start();
+            assert_eq!(asked(&runtime), vec![], "{row}");
+            for _ in 0..2 {
+                ticks(&mut runtime);
+                says(&runtime, RunState::Starting, "it cannot be reached now");
+                // The wait for a cloud ends with no user.
+                assert!(!runtime.waits_for_the_user(), "{row}");
+                drop(runtime);
+                runtime = start();
+            }
+            let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+            runtime.attach_control(control.clone());
+            ticks(&mut runtime);
+            control.request_pause();
+            ticks(&mut runtime);
+            assert_eq!(asked(&runtime), vec![], "{row}: a pause asked");
+            control.request_resume();
+            ticks(&mut runtime);
+            says(&runtime, RunState::Starting, "it cannot be reached now");
 
-        signed_out.store(true, Ordering::SeqCst);
-        for _ in 0..10 {
-            fixture.tick(6_000);
-        }
-        let signed_out_now = fixture.runtime.app().snapshot().clone();
-        assert_eq!(signed_out_now.run_state, RunState::Error);
-        assert!(
-            signed_out_now.reason.contains("needs to sign in"),
-            "{}",
-            signed_out_now.reason
-        );
-        assert_eq!(asked(&fixture), vec![]);
+            signed_out.store(true, Ordering::SeqCst);
+            ticks(&mut runtime);
+            says(&runtime, RunState::Error, "needs to sign in");
+            assert_eq!(asked(&runtime), vec![], "{row}");
 
-        signed_out.store(false, Ordering::SeqCst);
-        offline.store(false, Ordering::SeqCst);
-        for _ in 0..10 {
-            fixture.tick(6_000);
+            signed_out.store(false, Ordering::SeqCst);
+            offline.store(false, Ordering::SeqCst);
+            ticks(&mut runtime);
+            says(&runtime, RunState::Error, "needs your confirmation");
+            let questions = asked(&runtime);
+            assert_eq!(questions.len(), 1, "{row}: {questions:?}");
+            assert_eq!(questions[0].evidence["asksAgain"], "nothing-syncs", "{row}");
+            assert!(kept.is_file(), "{row}: nothing goes before the answer");
         }
-        assert!(
-            held_for_the_mirror(&fixture),
-            "{}",
-            fixture.runtime.app().snapshot().reason
-        );
-        let questions = asked(&fixture);
-        assert_eq!(questions.len(), 1, "{questions:?}");
-        assert_eq!(questions[0].evidence["asksAgain"], "nothing-syncs");
-        assert!(kept.is_file(), "nothing goes before the answer");
     }
 
     #[test]
