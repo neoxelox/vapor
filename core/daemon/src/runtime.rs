@@ -31621,11 +31621,22 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_upload_that_waits_for_its_hash_goes_before_newer_comparisons() {
+        for next_to_a_scan in [false, true] {
+            let seconds = seconds_of_the_older_of_two_uploads(next_to_a_scan);
+            let most = if next_to_a_scan { 20 } else { 6 };
+            assert!(seconds <= most, "a scan {next_to_a_scan}: {seconds} s");
+        }
+    }
+
+    #[cfg(unix)]
+    fn seconds_of_the_older_of_two_uploads(next_to_a_scan: bool) -> usize {
         use std::os::unix::fs::PermissionsExt;
-        let (mut fixture, _control, _faults) = a_profile_with(ListingFaults {
+        let _slices = SmallSlices::from_now_on();
+        let (mut fixture, control, _faults) = a_profile_with(ListingFaults {
             paced: true,
             ..ListingFaults::default()
         });
+        many_folders(&fixture, 40);
         save_files(&mut fixture, 60);
         fixture.converge(64);
         assert_eq!(saved_files_in_the_cloud(&fixture, 60), 60);
@@ -31655,14 +31666,76 @@ mod tests {
             PendingIntentKind::CompareContent,
             ReconcileBacklog,
         );
+        if next_to_a_scan {
+            // With no lanes, less work is in flight, and each piece that ends
+            // makes room for a newer one.
+            fixture.runtime.app.set_concurrent_transfers(Some(1));
+            control.request_reconcile();
+        }
         let second = fixture.cloud_root.join("second.txt");
         let mut seconds = 0;
+        // Next to the scan a hash goes on for two ticks, so the scan is due
+        // again before the hash ends.
+        let ticks_of_a_hash = if next_to_a_scan { 2 } else { 1 };
+        let mut hashed_for = 0;
+        fixture.runtime.staged_executor.finish_the_hashes();
         while !second.is_file() && seconds < 100 {
-            fixture.runtime.staged_executor.finish_the_hashes();
             a_second_with(&mut fixture, a_user_at_the_device());
             seconds += 1;
+            hashed_for += usize::from(a_file_is_hashed(&fixture));
+            if hashed_for == ticks_of_a_hash {
+                fixture.runtime.staged_executor.finish_the_hashes();
+                hashed_for = 0;
+            }
         }
-        assert!(seconds <= 6, "the second upload took {seconds} s");
+        let scan_goes_on = fixture.runtime.reconcile_walker.is_some();
+        assert!(scan_goes_on || !next_to_a_scan, "after {seconds} s");
+        seconds
+    }
+
+    fn a_file_is_hashed(fixture: &BidirectionalFixture) -> bool {
+        let stages = fixture.runtime.staged_executor.active_stages();
+        (stages.iter()).any(|(_, _, _, stage, ..)| *stage == crate::executor::ExecutionStage::Hash)
+    }
+
+    /// As with Google Drive: each file needs the one read token for its hash. A
+    /// hash takes 10 ms here. A scan holds the token for half a second, and gives
+    /// it back for a quarter. The loop of the daemon sleeps for a quarter of a
+    /// second when no worker wakes it, so a hash that does not start in the tick
+    /// of the scan starts when the scan is due again.
+    #[test]
+    fn many_hashes_run_between_two_slices_of_a_scan() {
+        let _slices = SmallSlices::from_now_on();
+        let (mut fixture, control, _faults) = a_profile_with(ListingFaults {
+            paced: true,
+            ..ListingFaults::default()
+        });
+        many_folders(&fixture, 300);
+        save_files(&mut fixture, 200);
+        while saved_files_in_the_cloud(&fixture, 200) < 5 {
+            a_second_with(&mut fixture, a_user_at_the_device());
+            fixture.runtime.staged_executor.finish_the_hashes();
+        }
+        let before = saved_files_in_the_cloud(&fixture, 200);
+        let scanned_before = fixture.runtime.last_whole_scope_scan_at;
+        control.request_reconcile();
+        let mut ticks = 0;
+        while fixture.runtime.last_whole_scope_scan_at == scanned_before && ticks < 2_000 {
+            let a_worker_wakes_it = a_file_is_hashed(&fixture)
+                || fixture.runtime.app.running_reconcile_root().is_some();
+            let millis = if a_worker_wakes_it { 10 } else { 250 };
+            fixture.runtime.staged_executor.finish_the_hashes();
+            fixture.clock.advance(Duration::from_millis(millis));
+            fixture.now_ms += millis;
+            let now = timestamp_ms(fixture.now_ms);
+            (fixture.runtime)
+                .tick_with_inputs(now, a_user_at_the_device())
+                .expect("runtime tick");
+            ticks += 1;
+        }
+        assert!(ticks < 2_000, "the scan ends");
+        let hashed = saved_files_in_the_cloud(&fixture, 200) - before;
+        assert!(hashed > 20, "{hashed} files during the scan, {ticks} ticks");
     }
 
     #[test]
@@ -31888,6 +31961,74 @@ mod tests {
             "the scans end"
         );
         assert_eq!(faults.root_listings(), root_listings + 2);
+    }
+
+    #[test]
+    fn a_first_sync_goes_on_while_saves_in_a_renamed_folder_wait_for_a_large_upload() {
+        let (fixture, held_upload, _) = BidirectionalFixture::new_with_upload_hold();
+        let mut fixture = fixture.watching_the_local_tree();
+        let _release = ReleaseOnDrop(&held_upload);
+        let second = |fixture: &mut BidirectionalFixture| {
+            fixture.deliver_local_tree_changes();
+            a_second_with(fixture, a_user_at_the_device());
+            fixture.runtime.wait_for_a_worker(Duration::from_millis(5));
+        };
+        let folder = fixture.watch_root.join("movie");
+        std::fs::create_dir_all(&folder).expect("folder");
+        std::fs::write(folder.join("notes.txt"), b"notes").expect("file");
+        let synced = fixture.cloud_root.join("movie/notes.txt");
+        assert!(fixture.tick_until(1_000, |_| synced.is_file()));
+        fixture.converge(32);
+
+        // A large file is on its way when the user gives its folder another
+        // name, and works on in it.
+        held_upload.arm();
+        std::fs::write(folder.join("large.bin"), vec![7; 1024 * 1024]).expect("file");
+        for _ in 0..200 {
+            if !held_upload.is_holding() {
+                second(&mut fixture);
+            }
+        }
+        assert!(held_upload.is_holding());
+        let renamed = fixture.watch_root.join("film");
+        std::fs::rename(&folder, &renamed).expect("rename");
+        for number in 0..100 {
+            std::fs::write(renamed.join(format!("{number}.rs")), b"new").expect("file");
+        }
+        for _ in 0..10 {
+            second(&mut fixture);
+        }
+        let now = timestamp_ms(fixture.now_ms);
+        let backlog: Vec<_> = (0..20)
+            .map(|number| {
+                let file = fixture.watch_root.join(format!("saved-{number:03}.txt"));
+                std::fs::write(&file, b"old").expect("file");
+                (file, PendingIntentKind::Upload, now)
+            })
+            .collect();
+        (fixture.runtime.state_db)
+            .enqueue_intents_coalesced(&backlog, crate::safeguards::IntentSource::ReconcileBacklog)
+            .expect("queue");
+        // The scan found them: no event comes for them.
+        fixture.watched_tree = Some(local_tree_state(&fixture.watch_root));
+        for _ in 0..60 {
+            second(&mut fixture);
+        }
+        assert!(
+            held_upload.is_holding(),
+            "the large file is still on its way"
+        );
+        assert_eq!(saved_files_in_the_cloud(&fixture, 20), 20);
+
+        // The upload ends, and the move does not wait for a time to pass.
+        let old = fixture.cloud_root.join("movie");
+        assert!(old.is_dir());
+        held_upload.release();
+        for _ in 0..5 {
+            second(&mut fixture);
+        }
+        assert!(fixture.cloud_root.join("film/notes.txt").is_file());
+        assert!(!old.join("notes.txt").exists());
     }
 
     /// What the scan of a folder does when a rule comes that hides the folder.

@@ -242,6 +242,13 @@ impl Respelling {
         (self.owed_from.as_deref()).filter(|at| self.old == self.new && *at != self.new)
     }
 
+    /// The places that the move is about.
+    fn places(&self) -> impl Iterator<Item = &Path> {
+        [Some(&*self.old), Some(&*self.new), self.goes_back_from()]
+            .into_iter()
+            .flatten()
+    }
+
     /// Whether `path` is at or under the place that the cloud object leaves to
     /// go back ([`Self::goes_back_from`]), in any capitals: the user can change
     /// those of the folder here in the meantime, and an intent can name the old
@@ -562,6 +569,11 @@ pub struct StagedExecutor {
     respells_running: BTreeMap<PathBuf, PathBuf>,
     /// No hash takes a read token now ([`Self::let_scans_go_first`]).
     scans_go_first: bool,
+    /// The renames whose move in the cloud waits for work that is under way
+    /// under one of their names. The queued work under them is put off
+    /// meanwhile: each row that asked again by itself would take a turn from
+    /// other work. Memory only: after a start nothing is under way.
+    renames_behind_work: Vec<Respelling>,
     /// The changes of a spelling that the cloud refused because it holds both
     /// names, each as the old and the new path. The move is asked for one
     /// time, for as long as the index has something under the old name.
@@ -1195,6 +1207,7 @@ impl StagedExecutor {
             jobs: crate::provider_jobs::ProviderJobPool::inline(),
             respells_running: BTreeMap::new(),
             scans_go_first: false,
+            renames_behind_work: Vec::new(),
             refused_spellings: BTreeSet::new(),
             folder_pairs: crate::remote_move::FolderPairs::default(),
             folder_moves_waiting: BTreeMap::new(),
@@ -1551,6 +1564,7 @@ impl StagedExecutor {
         self.advance_owed_transfer(app, env);
 
         self.harvest_jobs(app, state_db, env, now, report)?;
+        self.end_waits_for_work(state_db, now)?;
         // One time for all that landed in this tick: a landing waits while
         // the ignore files are read, so a request after each ignore file
         // would let them land one by one.
@@ -2058,11 +2072,15 @@ impl StagedExecutor {
                     // device. So that work ends first, for a change of
                     // capitals as for any other name.
                     let in_the_way = self.in_the_way_of(&respelling);
-                    if in_the_way != InTheWay::Nothing {
+                    if in_the_way == InTheWay::WorkThatEnds {
                         app.release_work(permit);
-                        if in_the_way == InTheWay::AnUploadToTheNewName
-                            && respelling.only_this_device_renamed()
-                        {
+                        self.wait_for_the_work_under(state_db, &intent, respelling, now)?;
+                        report.retried += 1;
+                        return Ok(None);
+                    }
+                    if in_the_way == InTheWay::AnUploadToTheNewName {
+                        app.release_work(permit);
+                        if respelling.only_this_device_renamed() {
                             self.give_up_folder_move(
                                 state_db,
                                 &respelling,
@@ -2071,17 +2089,10 @@ impl StagedExecutor {
                                 now,
                             )?;
                         }
-                        crate::logging::debug(
-                            "The move of a renamed entry to the cloud waits for the work under its name",
-                            &[
-                                ("from", respelling.old.display().to_string()),
-                                ("to", respelling.new.display().to_string()),
-                            ],
-                        );
                         state_db.requeue_leased(
                             intent.id,
                             now + RESPELL_WAIT,
-                            Some("waiting for the work under its folder to end"),
+                            Some(WAITS_FOR_WORK_UNDER_ITS_FOLDER),
                         )?;
                         report.retried += 1;
                         return Ok(None);
@@ -6406,15 +6417,12 @@ impl StagedExecutor {
                 path.to_path_buf()
             }
         };
-        let places = [
-            Some(&*respelling.old),
-            Some(&*respelling.new),
-            respelling.goes_back_from(),
-        ];
-        let places = places.map(|place| place.map(name_of));
+        let places: Vec<PathBuf> = respelling.places().map(name_of).collect();
         let touches = |path: &Path| {
             let path = name_of(path);
-            (places.iter().flatten()).any(|place| is_at_under_or_above(&path, place))
+            places
+                .iter()
+                .any(|place| is_at_under_or_above(&path, place))
         };
         for execution in self.active.values() {
             let path = &execution.intent.path;
@@ -6440,6 +6448,54 @@ impl StagedExecutor {
             }
         }
         in_the_way
+    }
+
+    /// Puts `intent` back, and with it all that waits in the queue under the
+    /// names of `respelling`: work under way there has to end first, and
+    /// one answer stands for all of them ([`Self::end_waits_for_work`]).
+    fn wait_for_the_work_under(
+        &mut self,
+        state_db: &mut DurableStateDb,
+        intent: &DurableIntentRecord,
+        respelling: Respelling,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        let until =
+            now + Duration::from_secs(constants::engine::RENAME_HALF_WAIT_LONGEST_DELAY_SECONDS);
+        state_db.requeue_leased(intent.id, until, Some(WAITS_FOR_WORK_UNDER_ITS_FOLDER))?;
+        for folder in respelling.places() {
+            state_db.put_off_work_under(folder, until, WAITS_FOR_WORK_UNDER_ITS_FOLDER)?;
+        }
+        if !self.renames_behind_work.contains(&respelling) {
+            crate::logging::debug(
+                "The move of a renamed entry to the cloud waits for the work under its name",
+                &[
+                    ("from", respelling.old.display().to_string()),
+                    ("to", respelling.new.display().to_string()),
+                ],
+            );
+            self.renames_behind_work.push(respelling);
+        }
+        Ok(())
+    }
+
+    /// The work under the names of a rename ended: what waited for it is due
+    /// now, and the first of it makes the move. What waits for another rename
+    /// is woken too, and one look puts it off again: a row can name its folder
+    /// in other capitals, so no path says which rename it waits for.
+    fn end_waits_for_work(
+        &mut self,
+        state_db: &mut DurableStateDb,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        let waiting = self.renames_behind_work.len();
+        let mut renames = std::mem::take(&mut self.renames_behind_work);
+        renames.retain(|rename| self.in_the_way_of(rename) == InTheWay::WorkThatEnds);
+        self.renames_behind_work = renames;
+        if self.renames_behind_work.len() < waiting {
+            state_db.wake_work_that_waits_for(WAITS_FOR_WORK_UNDER_ITS_FOLDER, now)?;
+        }
+        Ok(())
     }
 
     /// When the move of `respelling` waits for the changes feed, the
@@ -7067,6 +7123,7 @@ impl StagedExecutor {
         let active = std::mem::take(&mut self.active);
         self.active_paths.clear();
         self.respells_running.clear();
+        self.renames_behind_work.clear();
         for (_id, execution) in active {
             match execution.stage {
                 ActiveStage::Planner { permit }
@@ -7286,6 +7343,9 @@ fn acquire_transfer(
 /// How long an intent waits for the move that another intent carries
 /// to the cloud for the folder it is in.
 const RESPELL_WAIT: Duration = Duration::from_secs(1);
+/// The stored reason of work whose folder has another name on this device,
+/// while other work under the folder is under way.
+const WAITS_FOR_WORK_UNDER_ITS_FOLDER: &str = "waiting for the work under its folder to end";
 
 /// The respelling that `path` shows: the index holds a row for another
 /// spelling of it, or rows under another spelling of it, and that
