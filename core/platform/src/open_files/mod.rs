@@ -136,9 +136,37 @@ mod tests {
         });
     }
 
+    /// A program that another test starts has the open files of this process
+    /// until it is that program. So a test that opens a file itself, and then asks
+    /// who has it, runs where no other test does.
+    #[cfg(unix)]
+    fn passes_in_a_process_of_its_own(test: &str) {
+        let output = std::process::Command::new(std::env::current_exe().expect("this binary"))
+            .args([
+                "--ignored",
+                "--exact",
+                &format!("open_files::tests::{test}"),
+            ])
+            .output()
+            .expect("the test runs");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_native_answer_satisfies_the_contract() {
+        passes_in_a_process_of_its_own("the_native_contract_alone");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "another test runs it, in a process of its own"]
+    fn the_native_contract_alone() {
         let folder = tempfile::TempDir::new().expect("temp dir");
         contract::run_contract(&NativeOpenFiles, folder.path(), &|path| {
             Box::new(
@@ -182,10 +210,17 @@ mod tests {
         assert_eq!(NativeOpenFiles.holds(&[&file]), [Hold::Nobody]);
     }
 
-    /// A program can map a file and close it: a write still reaches it.
     #[cfg(unix)]
     #[test]
     fn a_mapping_counts_when_a_write_reaches_the_file() {
+        passes_in_a_process_of_its_own("a_mapping_alone");
+    }
+
+    /// A program can map a file and close it: a write still reaches it.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "another test runs it, in a process of its own"]
+    fn a_mapping_alone() {
         use contract::Mapping;
         let folder = tempfile::TempDir::new().expect("temp dir");
         let file = folder.path().join("data.bin");
