@@ -241,8 +241,11 @@ has two jobs that run at the same time:
 
 | Job | Its steps, one after the other |
 |---|---|
-| `daemon (macos-latest)` | the tests of `vapor-daemon` in two steps (`./scripts/test.sh --daemon`, then `--daemon-rest`) |
-| `others (macos-latest)` | the tests of every other crate (`--others`), those of the Mac app and the Tier VM driver (`--app`), those with real exFAT and FAT32 cards (`./scripts/cards.sh`), then Tier E2E |
+| `daemon (macos-latest)` | the tests of `vapor-daemon` in two steps (`./scripts/test.sh --daemon`, then `--daemon-rest`), then those of every other crate (`--others`) |
+| `others (macos-latest)` | the tests of the Mac app and the Tier VM driver (`--app`), those with real exFAT and FAT32 cards (`./scripts/cards.sh`), then Tier E2E |
+
+A pull request waits for `others`, the longer one, so it holds only what has to
+run before the end-to-end tests.
 
 Which tests of the daemon are in the second step is a list of names in
 `scripts/rust/test.sh` (`REST_OF_THE_DAEMON`). `--daemon-rest` runs what the
@@ -535,7 +538,7 @@ and the repository enforces `sha_pinning_required`:
 - `actions/cache` v5.1.0 for Rust (`cargo`) and SwiftPM caches. Each
   of `lint.yml`, `test.yml`, and `build.yml` has its own word in the
   Rust key (`cargo-lint-`, and the same for `test` and `build`), the job
-  `daemon (macos-latest)` has `cargo-daemon-`, and the last two workflows
+  `daemon (macos-latest)` has `cargo-daemon-and-crates-`, and the last two workflows
   have one in the SwiftPM key (`spm-test-`, `spm-build-`), so they do not
   overwrite each other inside one release run. `lint` builds
   no Swift. The lint key also carries the cargo-deny version,

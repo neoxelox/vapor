@@ -69,7 +69,7 @@ jobs:
           # begin of the key has to do.
           VAPOR_SCOPE_CACHES: |
             macOS-cargo-test-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
-            macOS-cargo-daemon-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
+            macOS-cargo-daemon-and-crates-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
             macOS-spm-test-${{ hashFiles('apps/macos/Package.swift') }}
             Linux-cargo-test-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
             Windows-cargo-test-
@@ -287,9 +287,10 @@ jobs:
           if-no-files-found: error
 
   # macOS runs its tests in two jobs next to each other. The tests of the
-  # daemon are the ones that come near the limit of 300 s, so they have a job
-  # alone, and two steps with a limit each. Everything else, the end-to-end
-  # tests too, is in the other one.
+  # daemon are the ones that come near the limit of 300 s, so they have two
+  # steps with a limit each. The tests of the other crates come after them. The
+  # end-to-end tests are the longest part, so the other job has them, and before
+  # them only what has to run there.
   # Each job starts whatever `scope` says, and has nothing to do in some
   # modes: `test (macos-latest)` below takes only a part that is green.
   daemon:
@@ -353,7 +354,7 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-cargo-daemon-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
+          key: ${{ runner.os }}-cargo-daemon-and-crates-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-cargo-daemon-
 
@@ -361,7 +362,9 @@ jobs:
       - name: Compile the tests
         if: steps.scope.outputs.mode == 'full'
         shell: bash
-        run: ./scripts/test.sh --daemon --no-run
+        run: |
+          ./scripts/test.sh --daemon --no-run
+          ./scripts/test.sh --others --no-run
 
       # The tests make and remove thousands of small files, and most of
       # their time was the disk of the runner (docs/ci/overview.md). With
@@ -411,6 +414,16 @@ jobs:
             export TMPDIR="$IN_MEMORY"
           fi
           ./scripts/test.sh --daemon-rest
+
+      # On the disk of the runner. The volume in memory is for the tests of the
+      # daemon, which make thousands of files.
+      - name: Run the tests of the other crates
+        if: ${{ !cancelled() && steps.scope.outputs.mode == 'full' }}
+        shell: bash
+        timeout-minutes: 10
+        env:
+          VAPOR_TEST_MAX_SECONDS: "300"
+        run: ./scripts/test.sh --others
 
   others:
     name: others (macos-latest)
@@ -492,19 +505,6 @@ jobs:
         if: steps.scope.outputs.mode == 'passed'
         shell: bash
         run: ./scripts/swift/test.sh build
-
-      - name: Compile the tests
-        if: steps.scope.outputs.mode == 'full'
-        shell: bash
-        run: ./scripts/test.sh --others --no-run
-
-      - name: Run tests
-        if: steps.scope.outputs.mode == 'full'
-        shell: bash
-        timeout-minutes: 10
-        env:
-          VAPOR_TEST_MAX_SECONDS: "300"
-        run: ./scripts/test.sh --others
 
       # These come before the end-to-end tests, in this job, and this job makes
       # no volume in memory. Of six runs with another order four were red by
