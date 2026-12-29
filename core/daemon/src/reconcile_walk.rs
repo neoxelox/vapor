@@ -2281,6 +2281,11 @@ impl ReconcileWalker {
                 self.other_volume_dirs.push((directory, side));
                 continue;
             }
+            // Nor is a folder that a rule hides since the walk found it.
+            if directory != self.subtree_root && self.ignores(&directory, true) {
+                self.entries_left_out.push(directory);
+                continue;
+            }
             let remote_dir = if directory == self.scope_root {
                 RemotePath::root()
             } else {

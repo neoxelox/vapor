@@ -2907,7 +2907,7 @@ impl MultiProfileRuntime {
                 },
                 reconcile: vapor_ipc::ReconcileStatus {
                     state: reconcile.label().to_string(),
-                    detail: reconcile.detail(),
+                    detail: reconcile.detail(now),
                 },
                 queued,
                 failed,
@@ -2994,7 +2994,7 @@ impl MultiProfileRuntime {
         }
         snapshot.reconcile = vapor_ipc::ReconcileStatus {
             state: daemon_reconcile.label().to_string(),
-            detail: daemon_reconcile.detail(),
+            detail: daemon_reconcile.detail(now),
         };
         snapshot.run_reason = daemon_run_reason(&snapshot.profiles, &snapshot.run_state)
             .unwrap_or(snapshot.run_reason);

@@ -687,7 +687,7 @@ fn open_conflicts(cli: &crate::cli::Cli) -> Option<Vec<serde_json::Value>> {
 }
 
 /// Writes the throttle inputs the daemon reads on its next sample.
-fn write_throttle_inputs(
+pub(crate) fn write_throttle_inputs(
     path: &std::path::Path,
     inputs: vapor_shared::ThrottleInputs,
 ) -> Result<(), Failure> {

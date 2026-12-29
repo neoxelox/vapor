@@ -109,8 +109,9 @@ says "design first" has more than one good answer: it goes through the
       smaller. After the full scan was over, each upload cost 9 to 13 list requests with the Mac
       idle and 4 with the Mac in use, and the files a second were the same. The measure of
       2026-12-07 had 2.9. So more places at one time only asked more there. But in the night,
-      with the device idle and no scan waiting any more (P-332), up to 31 000 files an hour were
-      done, at 4 lists for each file. So measure again without the waiting scans before a build.
+      with the device idle and no scan waiting any more, up to 31 000 files an hour were done, at
+      4 lists for each file. Waiting scans no longer take the turns of uploads, so measure again
+      before a build.
       Suspected and not proved: a write trusts a folder for 5 s (`FOLDER_WRITE_TRUST` in
       `core/providers/src/gdrive/mod.rs`), then each upload walks the path again from the root,
       and uploads that run together each ask for themselves. The folders were five and more
@@ -118,17 +119,6 @@ says "design first" has more than one good answer: it goes through the
       file. Done when a burst of small files in deep folders costs 3 lists for each file or fewer
       with every lane in use, more lanes give more files a second, and a file sent into a folder
       that just went to the trash still lands right. 2026-12-28.
-- [ ] P-332 (fault) Let uploads go on while many scans wait. For 24 minutes no file moved, with
-      about 53 000 uploads due and none failed, and the status said "running". Google Drive had
-      refused a listing, so the scan of the whole folder stopped, and 162 scans of single folders
-      waited behind it. Each asked again every second or so
-      (`wait_behind_the_scan_that_stopped` in `core/daemon/src/runtime.rs`), and a scan is leased
-      before each upload. While the user is at the device there is one planner place, so the
-      waiting scans took each turn. The scan that they waited for got one turn in 162 too. With
-      the device idle, files moved with the same scans waiting. Read from the records and the
-      code, not forced yet. Done when a test with a stopped scan, 200 waiting scans, and one
-      planner place still sends files, a scan that waits for another one takes no turn, and the
-      scan that stopped goes on first. 2026-12-28.
 - [ ] P-333 (gap) Keep the device awake while Vapor syncs. A Mac on its charger sleeps soon after
       its screen goes off, and a first sync stops there for the night. The owner wants that
       Vapor keeps the Mac from sleep while a sync is in progress (owner, 2026-12-28). Design
@@ -212,10 +202,9 @@ says "design first" has more than one good answer: it goes through the
       time left at the speed of now. The status has only the queue, which grows while the scan
       still finds files, so a first sync looks as if it went backwards. It also says "running"
       while no file moves. And the app calls a change stuck that only waits some seconds, as the
-      removal of a folder whose files leave first, and "Retrying" a scan that only waits for its
-      turn. A scan that waits for a folder that is ignored by now goes at once. Done when `vapor
-      status --json` has these numbers, says after some minutes without one finished file that
-      nothing moves and why, and the app can show both (`macos.md` M3-37). 2026-12-28.
+      removal of a folder whose files leave first. Done when `vapor status --json` has these
+      numbers, says after some minutes without one finished file that nothing moves and why, and
+      the app can show both (`macos.md` M3-37). 2026-12-28.
 - [ ] P-341 (gap) Prove that an update keeps everything, and build the first migration before the
       format of the state database changes. Decided on 2026-12-29
       (`docs/specs/2026-12-29-updates-keep-state.md`): an update from `1.0.0-alpha.2` or later

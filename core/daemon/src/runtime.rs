@@ -65,6 +65,11 @@ pub enum ReconcileStatus {
     /// A scan is queued and the throttle is holding it; `reason`
     /// names what it waits for.
     Waiting { reason: String },
+    /// A scan stopped for the provider; it goes on from its place then.
+    Stopped {
+        reason: String,
+        goes_on_at: SystemTime,
+    },
     /// A scan holds the reconcile permit.
     Running { root: String },
 }
@@ -74,15 +79,22 @@ impl ReconcileStatus {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Idle => constants::reconcile_state::IDLE,
-            Self::Waiting { .. } => constants::reconcile_state::WAITING,
+            Self::Waiting { .. } | Self::Stopped { .. } => constants::reconcile_state::WAITING,
             Self::Running { .. } => constants::reconcile_state::RUNNING,
         }
     }
 
-    pub fn detail(&self) -> String {
+    pub fn detail(&self, now: SystemTime) -> String {
         match self {
             Self::Idle => String::new(),
             Self::Waiting { reason } => reason.clone(),
+            Self::Stopped { reason, goes_on_at } => match goes_on_at.duration_since(now) {
+                Ok(left) if !left.is_zero() => format!(
+                    "waiting: {reason}; goes on in {}",
+                    vapor_shared::duration_text(left)
+                ),
+                _ => format!("waiting: {reason}"),
+            },
             Self::Running { root } => format!("scanning {root}"),
         }
     }
@@ -90,7 +102,7 @@ impl ReconcileStatus {
     fn rank(&self) -> u8 {
         match self {
             Self::Idle => 0,
-            Self::Waiting { .. } => 1,
+            Self::Waiting { .. } | Self::Stopped { .. } => 1,
             Self::Running { .. } => 2,
         }
     }
@@ -327,9 +339,10 @@ impl RootHold {
 
 /// A scan whose walk stopped for the provider and keeps its place.
 struct ScanThatStopped {
-    intent_id: i64,
     /// Why the walk stopped last.
     reason: String,
+    /// It did not go on since.
+    waits: bool,
     /// The log said that other scans wait behind it.
     others_told: bool,
 }
@@ -2391,6 +2404,7 @@ impl DaemonRuntime {
         };
         self.take_executor_report(staged_report, &mut report, now)?;
 
+        let a_scan_ran = self.running_reconcile_intent_id.is_some();
         if let Some(reconcile_intent_id) = self.running_reconcile_intent_id {
             // A running reconcile performs one bounded chunk of real
             // comparison work per tick, then answers to the controller's
@@ -2855,7 +2869,7 @@ impl DaemonRuntime {
         let started_intent_ids = if paused {
             Vec::new()
         } else {
-            self.process_ready_queue(now, &mut report)?
+            self.process_ready_queue(a_scan_ran, now, &mut report)?
         };
         let mut admission_report = crate::executor::StagedExecutorReport::default();
         {
@@ -3244,6 +3258,7 @@ impl DaemonRuntime {
         // rebuild that failed lands nothing: the folders keep waiting,
         // and the filter tries again.
         let landed = path_filter.rebuilds_landed();
+        let first_rules = landed != 0 && self.seen_rules_landed == 0;
         if landed != self.seen_rules_landed {
             self.settle_folders_with_unknown_rules(&path_filter, now)?;
             for (folder, observed_at) in std::mem::take(&mut self.folders_waiting_for_rules) {
@@ -3279,6 +3294,10 @@ impl DaemonRuntime {
             self.seen_rules_landed = landed;
         }
         let generation = path_filter.rules_generation();
+        // Every start queues a scan of everything, as each change does here.
+        if first_rules || generation != self.seen_rules_generation {
+            self.end_scans_of_hidden_folders(&path_filter)?;
+        }
         if generation != self.seen_rules_generation {
             logging::info(
                 "The ignore rules changed; a whole-scope reconcile syncs what they freed",
@@ -3708,13 +3727,7 @@ impl DaemonRuntime {
         path_filter: &crate::fs_events::SharedEventPathFilter,
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
-        let walked = match self.running_reconcile_intent_id {
-            Some(_) => self.app.running_reconcile_root(),
-            None => self
-                .reconcile_walker
-                .as_ref()
-                .map(|walker| walker.subtree_root().to_path_buf()),
-        };
+        let walked = self.folder_of_the_walk();
         if !walked.is_some_and(|folder| path_filter.unknown_rules_at_or_above(&folder).is_some()) {
             return Ok(());
         }
@@ -3728,6 +3741,50 @@ impl DaemonRuntime {
                     constants::engine::IGNORE_RULES_WAIT_REASON,
                 )?;
             }
+        }
+        Ok(())
+    }
+
+    /// The folder whose scan runs, or waits with its walk in memory.
+    fn folder_of_the_walk(&self) -> Option<PathBuf> {
+        match self.running_reconcile_intent_id {
+            Some(_) => self.app.running_reconcile_root(),
+            None => self
+                .reconcile_walker
+                .as_ref()
+                .map(|walker| walker.subtree_root().to_path_buf()),
+        }
+    }
+
+    /// Ends the scans of the folders that the rules hide by now, the one
+    /// whose walk is in memory too. Only for a moment in which a scan of
+    /// everything is queued: that one compares what is left to compare, and
+    /// nothing in a hidden folder syncs.
+    fn end_scans_of_hidden_folders(
+        &mut self,
+        path_filter: &crate::fs_events::SharedEventPathFilter,
+    ) -> Result<(), DaemonRuntimeError> {
+        let root = self.sync_scope.local_root.clone();
+        let is_hidden = |folder: &Path| {
+            root.as_deref() != Some(folder) && path_filter.should_ignore_kind(folder, true)
+        };
+        let mut ended = 0;
+        if self
+            .folder_of_the_walk()
+            .is_some_and(|folder| is_hidden(&folder))
+        {
+            self.forget_the_walk();
+            if let Some(intent_id) = self.running_reconcile_intent_id.take() {
+                self.app.abort_reconcile(&mut self.scheduler);
+                ended += usize::from(self.state_db.complete_leased(intent_id)?);
+            }
+        }
+        ended += self.state_db.end_waiting_scans(is_hidden)?;
+        if ended > 0 {
+            logging::info(
+                "Ended the scans of folders that an ignore rule hides now",
+                &[("scans", ended.to_string())],
+            );
         }
         Ok(())
     }
@@ -5164,6 +5221,14 @@ impl DaemonRuntime {
                         intent.available_at.duration_since(now).unwrap_or_default()
                     )
                 )
+            } else if intent.kind == PendingIntentKind::ReconcileSubtree
+                && self.walk_intent_id != Some(intent.id)
+                && let Some(walker) = &self.reconcile_walker
+            {
+                format!(
+                    "waiting for the scan of {} to end",
+                    walker.subtree_root().display()
+                )
             } else {
                 format!(
                     "waiting for admission; planner workers {}/{} in use",
@@ -5578,6 +5643,16 @@ impl DaemonRuntime {
         if let Some(reason) = &self.reconcile_wait_reason {
             return ReconcileStatus::Waiting {
                 reason: reason.clone(),
+            };
+        }
+        if let Some(stopped) = &self.scan_that_stopped
+            && stopped.waits
+            && let Some(row) = (self.walk_intent_id)
+                .and_then(|walk_id| self.state_db.intent_record(walk_id).ok().flatten())
+        {
+            return ReconcileStatus::Stopped {
+                reason: stopped.reason.clone(),
+                goes_on_at: row.available_at,
             };
         }
         // The scan of a start waits for the ignore rules, and a tree
@@ -12158,12 +12233,15 @@ impl DaemonRuntime {
         self.walk_once_more = Some((folder.to_path_buf(), holder_pass));
     }
 
-    /// Leases ready intents and starts them on the staged executor.
+    /// Gives the next scan its turn, and leases the other work that is due
+    /// and starts it on the staged executor. `a_scan_ran`: a scan had the
+    /// walk step of this tick.
     /// Returns the ids of the executions started this call so the tick
     /// can immediately advance them (no dead tick between admission and
     /// planning).
     fn process_ready_queue(
         &mut self,
+        a_scan_ran: bool,
         now: SystemTime,
         report: &mut RuntimeTickReport,
     ) -> Result<Vec<i64>, DaemonRuntimeError> {
@@ -12174,11 +12252,6 @@ impl DaemonRuntime {
             return Ok(started_intent_ids);
         }
 
-        // Only `Suspended` refuses a scan. Leasing one to refuse it
-        // costs two database writes each tick for as long as the state
-        // holds, so a scan that cannot start is left in the queue, and
-        // the barrier that waits for it holds nothing: its caps are
-        // zero for every other kind of work too.
         let next_ready = self.state_db.peek_next_ready_kind(now)?;
         // Work is about to start on what the local root holds. A root
         // that was swapped since the last periodic check (a volume
@@ -12199,9 +12272,10 @@ impl DaemonRuntime {
                 return Ok(started_intent_ids);
             }
         }
-        let next_is_reconcile = next_ready
-            .map(|kind| kind == PendingIntentKind::ReconcileSubtree)
-            .unwrap_or(false);
+        // Only `Suspended` refuses a scan. A scan that cannot start stays in
+        // the queue as it is, and the barrier that waits for it holds
+        // nothing: the caps are zero for every other kind of work too.
+        //
         // A walk that starts before the changes feed has its cursor can
         // list a folder ahead of it, and a change between the two is in
         // neither. So a scan also waits for the poll that gives the
@@ -12209,35 +12283,25 @@ impl DaemonRuntime {
         // expiry. That poll is under way or due, and its answer ends the
         // wait whatever it is.
         let waits_for_cursor = self.app.reconcile_admissible() && self.walk_waits_for_cursor();
-        let reconcile_may_start = self.app.reconcile_admissible() && !waits_for_cursor;
-        if !reconcile_may_start {
-            if next_is_reconcile || self.startup_reconstruction_barrier {
-                let reason = if waits_for_cursor {
-                    "the changes feed takes its cursor first".to_string()
-                } else {
-                    self.app
-                        .throttle_decision()
-                        .map(|decision| decision.reason.clone())
-                        .filter(|reason| !reason.is_empty())
-                        .unwrap_or_else(|| "sync is suspended".to_string())
-                };
-                self.reconcile_wait_reason = Some(format!("waiting: {reason}"));
-            }
-            if self.startup_reconstruction_barrier {
-                return Ok(started_intent_ids);
-            }
+        if self.app.reconcile_admissible() && !waits_for_cursor {
+            self.start_a_scan(a_scan_ran, now, report)?;
+        } else if next_ready == Some(PendingIntentKind::ReconcileSubtree)
+            || self.startup_reconstruction_barrier
+        {
+            let reason = if waits_for_cursor {
+                "the changes feed takes its cursor first".to_string()
+            } else {
+                self.app
+                    .throttle_decision()
+                    .map(|decision| decision.reason.clone())
+                    .filter(|reason| !reason.is_empty())
+                    .unwrap_or_else(|| "sync is suspended".to_string())
+            };
+            self.reconcile_wait_reason = Some(format!("waiting: {reason}"));
         }
-
-        let batch_limit = if self.startup_reconstruction_barrier {
-            1
-        } else {
-            self.staged_executor.admission_capacity(&self.app)
-                + usize::from(
-                    self.running_reconcile_intent_id.is_none()
-                        && next_is_reconcile
-                        && reconcile_may_start,
-                )
-        };
+        if self.startup_reconstruction_barrier {
+            return Ok(started_intent_ids);
+        }
 
         // `lease_ready_batch` marks every returned row leased up front, so
         // any early `break` below must hand the unprocessed remainder back
@@ -12245,188 +12309,43 @@ impl DaemonRuntime {
         // until the stale-lease sweep.
         let mut leased_batch = self
             .state_db
-            .lease_ready_batch(now, batch_limit, self.syncing_since.unwrap_or(now))?
+            .lease_ready_batch(
+                now,
+                self.staged_executor.admission_capacity(&self.app),
+                self.syncing_since.unwrap_or(now),
+            )?
             .into_iter();
         for intent in leased_batch.by_ref() {
             report.leased_intents += 1;
 
-            match intent.kind {
-                PendingIntentKind::ReconcileSubtree => {
-                    // The walk of the folder that waits stands for this
-                    // one. It asks the cloud for nothing. On another disk
-                    // no walk compares anything, and none waits.
-                    let on_another_disk = self
-                        .volumes
-                        .as_ref()
-                        .is_some_and(|volumes| volumes.look().path_is_outside(&intent.path));
-                    if !on_another_disk
-                        && let Some(unknown) = self
-                            .path_filter
-                            .as_ref()
-                            .and_then(|filter| filter.unknown_rules_for(&intent.path, intent.kind))
-                    {
-                        if self.walk_intent_id == Some(intent.id) {
-                            self.forget_the_walk();
-                        }
-                        // Another walk of this batch can have queued the
-                        // walk that waits already.
-                        if intent.path == unknown.folder
-                            && !self.state_db.hand_over_leased_to_queued(intent.id)?
-                        {
-                            self.requeue_runtime_intent(
-                                intent.id,
-                                now + unknown_rules_retry_delay(),
-                                &unknown.reason(),
-                            )?;
-                        } else if intent.path != unknown.folder {
-                            self.state_db.in_one_write(|db| {
-                                db.complete_leased(intent.id)?;
-                                queue_walks_that_wait_for_rules(db, &[unknown], now)
-                            })?;
-                        }
-                        report.requeued_intents += 1;
-                        continue;
-                    }
-                    let is_startup_root_reconcile = self.startup_reconstruction_barrier
-                        && self.sync_scope.local_root.as_ref() == Some(&intent.path);
-                    // A wait is no failure. A scan that failed before
-                    // keeps the reason of its failure, which the status
-                    // shows for a scan that keeps failing.
-                    if waits_for_cursor {
-                        self.requeue_runtime_intent(
-                            intent.id,
-                            now + blocked_intent_requeue_delay(),
-                            intent
-                                .last_error
-                                .as_deref()
-                                .unwrap_or("waiting for the cursor of the changes feed"),
-                        )?;
-                        report.requeued_intents += 1;
-                        continue;
-                    }
-                    // The folder is under two paths until its rename on
-                    // this device. Its comparison follows the rename.
-                    if let Some(hold) = self.folder_waits.hold(&intent.path, intent.kind, now) {
-                        self.requeue_runtime_intent(intent.id, now + hold.delay, hold.reason)?;
-                        report.requeued_intents += 1;
-                        continue;
-                    }
-                    let behind = match self.wait_behind_the_scan_that_stopped(intent.id, now)? {
-                        Some(due) => Some((due, "waiting for a scan that stopped to go on")),
-                        None => self
-                            .wait_behind_the_walk_in_memory(intent.id, now)?
-                            .map(|due| (due, "waiting for the walk under way")),
-                    };
-                    if let Some((due, reason)) = behind {
-                        self.requeue_runtime_intent(
-                            intent.id,
-                            due,
-                            intent.last_error.as_deref().unwrap_or(reason),
-                        )?;
-                        report.requeued_intents += 1;
-                        continue;
-                    }
-                    self.scheduler.upsert_intent(
-                        intent.path.clone(),
-                        intent.kind,
-                        intent.available_at,
-                    );
-                    match self
-                        .app
-                        .try_start_reconcile(&mut self.scheduler, &intent.path)
-                    {
-                        Ok(Some(root)) => {
-                            self.running_reconcile_intent_id = Some(intent.id);
-                            self.reconcile_wait_reason = None;
-                            report.started_reconcile_root = Some(root);
-                            if is_startup_root_reconcile {
-                                break;
-                            }
-                            continue;
-                        }
-                        Ok(None) => {
-                            // Another scan holds the slot, or the state
-                            // turned `Suspended` since the peek.
-                            self.scheduler.discard_pending(&intent.path);
-                            self.requeue_runtime_intent(
-                                intent.id,
-                                now + blocked_intent_requeue_delay(),
-                                "waiting for the reconcile slot",
-                            )?;
-                            report.requeued_intents += 1;
-                            if self.startup_reconstruction_barrier {
-                                break;
-                            }
-                            continue;
-                        }
-                        Err(_) => {
-                            self.scheduler.discard_pending(&intent.path);
-                            self.requeue_runtime_intent(
-                                intent.id,
-                                now + blocked_intent_requeue_delay(),
-                                "waiting for reconcile permit",
-                            )?;
-                            report.requeued_intents += 1;
-                            if self.startup_reconstruction_barrier {
-                                break;
-                            }
-                            continue;
-                        }
-                    }
+            let intent_id = intent.id;
+            let (tries, last_error) = (intent.tries(), intent.last_error.clone());
+            match self.try_start_staged_intent(intent, now) {
+                crate::executor::StartDecision::Started => {
+                    report.started_staged_intents += 1;
+                    started_intent_ids.push(intent_id);
                 }
-                _ => {
-                    if self.startup_reconstruction_barrier {
-                        self.requeue_runtime_intent(
-                            intent.id,
-                            now + blocked_intent_requeue_delay(),
-                            admission_wait_reason(
-                                intent.tries(),
-                                intent.last_error.as_deref(),
-                                WAITS_FOR_THE_FIRST_SCAN,
-                            ),
-                        )?;
-                        report.requeued_intents += 1;
-                        break;
-                    }
-
-                    let intent_id = intent.id;
-                    let (tries, last_error) = (intent.tries(), intent.last_error.clone());
-                    match self.try_start_staged_intent(intent, now) {
-                        crate::executor::StartDecision::Started => {
-                            report.started_staged_intents += 1;
-                            started_intent_ids.push(intent_id);
-                        }
-                        crate::executor::StartDecision::PathBusy => {
-                            // Per-path serialization blocks only this
-                            // intent (an execution is in flight for the
-                            // same path); the rest of the batch keeps
-                            // admitting: breaking here would pin every
-                            // later-id intent behind one long transfer.
-                            self.requeue_runtime_intent(
-                                intent_id,
-                                now + blocked_intent_requeue_delay(),
-                                admission_wait_reason(
-                                    tries,
-                                    last_error.as_deref(),
-                                    WAITS_FOR_ITS_PATH,
-                                ),
-                            )?;
-                            report.requeued_intents += 1;
-                        }
-                        crate::executor::StartDecision::AtCapacity => {
-                            self.requeue_runtime_intent(
-                                intent_id,
-                                now + blocked_intent_requeue_delay(),
-                                admission_wait_reason(
-                                    tries,
-                                    last_error.as_deref(),
-                                    WAITS_FOR_A_PLACE,
-                                ),
-                            )?;
-                            report.requeued_intents += 1;
-                            break;
-                        }
-                    }
+                crate::executor::StartDecision::PathBusy => {
+                    // Per-path serialization blocks only this
+                    // intent (an execution is in flight for the
+                    // same path); the rest of the batch keeps
+                    // admitting: breaking here would pin every
+                    // later-id intent behind one long transfer.
+                    self.requeue_runtime_intent(
+                        intent_id,
+                        now + blocked_intent_requeue_delay(),
+                        admission_wait_reason(tries, last_error.as_deref(), WAITS_FOR_ITS_PATH),
+                    )?;
+                    report.requeued_intents += 1;
+                }
+                crate::executor::StartDecision::AtCapacity => {
+                    self.requeue_runtime_intent(
+                        intent_id,
+                        now + blocked_intent_requeue_delay(),
+                        admission_wait_reason(tries, last_error.as_deref(), WAITS_FOR_A_PLACE),
+                    )?;
+                    report.requeued_intents += 1;
+                    break;
                 }
             }
         }
@@ -12445,6 +12364,107 @@ impl DaemonRuntime {
         }
 
         Ok(started_intent_ids)
+    }
+
+    /// Gives the next scan its turn. The profile has one walk at a time.
+    /// While one is in memory, between two slices or stopped for the
+    /// provider, only its own scan goes on: another one would take the
+    /// place of the walk, which would start again from its root. The others
+    /// stay in the queue as they are. So however many wait, they take no
+    /// turn from the walk that they wait for, and none from other work.
+    ///
+    /// A scan takes a planner place and a read token. With none free it
+    /// stays due, and the first ones that come free are its own. In the
+    /// tick where a scan gave them back, the next one takes them only when
+    /// that leaves one of each: where there is one place, scans that follow
+    /// each other would keep every upload waiting until the last one ends.
+    fn start_a_scan(
+        &mut self,
+        a_scan_ran: bool,
+        now: SystemTime,
+        report: &mut RuntimeTickReport,
+    ) -> Result<(), DaemonRuntimeError> {
+        // The throttle holds no scan back now.
+        self.reconcile_wait_reason = None;
+        let gate = self.app.workgate_snapshot();
+        let places = gate
+            .available_planner_workers()
+            .min(gate.available_read_tokens());
+        if self.running_reconcile_intent_id.is_some() || places <= usize::from(a_scan_ran) {
+            return Ok(());
+        }
+        for _ in 0..constants::engine::SCANS_LOOKED_AT_IN_A_TICK {
+            let of_the_walk = self.row_of_the_walk_in_memory()?;
+            let Some(intent) = self.state_db.lease_scan(now, of_the_walk)? else {
+                return self.say_that_scans_wait(now);
+            };
+            report.leased_intents += 1;
+            // The walk of the folder that waits stands for this one. It
+            // asks the cloud for nothing. On another disk no walk compares
+            // anything, and none waits.
+            let on_another_disk = self
+                .volumes
+                .as_ref()
+                .is_some_and(|volumes| volumes.look().path_is_outside(&intent.path));
+            if !on_another_disk
+                && let Some(unknown) = self
+                    .path_filter
+                    .as_ref()
+                    .and_then(|filter| filter.unknown_rules_for(&intent.path, intent.kind))
+            {
+                if self.walk_intent_id == Some(intent.id) {
+                    self.forget_the_walk();
+                }
+                // Another walk of this tick can have queued the walk that
+                // waits already.
+                if intent.path == unknown.folder
+                    && !self.state_db.hand_over_leased_to_queued(intent.id)?
+                {
+                    self.requeue_runtime_intent(
+                        intent.id,
+                        now + unknown_rules_retry_delay(),
+                        &unknown.reason(),
+                    )?;
+                } else if intent.path != unknown.folder {
+                    self.state_db.in_one_write(|db| {
+                        db.complete_leased(intent.id)?;
+                        queue_walks_that_wait_for_rules(db, &[unknown], now)
+                    })?;
+                }
+                report.requeued_intents += 1;
+                continue;
+            }
+            // The folder is under two paths until its rename on this
+            // device. Its comparison follows the rename.
+            if let Some(hold) = self.folder_waits.hold(&intent.path, intent.kind, now) {
+                self.requeue_runtime_intent(intent.id, now + hold.delay, hold.reason)?;
+                report.requeued_intents += 1;
+                continue;
+            }
+            self.scheduler
+                .upsert_intent(intent.path.clone(), intent.kind, intent.available_at);
+            if let Ok(Some(root)) = self
+                .app
+                .try_start_reconcile(&mut self.scheduler, &intent.path)
+            {
+                self.running_reconcile_intent_id = Some(intent.id);
+                if let Some(stopped) = &mut self.scan_that_stopped {
+                    stopped.waits = false;
+                }
+                report.started_reconcile_root = Some(root);
+            } else {
+                // Another profile took the place since the look at it.
+                self.scheduler.discard_pending(&intent.path);
+                self.requeue_runtime_intent(
+                    intent.id,
+                    now + blocked_intent_requeue_delay(),
+                    intent.last_error.as_deref().unwrap_or(WAITS_FOR_A_PLACE),
+                )?;
+                report.requeued_intents += 1;
+            }
+            return Ok(());
+        }
+        Ok(())
     }
 
     fn try_start_staged_intent(
@@ -13232,60 +13252,54 @@ impl DaemonRuntime {
         let others_told = self
             .scan_that_stopped
             .as_ref()
-            .is_some_and(|stopped| stopped.intent_id == intent_id && stopped.others_told);
+            .is_some_and(|stopped| stopped.others_told);
         self.scan_that_stopped = Some(ScanThatStopped {
-            intent_id,
             reason: stop.error.message,
+            waits: true,
             others_told,
         });
         Ok(())
     }
 
-    /// When another scan may go on: one second after the scan that
-    /// stopped is due, read from its queue row each time, so the wait
-    /// follows that row when its time moves. `None` when no scan
-    /// stopped, or for the scan that stopped itself.
-    fn wait_behind_the_scan_that_stopped(
-        &mut self,
-        intent_id: i64,
-        now: SystemTime,
-    ) -> Result<Option<SystemTime>, DaemonRuntimeError> {
-        let Some(stopped) = &self.scan_that_stopped else {
+    /// The queue row of the walk in memory. `None` with no walk: any scan
+    /// may start.
+    fn row_of_the_walk_in_memory(&mut self) -> Result<Option<i64>, DaemonRuntimeError> {
+        let Some(walk_id) = self.walk_intent_id else {
             return Ok(None);
         };
-        if stopped.intent_id == intent_id {
-            return Ok(None);
-        }
-        let Some(record) = self.state_db.intent_record(stopped.intent_id)? else {
-            // The row went with its scan: nothing holds the place.
+        if self.state_db.intent_record(walk_id)?.is_none() {
+            // The row went with its walk: nothing holds the place.
             self.forget_the_walk();
             return Ok(None);
-        };
-        if !std::mem::replace(
-            &mut self
-                .scan_that_stopped
-                .as_mut()
-                .expect("checked above")
-                .others_told,
-            true,
-        ) {
-            logging::info(
-                "Scans wait for a scan that stopped to go on from its place",
-                &[
-                    ("root", record.path.display().to_string()),
-                    (
-                        "reason",
-                        self.scan_that_stopped
-                            .as_ref()
-                            .map(|stopped| stopped.reason.clone())
-                            .unwrap_or_default(),
-                    ),
-                ],
-            );
         }
-        Ok(Some(
-            record.available_at.max(now) + blocked_intent_requeue_delay(),
-        ))
+        Ok(Some(walk_id))
+    }
+
+    /// The log says one time that scans wait for a scan that stopped.
+    fn say_that_scans_wait(&mut self, now: SystemTime) -> Result<(), DaemonRuntimeError> {
+        let Some(stopped) = &mut self.scan_that_stopped else {
+            return Ok(());
+        };
+        if stopped.others_told
+            || self.state_db.peek_next_ready_kind(now)? != Some(PendingIntentKind::ReconcileSubtree)
+        {
+            return Ok(());
+        }
+        stopped.others_told = true;
+        logging::info(
+            "Scans wait for a scan that stopped to go on from its place",
+            &[
+                (
+                    "root",
+                    self.reconcile_walker
+                        .as_ref()
+                        .map(|walker| walker.subtree_root().display().to_string())
+                        .unwrap_or_default(),
+                ),
+                ("reason", stopped.reason.clone()),
+            ],
+        );
+        Ok(())
     }
 
     /// A whole-scope walk ended. A folder that an earlier walk set aside
@@ -13317,31 +13331,6 @@ impl DaemonRuntime {
         self.scan_that_stopped = None;
         self.walk_intent_id = None;
         self.walk_once_more = None;
-    }
-
-    /// When another walk may start while the walk in memory waits
-    /// between two slices: after that walk is due, read from its queue
-    /// row each time. `None` with no walk in memory, and for the row of
-    /// that walk itself.
-    fn wait_behind_the_walk_in_memory(
-        &mut self,
-        intent_id: i64,
-        now: SystemTime,
-    ) -> Result<Option<SystemTime>, DaemonRuntimeError> {
-        let Some(walk_id) = self.walk_intent_id else {
-            return Ok(None);
-        };
-        if walk_id == intent_id {
-            return Ok(None);
-        }
-        let Some(record) = self.state_db.intent_record(walk_id)? else {
-            // The row went with its walk: nothing holds the place.
-            self.forget_the_walk();
-            return Ok(None);
-        };
-        Ok(Some(
-            record.available_at.max(now) + blocked_intent_requeue_delay(),
-        ))
     }
 
     fn requeue_runtime_intent(
@@ -13618,6 +13607,7 @@ fn root_of_answer(
     })
 }
 
+/// An earlier version put this one on rows, which an update keeps.
 const WAITS_FOR_THE_FIRST_SCAN: &str = "waiting for startup reconstruction reconcile";
 const WAITS_FOR_ITS_PATH: &str = "waiting for in-flight work on the same path";
 const WAITS_FOR_A_PLACE: &str = "waiting for planner permit";
@@ -31356,6 +31346,501 @@ mod tests {
         assert!(fixture.watch_root.join("b").join("new.txt").is_file());
     }
 
+    /// One planner place and one read token.
+    fn a_user_at_the_device() -> ThrottleInputs {
+        ThrottleInputs {
+            user_active: true,
+            ..ThrottleInputs::default()
+        }
+    }
+
+    fn a_second_with(
+        fixture: &mut BidirectionalFixture,
+        inputs: ThrottleInputs,
+    ) -> RuntimeTickReport {
+        fixture.clock.advance(Duration::from_secs(1));
+        fixture.now_ms += 1_000;
+        fixture
+            .runtime
+            .tick_with_inputs(timestamp_ms(fixture.now_ms), inputs)
+            .expect("runtime tick")
+    }
+
+    /// The folders `w/000` and so on, on both sides.
+    fn many_folders(fixture: &BidirectionalFixture, count: usize) -> Vec<PathBuf> {
+        (0..count)
+            .map(|number| {
+                let name = format!("w/{number:03}");
+                std::fs::create_dir_all(fixture.cloud_root.join(&name)).expect("cloud folder");
+                let folder = fixture.watch_root.join(&name);
+                std::fs::create_dir_all(&folder).expect("local folder");
+                folder
+            })
+            .collect()
+    }
+
+    fn queue_scans_of(fixture: &mut BidirectionalFixture, folders: &[PathBuf]) {
+        let now = timestamp_ms(fixture.now_ms);
+        let scans: Vec<_> = folders
+            .iter()
+            .map(|folder| (folder.clone(), PendingIntentKind::ReconcileSubtree, now))
+            .collect();
+        (fixture.runtime.state_db)
+            .enqueue_intents_coalesced(&scans, crate::safeguards::IntentSource::Fresh)
+            .expect("scans");
+    }
+
+    fn scans_in_the_queue(fixture: &BidirectionalFixture) -> Vec<DurableIntentRecord> {
+        let queue = fixture.runtime.state_db().list_queue_intents(1_000);
+        let mut queue = queue.expect("queue");
+        queue.retain(|intent| intent.kind == PendingIntentKind::ReconcileSubtree);
+        queue
+    }
+
+    /// Saves `count` files in the root folder, which no scan of these tests
+    /// has still to compare.
+    fn save_files(fixture: &mut BidirectionalFixture, count: usize) {
+        for number in 0..count {
+            fixture.write_local(&format!("saved-{number:03}.txt"), b"saved here");
+        }
+    }
+
+    fn saved_files_in_the_cloud(fixture: &BidirectionalFixture, count: usize) -> usize {
+        (0..count)
+            .filter(|number| {
+                let name = format!("saved-{number:03}.txt");
+                fixture.cloud_root.join(name).is_file()
+            })
+            .count()
+    }
+
+    /// The scan of everything stops at the folder `b`, for 30 seconds.
+    fn a_scan_stops_at_b(
+        fixture: &mut BidirectionalFixture,
+        control: &crate::runtime_control::RuntimeControl,
+        faults: &ListingFaults,
+    ) {
+        for root in [&fixture.watch_root, &fixture.cloud_root] {
+            std::fs::create_dir_all(root.join("b")).expect("folder");
+        }
+        faults.fail("b", a_rate_limit(), 1);
+        control.request_reconcile();
+        assert!(
+            fixture.tick_until(1_000, |fixture| fixture.runtime.scan_that_stopped.is_some()),
+            "the scan stops at the rate limit"
+        );
+    }
+
+    #[test]
+    fn uploads_and_the_scan_that_stopped_go_on_while_two_hundred_scans_wait() {
+        let _slices = SmallSlices::from_now_on();
+        let warm = ThrottleInputs {
+            thermal_pressure: ThermalPressure::Fair,
+            ..ThrottleInputs::default()
+        };
+        for (inputs, state) in [
+            (
+                a_user_at_the_device(),
+                vapor_shared::ThrottleState::Throttled,
+            ),
+            (warm, vapor_shared::ThrottleState::Light),
+            (ThrottleInputs::default(), vapor_shared::ThrottleState::Idle),
+        ] {
+            let (mut fixture, control, faults) = a_profile_with_listing_faults();
+            let folders = many_folders(&fixture, 200);
+            a_scan_stops_at_b(&mut fixture, &control, &faults);
+            queue_scans_of(&mut fixture, &folders);
+            for _ in 0..29 {
+                a_second_with(&mut fixture, inputs);
+            }
+            assert_eq!(fixture.runtime.app.snapshot().throttle_state, state);
+
+            // The scan that stopped is due when these files have settled.
+            let scanned_before = fixture.runtime.last_whole_scope_scan_at;
+            save_files(&mut fixture, 20);
+            let mut turns = 0;
+            for _ in 0..60 {
+                turns += a_second_with(&mut fixture, inputs).leased_intents;
+            }
+            assert_eq!(
+                saved_files_in_the_cloud(&fixture, 20),
+                20,
+                "{state:?}: files that went up in a minute, in which {turns} rows had a turn"
+            );
+            for _ in 0..90 {
+                a_second_with(&mut fixture, inputs);
+            }
+            assert_ne!(
+                fixture.runtime.last_whole_scope_scan_at, scanned_before,
+                "{state:?}: the scan that stopped went on, and ended"
+            );
+        }
+    }
+
+    #[test]
+    fn uploads_go_on_while_many_scans_wait_for_a_long_scan() {
+        let _slices = SmallSlices::from_now_on();
+        let (mut fixture, control, _faults) = a_profile_with_listing_faults();
+        let folders = many_folders(&fixture, 200);
+        control.request_reconcile();
+        for _ in 0..3 {
+            a_second_with(&mut fixture, a_user_at_the_device());
+        }
+        queue_scans_of(&mut fixture, &folders);
+        save_files(&mut fixture, 20);
+        for _ in 0..30 {
+            a_second_with(&mut fixture, a_user_at_the_device());
+        }
+        assert_eq!(saved_files_in_the_cloud(&fixture, 20), 20);
+        assert!(
+            fixture.runtime.reconcile_walker.is_some(),
+            "the files went up next to the scan"
+        );
+    }
+
+    #[test]
+    fn uploads_go_on_between_scans_that_follow_each_other() {
+        let (mut fixture, _control, _faults) = a_profile_with_listing_faults();
+        let folders = many_folders(&fixture, 200);
+        save_files(&mut fixture, 20);
+        for _ in 0..3 {
+            a_second_with(&mut fixture, a_user_at_the_device());
+        }
+        queue_scans_of(&mut fixture, &folders);
+        for _ in 0..30 {
+            a_second_with(&mut fixture, a_user_at_the_device());
+        }
+        assert_eq!(saved_files_in_the_cloud(&fixture, 20), 20);
+        let waiting = scans_in_the_queue(&fixture).len();
+        assert!(
+            (100..200).contains(&waiting),
+            "the scans go on too, and {waiting} still wait"
+        );
+    }
+
+    #[test]
+    fn a_scan_that_is_due_goes_on_next_to_many_uploads() {
+        let _slices = SmallSlices::from_now_on();
+        let (mut fixture, control, faults) = a_profile_with_listing_faults();
+        many_folders(&fixture, 20);
+        a_scan_stops_at_b(&mut fixture, &control, &faults);
+        let scanned_before = fixture.runtime.last_whole_scope_scan_at;
+        for _ in 0..25 {
+            a_second_with(&mut fixture, a_user_at_the_device());
+        }
+        save_files(&mut fixture, 900);
+        let mut seconds = 0;
+        while fixture.runtime.last_whole_scope_scan_at == scanned_before && seconds < 60 {
+            a_second_with(&mut fixture, a_user_at_the_device());
+            seconds += 1;
+        }
+        let uploaded = saved_files_in_the_cloud(&fixture, 900);
+        assert!(
+            (1..800).contains(&uploaded),
+            "the scan ended after {seconds} s, with {uploaded} of 900 files in the cloud"
+        );
+    }
+
+    #[test]
+    fn a_scan_that_waits_for_another_one_takes_no_turn_says_why_and_runs_after_it() {
+        let (mut fixture, control, faults) = a_profile_with_listing_faults();
+        let folders = many_folders(&fixture, 40);
+        a_scan_stops_at_b(&mut fixture, &control, &faults);
+        queue_scans_of(&mut fixture, &folders);
+        let root_listings = faults.root_listings();
+        let waiting = scans_in_the_queue(&fixture);
+        assert_eq!(waiting.len(), 41);
+
+        let turns: usize = (0..10)
+            .map(|_| a_second_with(&mut fixture, ThrottleInputs::default()).leased_intents)
+            .sum();
+        assert_eq!(turns, 0, "no scan had a turn");
+        assert_eq!(scans_in_the_queue(&fixture), waiting, "and no row changed");
+        assert_eq!(
+            fixture
+                .runtime
+                .reconcile_status()
+                .detail(timestamp_ms(fixture.now_ms)),
+            "waiting: Drive rate limit exceeded (429); goes on in 20 s"
+        );
+        let work = fixture
+            .runtime
+            .work_items("default", 100, timestamp_ms(fixture.now_ms));
+        let of_a_folder = |item: &&vapor_ipc::WorkItem| folders[0] == Path::new(&item.path);
+        let item = work.iter().find(of_a_folder).expect("the scan of a folder");
+        assert_eq!(item.stage, constants::intent::STAGE_QUEUED);
+        assert_eq!(
+            item.reason,
+            format!(
+                "waiting for the scan of {} to end",
+                fixture.watch_root.display()
+            )
+        );
+
+        for folder in &folders {
+            let name = folder.strip_prefix(&fixture.watch_root).expect("below");
+            let file = fixture.cloud_root.join(name).join("new.txt");
+            std::fs::write(file, b"new").expect("seed");
+        }
+        assert!(
+            fixture.tick_until(1_000, |fixture| scans_in_the_queue(fixture).is_empty()
+                && folders
+                    .iter()
+                    .all(|folder| folder.join("new.txt").is_file())),
+            "each scan ran after the one that stopped"
+        );
+        assert_eq!(
+            faults.root_listings(),
+            root_listings,
+            "the scan that stopped went on from its place"
+        );
+        assert_eq!(fixture.runtime.reconcile_status(), ReconcileStatus::Idle);
+    }
+
+    #[test]
+    fn a_removal_that_only_a_waiting_scan_can_find_reaches_the_cloud() {
+        let (mut fixture, control, faults) = a_profile_with_listing_faults();
+        std::fs::create_dir_all(fixture.watch_root.join("a")).expect("local folder");
+        let file = fixture.write_local("a/gone.txt", b"synced");
+        let in_the_cloud = fixture.cloud_root.join("a/gone.txt");
+        assert!(fixture.tick_until(1_000, |_| in_the_cloud.is_file()));
+        fixture.converge(32);
+        // The walk compared `a` and stopped at `b`. The removal gives no
+        // event that anybody saw, only the request for a scan.
+        a_scan_stops_at_b(&mut fixture, &control, &faults);
+        std::fs::remove_file(&file).expect("removed here");
+        let folder = fixture.watch_root.join("a");
+        queue_scans_of(&mut fixture, &[folder]);
+        assert!(
+            fixture.tick_until(1_000, |_| !in_the_cloud.is_file()),
+            "the removal reaches the cloud"
+        );
+        assert!(!file.exists(), "and the file does not come back");
+    }
+
+    #[test]
+    fn scans_that_wait_for_a_scan_that_heat_holds_run_when_the_device_is_cool() {
+        let _slices = SmallSlices::from_now_on();
+        let (mut fixture, control, _faults) = a_profile_with_listing_faults();
+        let folders = many_folders(&fixture, 60);
+        control.request_reconcile();
+        for _ in 0..3 {
+            a_second_with(&mut fixture, ThrottleInputs::default());
+        }
+        queue_scans_of(&mut fixture, &folders);
+        assert!(fixture.runtime.reconcile_walker.is_some(), "it is long");
+        let hot = ThrottleInputs {
+            thermal_pressure: ThermalPressure::Critical,
+            ..ThrottleInputs::default()
+        };
+        a_second_with(&mut fixture, hot);
+        let turns: usize = (0..30)
+            .map(|_| a_second_with(&mut fixture, hot).leased_intents)
+            .sum();
+        assert_eq!(turns, 0);
+        assert!(matches!(
+            fixture.runtime.reconcile_status(),
+            ReconcileStatus::Waiting { .. }
+        ));
+        assert!(
+            fixture.tick_until(1_000, |fixture| scans_in_the_queue(fixture).is_empty()),
+            "each scan ended"
+        );
+    }
+
+    #[test]
+    fn after_a_restart_two_hundred_waiting_scans_run_in_order_and_uploads_go_on() {
+        for clean in [true, false] {
+            let (mut fixture, control, faults) = a_profile_with_listing_faults();
+            let folders = many_folders(&fixture, 200);
+            a_scan_stops_at_b(&mut fixture, &control, &faults);
+            queue_scans_of(&mut fixture, &folders);
+            if clean {
+                let now = timestamp_ms(fixture.now_ms);
+                fixture.runtime.flush_for_shutdown(now).expect("stop");
+            }
+            let mut fixture = fixture.restarted(|provider| Box::new(provider));
+            assert!(fixture.runtime.reconcile_walker.is_none());
+            save_files(&mut fixture, 20);
+
+            let mut ended = Vec::new();
+            for _ in 0..60 {
+                let report = a_second_with(&mut fixture, a_user_at_the_device());
+                ended.extend(report.completed_reconcile_root);
+            }
+            assert_eq!(saved_files_in_the_cloud(&fixture, 20), 20, "clean: {clean}");
+            assert!(ended.len() < 200, "the scans still go on");
+            while !scans_in_the_queue(&fixture).is_empty() && ended.len() < 400 {
+                let report = a_second_with(&mut fixture, a_user_at_the_device());
+                ended.extend(report.completed_reconcile_root);
+            }
+            let in_order: Vec<PathBuf> = std::iter::once(fixture.watch_root.clone())
+                .chain(folders)
+                .collect();
+            assert_eq!(ended, in_order, "clean: {clean}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_whose_rules_cannot_be_read_does_not_stop_the_scans_behind_it() {
+        let (mut fixture, control, faults) = a_profile_with_listing_faults();
+        let folders = many_folders(&fixture, 40);
+        let held = fixture.watch_root.join("held");
+        std::fs::create_dir_all(held.join("sub")).expect("folder");
+        let Some(_lock) = LockedFolder::lock(&held) else {
+            return;
+        };
+        let filter = fixture.runtime.path_filter.clone().expect("a path filter");
+        filter.request_reload();
+        fixture.tick(1_000);
+        let scan = PendingIntentKind::ReconcileSubtree;
+        assert!(filter.unknown_rules_for(&held, scan).is_some());
+        a_scan_stops_at_b(&mut fixture, &control, &faults);
+        let first = [held.join("sub"), held.clone()];
+        queue_scans_of(&mut fixture, &first);
+        queue_scans_of(&mut fixture, &folders);
+        assert!(
+            fixture.tick_until(1_000, |fixture| {
+                let left = scans_in_the_queue(fixture);
+                left.len() == 1 && left[0].path == held
+            }),
+            "only the scan of the held folder still waits: {:?}",
+            scans_in_the_queue(&fixture)
+        );
+        let reason = scans_in_the_queue(&fixture)[0].last_error.clone();
+        assert!(
+            reason.is_some_and(|reason| crate::state_db::is_unknown_rules_mark(&reason)),
+            "and says why"
+        );
+    }
+
+    #[test]
+    fn rules_that_change_five_times_during_a_long_scan_start_one_more_and_not_five() {
+        let _slices = SmallSlices::from_now_on();
+        let (mut fixture, control, faults) = a_profile_with_listing_faults();
+        many_folders(&fixture, 200);
+        let root_listings = faults.root_listings();
+        control.request_reconcile();
+        let filter = fixture.runtime.path_filter.clone().expect("a path filter");
+        let rules = fixture.watch_root.join(".vaporignore");
+        for change in 0..5 {
+            for _ in 0..5 {
+                fixture.tick(1_000);
+            }
+            std::fs::write(&rules, format!("*.old{change}\n")).expect("rule");
+            filter.request_reload();
+            fixture.record_local_event(&rules, FsEventKind::Modified, fixture.now_ms);
+        }
+        fixture.tick(1_000);
+        assert_eq!(
+            faults.root_listings(),
+            root_listings + 1,
+            "the scan under way kept its place"
+        );
+        assert!(
+            fixture.tick_until(1_000, |fixture| scans_in_the_queue(fixture).is_empty()),
+            "the scans end"
+        );
+        assert_eq!(faults.root_listings(), root_listings + 2);
+    }
+
+    /// What the scan of a folder does when a rule comes that hides the folder.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum HiddenScan {
+        WaitsBehindAnother,
+        Stopped,
+        IsUnderWay,
+    }
+
+    #[test]
+    fn the_scan_of_a_folder_that_a_rule_hides_now_ends_at_once() {
+        use HiddenScan::*;
+        let _slices = SmallSlices::from_now_on();
+        for hidden in [WaitsBehindAnother, Stopped, IsUnderWay] {
+            let (mut fixture, control, faults) = a_profile_with_listing_faults();
+            many_folders(&fixture, 40);
+            for root in [&fixture.watch_root, &fixture.cloud_root] {
+                std::fs::create_dir_all(root.join("k")).expect("folder");
+            }
+            std::fs::write(fixture.cloud_root.join("k/new.txt"), b"new").expect("seed");
+            let [hides, stays] = ["w", "k"].map(|name| fixture.watch_root.join(name));
+            match hidden {
+                WaitsBehindAnother => a_scan_stops_at_b(&mut fixture, &control, &faults),
+                Stopped => faults.fail("w/030", a_rate_limit(), 1),
+                IsUnderWay => {}
+            }
+            queue_scans_of(&mut fixture, &[hides.clone(), stays.clone()]);
+            assert!(
+                fixture.tick_until(1_000, |fixture| match hidden {
+                    WaitsBehindAnother => true,
+                    Stopped => fixture.runtime.scan_that_stopped.is_some(),
+                    IsUnderWay => fixture.runtime.reconcile_walker.is_some(),
+                }),
+                "{hidden:?}"
+            );
+            assert_eq!(walks_of(&fixture, &hides).len(), 1, "{hidden:?}");
+
+            std::fs::write(fixture.watch_root.join(".vaporignore"), "w/\n").expect("rule");
+            let filter = fixture.runtime.path_filter.clone().expect("a path filter");
+            filter.request_reload();
+            fixture.tick(1_000);
+            assert!(filter.should_ignore(&hides), "the rule is in force");
+            assert!(walks_of(&fixture, &hides).is_empty(), "{hidden:?}");
+            assert_eq!(walks_of(&fixture, &stays).len(), 1, "{hidden:?}");
+            let root = fixture.watch_root.clone();
+            assert_eq!(
+                walks_of(&fixture, &root).len(),
+                1,
+                "{hidden:?}: the scan of everything is queued"
+            );
+            let listed = faults.listings_of("w/039");
+            assert!(
+                fixture.tick_until(1_000, |fixture| scans_in_the_queue(fixture).is_empty()
+                    && stays.join("new.txt").is_file()),
+                "{hidden:?}: the other scans run"
+            );
+            assert_eq!(faults.listings_of("w/039"), listed, "{hidden:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_scan_lists_no_folder_that_a_rule_hides_since_it_found_it() {
+        let _slices = SmallSlices::from_now_on();
+        let (mut fixture, control, faults) = a_profile_with_listing_faults();
+        let folders = many_folders(&fixture, 40);
+        let kept: Vec<PathBuf> = folders
+            .iter()
+            .flat_map(|folder| {
+                let name = folder.strip_prefix(&fixture.watch_root).expect("below");
+                [folder.clone(), fixture.cloud_root.join(name)]
+            })
+            .map(|folder| folder.join("kept.txt"))
+            .collect();
+        for file in &kept {
+            std::fs::write(file, b"kept").expect("seed");
+        }
+        fixture.converge(32);
+        let listed_before = faults.listings_of("w");
+        control.request_reconcile();
+        assert!(
+            fixture.tick_until(1_000, |_| faults.listings_of("w") > listed_before),
+            "the scan found the folders"
+        );
+        std::fs::write(fixture.watch_root.join(".vaporignore"), "w/\n").expect("rule");
+        let filter = fixture.runtime.path_filter.clone().expect("a path filter");
+        filter.request_reload();
+        fixture.tick(1_000);
+        assert!(filter.should_ignore(&folders[39]), "the rule is in force");
+        let listed = faults.listings_of("w/039");
+        assert!(
+            fixture.tick_until(1_000, |fixture| scans_in_the_queue(fixture).is_empty()),
+            "the scan, and the one for the new rule, end"
+        );
+        assert_eq!(faults.listings_of("w/039"), listed);
+        assert!(kept.iter().all(|file| file.is_file()));
+    }
+
     #[test]
     fn a_question_that_a_scan_found_before_it_stopped_is_asked_while_the_scan_waits() {
         let (mut fixture, control, faults) = a_profile_with_listing_faults();
@@ -31787,11 +32272,10 @@ mod tests {
                 crate::safeguards::IntentSource::ReconcileBacklog,
             )
             .expect("queue");
-        let leased = state_db.lease_ready_batch(now, 8, now).expect("lease");
-        assert_eq!(leased.len(), 1, "the scan is the one row that is due");
+        let leased = state_db.lease_scan(now, None).expect("lease");
         state_db
             .schedule_retry(
-                leased[0].id,
+                leased.expect("the scan is due").id,
                 vapor_shared::RetryFailureKind::Transient,
                 reason,
                 now,
@@ -31821,10 +32305,11 @@ mod tests {
         // that stopped waits.
         let folder = fixture.watch_root.join("a");
         a_scan_that_failed_once(&mut fixture, &folder, "the cloud is unreachable");
+        for _ in 0..5 {
+            fixture.tick(1_000);
+        }
         assert!(
-            fixture.tick_until(1_000, |fixture| walks_of(fixture, &folder)
-                .first()
-                .is_some_and(|scan| scan.available_at > timestamp_ms(fixture.now_ms))),
+            fixture.runtime.scan_that_stopped.is_some(),
             "the scan of the folder waits behind the scan that stopped"
         );
         assert_eq!(
@@ -31855,10 +32340,10 @@ mod tests {
             .expect("stale cursor");
         fixture.runtime.remote_poller = RemotePoller::new(&fixture.runtime.profile_id.clone());
         assert!(
-            fixture.tick_until(1_000, |fixture| walks_of(fixture, &folder)
-                .first()
-                .is_some_and(|scan| scan.leased_at.is_none()
-                    && scan.available_at > timestamp_ms(fixture.now_ms))),
+            fixture.tick_until(1_000, |fixture| fixture.runtime.reconcile_status()
+                == ReconcileStatus::Waiting {
+                    reason: "waiting: the changes feed takes its cursor first".to_string()
+                }),
             "the scan of the folder waits for the cursor"
         );
         assert_eq!(
@@ -36058,7 +36543,7 @@ mod tests {
     }
 
     #[test]
-    fn a_download_that_waits_for_room_keeps_its_wait_when_it_cannot_start() {
+    fn a_download_that_waits_for_room_keeps_its_wait_behind_the_scan_of_a_start() {
         let mut fixture = BidirectionalFixture::new();
         fixture.tick(6_000);
         fixture.with_device_room(1_000, 0);
@@ -36067,8 +36552,8 @@ mod tests {
         assert!(fixture.runtime.device_full.is_some());
 
         // A read of the room lets the download try, and the scan at the
-        // start holds every other lease: the download goes back to the
-        // queue with no try, and still waits for room.
+        // start holds every other lease: the download stays in the queue
+        // with no try, and still waits for room.
         fixture.runtime.startup_reconstruction_barrier = true;
         fixture
             .runtime
@@ -36079,7 +36564,7 @@ mod tests {
             )
             .expect("read");
         let report = fixture.tick(1_000);
-        assert_eq!(report.leased_intents, 1, "{report:?}");
+        assert_eq!(report.leased_intents, 0, "{report:?}");
         fixture.tick(constants::engine::ROOT_CHECK_INTERVAL_SECONDS * 1_000);
 
         let queued = fixture

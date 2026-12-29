@@ -4599,11 +4599,29 @@ blocked, and only stops in a row with no progress add up.
 The place holds only while no other walk runs, because the profile has
 one walk at a time. So every other scan of the profile waits until the
 scan that stopped goes on and ends, and the daemon log says so one time
-("Scans wait for a scan that stopped to go on from its place").
+("Scans wait for a scan that stopped to go on from its place"). `vapor
+status` shows the scan as `waiting`, with the failure as the reason and
+the time until it goes on.
 A walk that ends its slice with folders left to list holds its place
 the same way: another scan waits until it ends, so two long walks do
 not take turns and start again from their roots.
-Transfers and the rest of the work do not wait. The place is dropped
+
+A scan that waits takes no turn. Its row stays in the queue as it is: it
+is not leased, it is not put back each second, and it counts no try. The
+scan of the walk in memory is the only one that is looked at, so it goes
+on when it is due, however many wait behind it. Scans have a turn of
+their own in each tick and take no place in the batch of the other work
+(`start_a_scan` in `core/daemon/src/runtime.rs`), so transfers and the
+rest of the work go on in every state but `Suspended`. Where one planner
+place is open, a scan and the other work take it in turns: a scan that is
+due takes it when it comes free, and the tick in which a scan gave it
+back belongs to the other work.
+
+When new ignore rules hide a folder, its waiting scan ends in the step
+that queues the scan of everything, which has the rest to compare. A walk
+under way lists no folder that a rule hides since the walk found it.
+
+The place is dropped
 when the walk can no longer be trusted: a root that came back or was
 attached again, and an answer about a root, start a scan that reads the
 tree from its root. `vapor reconcile` takes the place of a scan of one

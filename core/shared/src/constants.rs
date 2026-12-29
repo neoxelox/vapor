@@ -2495,6 +2495,9 @@ pub mod engine {
     /// coarser than the tick interval so blocked intents do not churn the
     /// durable queue with a lease + requeue write pair on every tick.
     pub const BLOCKED_INTENT_REQUEUE_DELAY_MILLIS: u64 = 1_000;
+    /// The scans that one tick looks at, at most, to find the one that can
+    /// start. Each of the others ends or is put off, which costs a write.
+    pub const SCANS_LOOKED_AT_IN_A_TICK: usize = 32;
     /// The stored reason of the scan of a folder that was scanned a moment
     /// ago and changed meanwhile, while the scan of another folder is due.
     /// The wait ends after two of the delays above, and counts no try.
