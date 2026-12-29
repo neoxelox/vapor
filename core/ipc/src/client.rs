@@ -192,8 +192,14 @@ impl Client {
         }
     }
 
-    pub fn timeline(&mut self) -> Result<TimelineResponse, ClientError> {
-        match self.call(Method::Timeline)? {
+    /// `after` is the cursor of an earlier answer, for the entries after
+    /// it only.
+    pub fn timeline(&mut self, after: Option<&str>) -> Result<TimelineResponse, ClientError> {
+        match self.send(&Request::Call {
+            method: Method::Timeline,
+            profile: None,
+            after: after.map(str::to_owned),
+        })? {
             ResponseBody::Timeline(value) => Ok(value),
             other => Err(ClientError::UnexpectedResponse(format!("{other:?}"))),
         }
@@ -226,11 +232,16 @@ impl Client {
         method: Method,
         profile: Option<&str>,
     ) -> Result<ResponseBody, ClientError> {
-        let payload = serde_json::to_vec(&Request::Call {
+        self.send(&Request::Call {
             method,
             profile: profile.map(str::to_owned),
+            after: None,
         })
-        .map_err(|error| ClientError::Parse(error.to_string()))?;
+    }
+
+    fn send(&mut self, request: &Request) -> Result<ResponseBody, ClientError> {
+        let payload =
+            serde_json::to_vec(request).map_err(|error| ClientError::Parse(error.to_string()))?;
         // One absolute deadline for the whole request/response so a large
         // (up to MAX_PAYLOAD_BYTES) reply from a byte-trickling daemon
         // cannot keep the call alive past the budget.

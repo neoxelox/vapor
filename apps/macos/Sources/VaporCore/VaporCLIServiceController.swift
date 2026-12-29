@@ -220,7 +220,8 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       health: try health(of: response, arguments: arguments),
       // With no word on whether the jobs agree, `autoLaunch` can be what
       // the CLI assumes for a key that it cannot read.
-      autoLaunchEnabled: response.autoLaunchAgrees == nil ? nil : response.autoLaunch
+      autoLaunchEnabled: response.autoLaunchAgrees == nil ? nil : response.autoLaunch,
+      messages: response.messages.map { MessageNames(state: $0.state, progress: $0.progress) }
     )
   }
 
@@ -403,8 +404,8 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       questions: response.decisions.map(\.openQuestion), skippedProfiles: response.skippedProfiles)
   }
 
-  public func timeline() throws -> TimelineEventList {
-    let arguments = ["timeline", "--json"]
+  public func timeline(after cursor: String?) throws -> TimelineEventList {
+    let arguments = ["timeline", "--json"] + (cursor.map { ["--after", $0] } ?? [])
     let data = try runExpectingSuccess(arguments: arguments)
     let response: TimelineResponse = try decode(data: data, arguments: arguments)
     let events = (response.entries ?? []).map { entry in
@@ -414,7 +415,9 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     }
     return TimelineEventList(
       oldestFirst: events, olderEvents: response.olderEvents ?? [:],
-      olderFiles: response.olderFiles ?? [:])
+      olderFiles: response.olderFiles ?? [:],
+      cursor: response.cursor.flatMap { $0.isEmpty ? nil : $0 },
+      continues: response.continues ?? false)
   }
 
   public func workList() throws -> WorkList {
@@ -755,6 +758,8 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     let entries: [Entry]?
     let olderEvents: [String: UInt64]?
     let olderFiles: [String: UInt64]?
+    let cursor: String?
+    let continues: Bool?
   }
 
   /// Mirrors `core/ipc/src/protocol.rs::DiagnosticsResponse`.
@@ -877,6 +882,11 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
   }
 
   private struct StatusResponse: Decodable {
+    struct Messages: Decodable {
+      let state: String
+      let progress: String
+    }
+
     struct CrashLoop: Decodable {
       let paused: Bool
     }
@@ -886,6 +896,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     let autoLaunch: Bool
     let autoLaunchAgrees: Bool?
     let crashLoop: CrashLoop
+    let messages: Messages?
   }
 
   /// Mirrors `core/ipc/src/protocol.rs::StatusResponse` (the fields the

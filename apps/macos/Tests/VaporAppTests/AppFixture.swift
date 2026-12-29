@@ -74,7 +74,10 @@ final class AppFixture {
 
   /// From now on, a read that follows another one waits for the test and
   /// not for its time.
-  func holdFollowUps() -> FollowUps {
+  /// `heard` gets each name that the app starts to listen to.
+  func holdFollowUps(
+    listensTo heard: @escaping @Sendable (String) -> Void = { _ in }
+  ) -> FollowUps {
     let followUps = FollowUps()
     let viewModel = viewModel
     let controller = controller
@@ -83,6 +86,10 @@ final class AppFixture {
       queue: followUps.queue,
       clock: { 0 },
       schedule: { _, read in followUps.hold(read) },
+      listen: { name, _ in
+        heard(name)
+        return nil
+      },
       readProfiles: { try? controller.profiles() },
       onReading: { [weak viewModel] reading, request in
         DispatchQueue.main.async { viewModel?.take(reading, request: request) }

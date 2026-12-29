@@ -342,6 +342,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: timeline_counts_what_it_left_out,
         },
         Scenario {
+            id: "S332",
+            name: "timeline-goes-on-from-a-cursor",
+            proves: "vapor timeline --after the cursor of an earlier answer gives only what came later, and nothing when nothing did; after a restart of the daemon, whose entries count from 1 again, it says that it does not continue and gives everything",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: timeline_goes_on_from_a_cursor,
+        },
+        Scenario {
             id: "S312",
             name: "statistics-over-restarts",
             proves: "vapor stats counts the files of both directions with a time for each that Vapor saw change, gives the same numbers while Vapor does not run, goes on after a restart, and counts one end that nobody asked for after a kill and none after a stop in order; the export and the file of the statistics hold no name of a file",
@@ -682,6 +690,64 @@ fn large_sync_keeps_the_events(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.set_oracle(crate::scenario::OracleMode::Skip(
         "profiles use their own roots; compared explicitly above".to_string(),
     ));
+    Ok(())
+}
+
+fn timeline_goes_on_from_a_cursor(ctx: &mut Ctx) -> Result<(), Failure> {
+    use constants::timeline::KIND_FILE;
+    let cli = ctx.cli();
+    let after = |cursor: &str| cli.json(&["timeline", "--after", cursor, "--json"]);
+    let cursor_of = |answer: &serde_json::Value| -> String {
+        answer["cursor"].as_str().unwrap_or_default().to_string()
+    };
+    let files = |answer: &serde_json::Value| -> Vec<String> {
+        answer["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry["kind"] == KIND_FILE)
+            .filter_map(|entry| entry["path"].as_str().map(str::to_string))
+            .collect()
+    };
+    // The answer once the daemon has nothing more to say.
+    let settled = |ctx: &mut Ctx, name: &str| -> Result<serde_json::Value, Failure> {
+        write_file(&ctx.primary.local.join(name), format!("{name}\n"))?;
+        ctx.settle(CONVERGE_TIMEOUT)?;
+        ctx.wait_until(CONVERGE_TIMEOUT, "the row of the file", || {
+            ctx.cli()
+                .json(&["timeline", "--json"])
+                .is_ok_and(|answer| files(&answer).iter().any(|path| path == name))
+        })?;
+        ctx.cli().json(&["timeline", "--json"])
+    };
+
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    let first = ctx.start_daemon()?;
+    let one = settled(ctx, "one.txt")?;
+    ensure!(one["continues"] == false, "a whole answer: {one}");
+    let none = after(&cursor_of(&one))?;
+    ensure!(
+        none["continues"] == true && files(&none).is_empty(),
+        "nothing came later: {none}"
+    );
+
+    let two = settled(ctx, "two.txt")?;
+    let next = after(&cursor_of(&one))?;
+    ensure!(
+        next["continues"] == true && files(&next) == ["two.txt"],
+        "only the second file came later: {next}"
+    );
+    ensure!(cursor_of(&next) == cursor_of(&two), "{next}");
+
+    ctx.stop_daemon(first)?;
+    ctx.start_daemon()?;
+    settled(ctx, "three.txt")?;
+    let whole = after(&cursor_of(&next))?;
+    ensure!(
+        whole["continues"] == false && files(&whole) == ["three.txt"],
+        "another daemon cannot go on from that cursor: {whole}"
+    );
     Ok(())
 }
 

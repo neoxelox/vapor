@@ -215,13 +215,11 @@ One read is `vapor service status --json` and, when the daemon runs,
   after a crash loop.
 - **When the menu or the main window opens**, so that a person who
   looks sees the state of now.
-- **Every 4 seconds while Home is on the screen and something syncs**,
-  because the count of a sync that moves is old after some seconds. A
-  window that is covered, minimized, or closed reads nothing for it.
+- **When the daemon says that something changed** (the section below).
 - **On a timer**, 30 seconds after the last read
-  (`VaporConstants.Daemon.healthTickIntervalSeconds`), for a change
-  that came from elsewhere: a terminal, an edit of `vapor.json`, the
-  supervisor.
+  (`VaporConstants.Daemon.healthTickIntervalSeconds`), for what nobody
+  tells: a daemon that crashed, a daemon of an earlier build, and a
+  message that got lost.
 
 The status counts the open questions and does not hold them. So a read
 also asks for `vapor decisions list --json` when the count or the
@@ -244,6 +242,36 @@ them (below), because a removal of a profile ends with no change of
 The timer finds no change on a quiet device, and its read stays at two
 processes.
 
+### The messages of the daemon
+
+The daemon sends a message of macOS (`notify_post`) when something
+changed, and the app reads then. A message has a name and no content, so
+no path and no state goes this way: every answer comes from the CLI. The
+name begins with `user.uid.<uid>`, which macOS keeps for the processes of
+that user, and ends with a tag of the runtime directory, so the daemon of
+a checkout or of a test never wakes the app of the real install. The app
+takes the names from `vapor service status --json` (`messages`), which
+answers with the daemon stopped too, and `MessageListener` listens.
+
+| Message | Sent when this changed | The app listens |
+|---|---|---|
+| `state` | the state of a profile and its reason, a needed sign-in, the questions, the files that cannot sync, a needed restart, the settings, and work that lasts 2 seconds or more, with its pace | always |
+| `progress` | an entry of the timeline, the length of the queue, the pace, a scan, the files that are still written, the counts of a mirror | while Home, Activity, Analytics, or the menu is on the screen |
+
+The daemon decides in one place (`core/daemon/src/change_messages.rs`),
+from the status that it publishes. A figure that moves all the time, such
+as the load or the rate, sends nothing. Each of the two goes out at once,
+then at most one time in 1.5 seconds (`APP_MESSAGE_GAP_MILLIS`), and the
+last change always goes out. One more goes out with the first answer of a
+daemon, and one at the end of an orderly stop.
+
+After a message the app reads `vapor status --json` alone. It makes the
+whole read when the last one is 30 seconds old, when no daemon ran at the
+last one, or when the status fails, and then reads again until the daemon
+arrived, as after an action. Messages that come during a read give one
+more read. So an app with no window starts one process for a change of the
+state, and none for a file that syncs.
+
 The first read after an action can come too early: a daemon that just
 started does not answer yet. The monitor then reads again after 1, 2,
 4, 8, and 8 seconds, and stops as soon as the daemon shows where it
@@ -262,7 +290,9 @@ was before, so the app drops it and takes the read that the action
 asked for.
 
 Activity, Home, and the menu show what synced last. They ask for the
-events themselves, with one `vapor timeline --json` for all three: when
+events themselves, with one `vapor timeline --json` for all three. It has
+the cursor of the last answer (`--after`), so it brings only the entries
+that are new, however many the daemon holds. They ask when
 one of them comes on the screen, and with each read above, once for an
 action and the reads that follow it. One answer holds the events of every
 profile, so another selected profile starts no process. While none of

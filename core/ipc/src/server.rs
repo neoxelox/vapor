@@ -54,13 +54,17 @@ pub trait Service: Send + Sync {
         }
     }
 
-    fn timeline(&self) -> TimelineResponse {
+    /// `after` is the cursor of an earlier answer. A service that cannot
+    /// go on from it answers with everything.
+    fn timeline(&self, _after: Option<&str>) -> TimelineResponse {
         TimelineResponse {
             schema_version: daemon_supported_versions().0,
             entries: Vec::new(),
             truncated: false,
             older_events: Default::default(),
             older_files: Default::default(),
+            cursor: String::new(),
+            continues: false,
         }
     }
 
@@ -221,8 +225,13 @@ where
                 ));
                 send_response(writer, response)?;
             }
-            Request::Call { method, profile } => {
-                let response = dispatch_method(service, method, profile.as_deref());
+            Request::Call {
+                method,
+                profile,
+                after,
+            } => {
+                let response =
+                    dispatch_method(service, method, profile.as_deref(), after.as_deref());
                 send_response(writer, response)?;
             }
         }
@@ -249,14 +258,19 @@ fn read_next_frame<R: Read, W: Write>(
     }
 }
 
-fn dispatch_method(service: &dyn Service, method: Method, profile: Option<&str>) -> Response {
+fn dispatch_method(
+    service: &dyn Service,
+    method: Method,
+    profile: Option<&str>,
+    after: Option<&str>,
+) -> Response {
     match method {
         Method::Status => Response::Ok(ResponseBody::Status(service.status())),
         Method::Pause => Response::Ok(ResponseBody::Ack(service.pause(profile))),
         Method::Resume => Response::Ok(ResponseBody::Ack(service.resume(profile))),
         Method::Reconcile => Response::Ok(ResponseBody::Ack(service.reconcile(profile))),
         Method::SignInChanged => Response::Ok(ResponseBody::Ack(service.sign_in_changed(profile))),
-        Method::Timeline => Response::Ok(ResponseBody::Timeline(service.timeline())),
+        Method::Timeline => Response::Ok(ResponseBody::Timeline(service.timeline(after))),
         Method::Diagnostics => Response::Ok(ResponseBody::Diagnostics(service.diagnostics())),
         Method::Stats => Response::Ok(ResponseBody::Stats(service.stats())),
     }
@@ -446,6 +460,7 @@ mod tests {
             &Request::Call {
                 method: Method::Status,
                 profile: None,
+                after: None,
             },
         );
 
@@ -609,6 +624,7 @@ mod tests {
             &Request::Call {
                 method: Method::Status,
                 profile: None,
+                after: None,
             },
         );
 
@@ -634,6 +650,7 @@ mod tests {
             &Request::Call {
                 method: Method::Status,
                 profile: None,
+                after: None,
             },
         );
 
@@ -703,6 +720,7 @@ mod tests {
             &Request::Call {
                 method: Method::Status,
                 profile: None,
+                after: None,
             },
         );
 
@@ -748,6 +766,7 @@ mod tests {
             &Request::Call {
                 method: Method::Status,
                 profile: None,
+                after: None,
             },
         );
 
@@ -791,6 +810,7 @@ mod tests {
                 &Request::Call {
                     method,
                     profile: None,
+                    after: None,
                 },
             );
         }

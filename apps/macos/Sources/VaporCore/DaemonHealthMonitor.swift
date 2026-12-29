@@ -76,7 +76,15 @@ public struct DaemonReading: Equatable, Sendable {
 /// that every install registers, so a crashed daemon comes back with
 /// the app closed too. When the daemon is running the read also takes
 /// `vapor status --json`, so the UI can show what the daemon is doing.
-/// So a read is two processes. The status only counts the questions that
+/// So a read is two processes.
+///
+/// The daemon also says when something changed (`MessageListener`), and
+/// the app reads then. Such a read is the status alone, one process, while
+/// a daemon runs and the last whole read is not old. A message can get lost,
+/// a daemon that crashed sends none, and an older one never does, so the
+/// timer stays: 30 seconds after the last read of any kind.
+///
+/// The status only counts the questions that
 /// wait for the user; their list takes one process more, which runs when
 /// what the status says about them changes, and when somebody looks
 /// (`refresh`). Between those moments the last answer stands, because a
@@ -95,6 +103,10 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
 
   /// Runs a closure on the monitor's queue after a delay.
   typealias Scheduler = (TimeInterval, @escaping @Sendable () -> Void) -> Void
+
+  /// Calls a closure at each message of a name, while the value it gives
+  /// is there.
+  typealias Listen = (String, @escaping @Sendable () -> Void) -> AnyObject?
 
   /// Says that a read shows where the daemon arrived, so that the
   /// request needs no other one. The time is how long after the request
@@ -135,10 +147,14 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
   let queue: DispatchQueue
   private let clock: () -> TimeInterval
   private let schedule: Scheduler
+  private let listen: Listen
   private let onReading: @Sendable (DaemonReading, Int) -> Void
   private let onFailure: @Sendable (any Error, Bool) -> Void
   private let logger: StructuredLogger
   private let requests = Mutex(0)
+  /// A read for a message is on its way. The messages until it begins need
+  /// no other one, and one that comes later does.
+  private let messageWaits = Mutex(false)
   /// On `queue` only, as is everything below.
   private let readProfiles: () -> [SyncProfile]?
   private var timer: DispatchSourceTimer?
@@ -152,6 +168,13 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
   /// The last list of the questions, with what the status said then.
   /// The list is `nil` when it could not be read.
   private var listed: (counts: [QuestionCount], questions: OpenQuestionList?)?
+  /// The service at the last whole read, and when that began.
+  private var service: (status: ServiceStatusSnapshot, readAt: TimeInterval)?
+  private var names: MessageNames?
+  private var stateListener: AnyObject?
+  /// Only while a place on the screen shows what moves in a sync.
+  private var progressListener: AnyObject?
+  private var showsProgress = false
   private var isStopped = false
   /// No read runs while this holds. `wasTicking` says whether the timer
   /// ran when the pause began.
@@ -186,6 +209,7 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
     queue: DispatchQueue,
     clock: @escaping () -> TimeInterval,
     schedule: @escaping Scheduler,
+    listen: @escaping Listen = { MessageListener(name: $0, heard: $1) },
     readProfiles: @escaping () -> [SyncProfile]? = { nil },
     logger: StructuredLogger = StructuredLogger(component: "daemon-health"),
     onReading: @escaping @Sendable (DaemonReading, Int) -> Void,
@@ -196,6 +220,7 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
     self.queue = queue
     self.clock = clock
     self.schedule = schedule
+    self.listen = listen
     self.readProfiles = readProfiles
     self.logger = logger
     self.onReading = onReading
@@ -233,6 +258,8 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
       timer = nil
       isStopped = true
       open = []
+      stateListener = nil
+      progressListener = nil
     }
   }
 
@@ -302,6 +329,78 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
     }
   }
 
+  /// Whether a place on the screen shows files that sync, or numbers that
+  /// move with them. While one does, the app also hears of those.
+  public func setShowsProgress(_ showsProgress: Bool) {
+    queue.async { [weak self] in
+      guard let self, self.showsProgress != showsProgress else {
+        return
+      }
+      self.showsProgress = showsProgress
+      self.listenToProgress()
+      if self.progressListener != nil {
+        // What changed before the app listened.
+        self.heard()
+      }
+    }
+  }
+
+  private func listenToProgress() {
+    progressListener =
+      if showsProgress, !isStopped, let names {
+        listen(names.progress) { [weak self] in self?.heard() }
+      } else {
+        nil
+      }
+  }
+
+  /// Listens before the read that follows, so no change falls between.
+  private func follow(_ names: MessageNames?) {
+    guard self.names != names else {
+      return
+    }
+    self.names = names
+    stateListener = names.flatMap { names in
+      listen(names.state) { [weak self] in self?.heard() }
+    }
+    listenToProgress()
+  }
+
+  /// The daemon says that something changed.
+  private func heard() {
+    let isOnItsWay = messageWaits.withLock { waits in
+      defer { waits = true }
+      return waits
+    }
+    guard !isOnItsWay else {
+      return
+    }
+    queue.async { [weak self] in
+      guard let self else {
+        return
+      }
+      self.messageWaits.withLock { $0 = false }
+      self.readAfterMessage()
+    }
+  }
+
+  private func readAfterMessage() {
+    guard !isStopped, !isPaused else {
+      return
+    }
+    let lastRequest = self.lastRequest
+    let start = clock()
+    guard let service, service.status.health == .running, start - service.readAt < interval,
+      let status = try? manager.daemonStatus()
+    else {
+      // A daemon that starts or ends takes a moment to get there.
+      serve { reading, _ in reading.isSettled }
+      return
+    }
+    take(service.status, .success(status), since: start, lastRequest: lastRequest)
+    restartTimer()
+  }
+
   /// Reads for a new request. One that needs more reads starts the waits
   /// between them again, for every request that is open.
   private func serve(_ isSettled: @escaping Settled) {
@@ -325,34 +424,49 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
     }
     let lastRequest = self.lastRequest
     let start = clock()
-    open.removeAll { start - $0.startedAt >= VaporConstants.Daemon.effectWaitSeconds }
     do {
       let service = try manager.serviceStatus()
+      self.service = (service, start)
+      follow(service.messages)
       let answer = service.health == .running ? Result { try manager.daemonStatus() } : nil
-      var reading = DaemonReading(
-        service: service, status: try? answer?.get(), profiles: readProfiles(),
-        // A terminal can turn the setting off, and the item of the app
-        // stays until its next start.
-        loginItemIsBlocked: service.autoLaunchEnabled == true && manager.loginItemIsBlocked())
-      if let status = reading.status {
-        reading.questions = questions(for: status)
-      }
-      open.removeAll { $0.isSettled(reading, start - $0.startedAt) }
-      reading.isFollowedUp = !open.isEmpty
-      if !reading.isFollowedUp {
-        log(service.health, answer)
-      }
-      onReading(reading, lastRequest)
+      take(service, answer, since: start, lastRequest: lastRequest)
     } catch {
+      open.removeAll { start - $0.startedAt >= VaporConstants.Daemon.effectWaitSeconds }
       logger.error(
         "Daemon health check failed",
         metadata: ["error": String(describing: error)]
       )
       onFailure(error, !open.isEmpty)
     }
-    // The next tick counts from this read, so the two never run one
-    // right after the other.
+    restartTimer()
+  }
+
+  /// The next tick counts from this read, so the two never run one right
+  /// after the other.
+  private func restartTimer() {
     timer?.schedule(deadline: .now() + interval, repeating: interval)
+  }
+
+  /// Gives what a read that began at `start` found.
+  private func take(
+    _ service: ServiceStatusSnapshot, _ answer: Result<DaemonStatusSnapshot, any Error>?,
+    since start: TimeInterval, lastRequest: Int
+  ) {
+    open.removeAll { start - $0.startedAt >= VaporConstants.Daemon.effectWaitSeconds }
+    var reading = DaemonReading(
+      service: service, status: try? answer?.get(), profiles: readProfiles(),
+      // A terminal can turn the setting off, and the item of the app
+      // stays until its next start.
+      loginItemIsBlocked: service.autoLaunchEnabled == true && manager.loginItemIsBlocked())
+    if let status = reading.status {
+      reading.questions = questions(for: status)
+    }
+    open.removeAll { $0.isSettled(reading, start - $0.startedAt) }
+    reading.isFollowedUp = !open.isEmpty
+    if !reading.isFollowedUp {
+      log(service.health, answer)
+    }
+    onReading(reading, lastRequest)
   }
 
   /// The questions that `status` counts, `nil` when their list cannot be

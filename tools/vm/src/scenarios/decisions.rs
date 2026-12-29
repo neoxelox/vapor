@@ -304,8 +304,7 @@ fn wait_message(ctx: &Ctx, key: &str) -> Result<(), Failure> {
 }
 
 /// Waits until Review in the sidebar has the count of `count` questions, or
-/// none with 0. Its count follows its name. An answer in the app shows at
-/// once, and what another command changed with the next read of the timer.
+/// none with 0. Its count follows its name.
 pub fn wait_count(ctx: &Ctx, count: usize, limit: Duration) -> Result<(), Failure> {
     let name = ctx.copy.get("nav_review")?;
     let expected = match count {

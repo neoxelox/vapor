@@ -317,14 +317,22 @@ impl Service for DaemonIpcService {
         }
     }
 
-    fn timeline(&self) -> TimelineResponse {
+    fn timeline(&self, after: Option<&str>) -> TimelineResponse {
         let (current, _) = daemon_supported_versions();
-        let snapshot = self
-            .timeline
-            .as_ref()
-            .map(|timeline| timeline.read())
-            .unwrap_or_default();
-        answer_timeline(current, snapshot)
+        let answer = |after| {
+            let snapshot = self
+                .timeline
+                .as_ref()
+                .map(|timeline| timeline.read_after(after))
+                .unwrap_or_default();
+            answer_timeline(current, snapshot)
+        };
+        let response = answer(after);
+        if response.continues && response.truncated {
+            // Entries are missing between the ones of the reader and these.
+            return answer(None);
+        }
+        response
     }
 
     fn stats(&self) -> StatsResponse {
@@ -362,7 +370,7 @@ const TIMELINE_FILES_BUDGET_BYTES: usize = constants::ipc::MAX_PAYLOAD_BYTES / 8
 /// and the client would see an end-of-file. So the oldest entries stay
 /// out where they do not fit, the events and the files each within their
 /// own room. What stays out, and what the buffer no longer holds, is
-/// counted for each profile.
+/// counted for each profile; what the reader has already is neither.
 fn answer_timeline(
     schema_version: u32,
     snapshot: crate::timeline::TimelineSnapshot,
@@ -375,6 +383,11 @@ fn answer_timeline(
     let mut truncated = events.entries.len() < held_events;
     let mut entries = events.entries;
     let mut older_events = snapshot.events_recorded;
+    for (profile_id, known) in snapshot.events_known {
+        if let Some(count) = older_events.get_mut(&profile_id) {
+            *count -= known;
+        }
+    }
     for entry in &entries {
         if let Some(count) = older_events.get_mut(&entry.profile_id) {
             *count -= 1;
@@ -387,7 +400,7 @@ fn answer_timeline(
         .files
         .into_iter()
         .map(|files| {
-            let (held, recorded) = (files.rows.len(), files.recorded);
+            let (held, recorded) = (files.rows.len(), files.recorded - files.known);
             let profile_id = files.profile_id;
             let rows = files.rows.into_iter().rev();
             let fitting = newest_that_fit(
@@ -421,6 +434,8 @@ fn answer_timeline(
         truncated,
         older_events,
         older_files,
+        cursor: snapshot.cursor,
+        continues: snapshot.continues,
     }
 }
 
@@ -810,7 +825,7 @@ mod tests {
             Arc::new(RuntimeControl::new()),
             timeline,
         );
-        let response = service.timeline();
+        let response = service.timeline(None);
         assert_eq!(response.entries.len(), 2);
         assert_eq!(response.entries[0].kind, "run-state");
         assert_eq!(response.entries[1].kind, "conflict");
@@ -818,6 +833,97 @@ mod tests {
         assert_eq!(response.entries[1].path.as_deref(), Some("docs/a.txt"));
         assert!(response.entries[0].timestamp_ms < response.entries[1].timestamp_ms);
         assert_eq!(response.entries[0].profile_id, "default");
+    }
+
+    /// What a reader holds after each answer is what an answer with
+    /// everything gives, whatever the lists dropped in between.
+    #[test]
+    fn a_timeline_that_continues_gives_what_a_whole_one_does() {
+        let timeline = TimelineBuffer::new(5);
+        let service = DaemonIpcService::with_timeline(
+            snapshot("running", ThrottleState::Idle, "idle"),
+            Arc::new(RuntimeControl::new()),
+            timeline.clone(),
+        );
+        let at = SystemTime::UNIX_EPOCH;
+        let push = |profile: &str, files: usize, events: usize| {
+            let file = SyncedFile::removed(std::path::Path::new("a"), FileDirection::Up, "gone");
+            timeline.push_files(profile, None, &vec![file; files], at);
+            for _ in 0..events {
+                timeline.push("run-state", profile, "running", at);
+            }
+        };
+        push("home", 3, 1);
+        push("work", 1, 0);
+
+        let mut held = service.timeline(None);
+        assert!(!held.continues);
+        let mut continued = 0;
+        for (profile, files, events) in [
+            ("home", 0, 0),
+            ("home", 1, 0),
+            ("work", 0, 2),
+            ("home", 4, 1),
+            ("home", 5, 0),
+            ("home", 6, 0),
+            ("work", 2, 9),
+            ("work", 1, 1),
+        ] {
+            push(profile, files, events);
+            let whole = service.timeline(None);
+            let next = service.timeline(Some(&held.cursor));
+            let case = format!("{files} files and {events} events of {profile}");
+            if next.continues {
+                continued += 1;
+                assert_eq!(next.entries.len(), files + events, "{case}");
+                held.entries.extend(next.entries);
+                // The reader knows how many entries each list has now.
+                for (older, is_file) in [(&next.older_events, false), (&next.older_files, true)] {
+                    for id in ["home", "work"] {
+                        let of_the_list = |entry: &TimelineEntry| {
+                            entry.profile_id == id && (entry.kind == "file") == is_file
+                        };
+                        let of_the_whole = whole.entries.iter().filter(|e| of_the_list(e)).count();
+                        let mut excess =
+                            held.entries.iter().filter(|e| of_the_list(e)).count() - of_the_whole;
+                        held.entries.retain(|entry| {
+                            let goes = excess > 0 && of_the_list(entry);
+                            excess -= usize::from(goes);
+                            !goes
+                        });
+                        let older_of_the_whole = if is_file {
+                            &whole.older_files
+                        } else {
+                            &whole.older_events
+                        };
+                        assert_eq!(older.get(id), older_of_the_whole.get(id), "{case}");
+                    }
+                }
+                held.cursor = next.cursor;
+            } else {
+                held = next;
+            }
+            assert_eq!(held.entries, whole.entries, "{case}");
+            assert_eq!(held.cursor, whole.cursor, "{case}");
+        }
+        assert!(continued >= 5, "{continued}");
+
+        // A cursor of another run of the daemon, or one that is no cursor.
+        let (run, sequence) = held.cursor.split_once('-').expect("a cursor");
+        for other in [
+            format!("1{run}-{sequence}"),
+            format!("{run}-999"),
+            "x".to_string(),
+        ] {
+            let answer = service.timeline(Some(&other));
+            assert!(
+                !answer.continues && answer.entries == held.entries,
+                "{other}"
+            );
+        }
+        // A profile that went took its rows with it.
+        timeline.keep_files_of(|id| id == "work");
+        assert!(!service.timeline(Some(&held.cursor)).continues);
     }
 
     #[test]

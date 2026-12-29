@@ -42,10 +42,15 @@ public struct ServiceStatusSnapshot: Equatable, Sendable {
   /// The start-at-login setting as `vapor.json` holds it now, `nil` when
   /// the CLI could not read it.
   public var autoLaunchEnabled: Bool?
+  /// What the daemon of this install sends when something changed.
+  public var messages: MessageNames?
 
-  public init(health: ServiceHealthOutcome, autoLaunchEnabled: Bool?) {
+  public init(
+    health: ServiceHealthOutcome, autoLaunchEnabled: Bool?, messages: MessageNames? = nil
+  ) {
     self.health = health
     self.autoLaunchEnabled = autoLaunchEnabled
+    self.messages = messages
   }
 }
 
@@ -321,9 +326,10 @@ public protocol LaunchAgentControlling {
   /// The questions that wait for the user (`vapor decisions list
   /// --json`). The status only counts them.
   func openQuestions() throws -> OpenQuestionList
-  /// What the running daemon did of late (`vapor timeline --json`).
+  /// What the running daemon did of late (`vapor timeline --json`). With
+  /// the cursor of an earlier answer, only what came after it.
   /// Throws when the daemon is not running.
-  func timeline() throws -> TimelineEventList
+  func timeline(after cursor: String?) throws -> TimelineEventList
   /// The work that waits or moves, of every profile, each item with why
   /// it does not move (`vapor diagnostics --json`). Throws when the
   /// daemon is not running.
@@ -519,7 +525,7 @@ public struct NoopLaunchAgentController: LaunchAgentControlling {
 
   public func openQuestions() throws -> OpenQuestionList { OpenQuestionList() }
 
-  public func timeline() throws -> TimelineEventList { TimelineEventList() }
+  public func timeline(after cursor: String?) throws -> TimelineEventList { TimelineEventList() }
 
   public func workList() throws -> WorkList { WorkList() }
 
@@ -789,8 +795,8 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
   }
 
   /// What the daemon did of late. Read-only, as `daemonStatus`.
-  public func timeline() throws -> TimelineEventList {
-    try launchAgentController.timeline()
+  public func timeline(after cursor: String? = nil) throws -> TimelineEventList {
+    try launchAgentController.timeline(after: cursor)
   }
 
   /// The work that waits or moves. Read-only, as `daemonStatus`.

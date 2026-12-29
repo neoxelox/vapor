@@ -22,6 +22,8 @@ struct StatisticsPane: Equatable {
   var failures: [Subject: String] = [:]
   var viewers: Set<StatsViewer> = []
   var reading: Set<Subject> = []
+  /// The daemon was read while a read ran, so another one follows it.
+  var readsAgain = false
   /// The numbers that the page showed when a person chose another time.
   var before: Subject?
 }
@@ -121,6 +123,7 @@ extension AppShellViewModel {
     if changed, isOnScreen {
       readStats()
     }
+    hearProgressWhileItShows()
   }
 
   public func showStats(of range: StatsRange) {
@@ -132,9 +135,11 @@ extension AppShellViewModel {
   }
 
   func readStats(after reading: DaemonReading) {
-    if !reading.isFollowedUp {
-      readStats()
+    guard !reading.isFollowedUp else {
+      return
     }
+    statistics.readsAgain = !statistics.reading.isEmpty
+    readStats()
   }
 
   public func readStats() {
@@ -172,6 +177,10 @@ extension AppShellViewModel {
       statistics.failures[subject] = reason
       // Old numbers would look like new ones.
       statistics.summaries[subject] = nil
+    }
+    if statistics.readsAgain, statistics.reading.isEmpty {
+      statistics.readsAgain = false
+      readStats()
     }
   }
 

@@ -393,8 +393,7 @@ fn files_cannot_sync(ctx: &mut Ctx) -> Result<(), Failure> {
         ui::notifications(ctx.guest)
             .is_ok_and(|shown| shown.iter().any(|notification| notification.title == title))
     };
-    // The daemon counts the file first, and the app tells it at its next
-    // read, within one tick.
+    // The daemon counts the file first, and then the app tells it.
     let mut banner = false;
     wait_until(
         STATUS_TIMEOUT,

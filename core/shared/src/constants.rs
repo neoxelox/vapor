@@ -2444,6 +2444,12 @@ pub mod engine {
     /// the tick loop turns over a thousand times a second. A state that
     /// changes (a pause, an error, a question) is published at once.
     pub const STATUS_BUSY_REPUBLISH_MILLIS: u64 = 250;
+    /// The least time between two messages of one topic to an app. Each
+    /// one costs a read, and a user sees a change within two seconds.
+    pub const APP_MESSAGE_GAP_MILLIS: u64 = 1_500;
+    /// Work that takes less time does not change the sign of an app: a
+    /// saved file would move it two times.
+    pub const WORK_SHOWS_AFTER_MILLIS: u64 = 2_000;
     /// Fallback cadence for re-publishing the IPC status snapshot while
     /// idle. Control requests and per-profile state flips publish
     /// immediately; this heartbeat only bounds the staleness of

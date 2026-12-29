@@ -24,6 +24,8 @@ struct ActivityPane: Equatable {
   /// The first read of the app, before anybody looks.
   var isAwaited = false
   var isReading = false
+  /// The daemon was read while a read ran, so another one follows it.
+  var readsAgain = false
   /// The file entries of each run that the user opened. A run in a later
   /// answer is open when it has one of them.
   var openRuns: [Set<UInt64>] = []
@@ -33,8 +35,9 @@ struct ActivityPane: Equatable {
 ///
 /// A read is one `vapor` process. One runs when a place that shows it comes
 /// on the screen and one with each read of the daemon, and none while no
-/// such place is on the screen or there is no profile. An answer holds the
-/// events of every profile, so another profile needs no read.
+/// such place is on the screen or there is no profile. It asks only for what
+/// came after the last answer. An answer holds the events of every profile,
+/// so another profile needs no read.
 extension AppShellViewModel {
   public enum ActivityContent: Equatable {
     case noProfile
@@ -155,6 +158,7 @@ extension AppShellViewModel {
     if changed, isOnScreen {
       readActivity()
     }
+    hearProgressWhileItShows()
   }
 
   public func closeActivity(for viewer: ActivityViewer = .activity) {
@@ -162,6 +166,13 @@ extension AppShellViewModel {
     if viewer == .activity {
       activity.openRuns = []
     }
+    hearProgressWhileItShows()
+  }
+
+  /// The daemon says that a file synced or a number of the sync moved. That
+  /// is a reason to read only while a person can see it.
+  func hearProgressWhileItShows() {
+    healthMonitor.setShowsProgress(activity.isOnScreen || !statistics.viewers.isEmpty)
   }
 
   /// The first read of the daemon reads the activity too, so that the window
@@ -170,11 +181,14 @@ extension AppShellViewModel {
     activity.isAwaited = true
   }
 
-  /// With each read of the daemon, and with the last one of several.
+  /// With each read of the daemon, and with the last one of several. What
+  /// that read found can be newer than an answer that is on its way.
   func readActivity(after reading: DaemonReading) {
-    if !reading.isFollowedUp {
-      readActivity()
+    guard !reading.isFollowedUp else {
+      return
     }
+    activity.readsAgain = activity.isReading
+    readActivity()
   }
 
   func readActivity() {
@@ -185,8 +199,12 @@ extension AppShellViewModel {
     }
     activity.isReading = true
     let manager = daemonLifecycleManager
+    let before = activity.answer
     Self.activityQueue.async { [weak self] in
-      let result = Result { try manager.timeline() }
+      let result = Result {
+        let next = try manager.timeline(after: before?.cursor)
+        return before?.followed(by: next) ?? next
+      }
       DispatchQueue.main.async { self?.showActivity(result) }
     }
   }
@@ -208,6 +226,10 @@ extension AppShellViewModel {
           "The activity could not be read", metadata: ["error": String(describing: error)])
       }
       activity.failure = reason
+    }
+    if activity.readsAgain {
+      activity.readsAgain = false
+      readActivity()
     }
   }
 

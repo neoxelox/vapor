@@ -842,6 +842,9 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V166 `profile-orb` | shared | The page of a profile offers every orb, a click takes one and closes the choice, Escape closes it with no change, and the app shows the orb after its next start too. |
 | V167 `appearance` | shared | Dark in Settings gives the open window and the setup the dark theme on a light macOS, also after the next start of the app, and Auto follows macOS again. |
 | V168 `one-way-from-an-empty-folder` | shared | A one-way mode whose source is empty says so in its title in Review and that every file of the other folder is deleted, its button is Replace Anyway, and no file goes before the answer; two-way in place of the answer ends the question and the file syncs. |
+| V177 `a-synced-file-shows-at-once` | shared | A file that synced is on Home, in Activity, in Analytics, and in the menu within 2 seconds, whichever of them is open, and not at the next read of the 30-second timer. |
+| V178 `the-menu-bar-item-with-no-window` | shared | With no window open and another app in front, a pause and a resume from a terminal are on the menu bar item within 2 seconds, and files that sync start no read of the timeline or of the numbers. |
+| V179 `a-killed-daemon-shows-by-the-timer` | shared | A daemon that is killed says nothing, and with nobody to start it again the app shows within one tick of its timer that it is gone. The message of the next daemon brings the state back at once. |
 | V101 `click-on-a-covered-control` | shared | The harness clicks a control only where macOS has that control. A control under a notification of macOS gets its click after the notification is closed. A click on a control under a window of another app fails and names that app. |
 | V112 `diagnostics-pace-and-limits` | shared | Help shows the pace of the profile and the limits of the processor, the memory, and the network that `vapor status --json` gives, in the texts of the catalog, says that the limits are one budget for all profiles, and gives no speed of a link for a cloud folder on a disk. |
 | V113 `diagnostics-files-that-cannot-sync` | shared | Help names each of twelve files that the daemon cannot read, more than the ten of the status, in a row that opens to the reason of the daemon. Show in Finder opens the folder of a file, and after one file can be read again, Try Again Now syncs it and it leaves the list. |
@@ -859,9 +862,10 @@ A control at the end of a page can be under the edge of the window:
 `Ctx::reveal` turns the wheel until it shows.
 
 The app reads the daemon's state when it starts, after each action in
-the app, and on a 30-second timer. A scenario that changes the state
-from outside the app, through the CLI or a file, waits up to one read
-of the timer for the screen.
+the app, when the daemon says that something changed, and on a 30-second
+timer. A change from outside the app, through the CLI or a file, is on
+the screen in one to two seconds. A daemon that is killed says nothing,
+so a scenario that kills one waits up to one read of the timer.
 
 ### The service of another install
 

@@ -53,7 +53,9 @@ use vapor_lifecycle::{
 use vapor_platform::NativeServiceInstaller;
 #[cfg(all(any(target_os = "macos", target_os = "linux"), not(test)))]
 use vapor_platform::ServiceDescriptor;
-use vapor_platform::{ServiceInstallError, ServiceInstaller, ServiceStatus};
+use vapor_platform::{
+    AppMessages, NativeAppMessages, ServiceInstallError, ServiceInstaller, ServiceStatus, Topic,
+};
 use vapor_shared::constants;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -152,6 +154,28 @@ pub struct ServiceStatusReport {
     /// not reached, why `autoLaunch` could not be read, or which install
     /// the jobs on this device serve.
     pub note: Option<String>,
+    /// The messages of this install, with a daemon that runs or not, so
+    /// an app hears the next one that starts. `None` on a host where
+    /// none is sent.
+    pub messages: Option<MessageNames>,
+}
+
+/// What an app listens to, to hear that it has to read again.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MessageNames {
+    pub state: String,
+    pub progress: String,
+}
+
+impl MessageNames {
+    /// The names that the daemon of this runtime directory sends.
+    pub fn of_this_install() -> Option<Self> {
+        let messages = NativeAppMessages::for_install(&vapor_shared::runtime_paths::install_tag());
+        Some(Self {
+            state: messages.name(Topic::State)?,
+            progress: messages.name(Topic::Progress)?,
+        })
+    }
 }
 
 /// What a service subcommand produced. Rendered by [`render_text`] /
@@ -301,6 +325,7 @@ pub fn dispatch(
                 reached: true,
                 auto_launch_agrees: None,
                 note: unreadable,
+                messages: MessageNames::of_this_install(),
             }))
         }
         ServiceCommand::Check => Ok(ServiceCommandOutcome::Health(
@@ -399,6 +424,10 @@ pub fn render_json(outcome: &ServiceCommandOutcome) -> serde_json::Value {
                 "supervisorInstalled": report.supervisor_installed,
                 "answers": report.answers,
                 "secretStore": report.secret_store,
+                "messages": report.messages.as_ref().map(|names| serde_json::json!({
+                    "state": names.state,
+                    "progress": names.progress,
+                })),
             });
             // `health` and, for a deferred restart, `remainingSeconds`:
             // the keys of a `check` answer, so a surface reads both the
@@ -1083,6 +1112,7 @@ pub fn not_reached_status(
         reached: false,
         auto_launch_agrees: None,
         note: joined_notes([Some(reason.to_string()), unreadable]),
+        messages: MessageNames::of_this_install(),
     }
 }
 
@@ -3628,6 +3658,10 @@ mod tests {
             reached: true,
             auto_launch_agrees: Some(true),
             note: None,
+            messages: Some(MessageNames {
+                state: "a.state".to_string(),
+                progress: "a.progress".to_string(),
+            }),
         };
         assert_eq!(
             json_string(&ServiceCommandOutcome::Status(report.clone())),
@@ -3635,7 +3669,8 @@ mod tests {
                 r#"{"answers":null,"autoLaunch":true,"autoLaunchAgrees":true,"#,
                 r#""crashLoop":{"awaitingRestart":true,"#,
                 r#""consecutiveCrashes":5,"lastCrashAtMs":1750000000000,"paused":true},"#,
-                r#""health":"crash-loop-paused","label":"sh.arn.vapor.daemon","note":null,"#,
+                r#""health":"crash-loop-paused","label":"sh.arn.vapor.daemon","#,
+                r#""messages":{"progress":"a.progress","state":"a.state"},"note":null,"#,
                 r#""secretStore":null,"status":"crash-loop-paused","supervisorInstalled":true}"#
             )
         );
@@ -3646,6 +3681,7 @@ mod tests {
             auto_launch_agrees: None,
             note: Some("the service manager was not reached: HOME is not set".to_string()),
             supervisor_installed: false,
+            messages: None,
             ..report
         };
         // The text has no supervisor line: nothing asked about it.
@@ -3824,6 +3860,7 @@ mod tests {
             reached: true,
             auto_launch_agrees: Some(true),
             note: None,
+            messages: None,
         };
         let outcome = ServiceCommandOutcome::Status(report);
         let json: serde_json::Value = serde_json::from_str(&json_string(&outcome)).expect("json");

@@ -259,6 +259,8 @@ pub struct MultiProfileRuntime {
     tick_waker: Arc<TickWaker>,
     external_control: Option<Arc<RuntimeControl>>,
     status_publisher: Option<Arc<dyn StatusPublisher>>,
+    /// Tells an app that a published status shows something new.
+    change_messages: Option<crate::change_messages::ChangeMessages>,
     timeline: Arc<crate::timeline::TimelineBuffer>,
     /// What the daemon counts about its own work, once it is asked to.
     statistics: Option<DaemonStatistics>,
@@ -685,6 +687,7 @@ impl MultiProfileRuntime {
             tick_waker,
             external_control: None,
             status_publisher: None,
+            change_messages: None,
             timeline,
             statistics: None,
             clock,
@@ -2177,6 +2180,11 @@ impl MultiProfileRuntime {
         self.status_publisher = Some(publisher);
     }
 
+    /// From the next tick on, an app that listens hears of each change.
+    pub fn attach_change_messages(&mut self, messages: Arc<dyn vapor_platform::AppMessages>) {
+        self.change_messages = Some(crate::change_messages::ChangeMessages::new(messages));
+    }
+
     pub fn profile_count(&self) -> usize {
         self.slots.len()
     }
@@ -2482,11 +2490,18 @@ impl MultiProfileRuntime {
                 || slot_states != self.last_published_slot_states
                 || self.config_generation != self.last_published_config_generation;
             if stale {
-                publisher.publish(self.aggregate_status(now));
+                let status = self.aggregate_status(now);
+                if let Some(messages) = &mut self.change_messages {
+                    messages.look(&status, self.config_generation, now_inst);
+                }
+                publisher.publish(status);
                 self.last_status_publish_inst = Some(now_inst);
                 self.last_published_slot_states = slot_states;
                 self.last_published_config_generation = self.config_generation;
             }
+        }
+        if let Some(messages) = &mut self.change_messages {
+            messages.send_due(self.timeline.last_sequence(), now_inst);
         }
         self.last_any_pending_work = report.any_pending_work;
         self.count_the_tick(now);
@@ -2554,7 +2569,12 @@ impl MultiProfileRuntime {
             } else {
                 self.idle_tick_interval
             };
-            self.tick_waker.wait_timeout(wait);
+            let message_in = self
+                .change_messages
+                .as_ref()
+                .and_then(|messages| messages.rest(self.clock.now()));
+            self.tick_waker
+                .wait_timeout(message_in.map_or(wait, |message_in| message_in.min(wait)));
         }
         let flushed = self.stop_every_profile();
         logging::info(
@@ -15081,6 +15101,69 @@ mod tests {
         secrets
             .set(&crate::profiles::secret_key(id, "gdrive", "token"), "t")
             .expect("sign in");
+    }
+
+    /// An app that reads when a message comes finds the new status, and a
+    /// daemon with nothing to do sends no message.
+    #[test]
+    fn a_message_comes_after_the_status_that_it_is_about_and_none_comes_at_rest() {
+        use vapor_platform::{AppMessages, InMemoryAppMessages, Topic};
+
+        /// Reads the published status at each message, as an app does.
+        #[derive(Default)]
+        struct App {
+            published: Mutex<DaemonStatusSnapshot>,
+            read: Mutex<Vec<(Topic, DaemonStatusSnapshot)>>,
+        }
+        impl StatusPublisher for App {
+            fn publish(&self, snapshot: DaemonStatusSnapshot) {
+                *self.published.lock().expect("published") = snapshot;
+            }
+        }
+        impl AppMessages for App {
+            fn name(&self, topic: Topic) -> Option<String> {
+                InMemoryAppMessages::default().name(topic)
+            }
+            fn send(&self, topic: Topic) -> std::io::Result<()> {
+                let status = self.published.lock().expect("published").clone();
+                self.read.lock().expect("read").push((topic, status));
+                Ok(())
+            }
+        }
+        let mut fixture = MultiFixture::new(&[("home", SyncMode::TwoWay, false)]);
+        let app = Arc::new(App::default());
+        fixture.multi.attach_status_publisher(app.clone());
+        fixture.multi.attach_change_messages(app.clone());
+        let read = || std::mem::take(&mut *app.read.lock().expect("read"));
+
+        fixture.converge(40);
+        fixture.tick(6_000);
+        assert!(!read().is_empty(), "the first answer of the daemon");
+        for _ in 0..600 {
+            fixture.tick(1_000);
+        }
+        assert_eq!(read().len(), 0, "ten minutes with nothing to do");
+
+        let file = fixture.local_roots["home"].join("a.txt");
+        std::fs::write(&file, b"a").expect("file");
+        fixture.record_local_event("home", &file, WatchEventKind::Created);
+        fixture.converge(40);
+        fixture.tick(6_000);
+        let told = read();
+        let (_, last) = told.last().expect("a file that synced is told");
+        assert_eq!(
+            last.profiles[0].queued, 0,
+            "and the app sees that it is done"
+        );
+
+        fixture.multi.slots[0].control.request_pause();
+        fixture.tick(1_000);
+        let told = read();
+        let (_, status) = told
+            .iter()
+            .find(|(topic, _)| *topic == Topic::State)
+            .expect("a pause is told");
+        assert_eq!(status.profiles[0].run.state, "paused");
     }
 
     #[test]

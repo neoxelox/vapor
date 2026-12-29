@@ -69,14 +69,6 @@ is shown to the owner before its pull request merges.
       when both places show the question and the running sync at the same time or one swipe apart,
       with files done, files in all, and time left, and the animation runs while files move.
       2026-12-28.
-- [ ] M3-38 (improvement) Show new numbers sooner: Home, its small analytics, Analytics, and
-      Activity (owner, 2026-12-28). The app asks on a timer of 30 s
-      (`healthTickIntervalSeconds`). Only Home asks each 4 s, and only while its state shows as
-      moving (`HomeView.swift`). So Analytics and Activity wait up to 30 s, and so does Home as
-      soon as it says "Vapor needs you". A daemon that tells the app what changed is the way that
-      does not cost the battery, and it takes M3-15 with it. Done when a finished file shows
-      within 2 s in an open window, and an app with no window open costs no more than today.
-      2026-12-28.
 - [ ] M3-39 (gap) Open the cloud folder of a Google Drive profile in the browser. The card of a
       folder on a disk opens the Finder, and the one of Google Drive does nothing
       (`apps/macos/Sources/Vapor/Home/PlaceTiles.swift`) (owner, 2026-12-28). The core knows the id
@@ -267,8 +259,6 @@ ships unsigned (`AGENTS.md` §7.1).
 Ideas that may be done: an entry here never holds work back, and it
 is not counted as open work (`README.md`).
 
-- [ ] M3-15 (idea) One long-lived status connection in place of a CLI
-      process for each health tick.
 - [ ] M3-24 (idea) The trash of a profile that left `vapor.json`. Vapor
       keeps its items for the retention time, and `vapor trash list`
       shows them. Trash shows the items of the selected

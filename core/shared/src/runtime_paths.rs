@@ -278,6 +278,22 @@ pub fn secrets_scope() -> Option<String> {
     secrets_scope_for(&directory, default_vapor_directory().as_deref())
 }
 
+/// A short tag of this runtime directory, for a name that every install
+/// on the device shares a space with. No path is in it.
+pub fn install_tag() -> String {
+    let directory = vapor_directory();
+    let directory = std::path::absolute(&directory).unwrap_or(directory);
+    install_tag_of(&directory, default_vapor_directory().as_deref())
+}
+
+/// The tag of `directory`, on a device with this default directory.
+pub fn install_tag_of(
+    directory: &std::path::Path,
+    default_directory: Option<&std::path::Path>,
+) -> String {
+    secrets_scope_for(directory, default_directory).unwrap_or_else(|| "default".to_string())
+}
+
 fn secrets_scope_for(
     directory: &std::path::Path,
     default_directory: Option<&std::path::Path>,

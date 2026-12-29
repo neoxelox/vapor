@@ -44,7 +44,10 @@ A field added inside a version is optional, so a peer of the same
 version that predates it reads the frame. That is right for an answer,
 where a field the reader does not know is only not shown. A field
 that narrows a request takes a new version, because a peer that does
-not read it does more than was asked.
+not read it does more than was asked. A read is the exception where the
+answer says what it is: `after` of a `Timeline` call narrows the answer,
+a daemon that predates it gives everything, and `continues` is then
+`false`.
 
 ### Handshake
 
@@ -352,7 +355,10 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   key is the one thing it asks the socket: whether a daemon whose
   process runs answers a handshake. A `vapor.json` that cannot be read
   does not end it: `autoLaunch` is then `true`, `autoLaunchAgrees` is
-  `null`, and `note` gives the reason.
+  `null`, and `note` gives the reason. `messages` has the names of the two
+  messages that the daemon of this install sends to an app (`state` and
+  `progress`), with a daemon that runs or not. It is `null` on a host that
+  sends none. When each one goes out: `docs/architecture/macos/app-lifecycle.md`.
 
 ### Controls
 
@@ -398,7 +404,8 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
 
 - `Timeline` returns the recent activity: `entries` of
   `{sequence, timestampMs, kind, message, profileId}`, newest last,
-  `truncated`, `olderEvents`, and `olderFiles`. `sequence` counts up
+  `truncated`, `olderEvents`, `olderFiles`, `cursor`, and `continues`.
+  `sequence` counts up
   over every entry of one run of the daemon, so it orders the entries
   and tells two of them apart. `profileId` is `daemon` for an event of
   the whole install, and no profile can have that id.
@@ -415,6 +422,16 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   the events of the whole install. A profile that lost nothing is not
   in the map. `truncated` says only that the answer left entries out
   to fit one frame.
+- `cursor` names the end of the answer. A call with it as `after` gets
+  only the entries that came later, and `continues: true`. The older
+  counts leave out what the reader has already, so the reader knows how
+  many entries of each list the daemon still holds, and drops the oldest
+  ones above that. What it has then is what a whole answer gives. The
+  answer has everything, and `continues: false`, when the daemon cannot go
+  on from the cursor: it started again, a list dropped an entry that the
+  reader does not have, a profile left the configuration, or the new
+  entries do not fit in one frame. A cursor has no other meaning for a
+  reader.
 - `kind` is one of `run-state`, `throttle`, `profile`, `config`,
   `decision`, `conflict` (a file Vapor kept both versions of; the
   message names it, and says how many more when a tick made several),

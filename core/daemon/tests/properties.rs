@@ -291,6 +291,7 @@ fn serve_hello(hello: &[u8]) -> (bool, Vec<vapor_ipc::Response>) {
     let status = serde_json::to_vec(&vapor_ipc::Request::Call {
         method: vapor_ipc::Method::Status,
         profile: None,
+        after: None,
     })
     .expect("status request");
     vapor_ipc::write_frame(&mut frames, &status).expect("status frame");

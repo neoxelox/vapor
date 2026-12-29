@@ -27,6 +27,7 @@ pub mod build_info {
 
 pub mod bandwidth;
 pub mod bootstrap;
+pub mod change_messages;
 pub mod clock;
 pub mod cloud_look;
 pub mod cloud_only_files;

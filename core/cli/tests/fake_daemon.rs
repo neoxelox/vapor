@@ -110,11 +110,11 @@ impl vapor_ipc::Service for Scripted {
         }
     }
 
-    fn timeline(&self) -> TimelineResponse {
-        self.asked
-            .lock()
-            .expect("asked")
-            .push("timeline".to_string());
+    fn timeline(&self, after: Option<&str>) -> TimelineResponse {
+        self.asked.lock().expect("asked").push(match after {
+            Some(cursor) => format!("timeline after {cursor}"),
+            None => "timeline".to_string(),
+        });
         TimelineResponse {
             schema_version: daemon_supported_versions().0,
             entries: vec![
@@ -139,6 +139,8 @@ impl vapor_ipc::Service for Scripted {
             truncated: false,
             older_events: Default::default(),
             older_files: Default::default(),
+            cursor: "1795000000000-2".to_string(),
+            continues: after.is_some(),
         }
     }
 
@@ -331,6 +333,8 @@ fn every_ipc_command_asks_the_daemon_and_prints_its_answer() {
             .collect();
         assert_eq!(given, kinds, "{flag:?}");
     }
+    let next = daemon.vapor(&["timeline", "--after", "1795000000000-2", "--json"]);
+    assert_eq!(json(&next)["continues"], true);
 
     assert_eq!(
         daemon.asked(),
@@ -344,6 +348,7 @@ fn every_ipc_command_asks_the_daemon_and_prints_its_answer() {
             "timeline",
             "timeline",
             "timeline",
+            "timeline after 1795000000000-2",
         ],
         "each command is one request, with the profile it names"
     );

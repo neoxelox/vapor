@@ -109,6 +109,10 @@ pub enum Request {
         /// The other methods take none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile: Option<String>,
+        /// `Timeline` only: the cursor of an earlier answer, for the
+        /// entries after it. The other methods take none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
     },
 }
 
@@ -242,6 +246,17 @@ pub struct TimelineResponse {
     /// The same count for the synced files of each profile.
     #[serde(default)]
     pub older_files: BTreeMap<String, u64>,
+    /// Names the end of this response. A request with it gets only what
+    /// came after. It means nothing else, and it is empty in the answer
+    /// of a daemon that cannot continue one.
+    #[serde(default)]
+    pub cursor: String,
+    /// The entries come right after the cursor of the request, with none
+    /// missing between the two. Entries that the reader has already are
+    /// not in the older ones. `false` for a response with everything:
+    /// the request had no cursor, or the daemon cannot go on from it.
+    #[serde(default)]
+    pub continues: bool,
 }
 
 /// The counts that are not in the file of the statistics. A reader adds
@@ -638,6 +653,7 @@ mod tests {
         let req = Request::Call {
             method: Method::Status,
             profile: None,
+            after: None,
         };
         let bytes = serde_json::to_vec(&req).expect("serialize");
         let decoded: Request = serde_json::from_slice(&bytes).expect("deserialize");
@@ -651,6 +667,7 @@ mod tests {
         let for_all = Request::Call {
             method: Method::Pause,
             profile: None,
+            after: None,
         };
         assert_eq!(
             serde_json::to_string(&for_all).expect("serialize"),
@@ -664,6 +681,7 @@ mod tests {
         let for_one = Request::Call {
             method: Method::Pause,
             profile: Some("work".to_string()),
+            after: None,
         };
         assert_eq!(
             serde_json::to_string(&for_one).expect("serialize"),

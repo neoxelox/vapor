@@ -221,9 +221,11 @@ pub struct ProfileFiles {
     /// Every row that this list took since the daemon started, the rows
     /// that fell off included.
     pub recorded: u64,
+    /// The rows that the list holds and that the reader has already.
+    pub known: u64,
 }
 
-/// Everything the buffer holds, read at one moment.
+/// What the buffer holds, read at one moment.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TimelineSnapshot {
     /// Oldest first.
@@ -231,7 +233,15 @@ pub struct TimelineSnapshot {
     /// Every event that each profile id gave since the daemon started,
     /// the events that fell off included.
     pub events_recorded: BTreeMap<String, u64>,
+    /// The events that the buffer holds and that the reader has already,
+    /// by profile id.
+    pub events_known: BTreeMap<String, u64>,
     pub files: Vec<ProfileFiles>,
+    /// Names the end of this snapshot, for the next read.
+    pub cursor: String,
+    /// The entries are those after the cursor of the reader, with none
+    /// missing between the two. Otherwise they are everything.
+    pub continues: bool,
 }
 
 #[derive(Debug, Default)]
@@ -248,6 +258,9 @@ struct TimelineInner {
     /// The synced files, by profile id.
     files: BTreeMap<String, FileList>,
     next_sequence: u64,
+    /// Tells this run of the daemon from another one, whose entries have
+    /// the same sequences: when it started, in milliseconds.
+    run: u128,
     /// The configured size of each list.
     limit: usize,
     /// Memory is short: each list keeps a quarter of `limit`.
@@ -269,6 +282,26 @@ impl TimelineInner {
         let sequence = self.next_sequence;
         self.next_sequence += 1;
         sequence
+    }
+
+    /// The last sequence that the holder of `cursor` has. `None` when it
+    /// is of another run, and when an entry after it can be gone.
+    fn known_until(&self, cursor: &str) -> Option<u64> {
+        let (run, sequence) = cursor.split_once('-')?;
+        let known: u64 = sequence.parse().ok()?;
+        let has_no_gap = |oldest: Option<u64>, held: usize, recorded: u64| {
+            held as u64 == recorded || oldest.is_some_and(|oldest| oldest <= known + 1)
+        };
+        let events_recorded = self.events_recorded.values().sum();
+        let events = self.events.front().map(|event| event.sequence);
+        (run == self.run.to_string()
+            && known < self.next_sequence
+            && has_no_gap(events, self.events.len(), events_recorded)
+            && self.files.values().all(|list| {
+                let oldest = list.rows.front().map(|row| row.sequence);
+                has_no_gap(oldest, list.rows.len(), list.recorded)
+            }))
+        .then_some(known)
     }
 
     /// Drops what no longer fits after the size of the lists changed,
@@ -302,6 +335,9 @@ impl TimelineBuffer {
                 events_recorded: BTreeMap::new(),
                 files: BTreeMap::new(),
                 next_sequence: 1,
+                run: SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_millis()),
                 limit: max_entries.max(1),
                 squeezed: false,
             }),
@@ -407,9 +443,15 @@ impl TimelineBuffer {
     /// Drops the synced files of every profile that `is_configured` does
     /// not know.
     pub fn keep_files_of(&self, is_configured: impl Fn(&str) -> bool) {
-        self.lock()
+        let mut inner = self.lock();
+        let before = inner.files.len();
+        inner
             .files
             .retain(|profile_id, _| is_configured(profile_id));
+        if inner.files.len() != before {
+            // A reader still has the rows that went.
+            inner.run += 1;
+        }
     }
 
     /// Oldest-to-newest snapshot of the events, optionally capped to the
@@ -425,19 +467,41 @@ impl TimelineBuffer {
 
     /// The events and the synced files, read together.
     pub fn read(&self) -> TimelineSnapshot {
+        self.read_after(None)
+    }
+
+    /// Only the entries after `cursor`, the end of an earlier snapshot.
+    /// Everything when that cannot be told.
+    pub fn read_after(&self, cursor: Option<&str>) -> TimelineSnapshot {
         let inner = self.lock();
+        let continues_after = cursor.and_then(|cursor| inner.known_until(cursor));
+        let known = continues_after.unwrap_or(0);
+        let first_event = inner
+            .events
+            .partition_point(|event| event.sequence <= known);
+        let mut events_known = BTreeMap::new();
+        for event in inner.events.range(..first_event) {
+            *events_known.entry(event.profile_id.clone()).or_default() += 1;
+        }
         TimelineSnapshot {
-            events: inner.events.iter().cloned().collect(),
+            events: inner.events.range(first_event..).cloned().collect(),
             events_recorded: inner.events_recorded.clone(),
+            events_known,
             files: inner
                 .files
                 .iter()
-                .map(|(profile_id, list)| ProfileFiles {
-                    profile_id: profile_id.clone(),
-                    rows: list.rows.iter().cloned().collect(),
-                    recorded: list.recorded,
+                .map(|(profile_id, list)| {
+                    let first = list.rows.partition_point(|row| row.sequence <= known);
+                    ProfileFiles {
+                        profile_id: profile_id.clone(),
+                        rows: list.rows.range(first..).cloned().collect(),
+                        recorded: list.recorded,
+                        known: first as u64,
+                    }
                 })
                 .collect(),
+            cursor: format!("{}-{}", inner.run, inner.next_sequence - 1),
+            continues: continues_after.is_some(),
         }
     }
 
@@ -462,6 +526,11 @@ impl TimelineBuffer {
             inner.squeezed = squeezed;
             inner.trim();
         }
+    }
+
+    /// The sequence of the newest entry, 0 before the first one.
+    pub fn last_sequence(&self) -> u64 {
+        self.lock().next_sequence - 1
     }
 
     /// How many entries each list keeps now.

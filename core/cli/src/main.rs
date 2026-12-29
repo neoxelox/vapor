@@ -210,6 +210,10 @@ enum Command {
         /// Show only the other events.
         #[arg(long)]
         events: bool,
+        /// Show only what came after an earlier answer: the `cursor` of its
+        /// JSON. The new one says with `continues` whether it does.
+        #[arg(long, value_name = "CURSOR")]
+        after: Option<String>,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -1036,8 +1040,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         Command::Timeline {
             files,
             events,
+            after,
             json,
-        } => dispatch_timeline(files, events, json),
+        } => dispatch_timeline(files, events, after.as_deref(), json),
         Command::Stats {
             range,
             profile,
@@ -2188,7 +2193,7 @@ fn dispatch_report(
         &mut capture_errors,
     );
     let timeline_json = capture(
-        ipc_cmd::timeline()
+        ipc_cmd::timeline(None)
             .map_err(|e| e.to_string())
             .and_then(|t| serde_json::to_string_pretty(&t).map_err(|e| e.to_string())),
         "timeline",
@@ -2278,8 +2283,13 @@ fn dispatch_ack(
     }
 }
 
-fn dispatch_timeline(files: bool, events: bool, json: bool) -> Result<ExitCode, String> {
-    let mut timeline = ipc_cmd::timeline().map_err(|e| e.to_string())?;
+fn dispatch_timeline(
+    files: bool,
+    events: bool,
+    after: Option<&str>,
+    json: bool,
+) -> Result<ExitCode, String> {
+    let mut timeline = ipc_cmd::timeline(after).map_err(|e| e.to_string())?;
     if files || events {
         timeline
             .entries

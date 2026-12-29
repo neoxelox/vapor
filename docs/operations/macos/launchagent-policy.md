@@ -139,7 +139,7 @@ protection. `launchd` is intentionally passive (`KeepAlive = false`):
    of an exit and at the end of a backoff, not up to 30 seconds later.
    It is the one caller of that check, so one exit is counted once. The macOS app restarts nothing:
    its `DaemonHealthMonitor` runs `vapor service status` at the start
-   of the app, after each action of the user, and every 30 seconds
+   of the app, after each action of the user, and 30 seconds after its last read
    (`VaporConstants.Daemon.healthTickIntervalSeconds`). That command
    reports the `health` a check would find and changes nothing, and
    the app shows it. Expected stops are never

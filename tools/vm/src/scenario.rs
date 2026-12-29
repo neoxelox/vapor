@@ -37,8 +37,10 @@ pub const LOCAL_ROOT: &str = "VaporTest/local";
 pub const CLOUD_ROOT: &str = "VaporTest/cloud";
 
 /// The app reads the daemon's state at its start, after each action of
-/// the user, and on a 30-second timer. So a change that the app did not
-/// start itself reaches the screen within one tick plus a margin.
+/// the user, when the daemon says that something changed, and on a
+/// 30-second timer. So a change that the app did not start itself is on
+/// the screen in a second or two, and at the latest, when nobody tells it,
+/// within one tick plus a margin.
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(50);
 
 /// How long the app takes to show the answer of a daemon that is up,
@@ -796,9 +798,8 @@ impl<'a> Ctx<'a> {
         )
     }
 
-    /// Waits for a banner of Vapor with this title and gives it. The app
-    /// reads the daemon within one tick, and a banner stays on the screen
-    /// for about five seconds.
+    /// Waits for a banner of Vapor with this title and gives it. A banner
+    /// stays on the screen for about five seconds.
     pub fn wait_banner(&self, title: &str) -> Result<ui::Notification, Failure> {
         wait_for(
             STATUS_TIMEOUT,

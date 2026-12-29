@@ -153,7 +153,7 @@ In flight and coming next:
 | `vapor service bootstrap` | `--json` | Installs and starts the service when `autoLaunch` is on and a profile exists; with no profile it answers `not-set-up` and installs nothing. The app runs it at startup. |
 | `vapor service check` | `--loop`, `--interval <seconds>`, `--json` | Restarts the daemon if it exited unexpectedly, within the crash-loop limits. The supervisor runs it for you. |
 | `vapor service acknowledge` | `--json` | Clears a crash-loop pause so the daemon may start again. |
-| `vapor timeline` | `--files`, `--events`, `--json` | Shows recent activity, with a line for each file that synced. `--files` shows only those lines, `--events` only the others. |
+| `vapor timeline` | `--files`, `--events`, `--after <cursor>`, `--json` | Shows recent activity, with a line for each file that synced. `--files` shows only those lines, `--events` only the others. `--after` with the `cursor` of an earlier JSON answer shows only what came since. |
 | `vapor stats` | `--range today\|week\|month`, `--profile <id>`, `--json`, `--full`, `--text`, `--export [file]` | Shows how fast files sync, what it costs, and what slowed Vapor down, also while it does not run. `--text` prints a longer text to share, and `--export` writes everything to a file. No file name, folder name, or account is in any of it. |
 | `vapor diagnostics` | `--json` | Lists queued and in-flight work, with the reason each item waits. |
 | `vapor logs` | `--tail <lines>` | Prints the daemon log. |

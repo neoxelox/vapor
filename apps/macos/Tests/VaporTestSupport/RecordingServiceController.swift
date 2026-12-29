@@ -31,6 +31,8 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     var itemsInUse: Set<TrashItem.ID> = []
     var keptPlaces: Set<TrashPlace> = []
     var autoLaunchEnabled: Bool? = true
+    var messages: MessageNames?
+    var timelineCursors: [String?] = []
     var profiles: [SyncProfile] = []
     var removalPlan = UninstallReport(uninstalled: false, directory: "/v")
     var removal = UninstallReport(uninstalled: true, directory: "/v")
@@ -113,6 +115,17 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
   public var skippedProfiles: [String] {
     get { lock.withLock { answers.skippedProfiles } }
     set { lock.withLock { answers.skippedProfiles = newValue } }
+  }
+
+  /// The names of the messages of the daemon, `nil` when it sends none.
+  public var messages: MessageNames? {
+    get { lock.withLock { answers.messages } }
+    set { lock.withLock { answers.messages = newValue } }
+  }
+
+  /// What each read of the timeline asked to go on from.
+  public var timelineCursors: [String?] {
+    lock.withLock { answers.timelineCursors }
   }
 
   /// What the daemon did of late.
@@ -320,7 +333,8 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
 
   public func status() throws -> ServiceStatusSnapshot {
     try record("service-status")
-    return ServiceStatusSnapshot(health: next(\.healths), autoLaunchEnabled: autoLaunchEnabled)
+    return ServiceStatusSnapshot(
+      health: next(\.healths), autoLaunchEnabled: autoLaunchEnabled, messages: messages)
   }
 
   public func acknowledgeCrashLoopPause() throws {
@@ -366,7 +380,8 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     return OpenQuestionList(questions: questions, skippedProfiles: skippedProfiles)
   }
 
-  public func timeline() throws -> TimelineEventList {
+  public func timeline(after cursor: String?) throws -> TimelineEventList {
+    lock.withLock { answers.timelineCursors.append(cursor) }
     try record("timeline")
     return timelineAnswer
   }
