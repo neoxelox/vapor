@@ -71,6 +71,34 @@ source can override an earlier one.
   (`core.excludesFile`). Put such rules in a `.vaporignore`. Inside
   `.git`, which syncs, Vapor looks for no ignore file.
 
+## Inside a git repository
+
+git asks its rules about no file of `.git`, and Vapor does the same. Under
+a `.git`, only a rule that names something in it counts, with `.git/`
+written in the rule. That goes for all four sources, the built-in list too.
+
+- `logs/`, `build/`, or `local_*` hide files of your project. The reflogs
+  in `.git/logs`, a branch `build/first`, and a branch `local_try` sync.
+- `.git/hooks/` in the ignore file of a project hides its hooks, and
+  `**/.git/hooks/` those of each project below. A `!` rule brings a part
+  back only in the same form: `!.git/hooks/`.
+- What an OS writes into a folder by itself (`.DS_Store`, `desktop.ini`,
+  `._*`, and the like) stays out of the copy of a `.git` too. The built-in
+  list names these files there, because git takes them for damage.
+- `.git` or `.git/` in a `.vaporignore` leaves the whole folder out, and so
+  does a rule for a folder above it.
+- A `.gitignore` hides a `.git` only when it names `.git`. With `*` or `/*`
+  in it, as in a project that lists only what it keeps, the repository is
+  still there for git, and it syncs. The same rule in a `.vaporignore` or in
+  the settings is for the sync, and it leaves the repository out.
+- A `.git` that is a file, as in a submodule or a linked worktree, follows
+  the same rules as a folder `.git`. A rule that ends in `/` names folders
+  only. The repository of a submodule is under `.git/modules` of the
+  project, and it is whole too.
+- A bare repository (`project.git/`) is a plain folder for these rules: a
+  rule such as `build/` counts in it. To keep one whole, add
+  `!**/project.git/**` to a `.vaporignore`.
+
 ## How a rule is read
 
 Rules use the `.gitignore` syntax and mean what they mean in git:

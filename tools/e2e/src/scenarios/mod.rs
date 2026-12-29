@@ -12,6 +12,7 @@ pub mod folders;
 pub mod local_shares;
 pub mod modes;
 pub mod provider;
+pub mod repositories;
 pub mod resilience;
 pub mod service;
 pub mod shares;
@@ -23,6 +24,7 @@ pub fn all() -> Vec<Scenario> {
     let mut list = Vec::new();
     list.extend(basics::scenarios());
     list.extend(sync::scenarios());
+    list.extend(repositories::scenarios());
     list.extend(cli::scenarios());
     list.extend(structure::scenarios());
     list.extend(resilience::scenarios());

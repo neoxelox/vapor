@@ -24,26 +24,27 @@ says "design first" has more than one good answer: it goes through the
 `vapor-design` skill with the owner.
 
 - [ ] P-346 (improvement) Keep a repository of a version control system whole, on this device and
-      in the cloud: review it from end to end, find the faults, and repair them, git first
-      (owner, 2026-12-29: "I don't want Vapor to break my repositories because of its syncing";
-      the owner works in git repositories all day, with many coding agents that act on them).
-      Today Vapor has no idea of a repository. Each file in `.git` is a file of its own, goes in
-      any order, and gets a conflict copy of its own. What to answer, each with a forced case
-      before a repair: (1) Can Vapor write into a `.git` on this device while git runs there, or
-      while `index.lock` is held? A download, a rename from the cloud, a removal, and a conflict
-      copy are the four ways. Can Vapor hold a file open or take a name in the moment in which
-      git renames over it? (2) Is the copy in the cloud a repository at each moment? A branch can
-      arrive before the objects that it names, and a stop in between leaves it so. A second
-      device gets that state. (3) Two devices work in one repository: a mix of `HEAD`, `index`,
-      and `packed-refs` from two sides must not happen. One question for the repository, and none
-      for each of its files. It goes with P-337. (4) `git gc`, `repack`, and `pack-refs` replace
-      many files at once, and an old pack must not leave the cloud before the new one is there.
-      An empty folder that git needs is missing in the copy (P-343). (5) Linked worktrees,
-      submodules, and a `.git` that is a file. Design with the owner: whether Vapor treats a
-      repository as one thing that it sends when it is at rest, as a snapshot, or file by file
-      with a fixed order. Look at Mercurial, Jujutsu, and Subversion after git. It takes TR-39 as
-      its proof. Done when each point has its answer in the spec, each fault that was found has a
-      test, and TR-39 is green. 2026-12-29.
+      in the cloud: review it from end to end, find the faults, and repair them, git first (owner,
+      2026-12-29: "I don't want Vapor to break my repositories because of its syncing"; the owner
+      works in git repositories all day, with many coding agents that act on them). Today Vapor
+      has no idea of a repository. Each file in `.git` is a file of its own, goes in any order,
+      and gets a conflict copy of its own. What to answer, each with a forced case before a
+      repair: (1) Can Vapor write into a `.git` on this device while git runs there, or while
+      `index.lock` is held? A download, a rename from the cloud, a removal, and a conflict copy
+      are the four ways. Can Vapor hold a file open or take a name in the moment in which git
+      renames over it? (2) Is the copy in the cloud a repository at each moment? A branch can
+      arrive before the objects that it names, and a stop in between leaves it so. A second device
+      gets that state. (3) Two devices work in one repository: a mix of `HEAD`, `index`, and
+      `packed-refs` from two sides must not happen. One question for the repository, and none for
+      each of its files. It goes with P-337. (4) `git gc`, `repack`, and `pack-refs` replace many
+      files at once, and an old pack must not leave the cloud before the new one is there. An
+      empty folder that git needs is missing in the copy (P-343). (5) Linked worktrees,
+      submodules, and a `.git` that is a file. (6) A bare repository (`project.git/`): the ignore
+      rules count in it, and `HEAD`, `objects/`, and `refs/` in it tell what it is. Design with
+      the owner: whether Vapor treats a repository as one thing that it sends when it is at rest,
+      as a snapshot, or file by file with a fixed order. Look at Mercurial, Jujutsu, and
+      Subversion after git. It takes TR-39 as its proof. Done when each point has its answer in
+      the spec, each fault that was found has a test, and TR-39 is green. 2026-12-29.
 - [ ] TR-39 (test) Prove that very active git repositories survive the sync (owner, 2026-12-29).
       In a Tier VM guest with the installed product, against a cloud folder on a disk and against
       Google Drive with the test account, with a user at the device and idle, with one device and
@@ -60,15 +61,6 @@ says "design first" has more than one good answer: it goes through the
       long form is a cell of the soak with random git work. An older check in a sandbox was green
       for three rounds of such work with a cloud folder on a disk. Done when both forms run in
       the gate, and the long one ran a night with no fault. 2026-12-29.
-- [ ] P-347 (fault) Let no ignore rule reach into `.git` but the ones that name it. A `logs/` in
-      the `.gitignore` of a project hides `.git/logs`, and `local_*` hides a branch of that name
-      in `.git/refs`. A built-in rule does the same: a branch `build/x` loses
-      `.git/refs/heads/build`. git itself never applies its rules there. So the copy in the cloud
-      misses parts of the repository, and nothing says it. In a real folder with about 100
-      repositories, 23 were hit, with 28 such entries. Nothing is wrong on this device. Done when
-      only a rule that has `.git/` in it counts under a `.git`, the parts that were hidden go up
-      after the update, and a test has a rule for a folder, a rule with a wildcard, and a
-      built-in one. 2026-12-29.
 - [ ] TR-38 (improvement) Review the whole way of a change with the owner, and make it much
       faster: which tests there are, where each one runs, how long it takes, and what repeats,
       while somebody develops, for a pull request, and for a release (owner, 2026-12-27 and
@@ -181,7 +173,9 @@ says "design first" has more than one good answer: it goes through the
       old `HEAD`, `index`, and branch in place: the branch goes back, and no commit is lost.
       Recommended: at a first contact the newer version keeps the name, both stay as today, and a
       git repository on both sides gets one question for the whole folder. No time decides about a
-      deletion. 2026-12-28.
+      deletion. It holds `1.0.0-alpha.3`: that update sends the parts of `.git` that a rule such as
+      `build/` hid before, and an older version of one in the cloud takes its name here. S327 of
+      Tier E2E is a known gap for it. 2026-12-29.
 - [ ] P-338 (fault) Find why the daemon uses 600 to 700 MB of memory in a large first sync. About
       100 000 files waited in the queue. `vapor stats` itself said "Vapor used more memory than it
       should". Not looked at yet. Done when the cause is known, and the daemon stays inside the

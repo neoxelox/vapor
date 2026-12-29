@@ -64,6 +64,13 @@ public enum VaporConstants {
       // What macOS writes next to a file on a volume that keeps no
       // extended attributes
       "._*",
+      // The same files in the `.git` of a repository, where only a rule
+      // that names it counts
+      "**/.git/**/.DS_Store",
+      "**/.git/**/Thumbs.db",
+      "**/.git/**/desktop.ini",
+      "**/.git/**/.directory",
+      "**/.git/**/._*",
       // What an OS keeps at the root of a volume, for a sync root that
       // is a whole external drive
       ".fseventsd/",

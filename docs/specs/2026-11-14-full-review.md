@@ -156,7 +156,7 @@ Each decision below is the owner's (owner, 2026-11-14).
 |---|---|
 | D18 | Vapor learns the link capacity from its own transfers: the highest rate that each direction reached in the last minutes, with a short probe without the limiter when the estimate is old. Before the first measurement, the estimate starts from the interface speed that the OS reports. The measures then correct it. The start from the OS value is the owner's addition. (D14, ENG-09) |
 | D19 | Only critical thermal pressure stops all sync (`Suspended`). High system CPU and high CPU of the daemon give `Throttled`. Severe disk pressure holds downloads only. (D9) The disk part is replaced by D12 of `2026-11-29-core-cli-round-four.md`. |
-| D20 | The default ignore list stays as it is. `vapor status` shows a count of ignored paths, and a command lists them. The owner chose this over a shorter list, which the agent recommended. (SHR-06) |
+| D20 | The default ignore list stays as it is. `vapor status` shows a count of ignored paths, and a command lists them. The owner chose this over a shorter list, which the agent recommended. (SHR-06) Replaced by D64. |
 | D21 | `useGitignore` stays `true` by default. (SHR-06) |
 | D22 | A negation under an ignored folder follows git's rule in the watcher and in the walk: a file under an excluded folder cannot be included again. (ENG-23) |
 | D23 | `vapor report` redacts paths by default. A flag keeps them. (PLT-07) |
@@ -304,6 +304,18 @@ can change it.
 |---|---|
 | D63 | Work that waits in the queue runs under the mode of now. A removal made on this device under `pull-only`, whose revert did not run, reaches the cloud after a change to `two-way`, with the index row as its evidence (coordinator, 2026-12-06). |
 
+### Round 11, 2026-12-29: the built-in ignore rules, and the rules in a repository
+
+The first sync of a large real folder showed that the built-in list hid
+code of a person and let through what no other device can use, and that the
+rules of a project reached into its `.git`. The owner decided how the list
+is made. The coordinator decided what counts in a `.git`, and the owner can
+change it.
+
+| # | Decision |
+|---|---|
+| D64 | The built-in ignore list stays generic and simple. A rule is a plain name that a well-known tool makes and can make again, and that no person gives to a folder of their own. No rule is for the folders of one user. `vendor/` leaves the list. A rule with a `/` inside works at each depth (owner, 2026-12-28 and 2026-12-29). In a `.git`, only a rule that names something in it counts (coordinator, 2026-12-29). A `.gitignore` hides a `.git` only when it names `.git` (coordinator, 2026-12-29). `vapor status` still counts the ignored paths, and `vapor ignored` lists them. Replaces D20. |
+
 ## Design
 
 How the decisions were built. The system documents describe the result
@@ -345,7 +357,8 @@ in full; this section says where to look.
   names its own step size.
 - **Ignore rules (D20 to D22).** Git's rule for a negation under an
   excluded folder, on the watcher and on the walk. `vapor status`
-  counts the ignored paths and `vapor ignored` lists them.
+  counts the ignored paths and `vapor ignored` lists them. D64 replaces
+  D20; what counts in a `.git` is in `docs/product/ignore-rules.md`.
 - **Report (D23).** `vapor report` replaces names by stable codes that
   keep the shape of a name. `--keep-paths` keeps them.
 - **State database (D24).** Schema 7, no migrations. A database of

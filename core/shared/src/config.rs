@@ -921,8 +921,8 @@ mod tests {
         assert!(has("__pycache__/"));
         assert!(has("._*"), "the files of macOS for extended attributes");
         assert!(
-            !rules.iter().any(|rule| rule.contains(".git/")),
-            "repositories sync whole by default (owner decision)"
+            !(rules.iter()).any(|rule| rule.trim_end_matches('/').ends_with(".git")),
+            "repositories sync by default (owner decision)"
         );
         assert!(
             !rules.iter().any(|rule| rule.contains(".env")),
