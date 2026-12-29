@@ -1918,9 +1918,9 @@ the mark, comes back from the cloud.
 ### A removal that macOS does not report
 
 FSEvents reports no removal of a file that had a second name (a hard link) once
-and has one name left, and none for its folder either. A write, a rename, and a
-replacement of such a file are reported, and so is a removal while it still has
-two names (measured on macOS 27.3). The index row and the missing file stay for
+and has one name left, and no change of its folder either. A write, a rename, and
+a replacement of such a file are reported, and so are a removal while it still has
+two names and the removal of its folder (measured on macOS 27.3). The index row and the missing file stay for
 the next scan, which carries the removal to the cloud.
 
 git makes each object and each pack under a temporary name, links it to its own
@@ -1932,12 +1932,12 @@ tick, with no question to the cloud and no scan. Each of them is a settled
 removal like one that the watcher reported, so the ignore rules and the checks of
 a deletion hold for it too.
 
-- The look begins when each `pack-*` file that is in `objects/pack/` has its index
-  row and no upload is owed there. The old packs hold the history in the cloud
-  until the new one came. What keeps a new pack here keeps the old ones there: a
-  report that did not settle, a scan that has still to list the folder, an ignore
-  rule, or an upload that failed for good. The daily scan finds the removals in
-  any case.
+- The look begins when each `.pack` and `.idx` file that is in `objects/pack/` has
+  its index row and no upload is owed there. The old packs hold the history in the
+  cloud until the new one came. So the look waits for a report that did not
+  settle, a scan that has still to list the folder, an ignore rule, or an upload
+  that failed for good. The scan of everything does not wait for them: it removes
+  what is gone, and a look that waits ends after two days.
 - The local root is the adopted one before the look and after it, and that
   `objects/` is still a folder. While a disk is away, every file seems gone.
 - Repositories take turns. A pack that comes during a look starts one more look

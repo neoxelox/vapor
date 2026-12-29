@@ -1,7 +1,7 @@
 //! The objects of a git repository whose removal nobody reports.
 //!
 //! macOS reports no removal of a file that had a second name once (a hard
-//! link) and has one name left, and none for its folder either. git makes each
+//! link) and has one name left, and no change of its folder either. git makes each
 //! object and each pack under a temporary name, links it to its own name, and
 //! removes the first one. So after a `git gc` the watcher tells of the new pack
 //! and not of the old files, and these stayed in the cloud until the next scan
@@ -14,6 +14,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use vapor_shared::constants;
 
@@ -32,27 +33,34 @@ struct Look {
     after: Option<PathBuf>,
     /// Another pack came since the look began, so one more look follows it.
     again: bool,
+    asked_at: SystemTime,
 }
 
+/// A look that still waits after this long ends: a scan of everything found by
+/// then what it would find.
+const LASTS_AT_MOST: Duration =
+    Duration::from_secs(2 * constants::engine::WHOLE_SCOPE_RECONCILE_INTERVAL_SECONDS);
+
 impl Look {
-    fn at(objects: PathBuf) -> Self {
+    fn at(objects: PathBuf, asked_at: SystemTime) -> Self {
         Self {
             objects,
             after: None,
             again: false,
+            asked_at,
         }
     }
 }
 
 impl UnreportedRemovals {
     /// The file at `path` came or changed on this device.
-    pub(crate) fn a_file_came(&mut self, path: &Path) {
+    pub(crate) fn a_file_came(&mut self, path: &Path, now: SystemTime) {
         let Some(objects) = objects_of_a_pack(path) else {
             return;
         };
         match self.looks.iter_mut().find(|look| look.objects == objects) {
             Some(look) => look.again = look.after.is_some(),
-            None => self.looks.push_back(Look::at(objects.to_path_buf())),
+            None => self.looks.push_back(Look::at(objects.to_path_buf(), now)),
         }
     }
 
@@ -69,6 +77,7 @@ impl UnreportedRemovals {
         &mut self,
         state_db: &DurableStateDb,
         the_root_is_here: impl Fn() -> bool,
+        now: SystemTime,
     ) -> Result<Vec<PathBuf>, StateDbError> {
         if self.looks.is_empty() || !the_root_is_here() {
             return Ok(Vec::new());
@@ -77,12 +86,13 @@ impl UnreportedRemovals {
             let Some(look) = self.looks.pop_front() else {
                 break;
             };
+            let is_old = (now.duration_since(look.asked_at)).is_ok_and(|age| age > LASTS_AT_MOST);
             // The watcher reports a folder that left, with all that was in it.
-            if !is_a_folder(&look.objects) {
+            if is_old || !is_a_folder(&look.objects) {
                 continue;
             }
-            if are_in_the_cloud(state_db, &look.objects.join("pack"))? {
-                return self.go_on(look, state_db, the_root_is_here);
+            if are_in_the_cloud(state_db, &look.objects)? {
+                return self.go_on(look, state_db, the_root_is_here, now);
             }
             self.looks.push_back(look);
         }
@@ -94,6 +104,7 @@ impl UnreportedRemovals {
         mut look: Look,
         state_db: &DurableStateDb,
         the_root_is_here: impl Fn() -> bool,
+        now: SystemTime,
     ) -> Result<Vec<PathBuf>, StateDbError> {
         let at_once = constants::engine::UNREPORTED_REMOVALS_LOOKED_AT_PER_TICK;
         let synced = state_db.synced_paths_under(&look.objects, look.after.as_deref(), at_once)?;
@@ -108,7 +119,9 @@ impl UnreportedRemovals {
             if !is_a_folder(&look.objects) {
                 return Ok(Vec::new());
             }
-            if !the_root_is_here() {
+            // git can have written another pack since the look began, and
+            // removed the one that was in the cloud.
+            if !the_root_is_here() || !are_in_the_cloud(state_db, &look.objects)? {
                 self.looks.push_back(look);
                 return Ok(Vec::new());
             }
@@ -117,7 +130,7 @@ impl UnreportedRemovals {
             look.after = last;
             self.looks.push_back(look);
         } else if look.again {
-            self.looks.push_back(Look::at(look.objects));
+            self.looks.push_back(Look::at(look.objects, now));
         }
         Ok(gone)
     }
@@ -127,12 +140,13 @@ fn is_a_folder(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|found| found.is_dir())
 }
 
-/// Whether each pack in the folder `packs` synced with the files that belong to
-/// it, and nothing there is owed to the cloud. A file with no row counts as
+/// Whether each pack of the repository of `objects` synced with its index, and
+/// nothing in their folder is owed to the cloud. A file with no row counts as
 /// owed, whatever keeps it here: a report that did not settle, a scan that has
 /// still to list the folder, or a rule.
-fn are_in_the_cloud(state_db: &DurableStateDb, packs: &Path) -> Result<bool, StateDbError> {
-    if state_db.an_upload_is_owed_under(packs)? {
+fn are_in_the_cloud(state_db: &DurableStateDb, objects: &Path) -> Result<bool, StateDbError> {
+    let packs = objects.join("pack");
+    if state_db.an_upload_is_owed_under(&packs)? {
         return Ok(false);
     }
     let files = match std::fs::read_dir(packs) {
@@ -143,8 +157,13 @@ fn are_in_the_cloud(state_db: &DurableStateDb, packs: &Path) -> Result<bool, Sta
         let Ok(file) = file else {
             return Ok(false);
         };
-        let is_of_a_pack = file.file_name().to_string_lossy().starts_with("pack-");
-        if is_of_a_pack && state_db.sync_index(&file.path())?.is_none() {
+        // The names of a pack differ: `pack-*`, and `loose-*` of `git
+        // maintenance`. git writes one under a name that starts with a dot.
+        let name = file.file_name();
+        let name = name.to_string_lossy();
+        let is_a_pack =
+            !name.starts_with('.') && [".pack", ".idx"].iter().any(|end| name.ends_with(end));
+        if is_a_pack && state_db.sync_index(&file.path())?.is_none() {
             return Ok(false);
         }
     }
@@ -205,12 +224,12 @@ mod tests {
         }
 
         fn a_list_came(&mut self, objects: &Path) {
-            self.removals.a_file_came(&objects.join("info/packs"));
+            self.removals.a_file_came(&objects.join("info/packs"), NOW);
         }
 
         fn find(&mut self, the_root_is_here: bool) -> Vec<PathBuf> {
             self.removals
-                .find(&self.state_db, || the_root_is_here)
+                .find(&self.state_db, || the_root_is_here, NOW)
                 .expect("look")
         }
     }
@@ -227,7 +246,7 @@ mod tests {
         // It leaves during the look.
         let asked = std::cell::Cell::new(0);
         let leaves = || asked.replace(asked.get() + 1) == 0;
-        let found = device.removals.find(&device.state_db, leaves);
+        let found = device.removals.find(&device.state_db, leaves, NOW);
         assert_eq!(found.expect("look").len(), 0);
         assert_eq!(asked.get(), 2);
 
@@ -254,7 +273,7 @@ mod tests {
         std::fs::write(&pack, "a pack").expect("write");
         // A rule hides this one, and it never gets a row.
         std::fs::write(objects.join("pack/.DS_Store"), "of Finder").expect("write");
-        device.removals.a_file_came(&pack);
+        device.removals.a_file_came(&pack, NOW);
         assert_eq!(device.find(true).len(), 0, "nothing says that it is there");
 
         device
@@ -282,6 +301,55 @@ mod tests {
             .set_sync_index(&pack, "hash", 6, None, None, "op", NOW)
             .expect("it synced");
         assert_eq!(device.find(true), gone);
+    }
+
+    /// The second run of `git maintenance` packs what is loose, and removes what
+    /// the pack of the first one holds.
+    #[test]
+    fn a_pack_with_another_name_counts_and_one_that_comes_during_the_look_too() {
+        let mut device = Device::new();
+        let (objects, gone) = device.repository("app", 2);
+        let loose = objects.join("pack/loose-1.pack");
+        std::fs::write(&loose, "a pack").expect("write");
+        std::fs::write(objects.join("pack/.tmp-7-pack-2.pack"), "half").expect("write");
+        device.a_list_came(&objects);
+        assert_eq!(device.find(true).len(), 0, "a pack is not in the cloud");
+        let row = |device: &mut Device, path: &Path| {
+            let state_db = &mut device.state_db;
+            (state_db.set_sync_index(path, "hash", 6, None, None, "op", NOW)).expect("it synced");
+        };
+        row(&mut device, &loose);
+
+        // The root is asked before the look and after it.
+        let next = objects.join("pack/pack-3.pack");
+        let asked = std::cell::Cell::new(0);
+        let git_goes_on = || {
+            if asked.replace(asked.get() + 1) == 1 {
+                std::fs::write(&next, "a pack").expect("write");
+            }
+            true
+        };
+        let found = device
+            .removals
+            .find(&device.state_db, git_goes_on, NOW)
+            .expect("look");
+        assert_eq!((found.len(), asked.get()), (0, 2));
+        assert_eq!(device.find(true).len(), 0);
+        row(&mut device, &next);
+        assert_eq!(device.find(true), gone);
+    }
+
+    #[test]
+    fn a_look_that_waits_ends_after_a_scan_of_everything() {
+        let mut device = Device::new();
+        let (objects, _) = device.repository("app", 1);
+        std::fs::write(objects.join("pack/pack-1.pack"), "a pack").expect("write");
+        device.a_list_came(&objects);
+        for (after, waits) in [(LASTS_AT_MOST, true), (LASTS_AT_MOST * 2, false)] {
+            let found = (device.removals).find(&device.state_db, || true, NOW + after);
+            assert_eq!(found.expect("look").len(), 0);
+            assert_eq!(!device.removals.is_empty(), waits);
+        }
     }
 
     #[test]

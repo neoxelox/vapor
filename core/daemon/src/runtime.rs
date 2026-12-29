@@ -9376,7 +9376,7 @@ impl DaemonRuntime {
                 continue;
             }
             if intent_kind != PendingIntentKind::Delete {
-                self.unreported_removals.a_file_came(&event.path);
+                self.unreported_removals.a_file_came(&event.path, now);
             }
             if self.sync_scope.sync_mode == vapor_shared::SyncMode::PullOnly {
                 // Pull-only: local events never produce
@@ -9418,7 +9418,7 @@ impl DaemonRuntime {
             return Vec::new();
         }
         let root_is_here = || crate::root_identity::local_root_is_adopted(&self.state_db, root);
-        match (self.unreported_removals).find(&self.state_db, root_is_here) {
+        match (self.unreported_removals).find(&self.state_db, root_is_here, now) {
             Ok(gone) => gone
                 .into_iter()
                 .map(|path| crate::debounce::StabilizedEvent::of_a_removal(path, now))
@@ -17029,7 +17029,7 @@ mod tests {
 
         let mut scans = 0;
         for _ in 0..60 {
-            fixture.tick(6_000);
+            scans += fixture.tick(6_000).released_deferred_reconciles;
             let scan = PendingIntentKind::ReconcileSubtree;
             let state_db = fixture.runtime.state_db();
             scans += state_db.queued_paths_of_kind(scan).expect("scans").len();
