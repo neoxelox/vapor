@@ -57,7 +57,8 @@ case_each_file_has_its_parts() {
   expect_parts M tools/vm/driver/Sources/main.swift driver
   expect_parts M apps/macos/scripts/package.sh "script heavy" "script installer" "script package"
   expect_parts M scripts/notes.sh "script heavy" "script notes"
-  expect_parts M scripts/words.sh "script heavy" "script words"
+  expect_parts M scripts/words.sh "script heavy" "script try" "script words"
+  expect_parts M scripts/try.sh "script heavy" "script try"
   expect_parts M scripts/soak.sh "script heavy"
   expect_parts M scripts/fuzz.sh "script heavy" "reader vapor-fuzz"
   expect_parts M scripts/tests/version.sh "script heavy" "script parts" "script version"

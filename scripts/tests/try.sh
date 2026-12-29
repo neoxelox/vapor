@@ -1,0 +1,387 @@
+#!/usr/bin/env bash
+# scripts/try.sh runs tests of a branch on a machine of GitHub. Its two halves
+# run here with a `gh`, tests, and scenarios that only pretend.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/tests/cases.sh
+source "$ROOT_DIR/scripts/tests/cases.sh"
+explain_failures
+
+# Git tells a hook that runs this test which repository it is in.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars 2>/dev/null || true)
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
+export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
+
+TEST_ROOT="$(mktemp -d)"
+trap 'rm -rf "${TEST_ROOT:?}"' EXIT
+mkdir "$TEST_ROOT/logs"
+
+# A checkout of the case, pushed as the branch `work`, and the programs that
+# only pretend. `gh` notes each call and gives the files of the case.
+prepare() {
+  here="$TEST_ROOT/$1"
+  calls="$here.calls"
+  mkdir -p "$here/scripts/rust" "$here.bin"
+  : >"$calls"
+  cp "$ROOT_DIR/scripts/try.sh" "$ROOT_DIR/scripts/words.sh" "$here/scripts/"
+  export CALLS="$calls" HERE="$here" VAPOR_PRIVATE_WORDS="$here.list" PATH="$here.bin:$PATH"
+  printf 'plum-harbor\n' >"$here.list"
+  cat >"$here.bin/gh" <<'GH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$CALLS"
+case "$1 $2" in
+  "workflow run") printf '%s\n' "${@: -1}" >"$HERE.mark" ;;
+  "run list")
+    [[ -s "$HERE.mark" && "$*" == *"try $(sed 's/^mark=//' "$HERE.mark")\""* ]] || exit 1
+    echo 700
+    ;;
+  "run view")
+    if [[ "$*" != *--log ]]; then
+      cat "$HERE.answer"
+    elif [[ -e "$HERE.late" ]]; then
+      rm "$HERE.late"
+    else
+      cat "$HERE.log"
+    fi
+    ;;
+  *) exit 1 ;;
+esac
+GH
+  printf '#!/usr/bin/env bash\n' >"$here.bin/sleep"
+  chmod +x "$here.bin/gh" "$here.bin/sleep"
+  git init --quiet --bare "$here.git"
+  git init --quiet --initial-branch=work "$here"
+  cd "$here"
+  git add -A
+  git commit --quiet -m first
+  git remote add origin "$here.git"
+  git push --quiet origin work
+}
+
+try() { # what the script prints, and `status`
+  status=0
+  out="$(./scripts/try.sh "$@" 2>&1)" || status=$?
+}
+
+is() { [[ "$status" == "$1" ]] || fail "status $status and not $1: $out"; }
+says() { grep -qF -- "$1" <<<"$out" || fail "it does not say \`$1\`: $out"; }
+never_says() { if grep -qF -- "$1" <<<"$out"; then fail "it says \`$1\`: $out"; fi; }
+
+case_a_wrong_call_starts_nothing() {
+  prepare wrong
+  local bad
+  # shellcheck disable=SC2016
+  for bad in 'a;id' '$(id)' '`id`' 'a|b' 'a>b' "a'b" 'a"b' 'a\b' 'a*' 'a/b' $'a\nid' '--ignored' 'a -Zx' 'a,--exact'; do
+    try --tests "$bad"
+    is 2
+    try --tests a --crates "$bad"
+    is 2
+    try --scenarios "$bad"
+    is 2
+  done
+  for bad in 0 21 1x '' '1 2' -1; do
+    try --tests a --rounds "$bad"
+    is 2
+  done
+  try
+  is 2
+  try --tests ' , '
+  is 2
+  try --tests
+  is 2
+  try --tests a --crates ''
+  is 2
+  try --drive S01
+  is 2
+  # `all` with a name next to it would be a part of a name.
+  try --tests "all install"
+  is 2
+  try --scenarios S01,an-idle-daemon
+  is 2
+  try --tests a 'wo*k'
+  is 2
+  [[ ! -s "$calls" ]] || fail "it asked GitHub: $(cat "$calls")"
+}
+
+case_a_private_word_starts_nothing() {
+  prepare private
+  try --tests plum-harbor
+  is 1
+  never_says plum
+  try --scenarios S01 plum-harbor
+  is 1
+  never_says plum
+  [[ ! -s "$calls" ]] || fail "it asked GitHub: $(cat "$calls")"
+}
+
+log_of() { # the lines of a run, as `gh run view --log` gives them
+  local line
+  while IFS= read -r line; do
+    printf 'try (ubuntu-latest)\tRun them\t2026-12-29T17:00:00.0000000Z %s\n' "$line"
+  done >"$here.log"
+}
+
+case_it_tests_the_commit_on_github() {
+  prepare commit
+  local pushed
+  pushed="$(git rev-parse HEAD)"
+  echo "not on GitHub" >new.txt
+  echo "completed failure" >"$here.answer"
+  printf '%s\n' "noise before" "[try] report" "  RED a::b" "RED" "[try] end of the report" "noise after" | log_of
+  try --tests "a::b, c" --scenarios s137,S208 --rounds 20
+  is 1
+  says "this checkout has changes that are not on GitHub"
+  says "  RED a::b"
+  never_says noise
+  says "run 700 started"
+  grep -qF -- "workflow run try.yml --ref main -f commit=$pushed -f tests=a::b, c -f crates=vapor-daemon -f scenarios=s137,S208 -f rounds=20 -f mark=" "$calls" ||
+    fail "another call: $(cat "$calls")"
+
+  git add -A
+  git commit --quiet -m second
+  echo "completed success" >"$here.answer"
+  printf '%s\n' "[try] report" "GREEN" "[try] end of the report" | log_of
+  try --tests all work
+  is 0
+  says "this checkout is at another commit"
+  says GREEN
+  grep -qF "commit=$pushed -f tests=all" "$calls" || fail "it takes the commit of the checkout"
+
+  try --tests all nowhere
+  is 1
+  says "GitHub has no branch nowhere"
+}
+
+case_a_run_with_no_report_is_red() {
+  prepare noreport
+  echo "completed cancelled" >"$here.answer"
+  # A report that was cut off is none.
+  printf '%s\n' "[try] report" "round 1: red" | log_of
+  try --tests a
+  is 1
+  says "ended as cancelled with no report"
+  # What the job said before it stopped is there.
+  printf '%s\n' "[try] no crate has the name x" "noise" | log_of
+  try --tests a
+  is 1
+  says "[try] no crate has the name x"
+  never_says noise
+  # And a green end of the run is none either.
+  echo "completed success" >"$here.answer"
+  echo "nothing" | log_of
+  try --tests a
+  is 1
+}
+
+case_a_log_that_comes_late_is_read() {
+  prepare late
+  echo "completed success" >"$here.answer"
+  printf '%s\n' "[try] report" "GREEN" "[try] end of the report" | log_of
+  : >"$here.late"
+  try --tests a
+  is 0
+  says GREEN
+  [[ ! -e "$here.late" ]] || fail "it did not look at the empty log first"
+}
+
+case_a_run_that_never_ends_ends_the_wait() {
+  prepare endless
+  echo "in_progress " >"$here.answer"
+  try --tests a
+  is 1
+  says "did not end within 90 minutes"
+  # No answer is no end either.
+  rm "$here.answer"
+  try --tests a
+  is 1
+  says "did not end within 90 minutes"
+}
+
+# The half on the machine of GitHub, in a checkout whose test scripts print
+# what the case wrote for them. The number of the call picks the file.
+on_github() {
+  prepare "$1"
+  local crate
+  mkdir -p tools/e2e
+  printf '[package]\nname = "vapor-e2e"\n' >tools/e2e/Cargo.toml
+  for crate in daemon shared ipc; do
+    mkdir -p "core/$crate"
+    printf '[package]\nname = "vapor-%s"\n\n[[bin]]\nname = "a-program"\n' "$crate" >"core/$crate/Cargo.toml"
+  done
+  cat >scripts/rust/test.sh <<'TEST'
+#!/usr/bin/env bash
+printf 'test.sh %s\n' "$*" >>"$CALLS"
+if [[ "$1" == build ]]; then kind=build; else kind=tests; fi
+count=$(($(cat "$HERE.$kind.count" 2>/dev/null || echo 0) + 1))
+echo "$count" >"$HERE.$kind.count"
+file="$HERE.$kind.$count"
+[[ -e "$file" ]] || file="$HERE.$kind"
+[[ ! -e "$file" ]] || cat "$file"
+[[ ! -e "$file" ]] || ! grep -qE 'FAILED|^error' "$file"
+TEST
+  cat >scripts/e2e.sh <<'E2E'
+#!/usr/bin/env bash
+printf 'e2e.sh %s\n' "$*" >>"$CALLS"
+cat "$HERE.e2e"
+! grep -q '^\[e2e\] FAIL' "$HERE.e2e"
+E2E
+  chmod +x scripts/rust/test.sh scripts/e2e.sh
+}
+
+job() { # <tests> <crates> <scenarios> <rounds>
+  status=0
+  out="$(TRY_TESTS="$1" TRY_CRATES="$2" TRY_SCENARIOS="$3" TRY_ROUNDS="$4" ./scripts/try.sh job 2>&1)" || status=$?
+}
+
+# How many lines of the report have a text. The whole logs come before it.
+in_the_report() { sed '1,/^\[try\] report/d' <<<"$out" | grep -cF -- "$1" || true; }
+
+case_the_job_runs_each_round_and_says_a_message_one_time() {
+  on_github rounds
+  printf '%s\n' "test one::a ... ok" "test one::b - should panic ... ok" "test one::c ... ignored" \
+    "test result: ok. 2 passed; 0 failed" >"$here.tests"
+  printf '%s\n' "test one::a ... ok" "test one::b ... FAILED" "" "failures:" "" "---- one::b stdout ----" \
+    "" "thread 'one::b' panicked at a.rs:1:" "left: 1" "" "failures:" "    one::b" "" \
+    "test result: FAILED. 1 passed; 1 failed" >"$here.tests.2"
+  cp "$here.tests.2" "$here.tests.3"
+  job "one::a one::b" "vapor-daemon,vapor-shared" "" 4
+  is 1
+  says "red 2 of 4: one::b"
+  never_says "RED one::a"
+  [[ "$(in_the_report "left: 1")" == 1 ]] || fail "the message must come one time: $out"
+  says "round 2, tests: red"
+  says "tests: 4 of 4 rounds, 2 ran in the last one"
+  [[ "$(cat "$calls")" == "test.sh build
+$(for _ in 1 2 3 4; do echo "test.sh run vapor-daemon vapor-shared -- one::a one::b"; done)" ]] ||
+    fail "other calls: $(cat "$calls")"
+
+  rm "$here".tests.[23]
+  : >"$calls"
+  job all vapor-ipc "" 1
+  is 0
+  says GREEN
+  grep -qx "test.sh run vapor-ipc" "$calls" || fail "all tests of a crate: $(cat "$calls")"
+}
+
+case_what_did_not_run_is_red() {
+  on_github notrun
+  printf '%s\n' "test one::a ... ok" "test one::later ... ignored, needs a disk" "test result: ok. 1 passed" >"$here.tests"
+  # The last one is in the line of the result, and in no name.
+  job "one::a gone later result" "" "" 1
+  is 1
+  says "RED gone"
+  says "RED later"
+  says "one::later: ignored, needs a disk"
+  says "RED result"
+  never_says "RED one::a"
+  printf '%s\n' "running 0 tests" "test result: ok. 0 passed; 0 failed" >"$here.tests"
+  job all "" "" 1
+  is 1
+  : >"$calls"
+  for crate in vapor-provider a-program; do
+    job all "vapor-daemon $crate" "" 1
+    is 2
+    says "no crate has the name $crate"
+  done
+  [[ ! -s "$calls" ]] || fail "it ran something: $(cat "$calls")"
+
+  printf '%s\n' "[e2e] PASS S01: proves (1.0s)" "[e2e] SKIP S271: needs disk-image: macOS only" >"$here.e2e"
+  job "" "" "S01,S271 S999" 1
+  is 1
+  says "it did not run: needs disk-image: macOS only"
+  says "scenarios: 1 of 1 rounds, 1 ran in the last one"
+  says "RED S999"
+  never_says "RED S01"
+  grep -qx "e2e.sh --jobs 32 --only S01,S271,S999" "$calls" || fail "other calls: $(cat "$calls")"
+}
+
+case_a_red_scenario_says_each_reason() {
+  on_github scenario
+  printf '%s\n' "[e2e]   S208: 2 differences:" "    only here: a.txt" "[e2e]   S208: the second reason" \
+    "[e2e] FAIL S208: 2 differences: (3.0s)" "[e2e] PASS S01: proves (1.0s)" >"$here.e2e"
+  job "" "" "s01 s208" 2
+  is 1
+  [[ "$(in_the_report "only here: a.txt")" == 1 ]] || fail "the report has no file: $out"
+  says "::group::The whole log of the scenarios of round 2"
+  says "    the second reason"
+  says "red 2 of 2: S208"
+}
+
+case_code_that_does_not_compile_runs_nothing() {
+  on_github compile
+  printf 'error[E0609]: no field\n' >"$here.build"
+  job a "" S01 20
+  is 1
+  says "error[E0609]: no field"
+  [[ "$(cat "$calls")" == "test.sh build" ]] || fail "it went on: $(cat "$calls")"
+}
+
+case_a_crash_shows_the_end_of_the_log() {
+  on_github crash
+  printf 'test one::a ... ok\nerror: test failed, signal: 6\n' >"$here.tests"
+  job one::a "" "" 1
+  is 1
+  [[ "$(in_the_report "signal: 6")" == 1 ]] || fail "the report hides the crash: $out"
+  # Also when the test that crashed never got its line.
+  job one::b "" "" 1
+  is 1
+  [[ "$(in_the_report "signal: 6")" == 1 ]] || fail "the report hides the crash: $out"
+}
+
+case_rounds_with_no_time_left_are_red() {
+  on_github notime
+  printf 'test one::a ... ok\n' >"$here.tests"
+  echo "[e2e] PASS S01: proves (1.0s)" >"$here.e2e"
+  sed -i.bak 's/^MOST_SECONDS=.*/MOST_SECONDS=0/' scripts/try.sh
+  job one::a "" S01 3
+  is 1
+  says "only 0 of 3 rounds of the tests ran"
+  says "only 0 of 3 rounds of the scenarios ran"
+}
+
+case_the_job_checks_its_inputs_too() {
+  on_github inputs
+  # shellcheck disable=SC2016
+  job '$(touch made)' "" "" 1
+  is 2
+  job a "" "" 100
+  is 2
+  [[ ! -s "$calls" && ! -e made ]] || fail "it ran something: $(cat "$calls")"
+}
+
+# An input that stands in the text of a script is a command.
+case_the_workflow_gives_its_inputs_to_no_script() {
+  python3 -I - "$ROOT_DIR/.github/workflows/try.yml" <<'PY'
+import re, sys
+
+text = open(sys.argv[1], encoding="utf-8").read()
+scripts = re.findall(r"^( +)run: (.*(?:\n\1 +.*|\n *$)*)", text, re.M)
+assert len(scripts) == 3, scripts
+for _, script in scripts:
+    assert "${{" not in script, script
+assert "secrets." not in text and "write" not in re.sub(r"#.*", "", text), "no secret, and nothing to write"
+assert re.search(r"^permissions:\n  contents: read\n\njobs:", text, re.M)
+assert re.findall(r"^  (\w+):\n(?=    (?:inputs|branches|types))", text, re.M) == ["workflow_dispatch"]
+assert "actions/cache/restore@" in text and "actions/cache@" not in text
+PY
+}
+
+run_cases try "$TEST_ROOT/logs" \
+  case_a_wrong_call_starts_nothing \
+  case_a_private_word_starts_nothing \
+  case_it_tests_the_commit_on_github \
+  case_a_run_with_no_report_is_red \
+  case_a_log_that_comes_late_is_read \
+  case_a_run_that_never_ends_ends_the_wait \
+  case_the_job_runs_each_round_and_says_a_message_one_time \
+  case_what_did_not_run_is_red \
+  case_a_red_scenario_says_each_reason \
+  case_code_that_does_not_compile_runs_nothing \
+  case_a_crash_shows_the_end_of_the_log \
+  case_rounds_with_no_time_left_are_red \
+  case_the_job_checks_its_inputs_too \
+  case_the_workflow_gives_its_inputs_to_no_script
+echo "[try] all cases passed"

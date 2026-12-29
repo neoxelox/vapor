@@ -1,0 +1,109 @@
+name: try
+
+# A few tests or scenarios of a branch, on a Linux machine of GitHub.
+# `./scripts/try.sh` starts it and prints what is red. Only by hand, and no
+# pull request waits for it. The logs are public: no secret, and never the
+# account of Google Drive.
+#
+# It runs from `main` and gets the commit as an input, so it also tests a
+# branch that does not have this file yet.
+run-name: try ${{ inputs.mark }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "The commit to test, with all 40 digits"
+        type: string
+        required: true
+      tests:
+        description: "Tests: parts of their names, or `all`"
+        type: string
+      crates:
+        description: "The crates of these tests"
+        type: string
+        default: vapor-daemon
+      scenarios:
+        description: "Scenarios of Tier E2E: S137,S208"
+        type: string
+      rounds:
+        description: "How many times, 1 to 20"
+        type: string
+        default: "1"
+      mark:
+        description: "The script finds its run by this"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  try:
+    name: try (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      # The run belongs to `main`, and so does a cache that the code of the
+      # commit could save. So it takes the end of a branch of this repository
+      # and no other commit: GitHub also knows the ones of each fork.
+      - name: Look for a branch with this commit
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          if ! git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" 'refs/heads/*' | grep "^$COMMIT"; then
+            echo "[try] no branch ends at this commit: after another push, start it again" >&2
+            exit 1
+          fi
+
+      - name: Checkout the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+
+      - name: Set up Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with:
+          cache: false
+
+      # The cache of `test.yml` on `main`. This workflow only reads it.
+      - name: Restore Rust dependencies
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-test-
+
+      # One scenario mounts a disk with btrfs, as in `test.yml`.
+      - name: Install btrfs-progs
+        if: inputs.scenarios != ''
+        run: |
+          if ! command -v mkfs.btrfs >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install --yes --no-install-recommends btrfs-progs
+          fi
+
+      # The script of this workflow and not the one of the commit.
+      - name: Checkout the script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: .context/try
+          sparse-checkout: scripts/try.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Run them
+        env:
+          TRY_TESTS: ${{ inputs.tests }}
+          TRY_CRATES: ${{ inputs.crates }}
+          TRY_SCENARIOS: ${{ inputs.scenarios }}
+          TRY_ROUNDS: ${{ inputs.rounds }}
+        run: .context/try/scripts/try.sh job
