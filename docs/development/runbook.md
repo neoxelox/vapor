@@ -249,7 +249,8 @@ and `VAPOR_PRIVATE_WORDS` names another one.
 Before each push the hook runs `./scripts/words.sh push <remote>`. It looks
 at every commit that no branch of that remote has, as far as this clone
 knows: the lines and the names of files that it adds, its message, and its
-author. Of a merge it looks at what the merge itself wrote. It also looks at
+author. Of a merge it looks at what the merge itself wrote, and it refuses a
+merge of more than two branches, where git does not say that. It also looks at
 the name of the branch or the tag. A word that a later commit takes out again
 is found too, because the older commit goes public with it. One hit refuses
 the push:

@@ -46,9 +46,12 @@ import ast, codecs, re, subprocess, sys, unicodedata
 def stop(text):
     sys.exit(f"[words] {text}. Nothing was checked.")
 
-# What is no UTF-8 is read as Latin-1, and UTF-16 as what is left with no NUL.
+# What is no UTF-8 is read as Latin-1. UTF-16 has a mark at its start, and a
+# part of such a file is what is left with no NUL.
 codecs.register_error("latin-1", lambda error: (error.object[error.start:error.end].decode("latin-1"), error.end))
 def text_of(data):
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return data.decode("utf-16", "replace")
     return data.decode("utf-8", "latin-1").replace("\0", "")
 
 # An accent can be one character or two, and both look the same.
@@ -96,9 +99,10 @@ def look_at_lines(text, place, first=1, after=""):
 
 # A name that holds a word is not printed either.
 def name_of(path):
-    if any(lines for _, lines in hits_in(path)):
+    shown = "".join(letter if letter.isprintable() else "?" for letter in path)
+    if any(lines for name in (path, shown) for _, lines in hits_in(name)):
         return "a file whose name holds one"
-    return "".join(letter if letter.isprintable() else "?" for letter in path)
+    return shown
 
 def git(*command):
     done = subprocess.run(["git", *command], capture_output=True)
@@ -112,6 +116,9 @@ SHOW = ["-c", "core.quotePath=true", "show", "--format=", "--remerge-diff", "--n
 
 def look_at_commit(commit):
     of_it = f"commit {commit[:12]}"
+    # Git does not say what such a merge wrote itself.
+    if len(git("rev-list", "--no-walk", "--parents", commit).split()) > 3:
+        stop(f"{of_it} joins more than two branches")
     text = text_of(git("show", "--no-patch", "--no-show-signature", "--format=%an%n%ae%n%cn%n%ce%n%B", commit)).split("\n", 4)
     look("\n".join(text[:4]), f"the author or the committer of {of_it}")
     look_at_lines(text[4], f"the message of {of_it}")
@@ -120,7 +127,7 @@ def look_at_commit(commit):
     # Only what the commit adds, also when a later one takes it out again.
     # `--text` reads the bytes of a picture too.
     path, first, added = "", 0, []
-    for row in git(*SHOW, "--patch", "--text", "--unified=0", "--no-ext-diff", "--no-textconv",
+    for row in git(*SHOW, "--patch", "--text", "--unified=0", "--inter-hunk-context=0", "--no-ext-diff", "--no-textconv",
                    "--src-prefix=a/", "--dst-prefix=b/", commit).split(b"\n") + [b"@@"]:
         if row.startswith(b"+") and added is not None:
             added.append(row[1:])

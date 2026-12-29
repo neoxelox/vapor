@@ -32,7 +32,7 @@ prepare() {
   mkdir -p "$here/scripts" "$here.home"
   cp "$ROOT_DIR/scripts/hooks.sh" "$ROOT_DIR/scripts/words.sh" "$here/scripts/"
   export HOME="$here.home" VAPOR_PRIVATE_WORDS="$here.list"
-  printf '# invented\nplum-harbor\n\nQuiet Lantern\nibis\ncafé verde\nsam@example.org\n@plum.example\n/plum/\n' >"$here.list"
+  printf '# invented\nplum-harbor\n\nQuiet Lantern\nibis\ncafé verde\nsam@example.org\n@plum.example\n/plum/\nverde?verde\n' >"$here.list"
   git init --quiet --bare "$here.git"
   git init --quiet --initial-branch=main "$here"
   cd "$here"
@@ -47,6 +47,7 @@ prepare() {
   git switch --quiet -c work
   # The settings of a person do not change what the script reads.
   git config diff.noprefix true
+  git config diff.interHunkContext 9
   git config color.ui always
   git config core.quotePath true
 }
@@ -121,6 +122,18 @@ case_each_place_of_a_commit_is_looked_at() {
   commit
   is_refused "the name of a file of commit" "a file whose name holds one, line 1, in commit"
 
+  # The sign in place of a control character makes a word of the list.
+  prepare sign
+  echo "an ibis" >"$(printf 'verde\tverde.txt')"
+  commit
+  is_refused "a file whose name holds one, line 1, in commit"
+
+  # A phrase with a tab in it is shown in no other form either.
+  prepare tab
+  echo "an ibis" >"$(printf 'quiet\tlantern.txt')"
+  commit
+  is_refused "the name of a file of commit" "a file whose name holds one, line 1, in commit"
+
   # Git writes such a name in quotes, with a letter for the tab.
   prepare quotes
   echo "an ibis" >"$(printf 'a\tibis "x".txt')"
@@ -191,7 +204,20 @@ case_a_word_counts_in_each_form() {
   printf 'i\0b\0i\0s\0\n\0' >utf-16.txt
   printf 'caf\351 verde\n' >latin-1.txt
   commit
-  is_refused "utf-16.txt, line 1" "latin-1.txt, line 1"
+  printf '\377\376i\0b\0i\0s\0\n\0' >utf-16-with-its-mark.txt
+  git add -A
+  git commit --quiet --amend -m work
+  is_refused "utf-16.txt, line 1" "latin-1.txt, line 1" "utf-16-with-its-mark.txt, line 1"
+
+  # Two lines that the commit adds, with an old one between them, are no
+  # phrase. Each one has its own number.
+  prepare apart
+  printf 'a\nb\nc\n' >apart.txt
+  commit
+  git -c core.hooksPath=/dev/null push --quiet origin HEAD:refs/heads/apart
+  printf 'the quiet\nb\nlantern\nand an ibis\n' >apart.txt
+  commit
+  is_refused "apart.txt, line 4"
 }
 
 # What another branch of the remote has is public, and what another remote
@@ -239,6 +265,21 @@ case_a_merge_counts_for_what_it_wrote() {
   git add -A
   git commit --quiet --amend -m merge
   is_pushed
+  # Git cannot say what a merge of three branches wrote itself.
+  git branch left
+  git switch --quiet -c right
+  echo right >right.txt
+  commit
+  git switch --quiet left
+  echo left >left.txt
+  commit
+  git switch --quiet work
+  echo work >work.txt
+  commit
+  git merge --quiet -m three left right >/dev/null
+  ! git push origin HEAD:refs/heads/three >"$out" 2>&1 || fail "a merge of three went through"
+  grep -q 'joins more than two branches' "$out" || fail "$(cat "$out")"
+  git reset --quiet --hard HEAD~1
   # A change of a public file keeps its public name.
   echo "one more line" >>ibis/public.txt
   commit
