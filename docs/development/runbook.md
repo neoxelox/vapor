@@ -23,6 +23,7 @@
 - Format both stacks: `./scripts/format.sh`
 - Format check both stacks: `./scripts/format.sh check`
 - Test both stacks: `./scripts/test.sh` (`--changed` for what the next commit changes only, `--no-run` to compile the tests and run none)
+- A few tests or scenarios of a pushed branch on a Linux machine of GitHub, which takes no turn on this one: `./scripts/try.sh --tests "<part of a name> ..."` or `--scenarios S137,S208`, with `--rounds <n>` to run them more than once and `--crates <names>` for tests outside the daemon. It prints only what is red. The logs are public
 - Sync `assets/` (locale catalogs, brand images) into every app surface: `./scripts/resources.sh`
 - Install the git hooks for a commit and for a push: `./scripts/hooks.sh` (uninstall: `./scripts/hooks.sh uninstall`)
 - Look for private words in a text before it goes to GitHub, such as the description of a pull request: `./scripts/words.sh file <file>...` ("Private words", below)

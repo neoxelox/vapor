@@ -55,6 +55,21 @@ that no test has gives a green run of 0 tests.
 bash scripts/tests/<name>.sh
 ```
 
+**Run them on GitHub when the line of the builds on your machine is long.**
+Push the branch, which needs no pull request, and then:
+
+```
+./scripts/try.sh --tests "<part of a name> <another one>" --rounds 5
+./scripts/try.sh --tests all --crates vapor-providers
+./scripts/try.sh --scenarios S137,S208
+```
+
+It tests the branch as it is on GitHub, on Linux, takes no turn on your
+machine, and prints only what is red. A name that no test has and a scenario
+that Linux skips are red. What only a Mac shows stays on your machine or in a
+guest: the watcher, volumes, and the app. The logs are public, so it never runs
+with the Google Drive test account.
+
 `./scripts/test.sh --changed` runs all the tests of what you changed. It
 is there for a red run of GitHub that you look into.
 
