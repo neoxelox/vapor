@@ -12310,10 +12310,13 @@ impl DaemonRuntime {
             .map(|intent| (intent.path.clone(), intent.kind, intent.last_observed_at))
             .collect();
         // What a surface says of the bytes that are left. A scan offers the
-        // sizes that it saw, and nobody looked at these files yet.
+        // sizes that it saw, and nobody looked at these files yet. A program
+        // that saves gives its new file the name of the old one, which comes
+        // as a rename.
+        let goes_up = [PendingIntentKind::Upload, PendingIntentKind::Rename];
         let sizes = claimed
             .iter()
-            .filter(|intent| intent.kind == PendingIntentKind::Upload)
+            .filter(|intent| goes_up.contains(&intent.kind))
             .filter_map(|intent| {
                 let found = std::fs::symlink_metadata(&intent.path).ok()?;
                 found.is_file().then(|| (intent.path.clone(), found.len()))

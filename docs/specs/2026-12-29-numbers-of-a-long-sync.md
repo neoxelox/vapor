@@ -56,5 +56,9 @@ done, how much is left, about how long it takes, and whether it moves.
 - The size of a file is the one that it had when a scan found it, or when the
   watcher reported it last. A file that grows counts with its old size until the
   watcher reports the new one.
+- A file that another device added has no size until its download begins, so
+  `bytesLeft` can be too small for some seconds. A scan knows its size.
+- When a user gives a synced folder another name, its files count with their
+  bytes until the folder has the new name in the cloud, although no byte moves.
 - After a restart in a round that is not the first sync, the numbers begin
   again with the files that still wait.

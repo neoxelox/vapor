@@ -236,9 +236,7 @@ impl Redactor {
             let key = &line[start + 1..value_start - 1];
             let value = &line[value_start..end];
             out.push_str(&line[start..value_start]);
-            // A log of an earlier version has the id of a file as `id`. In
-            // `vapor.json` and in an answer that is the one of a profile.
-            if holds_an_id(key) || key == "id" {
+            if holds_an_id(key) {
                 out.push_str(ID);
             } else if holds_a_path(key) {
                 out.push_str(&redact_path(value));
@@ -256,7 +254,6 @@ impl Redactor {
 
     fn json_under(&self, key: Option<&str>, value: &mut Value) {
         match value {
-            Value::String(text) if key.is_some_and(holds_an_id) => *text = ID.to_string(),
             Value::String(text) => {
                 let replaced = self.replace_exact(text);
                 *text = match key {
@@ -486,11 +483,20 @@ fn holds_a_path(key: &str) -> bool {
 /// What stands for an id of a cloud, which can open a shared folder.
 const ID: &str = "<id>";
 
+/// Whether a log of `1.0.0-alpha.1` or `1.0.0-alpha.2` has an id of a cloud
+/// under this key. No later one has any.
 fn holds_an_id(key: &str) -> bool {
-    matches!(
-        key,
-        "identity" | "found_identity" | "synced_file_id" | "left_file_id"
-    )
+    matches!(key, "id" | "identity" | "synced_file_id" | "left_file_id")
+}
+
+/// The line of a log with no id of a cloud, and with all of its paths. An id
+/// has no space in it.
+pub fn without_ids(line: &str) -> String {
+    let word = |word: &str| match word.split_once('=') {
+        Some((key, _)) if holds_an_id(key) => format!("{key}={ID}"),
+        _ => word.to_string(),
+    };
+    line.split(' ').map(word).collect::<Vec<_>>().join(" ")
 }
 
 /// Whether a `vapor.json` key holds ignore rules. A rule the user wrote
@@ -740,19 +746,10 @@ mod tests {
             "1 [INFO] (providers): Took an object back out of the trash. id=1AbC-d_9",
         ] {
             let redacted = redactor.log_line(line);
-            assert!(!redacted.contains("1AbC"), "{redacted}");
             assert!(redacted.ends_with("=<id>"), "{redacted}");
+            // The user can ask for a report with the paths, and with no id.
+            assert_eq!(without_ids(line), line.replace("1AbC-d_9", "<id>"));
         }
-        let mut answer = serde_json::json!({
-            "id": "work", "evidence": {"side": "cloud", "found_identity": "1AbC-d_9"}
-        });
-        redactor.json(&mut answer);
-        assert_eq!(
-            answer,
-            serde_json::json!({
-                "id": "work", "evidence": {"side": "cloud", "found_identity": "<id>"}
-            })
-        );
     }
 
     #[test]

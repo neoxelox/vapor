@@ -4376,6 +4376,7 @@ mod tests {
                         WatchEventKind::Created => crate::fs_events::FsEventKind::Created,
                         WatchEventKind::Modified => crate::fs_events::FsEventKind::Modified,
                         WatchEventKind::Removed => crate::fs_events::FsEventKind::Removed,
+                        WatchEventKind::Renamed => crate::fs_events::FsEventKind::Renamed,
                         _ => crate::fs_events::FsEventKind::Other,
                     },
                     observed_at,
@@ -4503,7 +4504,12 @@ mod tests {
             std::fs::create_dir_all(&folder).expect("a folder");
             let path = folder.join(format!("{file}.bin"));
             std::fs::write(&path, vec![b'x'; file]).expect("a file");
-            fixture.record_local_event("work", &path, WatchEventKind::Created);
+            // Many programs write a file under another name first.
+            let event = match file % 3 {
+                0 => WatchEventKind::Renamed,
+                _ => WatchEventKind::Created,
+            };
+            fixture.record_local_event("work", &path, event);
             bytes += file as u64;
         }
         // One file is gone before anything looks at it, and one grows.
