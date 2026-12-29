@@ -90,17 +90,6 @@ pub(crate) fn look_at_changes(
     Ok(changes.places.is_empty())
 }
 
-/// What tells `rules` from other rules, as one short text.
-pub(crate) fn digest(rules: &EventPathFilter) -> String {
-    use sha2::{Digest, Sha256};
-    let mut digest = Sha256::new();
-    for rule in rules.signature() {
-        digest.update(rule.as_bytes());
-        digest.update([0]);
-    }
-    format!("{:x}", digest.finalize())
-}
-
 /// Marks the rows that one of `rules` hides among the next `limit` ones of
 /// `pass`, in the order of their paths, and moves the pass on. `true` once it
 /// looked at each row.

@@ -16,6 +16,7 @@ in its pull request and in the documents under `docs/`.
 - An edit in a folder whose name you just changed from `docs` to `Docs` keeps its place. It could become a conflict copy next to the old text, and a file that you removed there could come back.
 - Files that you save in a renamed folder, while a large file in it still goes up, no longer hold a first sync back. The other files stood still until the large one was done.
 - Files keep going up while Vapor scans folders. In a large first sync with somebody at the device, nothing moved for many minutes while the scans of many folders waited for each other. A scan that waits says so, and no longer shows as "Retrying".
+- Vapor needs much less memory for a folder with many projects. Each `.gitignore` and `.vaporignore` in it cost memory, and a few hundred of them took hundreds of megabytes.
 - Sync no longer stops for a moment, with a warning about `deviceId` in the log, when another program saves `vapor.json` at the moment that Vapor reads it.
 - A new one-way profile with an empty folder asks one question. It asked two, one after the other.
 - The copy of a git repository in the cloud is whole. An ignore rule such as `logs/` or `build/` also hid the reflogs and a branch `build/x` in `.git`. These parts go up after the update. So does the whole `.git` of a project whose `.gitignore` has `*`. A rule that names `.git` still counts, and `*` in a `.vaporignore` too.

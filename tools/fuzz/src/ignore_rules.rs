@@ -51,8 +51,8 @@ pub fn ignore_rules(data: &[u8]) {
     let filter = filter_with(&root, &lines, None);
     let again = filter_with(&root, &lines, None);
     assert_eq!(
-        filter.signature(),
-        again.signature(),
+        filter.digest(),
+        again.digest(),
         "two builds of the same rules differ"
     );
 
@@ -181,8 +181,8 @@ fn literal_rule(relative: &Path) -> Option<String> {
 
 /// A rule that names a path, written last, decides it: the path is out
 /// of sync, and a `!` rule brings it back unless a folder above it is
-/// out. A rule set that loses a rule on the way (a glob set that fails
-/// to build, a name that the escape does not keep) breaks this.
+/// out. A rule set that loses a rule on the way (a name that the escape
+/// does not keep) breaks this.
 fn last_rule_decides(root: &Path, lines: &[String], relative: &Path, pattern: &str) {
     let path = root.join(relative);
     let with_last = |last: String| filter_with(root, lines, Some(last));

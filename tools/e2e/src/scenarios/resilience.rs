@@ -345,6 +345,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: numbers_of_a_first_sync,
         },
         Scenario {
+            id: "S352",
+            name: "many-ignore-files-cost-little-memory",
+            proves: "300 projects, each with an ignore file of its own, sync while the daemon holds less than 150 MiB of memory, and the rules of each one hide its files",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: many_ignore_files_cost_little_memory,
+        },
+        Scenario {
             id: "S35",
             name: "vapord-binary",
             proves: "the shipped vapord binary starts, syncs, and shuts down cleanly like vapor run",
@@ -422,6 +430,59 @@ fn cpu_seconds(pid: u32) -> Result<f64, Failure> {
         seconds = seconds * 60.0 + value;
     }
     Ok(days * 86_400.0 + seconds)
+}
+
+/// Memory of the process that is in RAM now, in MiB: `ps -o rss`, which
+/// counts in KiB on macOS and on Linux. On Linux that is the `VmRSS` of the
+/// kernel. macOS leaves out the pages that it compressed, so a Mac that is
+/// short of memory shows less than the process holds, and never more.
+fn memory_mebibytes(pid: u32) -> Result<u64, Failure> {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .output_in_turn()?;
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let kibibytes: u64 = text
+        .parse()
+        .map_err(|_| Failure::new(format!("cannot read the memory of {pid}: {text:?}")))?;
+    Ok(kibibytes / 1024)
+}
+
+fn many_ignore_files_cost_little_memory(ctx: &mut Ctx) -> Result<(), Failure> {
+    const PROJECTS: usize = 300;
+    const MOST: u64 = 150;
+    const RULES: &str = "logs\n*.log\nnpm-debug.log*\nyarn-debug.log*\nreport.[0-9]*.json\npids\n\
+        *.pid\n*.seed\ncoverage\n*.lcov\nbower_components\nbuild/Release\nnode_modules/\n\
+        *.tsbuildinfo\n.eslintcache\n*.tgz\n.env\n.env.*\n!.env.example\n/dist\n__pycache__/\n\
+        *.py[cod]\n*.egg-info/\n.coverage.*\n";
+    let home = ctx.primary.clone();
+    for project in 0..PROJECTS {
+        let folder = home.local.join(format!("projects/p{project:03}"));
+        let rules = format!("{RULES}own-{project}.txt\n");
+        write_file(&folder.join(".gitignore"), rules)?;
+        write_file(&folder.join(format!("own-{project}.txt")), "hidden\n")?;
+        write_file(&folder.join("src/main.rs"), format!("// {project}\n"))?;
+    }
+    // The oracle reads no ignore file.
+    ctx.oracle_ignore("own-*.txt");
+    let daemon = start_primary(ctx)?;
+    let pid = ctx.daemon(daemon).pid();
+    let mut most = 0;
+    ctx.wait_until(CONVERGE_TIMEOUT * 3, "each project in the cloud", || {
+        most = most.max(memory_mebibytes(pid).unwrap_or(0));
+        (0..PROJECTS).all(|project| {
+            let folder = home.cloud.join(format!("projects/p{project:03}"));
+            folder.join("src/main.rs").exists() && folder.join(".gitignore").exists()
+        })
+    })?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    most = most.max(memory_mebibytes(pid)?);
+    ctx.note(format!("the daemon held at most {most} MiB"));
+    ensure!(most < MOST, "the daemon held {most} MiB");
+    for project in 0..PROJECTS {
+        let hidden = format!("projects/p{project:03}/own-{project}.txt");
+        ensure!(!home.cloud.join(&hidden).exists(), "{hidden} went up");
+    }
+    Ok(())
 }
 
 fn bandwidth_wait_is_quiet(ctx: &mut Ctx) -> Result<(), Failure> {

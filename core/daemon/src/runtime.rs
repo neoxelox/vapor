@@ -3360,7 +3360,7 @@ impl DaemonRuntime {
             self.looked_for_an_open_pass = true;
             let number = filter.rules_number();
             let in_force = filter.with_rules_between(number - 1, number, |rules| {
-                rules.last().map(|rules| crate::rule_marks::digest(rules))
+                rules.last().map(|rules| rules.digest().to_string())
             });
             // The rows of a folder that moved waited, under the rules that are in
             // force now: the first pass asks about every row, and that is all.
@@ -3433,7 +3433,7 @@ impl DaemonRuntime {
                 None => last,
             };
             let (sets, digest) = filter.with_rules_between(last, pass.upto, |rules| {
-                let newest = rules.last().map(|rules| crate::rule_marks::digest(rules));
+                let newest = rules.last().map(|rules| rules.digest().to_string());
                 (rules.len(), newest.unwrap_or_default())
             });
             let known = self.state_db.state(key)?.map(|known| known.value);
