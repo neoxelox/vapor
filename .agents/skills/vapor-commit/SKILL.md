@@ -17,8 +17,8 @@ license: GPL-3.0-only
   characters. Body: what was wrong, what changed, what a user sees.
 - Types, labels, and the categories `.github/release.yml` gives them in
   GitHub's generated notes. The published release notes are the
-  `CHANGELOG.md` section (`vapor-release`), so the `Unreleased` line is
-  the text a user reads:
+  `CHANGELOG.md` section (`vapor-release`), and it is made of the files
+  under `.changelogs/`, so the line in that file is the text a user reads:
 
 | Type | Label | Category |
 |---|---|---|
@@ -44,8 +44,7 @@ license: GPL-3.0-only
   a merge, and a revert. It does not start it for a cherry-pick, a merge,
   or a revert with no conflict, or for any step of a rebase, so after
   those nothing checked the tree.
-- Do the `vapor-docs` duties, the `CHANGELOG.md` `Unreleased` line
-  included.
+- Do the `vapor-docs` duties, the file under `.changelogs/` included.
 - Read `git status --porcelain --untracked-files=all`. Stage the
   intended paths by name. Never commit `.env`, build output, or editor
   state.

@@ -330,6 +330,33 @@ test_requires_matching_changelog_entry() {
   assert_equals "$version" "0.1.0" "missing changelog VERSION"
 }
 
+# The lines of the version come from the files of the pull requests, and a person
+# reads them before the release commit.
+test_collects_the_changelog_files_first() {
+  local repo output
+  repo="$(make_published_repo "0.1.0")"
+  cp "$ROOT_DIR/scripts/changelog.sh" "$repo/scripts/"
+  mkdir "$repo/.changelogs"
+  echo "How to write one." >"$repo/.changelogs/README.md"
+  printf '### Fixed\n\n- A line of a pull request.\n' >"$repo/.changelogs/a-change.md"
+  git -C "$repo" add -A
+  git -C "$repo" commit -qm "fix: a change"
+
+  # Another commit can hold one more file.
+  assert_refused "$repo" "origin/main" "a main that is not on GitHub" set 0.2.0
+  [[ -f "$repo/.changelogs/a-change.md" ]] || fail "it collected on another main"
+
+  git -C "$repo" push -q origin main
+  assert_refused "$repo" "read the section [0.2.0]" "the first call" set 0.2.0
+  assert_contains "$(cat "$repo/CHANGELOG.md")" "- A line of a pull request." "the collected line"
+  assert_equals "$(ls "$repo/.changelogs")" "README.md" "the files after the first call"
+
+  output="$(cd "$repo" && ./scripts/version.sh set 0.2.0)"
+  assert_equals "$(git -C "$repo" status --porcelain)" "" "the checkout after the release commit"
+  assert_equals "$(git -C "$repo" show --format= --name-status HEAD | tr '\t\n' ' ,')" \
+    "D .changelogs/a-change.md,M CHANGELOG.md,M Cargo.toml,M VERSION," "the release commit"
+}
+
 test_set_commits_on_a_release_branch_and_leaves_main() {
   local repo output main_before origin_before
   repo="$(make_published_repo "0.1.0")"
@@ -659,6 +686,7 @@ test_tag_refuses_a_tree_that_the_gate_did_not_test() {
 TESTS=(
   test_rejects_dirty_worktree_except_changelog
   test_requires_matching_changelog_entry
+  test_collects_the_changelog_files_first
   test_set_commits_on_a_release_branch_and_leaves_main
   test_prerelease_command_moves_along_the_current_prerelease
   test_refuses_a_version_that_sorts_lower

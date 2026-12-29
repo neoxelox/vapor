@@ -7,7 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 One line for each change a user can notice. The detail of each one is
-in its pull request and in the documents under `docs/`.
+in its pull request and in the documents under `docs/`. The newest lines
+are in files of their own under `.changelogs/` until the next version.
 
 ### Added
 

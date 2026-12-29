@@ -338,7 +338,8 @@ ensure_clean_worktree_except_changelog() {
       path="${path##* -> }"
     fi
 
-    if [[ "$path" != "CHANGELOG.md" ]]; then
+    # The lines of the version moved from their files into CHANGELOG.md.
+    if [[ "$path" != "CHANGELOG.md" && "$status_line" != ?D" .changelogs/"* && "$status_line" != "D  .changelogs/"* ]]; then
       dirty_paths+=("$path")
     fi
   done < <(git -C "$ROOT_DIR" status --porcelain=v1 --untracked-files=all)
@@ -368,6 +369,22 @@ PY
   then
     die "CHANGELOG.md missing section for [$version]"
   fi
+}
+
+# Each pull request left its line in a file (scripts/changelog.sh). They go into
+# the section of the version, and then a person reads it: the section is the text
+# of the release.
+collect_changelog() {
+  local version="$1" file left=false
+  for file in "$ROOT_DIR"/.changelogs/*.md; do
+    [[ ! -f "$file" || "${file##*/}" == README.md ]] || left=true
+  done
+  [[ "$left" == true ]] || return 0
+
+  read_remote_refs "$(release_branch_name "$version")" "v$version"
+  ensure_main_matches_origin
+  "$ROOT_DIR/scripts/changelog.sh" collect "$version" || die "the lines of the version are not in CHANGELOG.md"
+  die "read the section [$version] of CHANGELOG.md, make it short, and run the same command again"
 }
 
 # Reads REMOTE_HAS_TAG, so read_remote_refs runs first.
@@ -416,6 +433,7 @@ prepare_release_version() {
   branch="$(release_branch_name "$version")"
   ensure_on_main
   ensure_clean_worktree_except_changelog
+  collect_changelog "$version"
   ensure_changelog_entry_exists "$version"
   read_remote_refs "$branch" "v$version"
   ensure_main_matches_origin
@@ -426,6 +444,10 @@ prepare_release_version() {
 
   if [[ -f "$CARGO_LOCK" ]]; then
     staged_paths+=(Cargo.lock)
+  fi
+
+  if [[ -d "$ROOT_DIR/.changelogs" ]]; then
+    staged_paths+=(.changelogs)
   fi
 
   git -C "$ROOT_DIR" add "${staged_paths[@]}"

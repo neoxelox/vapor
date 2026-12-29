@@ -47,7 +47,7 @@ Release invariants:
 - `Cargo.toml` synced from `VERSION` via `./scripts/version.sh`.
 - `Cargo.lock` refreshed after the version change so workspace package versions stay aligned.
 - Run release preparation from a `main` that equals `origin/main`.
-- Before invoking `./scripts/version.sh`, the worktree must be clean except for `CHANGELOG.md`.
+- Before invoking `./scripts/version.sh`, the worktree must be clean except for `CHANGELOG.md` and the removed files of `.changelogs/`.
 - A quiet `main`: nothing else merges between the release gate and the merge of the release pull request.
 - The platform's GitHub Environment (`release-macos`; `release-windows` /
   `release-linux` when those surfaces ship) exists, and its protections were
@@ -273,13 +273,17 @@ tests is the tree that merges, and the tag step checks it.
    - Choose the target version. `./scripts/version.sh current` prints
      the current one.
    - Update `CHANGELOG.md`:
-     - Move items from `Unreleased` into a new `## [<VERSION>] - YYYY-MM-DD` section.
+     - The first call of `./scripts/version.sh` in step 2 puts the lines of
+       the version there: the files of `.changelogs/` in the order of their
+       merges, after what stands under `Unreleased`. It removes the files
+       and stops, so that somebody reads the section `## [<VERSION>] -
+       YYYY-MM-DD`. `./scripts/changelog.sh show` prints the lines before.
      - Keep the section short: one line for each change a user can
        notice. GitHub refuses a release body over 125 000 characters;
        the workflow cuts a longer section at a line end and links the
        changelog, so a long section costs the reader, not the release.
    - Ensure docs and CI references are current.
-   - Confirm only `CHANGELOG.md` is dirty.
+   - Confirm that only `CHANGELOG.md` and the removed files of `.changelogs/` are dirty, and call the command of step 2 again.
 
 2. Run release preparation
    - Run one `./scripts/version.sh` command:
@@ -610,8 +614,8 @@ see a release that a person deleted. So the rules are:
 ## Release checklist
 
 - [ ] The search for lost files ran on the `main` of the release (`search.yml`), and each red run is read.
-- [ ] Changelog entry exists for target version.
-- [ ] Worktree is clean except for `CHANGELOG.md` before running `./scripts/version.sh`, on a `main` that equals `origin/main`.
+- [ ] `CHANGELOG.md` has the section of the target version, somebody read it, and `.changelogs/` holds only its `README.md`.
+- [ ] Worktree is clean except for `CHANGELOG.md` and the removed files of `.changelogs/` before running `./scripts/version.sh`, on a `main` that equals `origin/main`.
 - [ ] `./scripts/version.sh ...` created commit `release: v$(cat VERSION)` on the branch `release/v$(cat VERSION)`.
 - [ ] `./scripts/release.sh` passed on that commit (the immutable releases setting, the installer of the last release, the Google Drive latency cases, `format`, `lint`, `test`, e2e for every provider, the app against Google Drive in a guest, the e2e scenarios with a disk image in a guest, the Google Drive soak cell, the stories of a person on Google Drive, Tier VM).
 - [ ] No fix was committed on `main` for this release; every gate fix went through a pull request.

@@ -186,7 +186,7 @@ so one commit subject must be able to describe it (`vapor-commit`).
   name what the PR that merges second must do.
 - **Shared files:** some files get a line from almost every stage.
   Name them in each brief. A worker adds only its own lines there:
-  `CHANGELOG.md` (`Unreleased`), `docs/tasks/*.md`,
+  `docs/tasks/*.md`,
   `docs/specs/README.md`, the scenario group files
   (`tools/e2e/src/scenarios/*.rs`, `tools/vm/src/scenarios/*.rs`) with
   their catalogs (`docs/development/e2e-verification.md`,
@@ -194,10 +194,10 @@ so one commit subject must be able to describe it (`vapor-commit`).
   `core/shared/src/constants.rs` with its Swift mirror,
   `assets/locales/en.json`, and the accessibility identifiers
   (`AccessibilityID.swift`, `tools/vm/src/scenario.rs`).
-- **Changelog anchor:** two PRs that both add their line at the end of
-  one group of `CHANGELOG.md` `Unreleased` conflict. Give each stage
-  an anchor, a line that is in `Unreleased` now and that no other open
-  stage has, and the stage puts its line right after it.
+- **Finished tasks:** a stage takes none out of `docs/tasks/`. You do it
+  one time a day, in one PR for all the merges since the last one, from
+  the tasks that each PR names (owner, 2026-12-29). The changelog needs
+  nothing from you: each PR has its own file under `.changelogs/`.
 - **Numbers that two stages can both take:** a Tier E2E scenario id
   (`Sxx`), a Tier VM scenario id (`Vxx`), a task id in
   `docs/tasks/*.md`, a decision number (`Dn`) or a round of a spec, the
@@ -477,7 +477,7 @@ Include:
 4. the invariants of `AGENTS.md` §3 to §6 that the stage touches, and
    the decisions and contracts that it depends on;
 5. its owned files, the files that other workers own, the shared
-   files, the numbers that you gave it, and its changelog anchor;
+   files, and the numbers that you gave it;
 6. local run isolation (below);
 7. the owner's request for the PR: the sentence of the approval
    card, the owner's reply, word for word, and its date. Then: "Open
@@ -667,8 +667,9 @@ worker's claim is not evidence. Check it.
   - check that the tests and scenarios of the change really ran and
     passed (the PR body, the scenario output), and that a new
     scenario covers each new behaviour;
-  - check the documentation duties of `vapor-docs`: one `CHANGELOG.md`
-    line, the tasks closed, each related finding inside the changed
+  - check the documentation duties of `vapor-docs`: the file
+    under `.changelogs/`, the names of the tasks that it closes, each
+    related finding inside the changed
     functions fixed, each one outside them sent to you for a small PR
     after it, and each other one added as a TODO task or a BACKLOG
     entry;

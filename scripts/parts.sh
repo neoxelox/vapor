@@ -136,6 +136,7 @@ vapor_parts_of() {
       scripts/titles.sh | scripts/try.sh)
       name="${file##*/}"; echo "script ${name%.sh}"; known=true
       ;;
+    scripts/changelog.sh) echo "script changelog"; echo "script version"; known=true ;;
     scripts/ran.sh) echo "script scope"; echo "script proof"; known=true ;;
     scripts/words.sh) echo "script words"; echo "script try"; known=true ;;
     # The test of the lock is the only one that they have.

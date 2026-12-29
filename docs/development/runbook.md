@@ -29,6 +29,7 @@
 - Look for private words in a text before it goes to GitHub, such as the description of a pull request: `./scripts/words.sh file <file>...` ("Private words", below)
 - Version helper: `./scripts/version.sh`
 - Release gate (the immutable releases setting of the repository, the last release with an installer, the latency cases against Google Drive, which need a link of 60 Mbit/s in each direction, format check, lint, Tier 1, the e2e suite once per provider, the app against Google Drive in a macOS guest, the e2e scenarios with a disk image in a macOS guest, a soak cell of 30 minutes against Google Drive, 15 minutes of what a person does with files there, and the Tier VM suite; the setting needs the `gh` sign-in of an admin of the repository, the Google Drive legs need the sign-in of the test account, which `./scripts/e2e.sh --drive-sign-in` renews, and the three legs in a guest need Tart and the guest image): `./scripts/release.sh`; with the installer of the last release, which the gate needs when a published release holds one: `./scripts/release.sh --previous <installer>`; to go on where a gate stopped: `./scripts/release.sh --resume`
+- The lines of the next version, one file for each pull request (`.changelogs/README.md`): `./scripts/changelog.sh show` prints them, and `check` looks at their form and says when a change of what ships has none
 - Release body for a version (the changelog section, cut at GitHub's limit): `./scripts/notes.sh <version>`
 - Whether each published release still holds its installers (reads GitHub with `gh`; release preflight runs it): `./scripts/rollback.sh`; the same for a draft before its publish: `./scripts/rollback.sh --draft <tag>`; the tag of the last published release that holds an asset: `./scripts/rollback.sh --last <asset>`
 - What a CI job runs for a change (`docs/ci/overview.md`): `./scripts/scope.sh <lint|test|build> <macos|linux|windows>` (with several runner labels, such as `macos-latest ubuntu-latest`, it also says which runner each job takes)
@@ -163,8 +164,8 @@ what `./scripts/test.sh --changed` runs when you ask for it:
 | The workspace `Cargo.toml`, `Cargo.lock`, `VERSION`, a toolchain file, the scripts of these checks, or a file that no rule names | everything | everything | everything |
 
 The text checks always run: the locale catalogs parse, the titles of the
-Mac app are in title case, and no tracked file holds an em dash. The
-check of the titles (`scripts/titles.sh`) finds the texts of buttons,
+Mac app are in title case, no tracked file holds an em dash, and the
+files under `.changelogs/` have their form. The check of the titles (`scripts/titles.sh`) finds the texts of buttons,
 menu items, tabs, windows, sections, and notifications in the Swift
 sources. It does not see a label or a sentence in title case, the title
 of a sheet, a control that is made in a new way, or a text that the
@@ -286,7 +287,7 @@ file whose name holds one has no name in the output.
 - Scripts default `VAPOR_DIR` to repo-local `./.vapor` for local dev and test ergonomics.
 - Scripts default `VAPOR_ENV` to `dev` (and `prod` for `./scripts/build.sh package`).
 - `VERSION` is the release version source-of-truth; wrapper scripts fail fast when `Cargo.toml` is out of sync with it.
-- `./scripts/version.sh` is the release-prep entrypoint: it requires a clean `main` branch except for `CHANGELOG.md`, equal to `origin/main`, then writes `VERSION`, syncs Cargo, and creates the `release: v...` commit on a new branch, `release/v...`, for a pull request. After the merge, `./scripts/version.sh tag` tags the merged commit (`docs/operations/release-process.md`).
+- `./scripts/version.sh` is the release-prep entrypoint: it requires a clean `main` branch except for `CHANGELOG.md`, equal to `origin/main`. The first call puts the files of `.changelogs/` into the section of the version and stops, so that somebody reads it. The second one writes `VERSION`, syncs Cargo, and creates the `release: v...` commit on a new branch, `release/v...`, for a pull request. After the merge, `./scripts/version.sh tag` tags the merged commit (`docs/operations/release-process.md`).
 - Override runtime root with `VAPOR_DIR=/path/to/vapor ./scripts/test.sh` (same for build, lint, and format).
 - A raw `cargo test` or `cargo run` in the checkout gets `VAPOR_DIR=./.vapor` and `VAPOR_ENV=dev` from `.cargo/config.toml`; a value that the shell sets wins. A debug binary run with neither variable set, outside cargo, uses the `.vapor` of the checkout that built it and never `~/.vapor`, and so do a debug build of the app and a raw `swift test`. A release binary has no such fallback, and no path of the checkout in it.
 - On a contributor's Mac, no test and no command reaches the launchd jobs of the real install from a sandbox: the CLI refuses a `HOME` that is not the home of the account, and a job whose definition names another runtime directory. A test of the real service runs in a Tier VM guest.

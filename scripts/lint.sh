@@ -101,6 +101,9 @@ lint_texts() {
   # The titles of the Mac app are in title case (AGENTS.md §8.7).
   "$ROOT_DIR/scripts/titles.sh"
 
+  # The lines of the next version, and whether this change has one.
+  "$ROOT_DIR/scripts/changelog.sh" check
+
   # No tracked text file holds an em dash (AGENTS.md §8.11). The
   # character is written as bytes here so this file passes its own check.
   em_dash=$'\xe2\x80\x94'

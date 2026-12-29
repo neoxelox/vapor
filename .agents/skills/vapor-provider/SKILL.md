@@ -266,4 +266,4 @@ Full checklist with acceptance criteria:
 - `select_provider_for_profile` and `keeps_removed_files` in
   `core/providers/src/lib.rs`.
 - Root `README.md` **Providers** row; `core/providers/README.md`;
-  the onboarding and auth-operations docs; `CHANGELOG.md`.
+  the onboarding and auth-operations docs; `.changelogs/<branch>.md`.

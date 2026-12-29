@@ -152,7 +152,8 @@ hooks").
 
 - `full` runs every step. `docs` runs the text checks of lint
   (`./scripts/lint.sh docs`: the locale catalogs parse, the titles of
-  the Mac app are in title case, and no tracked file holds an em dash).
+  the Mac app are in title case, no tracked file holds an em dash, and a change
+  of what ships has its line for the changelog, `scripts/changelog.sh`).
   `skip` runs nothing. `passed` is for a push
   that keeps the code of an earlier green run ("A push with the same
   code", below). `tested` runs nothing: the pull request did all of the

@@ -51,7 +51,7 @@ the owner: §10.1.
 - Vapor is pre-GA, and it has real users: from `1.0.0-alpha.2` on, people sync real files with it. "There are no users yet" is no reason for anything any more (owner, 2026-12-29; `docs/specs/2026-12-29-updates-keep-state.md`).
 - A user can install a newer version over an older one at any moment, also in the middle of a sync, and loses nothing: no file, no setting, no profile, no trash, no waiting work, and no sync index. An update never turns the next sync into a first contact, never makes a conflict copy or a deletion of its own, and needs no step by hand to keep what is there (owner, 2026-12-29). A prerelease with no signature still asks for one new sign-in to Google Drive, and the release notes say so.
 - The rule covers everything that Vapor stores: `vapor.json`, each file under `state/`, the trash, the marker of a sync root, the tags and names that it writes in a cloud, the names of the secrets, and the launch labels. A change of one of them carries the old form over in the same change set, with a test that starts from what a published version wrote. The oldest version to update from is `1.0.0-alpha.2`; an older one, or a build that was never published, needs no migration (coordinator, 2026-12-29).
-- What ships together may change together with no shim: the messages between the app, the CLI, and the daemon, and developer tools. Document a breaking change of a command or of its `--json` in `CHANGELOG.md` in the same change set.
+- What ships together may change together with no shim: the messages between the app, the CLI, and the daemon, and developer tools. Document a breaking change of a command or of its `--json` in the changelog file of the same change set.
 
 ## 1.2) Features and decisions
 
@@ -1111,7 +1111,7 @@ invariants:
 - The pull request from branch to merge-ready (squash, rebase on
   `main`, push, description template, CI watch, adversarial review,
   report): the `vapor-pr` skill.
-- Documentation duties for every change (CHANGELOG line, root README
+- Documentation duties for every change (changelog file, root README
   Features and Configuration, the owning `docs/` file, group READMEs,
   plans, tasks, and specs, this file when a rule changes): the
   `vapor-docs` skill.
@@ -1177,10 +1177,15 @@ The invariants behind them:
   PR anyway, it gets no answer and no fix. Human comments get an
   answer.
 - Non-trivial feature/logic changes update the required documentation
-  in the same change set, and add to `CHANGELOG.md` `Unreleased` before
-  the commit: one line for each pull request, in words a user can
-  notice (owner, 2026-11-14). The release body is that section, and
-  GitHub refuses a long one.
+  in the same change set, and add one line for each pull request, in
+  words a user can notice (owner, 2026-11-14). The line goes into a file
+  of its own under `.changelogs/`, named after the branch, and never into
+  `CHANGELOG.md`. The pull request of a release puts these files into the
+  section of the version there and removes them (owner, 2026-12-29). The
+  release body is that section, and GitHub refuses a long one.
+- In a coordinated build the coordinator takes the finished tasks out of
+  `docs/tasks/`, one time a day, in one change. A stage names the tasks
+  that it closes in its pull request (owner, 2026-12-29).
 - Root `README.md` is product-facing and concise; detailed content
   belongs under `docs/`. Its **Features** section stays complete and
   honest (`Available now` vs `In flight and coming next`), one emoji

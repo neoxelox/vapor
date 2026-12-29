@@ -14,14 +14,17 @@ form; the runbook wins on any disagreement.
 ## Preconditions
 
 1. On `main`, equal to `origin/main`, and clean except `CHANGELOG.md`
-   (`scripts/version.sh` refuses otherwise).
+   and the removed files of `.changelogs/` (`scripts/version.sh` refuses
+   otherwise).
 2. A quiet `main`: nothing else merges between the gate and the merge
    of the release pull request. The gate tests the release commit, and
    the tag step tags only that tree.
 3. `CHANGELOG.md` holds a `## [<version>] - YYYY-MM-DD` section with
-   the lines of the release. A person moves them there from
-   `Unreleased`; the script only checks that the section exists and
-   stops with "CHANGELOG.md missing section" when it does not.
+   the lines of the release. The first call of `scripts/version.sh`
+   makes it: it puts the files of `.changelogs/` and what stands under
+   `Unreleased` there, removes the files, and stops. Read the section,
+   make it short, and call it again. The release workflow refuses a tag
+   with a file that is left.
    When an update asks something of a user (a new sign-in, a longer
    first start), a line there says it.
 4. `./scripts/release.sh` green on the release commit, on its branch,

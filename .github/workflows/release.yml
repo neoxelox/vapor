@@ -115,6 +115,10 @@ jobs:
 
           if version not in matches:
             raise SystemExit(f'[release] CHANGELOG.md missing section for [{version}]')
+
+          left = [path.name for path in Path('.changelogs').glob('*') if path.name != 'README.md']
+          if left:
+            raise SystemExit(f'[release] lines that are not in CHANGELOG.md: {", ".join(sorted(left))}')
           PY
         shell: bash
 
