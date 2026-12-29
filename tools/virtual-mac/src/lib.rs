@@ -4,6 +4,8 @@
 //! can be thrown away and the machine of a contributor cannot, so all of
 //! them ask here, and nothing sets the answer from outside.
 
+use std::sync::OnceLock;
+
 /// Why this machine is no virtual one, or `None` for a virtual Mac and
 /// for a Linux in a virtual machine, such as a GitHub-hosted runner.
 pub fn machine_refusal() -> Option<String> {
@@ -48,14 +50,22 @@ fn detected(kind: &str) -> Option<String> {
 
 /// Why this machine is no virtual Mac, or `None` for one, such as a
 /// guest of Tier VM or a GitHub-hosted macOS runner.
+///
+/// The kernel is asked one time in each process, because a machine does not
+/// change. So a tool that asks before it has a second thread starts no
+/// program here later, next to the daemons that its threads start.
 pub fn refusal() -> Option<String> {
-    let os = std::env::consts::OS;
-    let (hypervisor, model) = if os == "macos" {
-        (sysctl("kern.hv_vmm_present"), sysctl("hw.model"))
-    } else {
-        (None, None)
+    static ANSWER: OnceLock<Option<String>> = OnceLock::new();
+    let ask = || {
+        let os = std::env::consts::OS;
+        let (hypervisor, model) = if os == "macos" {
+            (sysctl("kern.hv_vmm_present"), sysctl("hw.model"))
+        } else {
+            (None, None)
+        };
+        judge(os, hypervisor.as_deref(), model.as_deref())
     };
-    judge(os, hypervisor.as_deref(), model.as_deref())
+    ANSWER.get_or_init(ask).clone()
 }
 
 /// `hypervisor` is `kern.hv_vmm_present`, which the kernel sets to 1

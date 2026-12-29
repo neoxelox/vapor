@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -14,13 +15,28 @@ use crate::process::{daemon_of, stacks_of};
 use crate::sandbox::Home;
 use crate::wait;
 
-/// How long a plain command may take, before the factor of a run with several
-/// scenarios at one time. Each one of the suite ends within seconds.
-const PLAIN_LIMIT: Duration = Duration::from_secs(90);
+/// How long a command may take, before the factor of a run with several
+/// scenarios at one time. Most end within a second. The longest is a look
+/// into a cloud, which the product ends after one minute on its own.
+const LIMIT: Duration = Duration::from_secs(90);
 
-/// How long a command may take that gets its values on standard input.
-/// The product ends a look into a cloud after one minute on its own.
-const GIVEN_LIMIT: Duration = Duration::from_secs(90);
+/// The commands that gave no result: one that did not end, one whose output
+/// did not end, or one that did not start. Each has the runtime directory of
+/// its home.
+static HANGS: Mutex<Vec<(PathBuf, Failure)>> = Mutex::new(Vec::new());
+
+/// Takes the commands out that gave no result for a home under `root`. A wait
+/// asks again when a command gives no answer, so the runner asks here, and a
+/// scenario with such a command fails by its name.
+pub fn hangs_under(root: &Path) -> Vec<Failure> {
+    let mut hangs = HANGS.lock().unwrap_or_else(PoisonError::into_inner);
+    let (here, others) = std::mem::take(&mut *hangs)
+        .into_iter()
+        .partition(|(home, _)| home.starts_with(root));
+    *hangs = others;
+    let here: Vec<(PathBuf, Failure)> = here;
+    here.into_iter().map(|(_, failure)| failure).collect()
+}
 
 #[derive(Clone, Debug)]
 pub struct CliOutput {
@@ -57,16 +73,25 @@ impl Cli {
     /// non-zero exit; callers decide what an exit code means. A command that
     /// does not end is a failure of the scenario, which names it.
     pub fn run(&self, args: &[&str]) -> Result<CliOutput, Failure> {
-        self.run_within(args, wait::scaled(PLAIN_LIMIT))
+        self.run_within(args, None, wait::scaled(LIMIT))
     }
 
-    fn run_within(&self, args: &[&str], limit: Duration) -> Result<CliOutput, Failure> {
+    fn run_within(
+        &self,
+        args: &[&str],
+        input: Option<&[u8]>,
+        limit: Duration,
+    ) -> Result<CliOutput, Failure> {
         let mut command = Command::new(&self.bin);
         command.args(args);
         self.home.apply_env(&mut command);
         let what = format!("vapor {}", args.join(" "));
         let look = |pid| self.look_at_a_hang(&what, pid);
-        let finished = crate::process::run_with_a_look(command, None, limit, &what, &look)?;
+        let finished = crate::process::run_with_a_look(command, input, limit, &what, &look)
+            .inspect_err(|failure| {
+                let mut hangs = HANGS.lock().unwrap_or_else(PoisonError::into_inner);
+                hangs.push((self.home.dir.clone(), failure.clone()));
+            })?;
         Ok(CliOutput {
             code: finished.status.code(),
             stdout: finished.stdout,
@@ -84,7 +109,7 @@ impl Cli {
                 "\n== the daemon (process {daemon})\n{}",
                 stacks_of(daemon)
             )),
-            None => seen.push_str("\n== no daemon was started for this home\n"),
+            None => seen.push_str("\n== the harness knows no daemon that runs for this home\n"),
         }
         println!("[e2e] HANG in {}\n{seen}", self.home.dir.display());
         let file = self.home.logs_dir().join(format!("hang-{pid}.txt"));
@@ -99,20 +124,8 @@ impl Cli {
     /// Runs `vapor <args>` with `values` as one JSON object on its
     /// standard input, as `--stdin` reads them.
     pub fn given(&self, args: &[&str], values: &Value) -> Result<CliOutput, Failure> {
-        let mut command = Command::new(&self.bin);
-        command.args(args);
-        self.home.apply_env(&mut command);
-        let finished = crate::process::run_bounded(
-            command,
-            Some(values.to_string().as_bytes()),
-            GIVEN_LIMIT,
-            &format!("vapor {}", args.join(" ")),
-        )?;
-        Ok(CliOutput {
-            code: finished.status.code(),
-            stdout: finished.stdout,
-            stderr: finished.stderr,
-        })
+        let input = values.to_string();
+        self.run_within(args, Some(input.as_bytes()), wait::scaled(LIMIT))
     }
 
     /// [`Cli::given`] for a command that answers with JSON.
@@ -238,11 +251,16 @@ mod tests {
         note_daemon(&home.dir, daemon.id());
 
         let error = Cli::new(Path::new("/bin/sh"), &home)
-            .run_within(&["-c", "exec sleep 60"], Duration::from_millis(300))
+            .run_within(&["-c", "exec sleep 60"], None, Duration::from_secs(2))
             .expect_err("the command never returns");
         let running = daemon.try_wait().expect("a look").is_none();
         let _ = daemon.kill();
         let _ = daemon.wait();
+
+        let hangs = hangs_under(temp.path());
+        assert_eq!(hangs.len(), 1, "the runner hears of it too");
+        assert_eq!(hangs[0].message, error.message);
+        assert!(hangs_under(temp.path()).is_empty());
 
         let said = &error.message;
         assert!(

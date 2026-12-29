@@ -8,7 +8,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::Failure;
-use crate::process::InTurn;
+use crate::process::{InTurn, forget_daemon, note_daemon};
 use crate::sandbox::Home;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -89,7 +89,7 @@ impl Daemon {
                 home.label
             ))
         })?;
-        crate::process::note_daemon(&home.dir, child.id());
+        note_daemon(&home.dir, child.id());
         Ok(Self {
             label: home.label.clone(),
             kind,
@@ -111,7 +111,7 @@ impl Daemon {
         }
         match self.child.try_wait() {
             Ok(Some(status)) => {
-                self.exit = Some(status);
+                self.ended(status);
                 false
             }
             Ok(None) => true,
@@ -167,8 +167,14 @@ impl Daemon {
         }
         self.child.kill()?;
         let status = self.child.wait()?;
-        self.exit = Some(status);
+        self.ended(status);
         Ok(status)
+    }
+
+    /// The process is reaped, so its id is no longer its own.
+    fn ended(&mut self, status: ExitStatus) {
+        self.exit = Some(status);
+        forget_daemon(&self.home.dir, self.child.id());
     }
 
     /// Sends a Unix signal. Fails on hosts without signals.
@@ -207,10 +213,7 @@ impl Drop for Daemon {
     fn drop(&mut self) {
         // A scenario that returned early must never leak a daemon
         // holding the sandbox open.
-        if self.is_alive() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+        let _ = self.kill();
     }
 }
 
