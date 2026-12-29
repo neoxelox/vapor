@@ -286,7 +286,7 @@ private struct Daemon {
     func older(_ isOfFiles: Bool) -> [String: UInt64] {
       func count(_ list: [TimelineEvent]) -> [String: UInt64] {
         Dictionary(
-          list.filter { ($0.kind == "file") == isOfFiles }.map { ($0.profileId, 1) },
+          list.filter { ($0.kind == "file") == isOfFiles }.map { ($0.profileId, UInt64(1)) },
           uniquingKeysWith: +)
       }
       return count(entries).merging(count(held)) { $0 - $1 }.filter { $0.value > 0 }

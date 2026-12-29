@@ -612,16 +612,21 @@ private final class MonitorFixture: @unchecked Sendable {
     controller.messages = Self.messages
   }
 
+  private func current() -> [Listener] {
+    lock.lock()
+    defer { lock.unlock() }
+    return listeners.compactMap { $0.listener }
+  }
+
   /// The names that the monitor listens to.
   var names: [String] {
     queue.sync {}
-    return lock.withLock { listeners.compactMap(\.listener?.name) }
+    return current().map { $0.name }
   }
 
   /// A message of the daemon, on the thread of the caller.
   func send(_ name: String) {
-    let listeners = lock.withLock { listeners.compactMap(\.listener) }
-    for listener in listeners where listener.name == name {
+    for listener in current() where listener.name == name {
       listener.heard()
     }
   }
