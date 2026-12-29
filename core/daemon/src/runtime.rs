@@ -2875,6 +2875,9 @@ impl DaemonRuntime {
         };
         self.staged_executor.let_scans_go_first(false);
         in_their_first_steps.extend(self.staged_executor.waiting_for_a_hash());
+        // The oldest first, as in the first part of the tick. New work in
+        // front of what waits would take the read token in each tick.
+        in_their_first_steps.sort_unstable();
         let mut admission_report = crate::executor::StagedExecutorReport::default();
         {
             let mut env = ExecutionEnv {
@@ -31612,6 +31615,56 @@ mod tests {
             uploaded > uploaded_before && uploaded < 150,
             "the scan ended after {seconds} s, with {uploaded} of 200 files in the cloud"
         );
+    }
+
+    /// After `chmod -R`, only the content tells if a file changed. Such a
+    /// comparison asks for its hash in the tick in which it is leased, and
+    /// each one that ends makes room for the next.
+    #[cfg(unix)]
+    #[test]
+    fn an_upload_that_waits_for_its_hash_goes_before_newer_comparisons() {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut fixture, _control, _faults) = a_profile_with(ListingFaults {
+            paced: true,
+            ..ListingFaults::default()
+        });
+        save_files(&mut fixture, 60);
+        fixture.converge(64);
+        assert_eq!(saved_files_in_the_cloud(&fixture, 60), 60);
+        for number in 0..60 {
+            let file = fixture.watch_root.join(format!("saved-{number:03}.txt"));
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        }
+        let now = timestamp_ms(fixture.now_ms);
+        let mut queue = |names: Vec<String>, kind, source| {
+            let rows: Vec<_> = names
+                .iter()
+                .map(|name| (fixture.watch_root.join(name), kind, now))
+                .collect();
+            for (path, ..) in rows.iter().filter(|(path, ..)| !path.exists()) {
+                std::fs::write(path, b"new").expect("file");
+            }
+            (fixture.runtime.state_db)
+                .enqueue_intents_coalesced(&rows, source)
+                .expect("queue");
+        };
+        use crate::safeguards::IntentSource::{Fresh, ReconcileBacklog};
+        let new = ["first.txt", "second.txt"].map(str::to_string).to_vec();
+        queue(new, PendingIntentKind::Upload, Fresh);
+        let synced = (0..60).map(|number| format!("saved-{number:03}.txt"));
+        queue(
+            synced.collect(),
+            PendingIntentKind::CompareContent,
+            ReconcileBacklog,
+        );
+        let second = fixture.cloud_root.join("second.txt");
+        let mut seconds = 0;
+        while !second.is_file() && seconds < 100 {
+            fixture.runtime.staged_executor.finish_the_hashes();
+            a_second_with(&mut fixture, a_user_at_the_device());
+            seconds += 1;
+        }
+        assert!(seconds <= 6, "the second upload took {seconds} s");
     }
 
     #[test]
