@@ -56,9 +56,10 @@ commit() {
   git commit --quiet -m "${1:-work}"
 }
 
-# The words of the list in any form that a case uses.
+# The words of the list in any form that a case uses. Each part has a letter
+# that the number of a commit cannot have.
 says_no_word() {
-  ! grep -qiE 'plum|harbor|lantern|ibis|caf|sam@' "$out" || fail "the output holds a word: $(cat "$out")"
+  ! grep -qiE 'plum|harbor|lantern|ibis|verde|sam@' "$out" || fail "the output holds a word: $(cat "$out")"
 }
 
 is_pushed() {
