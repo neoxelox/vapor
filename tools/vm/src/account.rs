@@ -56,6 +56,14 @@ impl TestAccount {
         self.run.make_folder(path)
     }
 
+    /// The id of the folder at `path`, from the top of the account. It goes
+    /// into no text that a scenario writes.
+    pub fn folder_id(&self, path: &str) -> Result<String, Failure> {
+        self.run
+            .folder_id(path)?
+            .ok_or_else(|| Failure::new(format!("the account has no folder {path}")))
+    }
+
     /// The name of the folder of the run, at the top of the account.
     pub fn folder(&self) -> &str {
         self.run.folder()

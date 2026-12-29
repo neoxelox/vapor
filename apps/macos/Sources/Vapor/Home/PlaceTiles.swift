@@ -18,7 +18,7 @@ struct PlaceTiles: View {
     VStack(spacing: Design.Space.medium) {
       PlaceTile(
         name: names.local, place: viewModel.localized("place_mac"),
-        path: profile.localRoot, opensInFinder: true, hint: hint,
+        path: profile.localRoot, hint: hint, open: showInFinder(profile.localRoot),
         bite: CardBite(edge: .bottom, radius: hole),
         identifier: AccessibilityID.Overview.profileLocalFolder(profile.id)
       ) {
@@ -29,7 +29,8 @@ struct PlaceTiles: View {
       PlaceTile(
         name: names.cloud,
         place: viewModel.placeName(forKind: profile.providerKind), path: profile.cloudRoot,
-        opensInFinder: VaporConstants.Provider.isFolderOnADisk(profile.providerKind), hint: hint,
+        hint: isOnADisk ? hint : viewModel.openInBrowserHint(forKind: profile.providerKind),
+        open: isOnADisk ? showInFinder(profile.cloudRoot) : openInBrowser,
         bite: CardBite(edge: .top, radius: hole),
         identifier: AccessibilityID.Overview.profileCloudFolder(profile.id)
       ) {
@@ -42,6 +43,23 @@ struct PlaceTiles: View {
     .accessibilityElement(children: .contain)
     .accessibilityLabel(profile.name)
     .accessibilityIdentifier(AccessibilityID.Overview.profile(profile.id))
+  }
+
+  private var isOnADisk: Bool {
+    VaporConstants.Provider.isFolderOnADisk(profile.providerKind)
+  }
+
+  /// `nil` for a folder that is not set.
+  private func showInFinder(_ path: String?) -> (() -> Void)? {
+    path.map { path in
+      { NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true)) }
+    }
+  }
+
+  private var openInBrowser: (() -> Void)? {
+    profile.cloudRoot.map { _ in
+      { viewModel.openInBrowser(profile) { NSWorkspace.shared.open($0) } }
+    }
   }
 
   /// The round hole in the two cards, and the sign in it.
@@ -80,22 +98,21 @@ struct PlaceTiles: View {
   }
 }
 
-/// One of the two places. One that the Finder can show opens there.
+/// One of the two places. A click shows the folder in the Finder, or its
+/// page in the browser.
 private struct PlaceTile<Icon: View>: View {
   let name: String
   let place: String
   let path: String?
-  let opensInFinder: Bool
   let hint: String
+  let open: (() -> Void)?
   let bite: CardBite
   let identifier: String
   @ViewBuilder let icon: Icon
 
   var body: some View {
-    if opensInFinder, let path {
-      Button {
-        NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true))
-      } label: {
+    if let open, let path {
+      Button(action: open) {
         content
           .overlay(alignment: .topTrailing) {
             LeadSign(.open)

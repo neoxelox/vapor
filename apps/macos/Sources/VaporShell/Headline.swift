@@ -327,6 +327,12 @@ extension AppShellViewModel {
       ? localized("provider_filesystem") : VaporConstants.Provider.displayName(forKind: kind)
   }
 
+  /// What a click on the cloud folder of a profile does, for a folder that
+  /// is not on a disk.
+  public func openInBrowserHint(forKind kind: String) -> String {
+    localized("place_open_in_format", providerName(forKind: kind))
+  }
+
   /// What the app calls the folder that is not on this Mac.
   public func placeName(forKind kind: String) -> String {
     localized("place_cloud", forKind: kind)

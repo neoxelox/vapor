@@ -46,6 +46,22 @@ extension AppShellViewModel {
     }
   }
 
+  /// Gives `open` the page of the cloud folder of a profile. The app keeps
+  /// no link: the CLI says it at each click.
+  public func openInBrowser(_ profile: SyncProfile, _ open: @escaping @MainActor (URL) -> Void) {
+    let id = profile.id
+    perform(.openInBrowser, profile: id, on: Self.linkQueue) {
+      try $0.webPage(ofProfile: id)
+    } completion: { result in
+      if case .success(let page) = result {
+        open(page)
+      }
+    }
+  }
+
+  /// A click never waits for a start of the daemon.
+  static let linkQueue = DispatchQueue(label: "sh.arn.vapor.link", qos: .userInitiated)
+
   func report(_ error: any Error, of action: ShellAction, profile: String? = nil) {
     state.actionFailure = ActionFailure(
       action: action, profileId: profile, reason: localization.reason(for: error))

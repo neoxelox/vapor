@@ -59,11 +59,6 @@ is shown to the owner before its pull request merges.
       same time or one swipe apart, with files done, files in all, and time left, and the
       animation runs while files move.
       2026-12-28.
-- [ ] M3-39 (gap) Open the cloud folder of a Google Drive profile in the browser. The card of a
-      folder on a disk opens the Finder, and the one of Google Drive does nothing
-      (`apps/macos/Sources/Vapor/Home/PlaceTiles.swift`) (owner, 2026-12-28). The core knows the id
-      of the adopted folder and gives the address: the app makes none. Done when a click opens that
-      folder on the web page of Google Drive. 2026-12-28.
 - [ ] M3-40 (improvement) Give the charts of Analytics names that say what they show. "Is it
       gentle?", "How much?", and "Which way" are so simple that the owner does not know what they
       are about (owner, 2026-12-28). Propose plain names for each title, part, and unit in one

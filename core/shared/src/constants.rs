@@ -753,6 +753,9 @@ pub mod profile {
     /// Why `vapor profiles` refused a request, as the `code` of its JSON
     /// names it. No profile has the id.
     pub const REFUSED_UNKNOWN: &str = "profile-unknown";
+    /// The cloud folder of the profile has no page on the web, or Vapor did
+    /// not reach it yet.
+    pub const REFUSED_NO_LINK: &str = "profile-no-link";
     /// A removal needs `--yes`, or a person at a terminal.
     pub const REFUSED_UNCONFIRMED: &str = "removal-unconfirmed";
     /// The order of a removal, or `vapor.json`, could not be written.

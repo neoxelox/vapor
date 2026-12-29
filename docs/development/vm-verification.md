@@ -564,7 +564,7 @@ says what the load was:
 
 `./scripts/vm.sh --drive` runs the installed app against the real
 Google Drive, with the dedicated test account (`AGENTS.md` §9.8). It
-runs `V160` to `V163` and no other scenario, in one guest with a route
+runs `V160` to `V163` and `V188`, and no other scenario, in one guest with a route
 to the Internet. A run with no `--drive` never uses the account, and
 `--only V160` without it stops with a sentence that says so. They prove
 what needs Google. The other scenarios of the setup, the sign-in, and
@@ -793,6 +793,7 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V161 `drive-both-ways` | drive | A file of this Mac reaches Google Drive, a file that another device puts there reaches this Mac, each with its bytes, Activity names both, one as added to Google Drive and one as added to this Mac, and Help gives the speed of the link. |
 | V162 `drive-sign-out` | drive | Settings names the account that Google gives, and Cancel of Sign Out… keeps it. Sign Out holds the profile at once, the list of profiles says Needs you and the menu Sign in to Google Drive, a new file waits, and no file goes on either side. The same sign-in, stored again with an access token that is over, sends the file, so a sign-out ends nothing at Google. |
 | V163 `drive-sign-in-refused` | drive | A sign-in that Google refuses comes as a banner and shows as Sign in to Google Drive in the menu and with the button for it in the window, with no file gone on either side. A good sign-in ends all of that with no restart, and sends the file that waited. |
+| V188 `drive-open-in-browser` | drive | A click on the Google Drive card of Home opens a page in the browser, and `vapor profiles link` gives the page of the folder that the profile syncs, by its id. |
 | V28 `service-contract` | fresh | The native `ServiceInstaller` keeps every point of its contract against the real launchd. |
 | V97 `app-install-contract` | fresh | The native `AppInstall` keeps every point of its contract against the real app, the real installer, and the package database. |
 | V90 `uninstall-in-a-terminal` | fresh | `vapor uninstall` in a terminal asks one question and one time for the password, and removes the jobs, the daemon, the login item of the app, the sign-in, the settings, the preferences, the record of the installer, the command, and the app. The synced folders and the trash stay as they were, and after a restart, once macOS saved that the login item is off, nothing of Vapor runs or is registered to start. A copy of the CLI, another `HOME`, and `sudo`, also with the `HOME` of root, are refused before that, with nothing changed. |

@@ -108,7 +108,7 @@ release has an installer, build a stand-in as
 `docs/development/vm-verification.md` ("An update and its rollback")
 says, and never commit its `VERSION`.
 
-`--drive` runs `V160` to `V163` against the real Google Drive and no
+`--drive` runs `V160` to `V163` and `V188` against the real Google Drive and no
 other scenario. Run it with no question to the owner when a change
 touches what the app shows or does with a Google Drive profile. It needs
 the OAuth client and the sign-in of the dedicated test account in `.env`

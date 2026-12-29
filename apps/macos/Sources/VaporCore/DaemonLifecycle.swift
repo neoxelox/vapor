@@ -422,6 +422,9 @@ public protocol LaunchAgentControlling {
   /// The removals of profiles that are not over (`removals` of `vapor
   /// profiles list --json`). Throws when the file cannot be read.
   func profileRemovals() throws -> [OpenRemoval]
+  /// The web page of the cloud folder of a profile (`vapor profiles link
+  /// <id> --json`). It holds the id of the folder, so it goes to no log.
+  func webPage(ofProfile profile: String) throws -> URL
   /// Gives a profile another name (`vapor profiles rename <id> --stdin
   /// --json`). Throws the refusal of the CLI, with its code.
   func rename(profile: String, to name: String) throws -> ProfileChange
@@ -594,6 +597,10 @@ public struct NoopLaunchAgentController: LaunchAgentControlling {
   }
 
   public func profileRemovals() throws -> [OpenRemoval] { [] }
+
+  public func webPage(ofProfile _: String) throws -> URL {
+    throw CocoaError(.featureUnsupported)
+  }
 
   public func rename(profile: String, to name: String) throws -> ProfileChange {
     ProfileChange(
@@ -997,6 +1004,11 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
   /// The removals that are not over. Read-only, as `daemonStatus`.
   public func profileRemovals() throws -> [OpenRemoval] {
     try launchAgentController.profileRemovals()
+  }
+
+  /// Read-only, as `daemonStatus`.
+  public func webPage(ofProfile profile: String) throws -> URL {
+    try launchAgentController.webPage(ofProfile: profile)
   }
 
   /// The changes of a profile stay off the lifecycle queue, as an

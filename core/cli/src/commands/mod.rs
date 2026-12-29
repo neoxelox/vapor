@@ -18,6 +18,7 @@ pub mod folders;
 pub mod ignored;
 pub mod init;
 pub mod ipc;
+pub mod link;
 pub mod mirror;
 pub mod profiles;
 pub mod providers;

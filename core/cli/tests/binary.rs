@@ -166,6 +166,7 @@ fn each_command_ends_with_its_documented_exit_code() {
         // 1: it could not be done.
         (&["config", "get", "nope"], 1),
         (&["config", "set", "nope", "1"], 1),
+        (&["profiles", "link", "nope"], 1),
         (&["profiles", "enable", "nope"], 1),
         (&["profiles", "remove", "nope", "--yes"], 1),
         (&["profiles", "rename", "nope", "Name"], 1),
@@ -428,6 +429,7 @@ fn profiles_set_an_install_up_without_a_daemon_and_never_ask_without_a_terminal(
         &["profiles", "disable", "nope", "--json"],
         &["profiles", "rename", "nope", "Name", "--json"],
         &["profiles", "set", "nope", "--mode", "two-way", "--json"],
+        &["profiles", "link", "nope", "--json"],
     ] {
         let unknown = vapor(home.path(), change);
         assert_eq!(unknown.status.code(), Some(1), "{change:?}");

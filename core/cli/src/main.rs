@@ -19,8 +19,9 @@ use vapor_cli::{
     commands::{
         auth as auth_cmd, check as check_cmd, cloud as cloud_cmd, config as config_cmd,
         decisions as decisions_cmd, doctor as doctor_cmd, folders as folders_cmd, init as init_cmd,
-        ipc as ipc_cmd, profiles as profiles_cmd, providers as providers_cmd, refusal,
-        run as run_cmd, stats as stats_cmd, trash as trash_cmd, uninstall as uninstall_cmd, values,
+        ipc as ipc_cmd, link as link_cmd, profiles as profiles_cmd, providers as providers_cmd,
+        refusal, run as run_cmd, stats as stats_cmd, trash as trash_cmd,
+        uninstall as uninstall_cmd, values,
     },
     resolve_configuration_path,
 };
@@ -539,6 +540,14 @@ enum ProfilesAction {
     /// sync state, its sign-in, and the files on both sides. `enable`
     /// starts it again. The other profiles go on.
     Disable {
+        id: String,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the web page of the cloud folder of a profile. A folder on a
+    /// disk has none.
+    Link {
         id: String,
         /// Print JSON.
         #[arg(long)]
@@ -1585,6 +1594,20 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
         }
         ProfilesAction::Disable { id, json } => {
             change_profile(&path, &id, profiles_cmd::Change::Disable, json)
+        }
+        ProfilesAction::Link { id, json } => {
+            let storage = profiles_cmd::ProfileStorage::of_this_install();
+            match link_cmd::link(&path, &storage, &id) {
+                Ok(link) if json => {
+                    print_json(serde_json::to_value(&link).map_err(|e| e.to_string())?)?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                Ok(link) => {
+                    println!("{}", link.link);
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(refusal) => refuse(refusal, json),
+            }
         }
         ProfilesAction::Rename {
             id,

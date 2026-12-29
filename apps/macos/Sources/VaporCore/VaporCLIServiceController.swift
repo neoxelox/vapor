@@ -307,6 +307,17 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     }
   }
 
+  public func webPage(ofProfile profile: String) throws -> URL {
+    let arguments = ["profiles", "link", profile, "--json"]
+    let data = try runExpectingSuccess(arguments: arguments)
+    let response: LinkResponse = try decode(data: data, arguments: arguments)
+    guard let page = URL(string: response.link), page.scheme == "https" else {
+      throw VaporCLIServiceError.malformedResponse(
+        arguments: arguments, detail: "the link is no web page")
+    }
+    return page
+  }
+
   public func rename(profile: String, to name: String) throws -> ProfileChange {
     try changeProfile(["rename", profile, "--stdin"], input: ["name": name])
   }
@@ -1102,6 +1113,11 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     let profile: ProfileResponse
     let changed: Bool
     let question: DecisionsResponse.Decision?
+  }
+
+  /// Mirrors `core/cli/src/commands/link.rs::ProfileLink`.
+  private struct LinkResponse: Decodable {
+    let link: String
   }
 
   /// Mirrors `core/cli/src/commands/profiles.rs::RemoveOutcome`.

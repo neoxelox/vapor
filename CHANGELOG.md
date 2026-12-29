@@ -9,6 +9,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 One line for each change a user can notice. The detail of each one is
 in its pull request and in the documents under `docs/`.
 
+### Added
+
+- A click on the Google Drive card in the Mac app opens the folder in your browser. `vapor profiles link` prints its address.
+
 ### Fixed
 
 - The Mac app shows a change within about a second: a file that synced, a new state, a question. It could take half a minute.

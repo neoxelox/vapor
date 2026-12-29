@@ -173,6 +173,23 @@ pub fn stored_identity(database: &Path, side: RootSide) -> Result<Option<String>
     read_stored(database, |state_db| recorded_identity(state_db, side)).map(Option::flatten)
 }
 
+/// The identity of the cloud folder that the profile adopted at `cloud_root`
+/// of `provider`, as [`stored_identity`]. `None` also when the profile has
+/// another place now that it did not adopt yet.
+pub fn stored_cloud_identity_at(
+    database: &Path,
+    provider: &str,
+    cloud_root: &str,
+) -> Result<Option<String>, String> {
+    let adopted = read_stored(database, |state_db| {
+        adopted_cloud_root(state_db, provider, cloud_root, SystemTime::now())
+    })?;
+    Ok(adopted
+        .flatten()
+        .filter(|adopted| !adopted.elsewhere && !adopted.identity.is_empty())
+        .map(|adopted| adopted.identity))
+}
+
 /// What `read` finds in the state database at `database`, for a caller
 /// that does not run the profile, as [`stored_identity`]. `None` with
 /// no database.
