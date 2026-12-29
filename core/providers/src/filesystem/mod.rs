@@ -3540,12 +3540,20 @@ fn canonical_existing_ancestor(
 
 /// What a failed look for the anchor of `remote` means. An entry that
 /// kept going away while it was looked for changed under the daemon:
-/// the next attempt finds what is there then. Anything else cannot be
+/// the next attempt finds what is there then. A refused look can pass
+/// too: Windows refuses each one at an entry that is removed while a
+/// program has it open. When the permission is really gone, the tries
+/// get rare, and the file shows as blocked. Anything else cannot be
 /// placed inside the root, which is permanent, unless the root itself
 /// is gone.
 fn scope_lookup_failure(root: &Path, remote: &RemotePath, error: &io::Error) -> ProviderError {
     let message = format!("cannot resolve {remote} under the cloud sync root: {error}");
-    if error.kind() == io::ErrorKind::NotFound && root.is_dir() {
+    let can_pass = ends_by_itself(error)
+        || matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+        );
+    if can_pass && root.is_dir() {
         return ProviderError::transient(message);
     }
     classify_scope_failure(root, message)
@@ -7674,12 +7682,16 @@ mod tests {
             scope_lookup_failure(&root, &remote, &error).kind,
             vapor_shared::ProviderErrorKind::Transient
         );
-        // Another failure cannot place the path inside the root.
-        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
-        assert_eq!(
-            scope_lookup_failure(&root, &remote, &denied).kind,
-            vapor_shared::ProviderErrorKind::Permanent
-        );
+        // A refused look passes when the entry that goes is gone, and a
+        // share answers again. A name that is too long stays too long.
+        for (kind, passes) in [
+            (io::ErrorKind::PermissionDenied, true),
+            (io::ErrorKind::TimedOut, true),
+            (io::ErrorKind::InvalidFilename, false),
+        ] {
+            let failure = scope_lookup_failure(&root, &remote, &kind.into());
+            assert_eq!(failure.passes(), passes, "{kind}");
+        }
         // A root that is gone is its own state, whatever the error.
         assert_eq!(
             scope_lookup_failure(&root.join("no-root"), &remote, &error).kind,
