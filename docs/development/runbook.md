@@ -45,7 +45,7 @@ build job runs in it. A script that takes both lanes runs alone:
 
 | Lane | Scripts |
 |---|---|
-| build | `lint.sh`, `test.sh`, `build.sh`, `fuzz.sh`, the scripts per stack, `package.sh`, the pre-commit hook, `e2e.sh --provider gdrive` (it waits for the network) |
+| build | `lint.sh`, `test.sh`, `build.sh`, `fuzz.sh`, the scripts per stack, `package.sh`, the pre-commit hook, `e2e.sh --provider gdrive` (it waits for the network), `e2e.sh --only` with ten scenarios at most (they wait for timers) |
 | guest | `vm.sh`, for the run; it builds first, as a job of the build lane |
 | both | `e2e.sh` in every other form, `soak.sh`, `perf.sh`, `release.sh` |
 

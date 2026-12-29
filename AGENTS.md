@@ -522,10 +522,12 @@ never run together, because they write the same files. A build job
 compiles or tests on the machine: `lint`, `test`, `build`, `fuzz`, the
 packaging, and the pre-commit hook. A guest run is a run of `vm`, which
 builds first, as a build job, and then takes the lane of the guests.
-`e2e`, `soak`, `perf`, and `release` take both lanes, with one exception:
-a run of `e2e` against Google Drive (`--provider gdrive`) waits for the
+`e2e`, `soak`, `perf`, and `release` take both lanes, with two exceptions.
+A run of `e2e` against Google Drive (`--provider gdrive`) waits for the
 network and uses little of the processor, so it is a build job
-(coordinator, 2026-12-25). `perf` and `soak` against Google Drive measure,
+(coordinator, 2026-12-25). So is a run of at most ten scenarios by name
+(`--only`), which waits for the timers of its daemons (coordinator,
+2026-12-29). `perf` and `soak` against Google Drive measure,
 and stay alone. The rule counts the whole machine: every checkout, every
 agent, and the person. The scripts hold it: each takes the lock of its
 lanes (`scripts/heavy.sh`), and a job whose lane is taken waits and says

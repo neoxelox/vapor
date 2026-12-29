@@ -44,6 +44,10 @@ skip_harness_build=0
 verbatim=0
 drive_mode=0
 full=0
+# How many scenarios the run names, and how many of them are no more work
+# for the machine than a build.
+named=0
+MOST_NEXT_TO_A_BUILD=10
 previous=""
 for arg in "$@"; do
   # Everything after `--` belongs to the harness as written. Google
@@ -74,6 +78,10 @@ for arg in "$@"; do
       ;;
     *) args+=("$arg") ;;
   esac
+  if [[ "$previous" == "--only" || "$arg" == --only=* ]]; then
+    commas="${arg//[!,]/}"
+    named=$((named + 1 + ${#commas}))
+  fi
   previous="$arg"
 done
 
@@ -88,10 +96,14 @@ case "$subcommand" in
   list | providers | drive-check | drive-sign-in) ;;
   *)
     lanes="guest build"
-    # A run against Google Drive waits for the network and leaves the
-    # processor free. As a build job it still keeps its programs: two build
-    # jobs of one checkout never run together.
-    [[ "$subcommand" != run || "$drive_mode" -eq 0 || "$full" -eq 1 ]] || lanes=build
+    # A run against Google Drive waits for the network, and a few scenarios
+    # wait for the timers of their daemons: both leave the processor free. As
+    # a build job such a run still keeps its programs: two build jobs of one
+    # checkout never run together.
+    if [[ "$subcommand" == run && "$full" -eq 0 ]] &&
+      [[ "$drive_mode" -eq 1 || ("$named" -gt 0 && "$named" -le "$MOST_NEXT_TO_A_BUILD") ]]; then
+      lanes=build
+    fi
     vapor_heavy_script "$lanes" "${BASH_SOURCE[0]}" "$@"
     ;;
 esac
