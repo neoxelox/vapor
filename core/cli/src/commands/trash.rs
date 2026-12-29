@@ -28,6 +28,7 @@ use serde::Serialize;
 use vapor_daemon::profiles::{ResolvedProfile, resolve_profiles};
 use vapor_daemon::root_identity::{RootSide, stored_identity};
 use vapor_daemon::trash::{LocalTrash, RestoreRefusal, TrashEntry, mark_of, restore_refusal};
+use vapor_daemon::trash_copies::{CopyOf, CopyRefusal, TrashCopies, can_be_started};
 use vapor_platform::fs_ops::FirstFailure;
 use vapor_providers::filesystem::{
     CloudTrashEntry, ListedCloudTrash, UnreadCloudTrash, cloud_trash_root,
@@ -49,6 +50,15 @@ pub enum Location {
     Cloud,
 }
 
+impl Location {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Device => codes::PLACE_DEVICE,
+            Self::Cloud => codes::PLACE_CLOUD,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrashEntryJson {
@@ -65,6 +75,13 @@ pub struct TrashEntryJson {
     pub restores_to: Option<PathBuf>,
     /// The code with which a restore of the item refuses.
     pub refusal: Option<&'static str>,
+    /// Where the item is in the trash. `None` when it left the trash after
+    /// the list.
+    #[serde(serialize_with = "lossy_or_none")]
+    pub stored_at: Option<PathBuf>,
+    /// Whether `copy` gives a copy of it to open: a file, and none that a
+    /// person would start.
+    pub can_open: bool,
 }
 
 /// What the trash of one profile in one place holds.
@@ -337,11 +354,15 @@ impl Rules {
     }
 }
 
-fn to_json(entry: TrashEntry, rules: &Rules) -> TrashEntryJson {
+fn to_json(entry: TrashEntry, stored_at: Option<PathBuf>, rules: &Rules) -> TrashEntryJson {
     let restores_to = rules.restores_to(&entry.profile_id, Location::Device, &entry.original_path);
     TrashEntryJson {
         refusal: restores_to.as_ref().err().map(Held::code),
         restores_to: restores_to.ok(),
+        can_open: stored_at
+            .as_deref()
+            .is_some_and(|stored| can_open(stored, entry.file_name.as_ref())),
+        stored_at,
         profile_id: entry.profile_id,
         location: Location::Device,
         id: entry.id,
@@ -359,6 +380,21 @@ pub struct TrashFolder {
     pub location: Location,
     #[serde(serialize_with = "lossy")]
     pub path: PathBuf,
+}
+
+fn lossy_or_none<S: serde::Serializer>(
+    path: &Option<PathBuf>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match path {
+        Some(path) => lossy(path, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// `name` is the one of before the trash.
+fn can_open(stored: &Path, name: &std::ffi::OsStr) -> bool {
+    std::fs::symlink_metadata(stored).is_ok_and(|found| found.is_file()) && !can_be_started(name)
 }
 
 /// A path as JSON can hold it, whatever its bytes are.
@@ -495,6 +531,11 @@ impl CloudTrashOf {
 
     fn to_json(&self, entry: CloudTrashEntry, rules: &Rules) -> TrashEntryJson {
         let original_path = self.cloud_root.join(entry.original_path.as_str());
+        let stored_at = self.trash.stored_at(&entry.id).ok();
+        let can_open = stored_at
+            .as_deref()
+            .zip(original_path.file_name())
+            .is_some_and(|(stored, name)| can_open(stored, name));
         let restores_to = rules.restores_to(&self.profile_id, Location::Cloud, &original_path);
         TrashEntryJson {
             refusal: restores_to.as_ref().err().map(Held::code),
@@ -507,6 +548,8 @@ impl CloudTrashOf {
             reason: String::new(),
             discarded_at_ms: entry.discarded_at_ms,
             size_bytes: entry.size_bytes,
+            can_open,
+            stored_at,
         }
     }
 }
@@ -808,25 +851,30 @@ pub fn list_trash(
         let look = device_trashes(config, trash_root, device_id, state_directory, None);
         report.unread.extend(look.unread);
         // The folders of one profile are one place.
-        let mut places: BTreeMap<String, Vec<TrashEntry>> = BTreeMap::new();
-        for trash in look.trashes {
-            places
-                .entry(trash.profile_id)
-                .or_default()
-                .extend(trash.entries);
+        let mut places: BTreeMap<String, Vec<(TrashEntry, Option<PathBuf>)>> = BTreeMap::new();
+        for held in look.trashes {
+            let stored = |entry: &TrashEntry| held.trash.stored_at(&entry.id);
+            places.entry(held.profile_id).or_default().extend(
+                held.entries
+                    .into_iter()
+                    .map(|entry| (stored(&entry), entry))
+                    .map(|(stored_at, entry)| (entry, stored_at)),
+            );
         }
         for (profile_id, entries) in places {
             report.places.push(TrashPlaceJson {
                 profile_id,
                 location: Location::Device,
                 count: entries.len(),
-                size_bytes: entries.iter().map(|entry| entry.size_bytes).sum(),
-                mark: mark_of_entries(entries.iter()),
+                size_bytes: entries.iter().map(|(entry, _)| entry.size_bytes).sum(),
+                mark: mark_of_entries(entries.iter().map(|(entry, _)| entry)),
                 refusal: None,
             });
-            report
-                .entries
-                .extend(entries.into_iter().map(|entry| to_json(entry, &rules)));
+            report.entries.extend(
+                entries
+                    .into_iter()
+                    .map(|(entry, stored_at)| to_json(entry, stored_at, &rules)),
+            );
         }
     }
     if location != Some(Location::Device) {
@@ -1029,6 +1077,13 @@ pub fn restore(
         },
         message: format!("cannot restore trash entry {id}: {}", error.message),
     })?;
+    if let Some(copies) = TrashCopies::next_to(trash_root) {
+        copies.remove_of(CopyOf {
+            profile_id: &cloud.profile_id,
+            place: codes::PLACE_CLOUD,
+            id: &entry.id,
+        });
+    }
     Ok(RestoreReport {
         profile_id: cloud.profile_id.clone(),
         location: Location::Cloud,
@@ -1036,6 +1091,168 @@ pub fn restore(
         restores_to: target,
         restored_to,
     })
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyReport {
+    pub profile_id: String,
+    pub location: Location,
+    pub id: String,
+    #[serde(serialize_with = "lossy")]
+    pub path: PathBuf,
+}
+
+/// A file of a trash that `copy` may copy.
+struct Found {
+    profile_id: String,
+    location: Location,
+    id: String,
+    stored: PathBuf,
+    name: std::ffi::OsString,
+}
+
+/// Makes a copy of an item for a person who opens it. The copy can only be
+/// read, and the item stays as it is. The mode of a profile does not count:
+/// nothing comes back to a sync root. `profile` and `location` limit the
+/// search, as for `restore`.
+#[allow(clippy::too_many_arguments)]
+pub fn copy(
+    config: &VaporConfig,
+    trash_root: &Path,
+    device_id: &str,
+    state_directory: &Path,
+    copies: &TrashCopies,
+    id: &str,
+    profile: Option<&str>,
+    location: Option<Location>,
+) -> Result<CopyReport, Refusal> {
+    let refuse = |code, message| Err(Refusal { code, message });
+    let mut found: Vec<Found> = Vec::new();
+    let mut all_read = true;
+    if location != Some(Location::Cloud) {
+        let look = device_trashes(config, trash_root, device_id, state_directory, profile);
+        all_read &= look.complete;
+        found.extend(look.trashes.into_iter().filter_map(|held| {
+            let entry = held.entries.iter().find(|entry| entry.id == id)?;
+            Some(Found {
+                stored: held.trash.stored_at(id)?,
+                name: entry.file_name.clone().into(),
+                profile_id: held.profile_id,
+                location: Location::Device,
+                id: id.to_string(),
+            })
+        }));
+        // Two folders of one profile that hold the id: the first one.
+        found.dedup_by(|a, b| a.profile_id == b.profile_id);
+    }
+    if location != Some(Location::Device) {
+        let look = cloud_trashes(config, state_directory, profile);
+        all_read &= look.complete;
+        found.extend(look.trashes.into_iter().filter_map(|cloud| {
+            let entries = cloud.entries();
+            let held = stored_name(id, entries.iter().map(|entry| entry.id.as_str())).ok()??;
+            let entry = entries.iter().find(|entry| entry.id == held)?;
+            Some(Found {
+                stored: cloud.trash.stored_at(held).ok()?,
+                name: Path::new(entry.original_path.as_str())
+                    .file_name()?
+                    .to_os_string(),
+                profile_id: cloud.profile_id,
+                location: Location::Cloud,
+                id: held.to_string(),
+            })
+        }));
+    }
+    let found = match (found.pop(), found.is_empty()) {
+        (Some(only), true) => only,
+        (Some(_), false) => {
+            return refuse(
+                codes::REFUSED_COPY,
+                format!("trash entry {id} exists in several places; pass --profile or --location"),
+            );
+        }
+        (None, _) if all_read => {
+            return refuse(codes::REFUSED_GONE, format!("no trash holds entry {id}"));
+        }
+        // A place that was passed over can hold it.
+        (None, _) => {
+            return refuse(
+                codes::REFUSED_COPY,
+                format!("no trash that could be read holds entry {id}"),
+            );
+        }
+    };
+    if !can_open(&found.stored, &found.name) {
+        return refuse(
+            codes::REFUSED_KIND,
+            format!(
+                "trash entry {id} is a folder, a link, or something that starts when it is \
+                 opened; look at it in its place: {}",
+                found.stored.display()
+            ),
+        );
+    }
+    let of = CopyOf {
+        profile_id: &found.profile_id,
+        place: found.location.name(),
+        id: &found.id,
+    };
+    let space = vapor_platform::NativeVolumeSpace;
+    let now = std::time::SystemTime::now();
+    match copies.make(of, &found.stored, &found.name, &space, now) {
+        Ok(path) => Ok(CopyReport {
+            profile_id: found.profile_id,
+            location: found.location,
+            id: found.id,
+            path,
+        }),
+        Err(CopyRefusal::NoRoom(missing)) => refuse(
+            codes::REFUSED_NO_ROOM,
+            format!(
+                "a copy needs {} more room on the disk with the files of Vapor",
+                vapor_shared::size_text(missing)
+            ),
+        ),
+        Err(CopyRefusal::Failed(error)) if error.kind() == io::ErrorKind::NotFound => {
+            refuse(codes::REFUSED_GONE, format!("no trash holds entry {id}"))
+        }
+        Err(CopyRefusal::Failed(error)) => refuse(
+            codes::REFUSED_COPY,
+            format!("cannot copy trash entry {id}: {error}"),
+        ),
+    }
+}
+
+/// Removes the copies of the item `id`, or every copy when there is none.
+pub fn clear_copies(
+    config: &VaporConfig,
+    copies: &TrashCopies,
+    id: Option<&str>,
+    profile: &Option<String>,
+    location: Option<Location>,
+) {
+    let Some(id) = id else {
+        return copies.remove_all();
+    };
+    let profiles = match profile {
+        Some(profile) => vec![profile.clone()],
+        None => resolve_profiles(config)
+            .into_iter()
+            .map(|profile| profile.id)
+            .collect(),
+    };
+    for profile_id in &profiles {
+        for place in [Location::Device, Location::Cloud] {
+            if location.is_none_or(|location| location == place) {
+                copies.remove_of(CopyOf {
+                    profile_id,
+                    place: place.name(),
+                    id,
+                });
+            }
+        }
+    }
 }
 
 /// The local folder of `profile_id` for a file that comes from the trash
@@ -1451,6 +1668,24 @@ mod tests {
             let mut db = vapor_daemon::state_db::DurableStateDb::open(&database).expect("db");
             vapor_daemon::root_identity::record_identity(&mut db, RootSide::Local, &identity, now)
                 .expect("identity");
+        }
+
+        fn copies(&self) -> TrashCopies {
+            TrashCopies::in_directory(self.temp.path())
+        }
+
+        fn copy(&self, id: &str, location: Option<Location>) -> Result<PathBuf, Refusal> {
+            super::copy(
+                &self.config,
+                &self.trash_root,
+                DEVICE_ID,
+                &self.state,
+                &self.copies(),
+                id,
+                None,
+                location,
+            )
+            .map(|report| report.path)
         }
 
         fn report(&self, location: Option<Location>) -> TrashListReport {
@@ -2779,6 +3014,8 @@ mod tests {
                 size_bytes: 12,
                 restores_to: Some(PathBuf::from("/r/notes.txt")),
                 refusal: None,
+                stored_at: Some(PathBuf::from("/t/default/1700000000000-0001/notes.txt")),
+                can_open: true,
             }],
             places: vec![TrashPlaceJson {
                 profile_id: "default".into(),
@@ -2812,7 +3049,9 @@ mod tests {
       "discardedAtMs": 1700000000000,
       "sizeBytes": 12,
       "restoresTo": "/r/notes.txt",
-      "refusal": null
+      "refusal": null,
+      "storedAt": "/t/default/1700000000000-0001/notes.txt",
+      "canOpen": true
     }
   ],
   "places": [
@@ -2845,6 +3084,86 @@ mod tests {
         );
     }
 
+    /// A person opens an item of each place, a program tries to save into the
+    /// copy, and a restore brings back what was there.
+    #[test]
+    fn a_program_that_opened_an_item_changes_nothing_that_a_restore_brings_back() {
+        let disks = DiskProfiles::new(&["disk"]);
+        let in_the_cloud = "2026-12-06/docs/a.txt";
+        disks.discarded("disk", in_the_cloud, b"first");
+        let on_device = disks.discarded_on_device("disk", b"device");
+
+        for (id, place, name, bytes) in [
+            (
+                on_device.as_str(),
+                Location::Device,
+                "old.txt",
+                &b"device"[..],
+            ),
+            (in_the_cloud, Location::Cloud, "a.txt", &b"first"[..]),
+        ] {
+            let listed = disks.report(Some(place)).entries.remove(0);
+            assert!(listed.can_open);
+            let stored = listed.stored_at.expect("a place");
+            assert_eq!(std::fs::read(&stored).expect("the item"), bytes);
+
+            let copy = disks.copy(id, None).expect("a copy");
+            assert_eq!(copy.file_name(), Some(name.as_ref()));
+            assert_eq!(std::fs::read(&copy).expect("the copy"), bytes);
+            assert!(std::fs::write(&copy, b"an edit").is_err());
+
+            let restored = disks.restore(id, None).expect("restore").restored_to;
+            assert_eq!(std::fs::read(restored).expect("restored"), bytes);
+            assert!(!copy.exists(), "the copy goes with its item");
+        }
+    }
+
+    #[test]
+    fn a_folder_a_link_and_a_program_get_no_copy_and_say_where_they_are() {
+        let disks = DiskProfiles::new(&["disk"]);
+        let trash = LocalTrash::open("disk", disks.trash_root.join("disk"));
+        let local = disks.local("disk");
+        std::fs::create_dir(local.join("photos")).expect("folder");
+        std::fs::write(local.join("photos/a.jpg"), b"x").expect("file");
+        std::fs::write(local.join("Backup.command"), b"x").expect("file");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("photos", local.join("link")).expect("link");
+        let names = std::fs::read_dir(&local).expect("list").flatten();
+        for name in names.map(|entry| entry.path()) {
+            if name.file_name().is_some_and(|name| {
+                ["photos", "Backup.command", "link"].contains(&name.to_str().unwrap_or_default())
+            }) {
+                trash
+                    .discard(&name, "cloud-delete", std::time::SystemTime::now(), &|| {
+                        true
+                    })
+                    .expect("discard");
+            }
+        }
+        let entries = disks.report(None).entries;
+        assert_eq!(entries.len(), if cfg!(unix) { 3 } else { 2 });
+        for entry in entries {
+            let stored = entry.stored_at.expect("a place");
+            assert!(!entry.can_open, "{}", stored.display());
+            let refusal = disks.copy(&entry.id, None).expect_err("no copy");
+            assert_eq!(refusal.code, codes::REFUSED_KIND);
+            assert!(refusal.message.contains(&stored.display().to_string()));
+        }
+        assert!(!disks.temp.path().join("trash-copies").exists());
+    }
+
+    #[test]
+    fn a_copy_of_an_item_that_is_gone_or_in_two_places_is_refused() {
+        let disks = DiskProfiles::new(&["one", "two"]);
+        let id = "2026-12-06/a.txt";
+        disks.discarded("one", id, b"1");
+        disks.discarded("two", id, b"2");
+        let code = |id: &str| disks.copy(id, None).expect_err("refused").code;
+        assert_eq!(code(id), codes::REFUSED_COPY);
+        assert_eq!(code("2026-12-06/b.txt"), codes::REFUSED_GONE);
+        assert_eq!(code("1-0000"), codes::REFUSED_GONE);
+    }
+
     #[test]
     fn the_shape_and_the_codes_of_a_refusal_are_locked() {
         let refusal = Refusal {
@@ -2862,6 +3181,9 @@ mod tests {
                 codes::REFUSED_BLOCKED,
                 codes::REFUSED_RESTORE,
                 codes::REFUSED_PULL_ONLY,
+                codes::REFUSED_NO_ROOM,
+                codes::REFUSED_KIND,
+                codes::REFUSED_COPY,
             ],
             [
                 "trash-in-use",
@@ -2869,6 +3191,9 @@ mod tests {
                 "trash-blocked",
                 "trash-restore-failed",
                 "trash-pull-only",
+                "trash-no-room",
+                "trash-not-a-document",
+                "trash-copy-failed",
             ]
         );
     }
@@ -2888,6 +3213,8 @@ mod tests {
                     size_bytes: 3 * 1024 * 1024,
                     restores_to: Some(PathBuf::from("/r/big.bin")),
                     refusal: None,
+                    stored_at: None,
+                    can_open: false,
                 },
                 TrashEntryJson {
                     profile_id: "disk".into(),
@@ -2900,6 +3227,8 @@ mod tests {
                     size_bytes: 1,
                     restores_to: None,
                     refusal: Some(codes::REFUSED_PULL_ONLY),
+                    stored_at: None,
+                    can_open: false,
                 },
             ],
             ..TrashListReport::default()

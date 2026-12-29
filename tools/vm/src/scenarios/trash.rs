@@ -17,7 +17,10 @@ use crate::scenario::{
     CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, NOTICE_ACTION_FAILURE, PROCESS_TIMEOUT,
     READ_TIMEOUT, STATUS_TIMEOUT, Scenario, Start, as_paragraph,
 };
+use crate::scenarios::app::CLOSE_BUTTON;
+use crate::scenarios::finder::FINDER;
 use crate::scenarios::window::{select_profile, wait_a_profile};
+use crate::ui::Ui;
 
 const SIDEBAR_TRASH: &str = "id=sidebar.trash";
 /// What the page says when it has no item to show.
@@ -32,6 +35,11 @@ const UNREAD_CLOUD: &str = "id=trash.unread.cloud";
 const QUESTION: &str = "role=AXSheet";
 const CONFIRM_EMPTY: &str = "id=trash.confirm-empty";
 const CANCEL_EMPTY: &str = "id=trash.cancel-empty";
+/// The sheet with a deleted file, and its buttons.
+const PREVIEW: &str = "id=trash.preview";
+const PREVIEW_OPEN: &str = "id=trash.preview.open";
+const PREVIEW_CLOSE: &str = "id=trash.preview.close";
+const PREVIEW_RESTORE: &str = "id=trash.preview.restore";
 
 /// How long a change of a folder gets to reach the other side.
 const SYNC_TIMEOUT: Duration = Duration::from_secs(90);
@@ -107,6 +115,13 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "in push-only, Restore puts an item of the cloud folder in the local folder and says so, and the mirror sends it; in pull-only no row has a Restore, one line says why, and Empty asks about the trash of this Mac alone and leaves the one of the cloud folder",
             guest: GuestKind::Shared(Start::Profile),
             run: trash_of_a_mirror,
+        },
+        Scenario {
+            id: "V206",
+            name: "look-into-the-trash",
+            proves: "a click on a deleted file shows its preview in a sheet; Open gives a copy to the program of the file, which can save nothing into it or in its place; Show in Finder opens the folder of the trash with the item; a script has no Open; after all of it a restore brings back the same bytes, and the copy is gone",
+            guest: GuestKind::Shared(Start::Profile),
+            run: look_into_the_trash,
         },
     ]
 }
@@ -732,5 +747,105 @@ fn trash_of_a_mirror(ctx: &mut Ctx) -> Result<(), Failure> {
         left.len() == 1 && left[0]["id"] == draft["id"] && left[0]["location"] == CLOUD,
         "Empty in pull-only left {left:?}"
     );
+    Ok(())
+}
+
+/// The program of macOS for a text, by the name of its process.
+const TEXT_PROGRAM: &str = "TextEdit";
+
+fn look_into_the_trash(ctx: &mut Ctx) -> Result<(), Failure> {
+    let window = Some(MAIN_WINDOW);
+    let words = "Bread, milk, and a birthday cake for Saturday.";
+    sync_file(ctx, &DEFAULT, "shopping.txt", words)?;
+    sync_file(ctx, &DEFAULT, "backup.command", "exit 1")?;
+    let sum = format!("shasum -a 256 < ~/{LOCAL_ROOT}/shopping.txt");
+    let before = ctx.guest.sh_ok(&sum)?;
+    let script = delete(ctx, &DEFAULT, "backup.command", DEVICE)?;
+    let item = delete(ctx, &DEFAULT, "shopping.txt", DEVICE)?;
+
+    open_trash(ctx)?;
+    wait_row(ctx, &item)?;
+    ctx.app().wait_for(&row("show", &script), window)?;
+    ensure!(
+        ctx.app().lacks(&row("open", &script), window),
+        "a script can be opened from the trash"
+    );
+    ctx.shot("rows")?;
+    ctx.app().click(&row("name", &item), window)?;
+    ctx.app().wait_for(PREVIEW, window)?;
+    // The view of macOS loads the text in a process of its own, and says to
+    // nobody when it is there. Only the picture needs it.
+    std::thread::sleep(Duration::from_secs(1));
+    ctx.shot("preview")?;
+
+    ctx.app().click(PREVIEW_OPEN, window)?;
+    let copy = wait_for(PROCESS_TIMEOUT, "a copy in the runtime directory", || {
+        let found = ctx
+            .guest
+            .sh_ok("find ~/.vapor/trash-copies -name shopping.txt 2>/dev/null")
+            .ok()?;
+        found.lines().next().map(str::to_string)
+    })?;
+    wait_until(
+        PROCESS_TIMEOUT,
+        "a window of the program of the text",
+        || {
+            crate::ui::windows(ctx.guest).is_ok_and(|windows| {
+                windows
+                    .iter()
+                    .any(|window| window.owner == TEXT_PROGRAM && window.title.contains("shopping"))
+            })
+        },
+    )?;
+    ctx.shot("the-copy-in-its-program")?;
+    // As a program saves: into the file, and as a new file in its place.
+    for save in [
+        format!("echo edited >> '{copy}'"),
+        format!("echo edited > ~/edited.txt && mv -f ~/edited.txt '{copy}'"),
+        format!("rm -f '{copy}'"),
+    ] {
+        ensure!(!ctx.guest.succeeds(&save), "this worked: {save}");
+    }
+    ctx.guest
+        .sh_ok(&format!("kill $(pgrep -x {TEXT_PROGRAM})"))?;
+    ctx.app().click(PREVIEW_CLOSE, window)?;
+    ctx.app().wait_gone(PREVIEW, window)?;
+
+    ctx.app().click(&row("show", &item), window)?;
+    let folder = text(&item, "id").to_string();
+    wait_until(
+        PROCESS_TIMEOUT,
+        "a Finder window on the folder of the item",
+        || {
+            crate::ui::windows(ctx.guest).is_ok_and(|windows| {
+                windows
+                    .iter()
+                    .any(|window| window.owner == "Finder" && window.title == folder)
+            })
+        },
+    )?;
+    ctx.shot("the-item-in-the-finder")?;
+    let finder = Ui::new(ctx.guest, FINDER);
+    let its_window = format!("title={folder}");
+    finder.click(CLOSE_BUTTON, Some(&its_window))?;
+    finder.wait_gone(&its_window, None)?;
+
+    ctx.open_main_window()?;
+    ctx.app().click(&row("name", &item), window)?;
+    ctx.app().click(PREVIEW_RESTORE, window)?;
+    let file = format!("~/{LOCAL_ROOT}/shopping.txt");
+    wait_until(PROCESS_TIMEOUT, "the file to be back", || {
+        ctx.guest.succeeds(&format!("test -f {file}"))
+    })?;
+    let after = ctx.guest.sh_ok(&sum)?;
+    ensure!(after == before, "the file came back with other bytes");
+    ensure!(
+        content(ctx, &file).as_deref() == Some(words),
+        "the file came back with another text"
+    );
+    wait_until(PROCESS_TIMEOUT, "the copy to be gone", || {
+        ctx.guest.succeeds(&format!("test ! -e '{copy}'"))
+    })?;
+    ctx.note("a restore after the look brought back the same bytes");
     Ok(())
 }

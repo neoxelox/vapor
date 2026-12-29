@@ -365,6 +365,10 @@ public protocol LaunchAgentControlling {
   /// the mode of its profile gives, or next to it when that path is
   /// taken. Returns where it is.
   func restore(_ item: TrashItem.ID) throws -> RestoredItem
+  /// The path of a copy of a file of the trash (`vapor trash copy --json`)
+  /// that can only be read. A copy from another disk takes as long as that
+  /// disk needs, so `cancellation` can end it.
+  func copyToOpen(_ item: TrashItem.ID, cancellation: VaporCLICancellation) throws -> String
   /// Deletes for good what one place holds (`vapor trash empty --yes
   /// --json`). Asks nothing: the caller has the confirmation of the
   /// user. Returns how many items went. Throws `TrashChanged` when the
@@ -558,6 +562,10 @@ public struct NoopLaunchAgentController: LaunchAgentControlling {
 
   public func restore(_: TrashItem.ID) throws -> RestoredItem {
     RestoredItem(aimedAt: "", path: "")
+  }
+
+  public func copyToOpen(_: TrashItem.ID, cancellation _: VaporCLICancellation) throws -> String {
+    ""
   }
 
   public func emptyTrash(in _: TrashPlace, mark _: String) throws -> Int { 0 }
@@ -863,6 +871,12 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
       "Restored an item of the trash",
       metadata: ["profile": item.profileId, "location": item.location.rawValue])
     return restored
+  }
+
+  public func copyToOpen(
+    _ item: TrashItem.ID, cancellation: VaporCLICancellation
+  ) throws -> String {
+    try launchAgentController.copyToOpen(item, cancellation: cancellation)
   }
 
   public func emptyTrash(in place: TrashPlace, mark: String) throws -> Int {

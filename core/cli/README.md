@@ -175,7 +175,10 @@ the daemon opened, so there is one, and it never answers by itself.
 `trash list --json` gives four lists. `entries` has the items, newest
 first. Each one has `restoresTo`, the path that a restore puts it at
 while that path is free, or `null` and a `refusal`, the code with
-which a restore of it refuses. `places` has one row for each profile
+which a restore of it refuses. `storedAt` is where the item is in the
+trash, and `canOpen` says whether `trash copy` gives a copy of it: not
+of a folder, a link, or a file that starts when a person opens it.
+`places` has one row for each profile
 and place (`device` or `cloud`) that holds an item: `count`,
 `sizeBytes`, a `mark`, which changes when the set of items changes,
 and a `refusal` when `empty` does not remove it. `unread` has one row
@@ -192,17 +195,22 @@ removes the set of items that had that mark, or nothing. A plain
 `passedOver` with its `refusal` and a `reason`. `trash restore --json`
 gives `restoresTo`, the path that the restore aimed at, and
 `restoredTo`, where the item is: another path when that one was
-taken. A refusal of `empty` and of `trash restore` is `{"code",
-"message"}` with `--json`:
+taken. `trash copy --json` gives the `path` of the copy, which can only
+be read. `--clear` removes the copies of the item, or every copy with no
+id. A refusal of `empty`, of `trash restore`, and of `trash copy` is
+`{"code", "message"}` with `--json`:
 
 | `code` | Meaning |
 |---|---|
 | `trash-changed` | `empty`: the place holds another set of items than the mark says, or no item, or it cannot be read. |
 | `trash-in-use` | `restore`: another restore, an empty, or a removal holds the item now. |
-| `trash-gone` | `restore`: every place that was asked for was read, and none holds the item. |
+| `trash-gone` | `restore`, `copy`: every place that was asked for was read, and none holds the item. |
 | `trash-blocked` | `restore`: something that is no folder stands where a folder of the old path must be. |
 | `trash-restore-failed` | `restore`: any other cause, also a `push-only` profile with no local folder for an item of its cloud folder; the `message` has it. |
 | `trash-pull-only` | `restore`: the profile is `pull-only`, so this device restores nothing. `empty --location cloud`: the trash of the cloud folder of a `pull-only` profile is the one of every device, and this one deletes nothing in the cloud. |
+| `trash-no-room` | `copy`: the disk with the files of Vapor has too little room; the `message` says how much is missing. |
+| `trash-not-a-document` | `copy`: the item is a folder, a link, or something that starts when a person opens it. |
+| `trash-copy-failed` | `copy`: any other cause, also an id that several profiles or places have. |
 | `configuration-unreadable` | `restore`, `empty --location cloud`: `vapor.json` cannot be used, so the mode of no profile is known. The trash of this device can still be emptied. |
 
 Each question of `decisions list|show|resolve --json` has a `mark`. It
@@ -358,7 +366,7 @@ A refusal is `{"code", "message"}` with `--json`:
 | `profile-no-link` | `profiles link`: the cloud folder is a folder on a disk, or Vapor did not reach it yet. |
 | `configuration-unreadable` | `profiles remove`, `profiles add`, `enable`, `disable`, `rename`, `set`, `link`: `vapor.json` cannot be read, so nobody knows which profiles it names. `add` refuses it before it asks for a folder or looks at one. An empty file stops `remove` too; `add` repairs it. |
 | `removal-not-written` | `profiles remove`: the removal could not be written, or `vapor.json` changed while the question was open. The profile stays. |
-| `removal-open` | `profiles add`, `init`, and `auth login` (above): a profile with this id was removed, and the removal is not over. |
+| `removal-open` | `profiles add`, `profiles link`, `init`, and `auth login` (above): a profile with this id was removed, and the removal is not over. |
 | `invalid-request` | `profiles add`, `profiles check`, `enable`, `disable`, `rename`, `set`: the provider, the mode, the id, the name, or a limit does not fit, or the profile cannot run as it would be written. |
 | `profile-failed` | `profiles add`, `init`, `enable`, `disable`, `rename`, `set`: any other cause; the `message` has it. |
 

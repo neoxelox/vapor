@@ -63,6 +63,9 @@ pub mod runtime {
     /// original name and a `meta.json` next to it. A payload that has
     /// that name itself is kept as `<name>~payload`.
     pub const TRASH_DIRECTORY_NAME: &str = "trash";
+    /// Copies of files of the trash that a person opened, for a day at
+    /// most: `vapor_dir/trash-copies/<item and time>/<name>`.
+    pub const TRASH_COPIES_DIRECTORY_NAME: &str = "trash-copies";
     /// The trash on a volume other than the one of the runtime
     /// directory: `<volume root>/.vapor/volume-trash/<install>/<profile>/`.
     /// The folder of an install is
@@ -926,6 +929,62 @@ pub mod trash {
     pub const DEFAULT_USE_SYSTEM: bool = false;
     /// How often a running daemon looks for expired entries.
     pub const PURGE_INTERVAL_SECONDS: u64 = 1_800;
+    /// The two places of a trash, as the CLI names them.
+    pub const PLACE_DEVICE: &str = "device";
+    pub const PLACE_CLOUD: &str = "cloud";
+    /// How long a copy stays that a person opened.
+    pub const COPY_SECONDS: u64 = 24 * 60 * 60;
+    /// The ends of the names that an OS starts when a person opens the file:
+    /// programs, scripts, and installers. Vapor never opens one.
+    pub const PROGRAM_EXTENSIONS: &[&str] = &[
+        "action",
+        "app",
+        "appimage",
+        "applescript",
+        "bash",
+        "bat",
+        "cmd",
+        "com",
+        "command",
+        "csh",
+        "deb",
+        "desktop",
+        "exe",
+        "fish",
+        "hta",
+        "jar",
+        "js",
+        "jse",
+        "ksh",
+        "lnk",
+        "mpkg",
+        "msi",
+        "php",
+        "pif",
+        "pkg",
+        "pl",
+        "ps1",
+        "py",
+        "rb",
+        "reg",
+        "rpm",
+        "run",
+        "scf",
+        "scpt",
+        "scptd",
+        "scr",
+        "sh",
+        "terminal",
+        "tool",
+        "url",
+        "vbe",
+        "vbs",
+        "webloc",
+        "workflow",
+        "wsf",
+        "wsh",
+        "zsh",
+    ];
     /// An entry with its `meta.json` and no payload is what a discard
     /// leaves when it is cut off between its two steps. It is removed
     /// once it is this old, so a discard in flight is never taken for
@@ -947,6 +1006,12 @@ pub mod trash {
     pub const REFUSED_CHANGED: &str = "trash-changed";
     pub const REFUSED_IN_USE: &str = "trash-in-use";
     pub const REFUSED_GONE: &str = "trash-gone";
+    /// `copy`: the disk has too little room for it.
+    pub const REFUSED_NO_ROOM: &str = "trash-no-room";
+    /// `copy`: the item is a folder, a link, or something that can be started.
+    pub const REFUSED_KIND: &str = "trash-not-a-document";
+    /// `copy`: any other cause.
+    pub const REFUSED_COPY: &str = "trash-copy-failed";
     pub const REFUSED_BLOCKED: &str = "trash-blocked";
     pub const REFUSED_RESTORE: &str = "trash-restore-failed";
     /// The profile is `pull-only`: this device restores nothing, and

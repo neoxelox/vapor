@@ -10,7 +10,8 @@ set -euo pipefail
 # hold.
 #
 # It also checks that a text of one sentence has no full stop at its end.
-# A text of more than one sentence has them all.
+# With more than one sentence, the last one has it. The check does not see
+# one that is missing between two sentences.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -161,7 +162,7 @@ for key in dotted:
 for key in unended:
     print(f'[lint] assets/locales/en.json: "{catalog[key]}" ({key}) has more than one sentence, so the last one ends with a sign too')
 if dotted or unended:
-    sys.exit("[lint] A text of one sentence has no full stop in the app, and a longer one has them all (AGENTS.md §8.7).")
+    sys.exit("[lint] A text of one sentence has no full stop at its end in the app, and a longer one has it (AGENTS.md §8.7).")
 if wrong:
     print("[lint] A title of the Mac app takes title case (AGENTS.md §8.7).")
     sys.exit("[lint] Is a short word a part of a new verb, as in \"Sign In\"? Add it to PHRASAL_VERBS in scripts/titles.sh.")

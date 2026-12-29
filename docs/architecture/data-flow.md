@@ -349,8 +349,15 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    removed after that copy, the copy stays in the trash as the one
    complete version, the discard counts as failed, and what is left of
    the original gets an entry of its own on the next try.
-   `vapor trash list|restore|empty` work with or without a daemon; a
-   restored file lands in the sync root and syncs like any write. The
+   `vapor trash list|restore|copy|empty` work with or without a daemon;
+   a restored file lands in the sync root and syncs like any write. No
+   program gets the file in the trash, because a save would change what
+   a restore brings back: `vapor trash copy` makes a copy under
+   `vapor_dir/trash-copies/`, for this user alone. The copy and its
+   folder can only be read, so a program that saves asks for another
+   place, and no edit is lost. A copy goes with its item (a restore, an
+   empty, a purge), at each start and end of the daemon, and after a
+   day. The
    daemon purges entries older than `trash.retentionDays` (7 by
    default) at startup and every half hour, on a worker, for every
    profile directory on disk in the runtime directory, and for every

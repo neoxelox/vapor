@@ -37,6 +37,7 @@ pub mod mounts;
 pub mod open_files;
 pub mod process;
 pub mod proxy;
+pub mod read_only_copy;
 pub mod secrets;
 pub mod service;
 pub mod time;

@@ -321,9 +321,12 @@ private final class ScriptedCLIRunner: VaporCLIRunning {
   }
 
   func run(
-    arguments: [String], input: Data?, timeoutSeconds: Int, cancellation _: VaporCLICancellation
+    arguments: [String], input: Data?, timeoutSeconds: Int, cancellation: VaporCLICancellation
   ) throws -> VaporCLIResult {
     let result = try run(arguments: arguments)
+    if cancellation.isCancelled {
+      throw CancellationError()
+    }
     timeouts[timeouts.count - 1] = timeoutSeconds
     inputs[inputs.count - 1] = input
     return result
@@ -660,11 +663,13 @@ func trashListingDecodesTheListOfTheCLI() throws {
           {"profileId": "default", "location": "device", "id": "1700000000000-0001",
            "originalPath": "/r/Photos 2025", "kind": "directory", "reason": "cloud-delete",
            "discardedAtMs": 1700000000000, "sizeBytes": 12,
-           "restoresTo": "/r/Photos 2025", "refusal": null},
+           "restoresTo": "/r/Photos 2025", "refusal": null,
+           "storedAt": "/t/1700000000000-0001/Photos 2025", "canOpen": false},
           {"profileId": "work", "location": "cloud", "id": "2023-11-14/docs/a.txt",
            "originalPath": "/c/docs/a.txt", "kind": "file", "reason": "",
            "discardedAtMs": 1699920000000, "sizeBytes": 5,
-           "restoresTo": null, "refusal": "trash-pull-only"}
+           "restoresTo": null, "refusal": "trash-pull-only",
+           "storedAt": "/c/.vapor/cloud-trash/2023-11-14/docs/a.txt", "canOpen": true}
         ],
         "places": [
           {"profileId": "default", "location": "device", "count": 1, "sizeBytes": 12,
@@ -703,11 +708,13 @@ func trashListingDecodesTheListOfTheCLI() throws {
           profileId: "default", location: .device, entry: "1700000000000-0001"),
         originalPath: "/r/Photos 2025", restoresTo: "/r/Photos 2025", isFolder: true,
         reason: "cloud-delete",
-        removedAtMs: 1_700_000_000_000, sizeBytes: 12),
+        removedAtMs: 1_700_000_000_000, sizeBytes: 12,
+        storedAt: "/t/1700000000000-0001/Photos 2025"),
       TrashItem(
         id: TrashItem.ID(profileId: "work", location: .cloud, entry: "2023-11-14/docs/a.txt"),
         originalPath: "/c/docs/a.txt", restoresTo: nil, refusal: "trash-pull-only",
-        removedAtMs: 1_699_920_000_000, sizeBytes: 5),
+        removedAtMs: 1_699_920_000_000, sizeBytes: 5,
+        storedAt: "/c/.vapor/cloud-trash/2023-11-14/docs/a.txt", canOpen: true),
     ])
   #expect(listing.items.map(\.name) == ["Photos 2025", "a.txt"])
 }
@@ -718,6 +725,31 @@ func aTrashListOfAnotherShapeIsNoEmptyTrash() {
   #expect(throws: VaporCLIServiceError.self) {
     try VaporCLIServiceController(runner: runner).trashListing()
   }
+}
+
+/// A command that was ended leaves a part of the copy, so another one
+/// removes it.
+@Test
+func aCopyThatIsCancelledIsRemoved() throws {
+  let runner = ScriptedCLIRunner(
+    standardOutput:
+      #"{"profileId":"work","location":"device","id":"1-0000","path":"/v/trash-copies/9f2c-1/a.txt"}"#
+  )
+  let controller = VaporCLIServiceController(runner: runner)
+  let item = TrashItem.ID(profileId: "work", location: .device, entry: "1-0000")
+  #expect(
+    try controller.copyToOpen(item, cancellation: VaporCLICancellation())
+      == "/v/trash-copies/9f2c-1/a.txt")
+
+  let cancellation = VaporCLICancellation()
+  cancellation.cancel()
+  #expect(throws: CancellationError.self) {
+    try controller.copyToOpen(item, cancellation: cancellation)
+  }
+  let copy = [
+    "trash", "copy", "1-0000", "--profile", "work", "--location", "device", "--json",
+  ]
+  #expect(runner.invocations == [copy, copy, copy + ["--clear"]])
 }
 
 @Test

@@ -1177,6 +1177,8 @@ impl Found {
                 .map_err(|error| format!("cannot read {}: {error}", folder.display()))
         };
         let lock_file = target.lock_file();
+        // They can only be read, so the walk below could not remove them.
+        vapor_daemon::trash_copies::TrashCopies::in_directory(directory).remove_all();
         for name in read(directory)?.own {
             let path = directory.join(name);
             if path != lock_file {
@@ -1369,11 +1371,12 @@ impl Entries {
 /// that is not here stays: it can be a file of the user.
 fn is_made_by_vapor(name: &str) -> bool {
     use constants::runtime as files;
-    const NAMES: [&str; 7] = [
+    const NAMES: [&str; 8] = [
         files::CONFIGURATION_FILE_NAME,
         files::STATE_DIRECTORY_NAME,
         files::LOGS_DIRECTORY_NAME,
         files::REPORTS_DIRECTORY_NAME,
+        files::TRASH_COPIES_DIRECTORY_NAME,
         files::DAEMON_LOCK_FILE_NAME,
         constants::ipc::SOCKET_FILE_NAME,
         // The Finder makes it in a folder that a person opens.

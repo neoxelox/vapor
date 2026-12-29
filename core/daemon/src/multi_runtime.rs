@@ -2428,10 +2428,16 @@ impl MultiProfileRuntime {
             now,
         );
         let retention = settings.retention;
+        let copies = crate::trash_copies::TrashCopies::next_to(&self.composer.trash_directory());
         self.other_trash_purge = Some(crate::provider_jobs::ProviderCall::start(
             &self.provider_call_mode(),
             "trash-purge",
-            move || (local(), purge_cloud_trashes(&cloud_folders, retention, now)),
+            move || {
+                let local = local();
+                let cloud = purge_cloud_trashes(&cloud_folders, retention, now);
+                crate::trash::forget_copies(copies.as_ref(), cloud, now);
+                (local, cloud)
+            },
         ));
     }
 

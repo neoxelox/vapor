@@ -47,6 +47,11 @@ func aFailureWithNoWordsOfTheCLIGetsTheAppsOwn() {
   #expect(
     catalog.reason(for: VaporCLIServiceError.cliExecutableMissing(path: "/gone"))
       == catalog.text("failure_reason_cli_missing"))
+  // macOS words each error with a full stop.
+  let refused = NSError(
+    domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError,
+    userInfo: [NSLocalizedDescriptionKey: "You don’t have permission to save the file."])
+  #expect(catalog.reason(for: refused) == "You don’t have permission to save the file")
   let unreadable = catalog.text("failure_reason_unreadable")
   #expect(
     catalog.reason(for: VaporCLIServiceError.malformedResponse(arguments: [], detail: "x"))

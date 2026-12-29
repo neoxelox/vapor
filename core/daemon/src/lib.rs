@@ -97,6 +97,7 @@ mod test_wait;
 pub mod throttle;
 pub mod timeline;
 pub mod trash;
+pub mod trash_copies;
 pub mod type_mismatch;
 mod unreported_removals;
 pub mod unsyncable;

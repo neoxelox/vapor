@@ -159,6 +159,7 @@ decisions to the owner, who judges them with the pictures.
 | D102 | Files that cannot sync do not hide the numbers of the others. They get the same line, "3 files can’t sync" with Show Files, on glass with no tint. There is never more than one line: with a question next to them it has both, "12 questions, 3 files can’t sync", and its button is Review (coordinator, 2026-12-29). |
 | D103 | The arrows between the two folders turn while files move, also in a short sync and next to a question, and stand still when nothing moved for some minutes (coordinator, 2026-12-29). |
 | D104 | From the start of a sync the window of the menu bar has room for all of its files, so that no button moves under the pointer. "Open Vapor" stays its main button next to a sync (coordinator, 2026-12-29). |
+| D108 | A person can look at what is in the trash before it comes back ("Q17. ok", owner, 2026-12-29). A click on a file shows its preview in a sheet over the page. "Open" gives a copy to its program. "Show in Finder" shows the item in the trash, for a file and for a folder; the two are icon buttons, "like similar like the local and cloud bento cards" (owner, 2026-12-29). The sheet holds the preview view of macOS and not the window of Quick Look, whose button would give the file of the trash to a program. The copy and its folder can only be read, so a save asks for another place. It goes with its item, with the daemon, and after a day. Something that starts when it is opened has no "Open" (coordinator, 2026-12-29). |
 
 ## The places
 

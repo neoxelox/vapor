@@ -84,6 +84,9 @@ extension AppShellViewModel {
     switch result {
     case .success(let found):
       trash.listing = .read(found)
+      if let shown = trash.preview, !found.items.contains(where: { $0.id == shown.id }) {
+        trash.preview = nil
+      }
     case .failure(let error):
       logger.error("The trash could not be read", metadata: ["error": String(describing: error)])
       trash.listing = .failed(reason: localization.reason(for: error))
@@ -95,6 +98,7 @@ extension AppShellViewModel {
   public func leaveTrash() {
     trash.endedVisits += 1
     trash.forgetRestores()
+    trash.preview = nil
     trash.question = nil
     trash.nextQuestions = []
     clearFailure(of: .restoreItem)
@@ -128,10 +132,82 @@ extension AppShellViewModel {
         }
       case .failure(let error):
         self.trash.endChange(of: item.id.place)
-        self.trash.refused.append(
-          TrashPane.RefusedRestore(item: item, reason: self.localization.reason(for: error)))
+        self.refuse(.restoreItem, of: item, error)
       }
     }
+  }
+
+  private func refuse(_ action: ShellAction, of item: TrashItem, _ error: any Error) {
+    trash.refused.removeAll { $0.item.id == item.id }
+    trash.refused.append(
+      TrashPane.RefusedAction(action, of: item, reason: localization.reason(for: error)))
+  }
+
+  // MARK: - Look
+
+  static let copyQueue = DispatchQueue(
+    label: "sh.arn.vapor.trash-copy", qos: .userInitiated, attributes: .concurrent)
+
+  /// A click on a row: a file gets its preview, and a folder shows in the
+  /// Finder, because a preview of a folder says nothing.
+  public func look(at item: TrashItem, showInFinder: (URL) -> Void) {
+    guard let storedAt = item.storedAt else {
+      return
+    }
+    if item.isFolder {
+      showInFinder(URL(filePath: storedAt))
+    } else {
+      trash.preview = item
+    }
+  }
+
+  public func endLook() {
+    trash.preview = nil
+  }
+
+  /// Gives a copy of the file to `open`. The file of the trash stays for the
+  /// restore alone: no program gets it.
+  public func openCopy(
+    of item: TrashItem, saysItRunsAfter wait: TimeInterval = 0.4,
+    _ open: @escaping @MainActor (URL) -> Void
+  ) {
+    let id = item.id
+    guard item.canOpen, mayUseTheRuntimeDirectory, copiesOnTheirWay[id] == nil else {
+      return
+    }
+    let cancellation = VaporCLICancellation()
+    copiesOnTheirWay[id] = cancellation
+    trash.refused.removeAll { $0.item.id == id }
+    // Most copies are there at once, and a row that changes for them flickers.
+    DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+      if let self, self.copiesOnTheirWay[id] === cancellation {
+        self.trash.opening.insert(id)
+      }
+    }
+    let manager = daemonLifecycleManager
+    Self.copyQueue.async { [weak self] in
+      let result = Result { try manager.copyToOpen(id, cancellation: cancellation) }
+      DispatchQueue.main.async {
+        guard let self else {
+          return
+        }
+        self.copiesOnTheirWay[id] = nil
+        self.trash.opening.remove(id)
+        switch result {
+        case .success(let path):
+          open(URL(filePath: path))
+        case .failure(is CancellationError):
+          break
+        case .failure(let error):
+          self.refuse(.openItem, of: item, error)
+          self.readTrash()
+        }
+      }
+    }
+  }
+
+  public func cancelOpen(_ item: TrashItem.ID) {
+    copiesOnTheirWay[item]?.cancel()
   }
 
   // MARK: - Empty
@@ -237,5 +313,40 @@ extension AppShellViewModel {
       }
     }
     return .emptied
+  }
+}
+
+// MARK: - Words
+
+extension TrashItem {
+  /// The name that the file had for the user: Vapor adds a part to the name of
+  /// a second version.
+  public var shownName: String { SecondVersion.originalName(of: name) ?? name }
+}
+
+extension AppShellViewModel {
+  /// Why an item went, or where from, and when.
+  public func facts(of item: TrashItem) -> String {
+    localized("facts_format", reason(of: item) ?? place(of: item), item.removalTime(in: locale))
+  }
+
+  /// Which of the two trashes holds it.
+  public func place(of item: TrashItem) -> String {
+    localized(item.id.location == .device ? "trash_place_device" : "trash_place_cloud")
+  }
+
+  /// A reason that this build does not know shows as the CLI gives it.
+  private func reason(of item: TrashItem) -> String? {
+    let provider = selectedProfile?.providerKind
+    return switch item.reason {
+    case "": nil
+    case VaporConstants.Trash.reasonCloudDelete:
+      localized("trash_reason_cloud_delete", forKind: provider)
+    case VaporConstants.Trash.reasonMirrorDelete:
+      localized("trash_reason_mirror_delete", forKind: provider)
+    case VaporConstants.Trash.reasonConflict: localized("trash_reason_conflict")
+    case VaporConstants.Trash.reasonReplaced: localized("trash_reason_replaced")
+    case let other: other
+    }
   }
 }

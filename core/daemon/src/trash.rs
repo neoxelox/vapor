@@ -40,6 +40,7 @@ use vapor_platform::{Hold as HeldBy, OpenFiles};
 use vapor_shared::constants;
 
 use crate::files_aside::{FileAside, WaitingFiles};
+use crate::trash_copies::{CopyOf, TrashCopies};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrashSettings {
@@ -1581,6 +1582,29 @@ impl LocalTrash {
             })
     }
 
+    /// Where the entry `id` is now: the file or the folder that a restore
+    /// moves back.
+    pub fn stored_at(&self, id: &str) -> Option<PathBuf> {
+        let entry_dir = self.entry_dir(id)?;
+        let entry = read_whole_entry(&entry_dir, &mut FirstFailure::default())?;
+        Some(payload_path(&entry_dir, &entry.file_name))
+    }
+
+    /// The copies that a person opened, of every profile.
+    pub(crate) fn copies(&self) -> Option<TrashCopies> {
+        TrashCopies::next_to(self.root.parent()?)
+    }
+
+    fn remove_the_copies_of(&self, id: &str) {
+        if let Some(copies) = self.copies() {
+            copies.remove_of(CopyOf {
+                profile_id: &self.profile_id,
+                place: constants::trash::PLACE_DEVICE,
+                id,
+            });
+        }
+    }
+
     /// Puts an entry back at its original path, or next to it under
     /// `<stem>~restored-<id><ext>` when that path is taken. Returns
     /// where it landed. Nothing is replaced: an item that takes the
@@ -1627,6 +1651,7 @@ impl LocalTrash {
             Err(error) => return Err(error),
         };
         let _ = remove_entry_dir(&entry_dir);
+        self.remove_the_copies_of(id);
         Ok(target)
     }
 
@@ -1662,11 +1687,14 @@ impl LocalTrash {
     pub fn purge_job(&self, now: SystemTime) -> impl FnOnce() -> usize + Send + 'static {
         let locations = self.locations();
         let retention = self.settings.retention;
+        let copies = self.copies();
         move || {
-            locations
+            let purged = locations
                 .iter()
                 .map(|location| purge_location(location, retention, now))
-                .sum()
+                .sum();
+            forget_copies(copies.as_ref(), purged, now);
+            purged
         }
     }
 
@@ -1700,7 +1728,19 @@ impl LocalTrash {
         let Ok(Some(_hold)) = Hold::take(&entry_dir) else {
             return false;
         };
-        remove_entry_dir(&entry_dir).is_ok()
+        let is_gone = remove_entry_dir(&entry_dir).is_ok();
+        self.remove_the_copies_of(id);
+        is_gone
+    }
+}
+
+/// After a purge of `purged` items: no copy of an item that is gone for good
+/// stays, and none of the day before.
+pub(crate) fn forget_copies(copies: Option<&TrashCopies>, purged: usize, now: SystemTime) {
+    match copies {
+        Some(copies) if purged > 0 => copies.remove_all(),
+        Some(copies) => copies.remove_old(now),
+        None => {}
     }
 }
 
@@ -1866,11 +1906,13 @@ pub fn purge_other_profiles_job(
                 std::iter::once(trash_root.join(id)).chain(on_its_volume)
             })
             .collect();
-        profile_trash_folders(&trash_root, &local_roots, &device_id)
+        let purged = profile_trash_folders(&trash_root, &local_roots, &device_id)
             .into_iter()
             .filter(|(_, folder)| !purged_by_a_runtime.contains(folder))
             .map(|(_, folder)| purge_location(&folder, retention, now))
-            .sum()
+            .sum();
+        forget_copies(TrashCopies::next_to(&trash_root).as_ref(), purged, now);
+        purged
     }
 }
 

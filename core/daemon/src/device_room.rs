@@ -355,6 +355,8 @@ impl DeviceRoom {
             return Err(short);
         };
         let (gone, bytes) = crate::trash::remove_days(giving);
+        let copies = crate::trash_copies::TrashCopies::next_to(home);
+        crate::trash::forget_copies(copies.as_ref(), gone, now);
         self.forget_the_count_of(&volume);
         let claimed = self.claim(payload, size);
         // A take that made the download fit needs no pause, also when a

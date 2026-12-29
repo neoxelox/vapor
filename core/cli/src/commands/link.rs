@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use serde::Serialize;
+use vapor_daemon::profile_removal;
 use vapor_daemon::profiles::resolve_profiles;
 use vapor_daemon::root_identity::stored_cloud_identity_at;
 use vapor_shared::constants;
@@ -35,6 +36,10 @@ pub fn link(
             known: profiles.into_iter().map(|profile| profile.id).collect(),
         }));
     };
+    // What this device knows of the folder belongs to the profile that goes.
+    if profile_removal::is_open(&storage.state, &load, id) {
+        return Err(Refusal::from(ProfilesError::RemovalOpen(id.to_string())));
+    }
     let no_link = |message: String| Refusal {
         code: constants::profile::REFUSED_NO_LINK,
         message,
@@ -172,6 +177,23 @@ mod tests {
         let refused = link(&path, &storage, "drive").expect_err("no link");
         assert_eq!(refused.code, constants::profile::REFUSED_NO_LINK);
         assert!(!refused.message.contains('1'), "{refused:?}");
+    }
+
+    /// A profile was removed and made again under its id, and its old state is
+    /// still there.
+    #[test]
+    fn there_is_no_link_while_the_removal_of_a_profile_with_this_id_is_not_over() {
+        let (_temp, path, storage) = install();
+        adopt(&storage, "/Vapor", "1AbC-d_9");
+        let order = profile_removal::RemovalOrder {
+            profile_id: "drive".to_string(),
+            committed: true,
+            ..Default::default()
+        };
+        profile_removal::write_order(&storage.state, &order).expect("order");
+        let refused = link(&path, &storage, "drive").expect_err("no link");
+        assert_eq!(refused.code, constants::profile::REFUSED_REMOVAL_OPEN);
+        assert!(!refused.message.contains("1AbC"), "{refused:?}");
     }
 
     #[test]

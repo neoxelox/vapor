@@ -45,6 +45,11 @@ public struct TrashItem: Equatable, Identifiable, Sendable {
   /// keeps the day only: this is the start of that day in UTC.
   public var removedAtMs: UInt64
   public var sizeBytes: UInt64
+  /// Where the item is in the trash. `nil` when it left it after the list.
+  public var storedAt: String?
+  /// Whether the CLI gives a copy of it to open. Not for a folder, and not
+  /// for a program or a script, which would start.
+  public var canOpen: Bool
 
   public init(
     id: ID,
@@ -54,7 +59,9 @@ public struct TrashItem: Equatable, Identifiable, Sendable {
     isFolder: Bool = false,
     reason: String = "",
     removedAtMs: UInt64 = 0,
-    sizeBytes: UInt64 = 0
+    sizeBytes: UInt64 = 0,
+    storedAt: String? = nil,
+    canOpen: Bool = false
   ) {
     self.id = id
     self.originalPath = originalPath
@@ -64,6 +71,8 @@ public struct TrashItem: Equatable, Identifiable, Sendable {
     self.reason = reason
     self.removedAtMs = removedAtMs
     self.sizeBytes = sizeBytes
+    self.storedAt = storedAt
+    self.canOpen = canOpen
   }
 
   public var name: String { URL(filePath: originalPath).lastPathComponent }
@@ -236,12 +245,14 @@ public struct TrashPane: Equatable, Sendable {
     public var id: String { "\(place.profileId) \(place.location) \(mark)" }
   }
 
-  /// A restore that did not work, and why.
-  public struct RefusedRestore: Equatable, Sendable {
+  /// A restore of an item that did not work, or a copy to open, and why.
+  public struct RefusedAction: Equatable, Sendable {
+    public var action: ShellAction
     public var item: TrashItem
     public var reason: String
 
-    public init(item: TrashItem, reason: String) {
+    public init(_ action: ShellAction, of item: TrashItem, reason: String) {
+      self.action = action
       self.item = item
       self.reason = reason
     }
@@ -283,8 +294,12 @@ public struct TrashPane: Equatable, Sendable {
   public var restoring: Set<TrashItem.ID> = []
   /// What the last restores did, where the list alone does not say it.
   /// Two that ran side by side have a result each.
-  public var refused: [RefusedRestore] = []
+  public var refused: [RefusedAction] = []
   public var restoredElsewhere: [RestoredElsewhere] = []
+  /// The items whose copy takes so long that the row says it.
+  public var opening: Set<TrashItem.ID> = []
+  /// The file that the sheet over the page shows.
+  public var preview: TrashItem?
   /// What Empty asks now.
   public var question: EmptyQuestion?
   /// What Empty asks after it, one for each place that held items when
@@ -340,8 +355,8 @@ public struct TrashPane: Equatable, Sendable {
   }
 
   /// Why the last restore of an item did not work, for its row.
-  public func refusal(of item: TrashItem.ID) -> String? {
-    refused.first { $0.item.id == item }?.reason
+  public func refusal(of item: TrashItem.ID) -> RefusedAction? {
+    refused.first { $0.item.id == item }
   }
 
   public mutating func forgetRestores() {

@@ -53,7 +53,7 @@ vapor folders list [--provider <provider>] [--profile <id>] [--path <path>] [--s
                                         # one level of folders, in the cloud or on this device; changes nothing
 vapor decisions list|show|resolve       # conflicts and parked questions (resolve --choose <option>)
 vapor ignored [--profile <id>] [--json] # what the ignore rules keep out of sync, with the rule
-vapor trash list|restore|empty          # what Vapor removed, on this device and in a cloud folder on a disk (empty asks, or --yes)
+vapor trash list|restore|copy|empty     # what Vapor removed, on this device and in a cloud folder on a disk (empty asks, or --yes)
 vapor config get|set <key> [value]      # edits vapor.json
 vapor providers [--json]                # the providers of this build, and which need a sign-in
 vapor auth login [--profile <id>] [--provider <provider>] [--json]

@@ -26,6 +26,7 @@ use vapor_cli::{
     resolve_configuration_path,
 };
 use vapor_daemon::cloud_look::{CloudAnswer, CloudRefusal, CloudRequest, Spelling};
+use vapor_daemon::trash_copies::TrashCopies;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -393,6 +394,31 @@ enum TrashAction {
         /// this id.
         #[arg(long, value_enum)]
         location: Option<trash_cmd::Location>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Make a copy of a file of the trash to open and look at, and print
+    /// its path. The copy can only be read: a program that saves asks for
+    /// another place, and the file in the trash stays as it is. A copy goes
+    /// with its item, when the daemon ends, or after a day. A folder, and a
+    /// file that starts when it is opened, get none.
+    Copy {
+        #[arg(required_unless_present = "clear")]
+        id: Option<String>,
+        /// The profile the id belongs to; needed only when several
+        /// profiles have an item with this id.
+        #[arg(long, value_name = "ID")]
+        profile: Option<String>,
+        /// The place of the item; needed only when the trash of this
+        /// device and the trash of a cloud folder have an item with
+        /// this id.
+        #[arg(long, value_enum)]
+        location: Option<trash_cmd::Location>,
+        /// Remove the copies of this item, or with no id every copy, and
+        /// make none.
+        #[arg(long)]
+        clear: bool,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -1986,6 +2012,7 @@ fn dispatch_trash(action: TrashAction) -> Result<ExitCode, String> {
     let problems = refusal::configuration_problems(&loaded);
     let (TrashAction::List { json, .. }
     | TrashAction::Restore { json, .. }
+    | TrashAction::Copy { json, .. }
     | TrashAction::Empty { json, .. }) = action;
     // The list names its problems itself, and with `--json` stderr is
     // for an error that is no answer.
@@ -2048,6 +2075,47 @@ fn dispatch_trash(action: TrashAction) -> Result<ExitCode, String> {
                 );
             } else {
                 println!("Restored {} to {}", report.id, report.restored_to.display());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        TrashAction::Copy {
+            id,
+            profile,
+            location,
+            clear,
+            json,
+        } => {
+            let copies = TrashCopies::in_the_runtime_directory();
+            let Some(id) = id.as_deref().filter(|_| !clear) else {
+                trash_cmd::clear_copies(&loaded.config, &copies, id.as_deref(), &profile, location);
+                if json {
+                    println!("{{}}");
+                } else {
+                    println!("Removed the copies.");
+                }
+                return Ok(ExitCode::SUCCESS);
+            };
+            let made = trash_cmd::copy(
+                &loaded.config,
+                &trash_root,
+                &device_id,
+                &state_directory,
+                &copies,
+                id,
+                profile.as_deref(),
+                location,
+            );
+            let report = match made {
+                Ok(report) => report,
+                Err(refusal) => return refuse(refusal, json),
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("{}", report.path.display());
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -2127,6 +2195,9 @@ fn dispatch_trash(action: TrashAction) -> Result<ExitCode, String> {
                 return Ok(ExitCode::SUCCESS);
             }
             let mut report = trash_cmd::empty(confirmed);
+            if report.removed > 0 {
+                TrashCopies::in_the_runtime_directory().remove_all();
+            }
             report.passed_over = passed_over;
             if json {
                 println!(

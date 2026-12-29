@@ -94,6 +94,10 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
         vapor_shared::logging::trim_redirect_log_if_oversized(&logs_directory.join(redirect));
     }
 
+    // A daemon that was killed left the copies that a person opened.
+    let copies = crate::trash_copies::TrashCopies::in_the_runtime_directory();
+    copies.remove_all();
+
     // Persisted configuration reaches the runtime here; no environment
     // variable overrides a key (README Configuration).
     let config_path = vapor_shared::runtime_paths::vapor_directory()
@@ -329,6 +333,7 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
 
     let messages_at_the_limit = app_messages.clone();
     let result = runtime.run_forever();
+    copies.remove_all();
 
     // The loop flushed what the watcher reported, and the queue is
     // durable. What is left is the end of the worker threads, and a

@@ -10,12 +10,13 @@ import VaporTestSupport
 
 private func item(
   _ entry: String, of profile: String = "home", in location: TrashLocation = .device,
-  path: String? = nil
+  path: String? = nil, isFolder: Bool = false
 ) -> TrashItem {
   TrashItem(
     id: TrashItem.ID(profileId: profile, location: location, entry: entry),
     originalPath: path ?? "/\(profile)/\(entry).txt",
-    restoresTo: path ?? "/\(profile)/\(entry).txt")
+    restoresTo: path ?? "/\(profile)/\(entry).txt",
+    isFolder: isFolder, storedAt: "/trash/\(entry)", canOpen: !isFolder)
 }
 
 private func refusal(_ reason: String) -> VaporCLIServiceError {
@@ -70,6 +71,16 @@ private struct TrashApp {
     viewModel.restore(item)
     started.wait()
     return { goOn.signal() }
+  }
+
+  /// Returns when each copy that was started has ended.
+  func settleCopies() async {
+    await withCheckedContinuation { continuation in
+      AppShellViewModel.copyQueue.async(flags: .barrier) {
+        DispatchQueue.main.async { continuation.resume() }
+      }
+    }
+    await settle()
   }
 
   private func drain(_ queue: DispatchQueue) async {
@@ -315,7 +326,7 @@ func aRefusedRestoreKeepsTheItemAndShowsTheReasonThere() async throws {
   await app.settle()
 
   #expect(app.shown == ["2", "1"])
-  #expect(app.viewModel.trash.refusal(of: item("1").id) == reason)
+  #expect(app.viewModel.trash.refusal(of: item("1").id)?.reason == reason)
   #expect(app.viewModel.trash.refusal(of: item("2").id) == nil)
 
   // The reason goes with the next restore, and with the pane.
@@ -623,4 +634,79 @@ func anEmptyThatLeavesWhatNoListCanShowDidNotFail() async throws {
   #expect(app.missing == [.device])
   #expect(app.viewModel.state.actionFailure == nil)
   #expect(app.question == nil)
+}
+
+@MainActor
+@Test
+func aFileOpensAsACopyAndItsPreviewIsTheFileItself() async throws {
+  let folder = item("2", isFolder: true)
+  let app = try await TrashApp([folder, item("1")])
+  var opened: [String] = []
+  var shown: [String] = []
+
+  app.viewModel.look(at: item("1")) { shown.append($0.path()) }
+  #expect(app.viewModel.trash.preview?.storedAt == "/trash/1")
+  app.viewModel.openCopy(of: item("1")) { opened.append($0.path()) }
+  // A second click on the way of the first one opens nothing more.
+  app.viewModel.openCopy(of: item("1")) { opened.append($0.path()) }
+  await app.settleCopies()
+  #expect(opened == ["/copies/1.txt"])
+  #expect(app.controller.operations.filter { $0.hasPrefix("copy") } == ["copy(home device 1)"])
+
+  // A folder has nothing to preview, and no copy.
+  app.viewModel.endLook()
+  app.viewModel.look(at: folder) { shown.append($0.path()) }
+  app.viewModel.openCopy(of: folder) { opened.append($0.path()) }
+  await app.settleCopies()
+  #expect(shown == ["/trash/2"])
+  #expect(app.viewModel.trash.preview == nil)
+  #expect(opened == ["/copies/1.txt"])
+}
+
+@MainActor
+@Test
+func aLongCopySaysThatItRunsAndCancelEndsItWithNoFailure() async throws {
+  let app = try await TrashApp([item("1")])
+  app.controller.copiesWait = true
+  var opened = 0
+
+  app.viewModel.openCopy(of: item("1"), saysItRunsAfter: 0) { _ in opened += 1 }
+  await app.fixture.settle()
+  #expect(app.viewModel.trash.opening == [item("1").id])
+  app.viewModel.cancelOpen(item("1").id)
+  await app.settleCopies()
+
+  #expect(app.viewModel.trash.opening.isEmpty)
+  #expect(app.refused.isEmpty)
+  #expect(opened == 0)
+}
+
+@MainActor
+@Test
+func aCopyThatDoesNotWorkSaysWhyAtItsRow() async throws {
+  let app = try await TrashApp([item("1")])
+  app.controller.failures["copy(home device 1)"] = refusal("a copy needs 3.2 GB more room")
+
+  app.viewModel.openCopy(of: item("1")) { _ in Issue.record("nothing opens") }
+  await app.settleCopies()
+
+  let refused = try #require(app.viewModel.trash.refusal(of: item("1").id))
+  #expect(refused.action == .openItem)
+  #expect(refused.reason == "a copy needs 3.2 GB more room")
+}
+
+/// Another device restored it, or its time in the trash is over.
+@MainActor
+@Test
+func thePreviewEndsWhenItsFileLeavesTheTrash() async throws {
+  let app = try await TrashApp([item("2"), item("1")])
+  app.viewModel.look(at: item("1")) { _ in }
+  app.viewModel.readTrash()
+  await app.settle()
+  #expect(app.viewModel.trash.preview?.id == item("1").id)
+
+  app.controller.trash.removeLast()
+  app.viewModel.readTrash()
+  await app.settle()
+  #expect(app.viewModel.trash.preview == nil)
 }

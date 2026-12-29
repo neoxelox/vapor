@@ -210,6 +210,16 @@ public enum AccessibilityID {
     public static func name(_ entry: String) -> String { "trash.name.\(entry)" }
     public static func facts(_ entry: String) -> String { "trash.facts.\(entry)" }
     public static func restore(_ entry: String) -> String { "trash.restore.\(entry)" }
+    public static func open(_ entry: String) -> String { "trash.open.\(entry)" }
+    public static func show(_ entry: String) -> String { "trash.show.\(entry)" }
+    public static func cancelOpen(_ entry: String) -> String { "trash.cancel-open.\(entry)" }
+
+    /// The sheet with the preview of a file, and its buttons.
+    public static let preview = "trash.preview"
+    public static let previewOpen = "trash.preview.open"
+    public static let previewShow = "trash.preview.show"
+    public static let previewRestore = "trash.preview.restore"
+    public static let previewClose = "trash.preview.close"
   }
 
   /// The setup window. Each screen has one decision.

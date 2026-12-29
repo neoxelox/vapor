@@ -546,7 +546,9 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
         isFolder: $0.kind == VaporConstants.Trash.folderKind,
         reason: $0.reason,
         removedAtMs: $0.discardedAtMs,
-        sizeBytes: $0.sizeBytes)
+        sizeBytes: $0.sizeBytes,
+        storedAt: $0.storedAt,
+        canOpen: $0.canOpen)
     }
     let marks = response.places.map {
       (TrashPlace(profileId: $0.profileId, location: $0.location), $0.mark)
@@ -571,6 +573,23 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     ]
     let response: RestoreResponse = try changeTrash(arguments)
     return RestoredItem(aimedAt: response.restoresTo, path: response.restoredTo)
+  }
+
+  public func copyToOpen(
+    _ item: TrashItem.ID, cancellation: VaporCLICancellation
+  ) throws -> String {
+    let arguments = [
+      "trash", "copy", item.entry, "--profile", item.profileId,
+      "--location", item.location.rawValue, "--json",
+    ]
+    do {
+      let response: CopyResponse = try changeTrash(arguments, cancellation: cancellation)
+      return response.path
+    } catch let error as CancellationError {
+      // The command had no time to remove what it copied.
+      _ = try? runExpectingSuccess(arguments: arguments + ["--clear"])
+      throw error
+    }
   }
 
   public func emptyTrash(in place: TrashPlace, mark: String) throws -> Int {
@@ -616,11 +635,13 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
 
   /// The pane has words of its own for some refusals, and
   /// `output(of:arguments:)` throws each other one.
-  private func changeTrash<Response: Decodable>(_ arguments: [String]) throws -> Response {
+  private func changeTrash<Response: Decodable>(
+    _ arguments: [String], cancellation: VaporCLICancellation = VaporCLICancellation()
+  ) throws -> Response {
     logRun(arguments)
     let result = try runner.run(
       arguments: arguments, input: nil, timeoutSeconds: VaporConstants.Trash.commandTimeoutSeconds,
-      cancellation: VaporCLICancellation())
+      cancellation: cancellation)
     if let refusal = refusal(in: result) {
       if refusal.code == VaporConstants.Trash.refusedChanged {
         throw TrashChanged()
@@ -864,6 +885,8 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       let sizeBytes: UInt64
       let restoresTo: String?
       let refusal: String?
+      let storedAt: String?
+      let canOpen: Bool
     }
 
     struct Place: Decodable {
@@ -890,6 +913,11 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
   private struct RestoreResponse: Decodable {
     let restoresTo: String
     let restoredTo: String
+  }
+
+  /// Mirrors `core/cli/src/commands/trash.rs::CopyReport`.
+  private struct CopyResponse: Decodable {
+    let path: String
   }
 
   /// Mirrors `core/cli/src/commands/trash.rs::EmptyReport`.

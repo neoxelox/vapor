@@ -12,6 +12,9 @@ struct TrashView: View {
       PageHeader(viewModel.localized("nav_trash")) { emptyButton }
       content
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .sheet(
+          item: Binding(get: { viewModel.trash.preview }, set: { _ in viewModel.endLook() })
+        ) { TrashPreview(viewModel: viewModel, item: $0) }
     }
     .onDisappear { viewModel.leaveTrash() }
     .onPaneVisibilityChange { viewModel.setTrashOnScreen($0) }
@@ -218,7 +221,8 @@ private struct TrashNotices: View {
         HomeNote(
           icon: .warning,
           text: viewModel.localized(
-            "trash_not_restored_format", refused.item.name, refused.reason),
+            refused.action == .openItem ? "trash_not_opened_format" : "trash_not_restored_format",
+            refused.item.name, refused.reason),
           identifier: AccessibilityID.Trash.notRestored)
       }
       ForEach(restoredElsewhere, id: \.item.id) { restored in
@@ -242,7 +246,7 @@ private struct TrashNotices: View {
   private var profile: String? { viewModel.selectedProfile?.id }
 
   /// The others say it at their row.
-  private var refusedWithNoRow: [TrashPane.RefusedRestore] {
+  private var refusedWithNoRow: [TrashPane.RefusedAction] {
     viewModel.trash.refused.filter { refused in
       refused.item.id.profileId == profile && !items.contains { $0.id == refused.item.id }
     }

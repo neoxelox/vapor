@@ -16,6 +16,8 @@ public enum ShellAction: String, CaseIterable, Codable, Sendable {
   case signIn
   case answerQuestion
   case restoreItem
+  /// A copy of an item of the trash, for the program of its kind.
+  case openItem
   case emptyTrash
   case ignoreFiles
   case ignoreRules
@@ -60,6 +62,8 @@ public enum ShellAction: String, CaseIterable, Codable, Sendable {
       return "action_failed_answer_format"
     case .restoreItem:
       return "action_failed_restore_item_format"
+    case .openItem:
+      return "action_failed_open_item_format"
     case .emptyTrash:
       return "action_failed_empty_trash_format"
     case .ignoreFiles, .ignoreRules, .language, .limits, .trashSettings:

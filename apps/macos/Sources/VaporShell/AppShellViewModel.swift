@@ -85,6 +85,9 @@ public final class AppShellViewModel: ObservableObject {
     label: "sh.arn.vapor.sign-in", qos: .userInitiated, attributes: .concurrent)
   /// The profiles whose page in the browser is on its way.
   var pagesOnTheirWay: Set<SyncProfile.ID> = []
+  /// What ends the copy of an item of the trash that is on its way to its
+  /// program.
+  var copiesOnTheirWay: [TrashItem.ID: VaporCLICancellation] = [:]
 
   /// What ends the sign-in that waits, by the id of its profile.
   var signInCancellations: [String: VaporCLICancellation] = [:] {

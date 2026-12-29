@@ -4402,15 +4402,16 @@ impl DaemonRuntime {
         // Removing a discarded tree is disk work that grows with the
         // tree: it runs on a worker, and a later tick logs the count.
         let local = local_due.then(|| trash.purge_job(now));
+        let copies = trash.copies();
         let provider = cloud_due.then(|| self.app.provider_arc());
         self.trash_purge = Some(crate::provider_jobs::ProviderCall::start(
             &self.provider_call_mode,
             "trash-purge",
             move || {
-                (
-                    local.map_or(0, |purge| purge()),
-                    provider.map_or(0, |provider| provider.purge_trash(now)),
-                )
+                let local = local.map_or(0, |purge| purge());
+                let cloud = provider.map_or(0, |provider| provider.purge_trash(now));
+                crate::trash::forget_copies(copies.as_ref(), cloud, now);
+                (local, cloud)
             },
         ));
     }

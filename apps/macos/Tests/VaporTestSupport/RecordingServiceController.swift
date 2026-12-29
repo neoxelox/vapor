@@ -68,6 +68,9 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
   public var restartResult: DaemonLifecycleActionResult = .started
   /// Whether a sign-in waits for its browser, or ends at once.
   public var signInsWait = false
+  /// A copy of an item of the trash waits until the app ends it, as one from a
+  /// slow disk does.
+  public var copiesWait = false
   private var browsers: [String: [DispatchSemaphore]] = [:]
   private let signInStarted = DispatchSemaphore(value: 0)
   /// Hears each operation as it happens.
@@ -465,6 +468,19 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
       let aimedAt = removed.restoresTo ?? removed.originalPath
       return answers.restored[item] ?? RestoredItem(aimedAt: aimedAt, path: aimedAt)
     }
+  }
+
+  public func copyToOpen(
+    _ item: TrashItem.ID, cancellation: VaporCLICancellation
+  ) throws -> String {
+    try record("copy(\(item.profileId) \(item.location.rawValue) \(item.entry))")
+    guard copiesWait else {
+      return "/copies/\(item.entry).txt"
+    }
+    let ended = DispatchSemaphore(value: 0)
+    cancellation.onCancel { ended.signal() }
+    ended.wait()
+    throw CancellationError()
   }
 
   public func emptyTrash(in place: TrashPlace, mark: String) throws -> Int {

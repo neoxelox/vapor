@@ -532,8 +532,9 @@ device who syncs a folder on a volume keeps `.vapor` there closed to
 other users. What Vapor removes for a second user on that volume is
 copied to the trash under the `<vapor_dir>` of that user, and the
 daemon log says so one time for each volume in a run. `vapor trash
-list` and `vapor trash restore <id>` read the trash; `vapor trash
-empty` asks first, or takes `--yes`; entries older than
+list` and `vapor trash restore <id>` read the trash; `vapor trash copy
+<id>` makes a copy to open, under `<vapor_dir>/trash-copies/`, for a day
+at most; `vapor trash empty` asks first, or takes `--yes`; entries older than
 `retentionDays` are purged. The commands and the purge read the same
 folders: the ones of every profile under `<vapor_dir>`, and the ones
 of every profile of this install on the volume of each local folder in
