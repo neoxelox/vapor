@@ -299,7 +299,11 @@ mod tests {
                 let glob = crate::rule_glob::glob_of(&rule, &str::to_string).ok()?.glob;
                 let start = if at_any_depth { "**/" } else { "" };
                 let end = if below { "/**" } else { "" };
-                Some(format!("{start}{glob}{end}"))
+                let glob = format!("{start}{glob}{end}");
+                // On Windows the crate takes the `\` after a `**` for the end of a folder,
+                // so `**\*` names everything there. Here it is a name that ends with a star,
+                // as for git.
+                (!cfg!(windows) || !glob.contains(r"**\")).then_some(glob)
             },
         )
     }
