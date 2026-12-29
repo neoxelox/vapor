@@ -2186,6 +2186,12 @@ pub mod engine {
     /// be read, only its folder waits, and a worker tries that file
     /// again each time this long passed.
     pub const IGNORE_RULES_RETRY_SECONDS: u64 = 60;
+    /// A change of the ignore rules in more folders than this one gets one
+    /// scan of everything. Each folder is a scan of its own, a row in the
+    /// queue, and a turn of the one walk that a profile has. In a tree of
+    /// 120,000 files, 64 small folders took a quarter of the processor time
+    /// of a scan of everything.
+    pub const RULE_CHANGE_MAX_FOLDERS: usize = 256;
     /// The stored reason of work whose ignore rules are not in force: a
     /// folder above its path holds an ignore file that the rules were
     /// not read from (a folder that moved in), or the rules are being

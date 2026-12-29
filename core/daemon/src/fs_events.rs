@@ -17,7 +17,8 @@ use vapor_shared::constants;
 use crate::event_intents::PendingIntentKind;
 use crate::logging;
 use crate::path_filter::{
-    EventPathFilter, EventPathFilterOptions, IgnoreFileState, UnknownRules, ignore_file_state,
+    EventPathFilter, EventPathFilterOptions, IgnoreFileState, RulesChange, UnknownRules,
+    ignore_file_state,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -176,6 +177,9 @@ pub struct SharedEventPathFilter {
     /// in one pass all that came until then, and one that is suspended has
     /// left, so they do not add up.
     replaced_rules: std::sync::Mutex<Vec<(u64, EventPathFilter)>>,
+    /// Where each set of rules differs from the one before it, with the number
+    /// of the new set, until every profile on this folder marked for it.
+    changes: std::sync::Mutex<Vec<(u64, RulesChange)>>,
     /// The number of the last rules that each of these profiles marked for.
     rules_marked: std::sync::Mutex<Vec<std::sync::Weak<std::sync::atomic::AtomicU64>>>,
     /// Whether the ignore files of the tree were read one time. Until
@@ -267,6 +271,7 @@ impl SharedEventPathFilter {
             awaited_ignore_files: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             rules_generation: std::sync::atomic::AtomicU64::new(0),
             replaced_rules: std::sync::Mutex::default(),
+            changes: std::sync::Mutex::default(),
             rules_marked: std::sync::Mutex::default(),
             first_rules_landed: AtomicBool::new(false),
             retry_at: std::sync::Mutex::new(None),
@@ -350,6 +355,27 @@ impl SharedEventPathFilter {
         ask(&rules)
     }
 
+    /// Where the rules with the number `upto` can decide a path in another way
+    /// than the ones with the number `last`, or a set between them.
+    pub(crate) fn change_between(&self, last: u64, upto: u64) -> RulesChange {
+        let changes = self
+            .changes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut change = None;
+        for number in last + 1..=upto {
+            // A profile that came later finds no word about a set before it.
+            let Some((_, next)) = changes.iter().find(|(new, _)| *new == number) else {
+                return RulesChange::Everywhere;
+            };
+            change = Some(match change {
+                None => next.clone(),
+                Some(before) => next.clone().and(before, &self.watch_root),
+            });
+        }
+        change.unwrap_or(RulesChange::Everywhere)
+    }
+
     #[cfg(test)]
     pub(crate) fn replaced_rules_kept(&self) -> usize {
         self.replaced_rules.lock().expect("rules").len()
@@ -369,10 +395,15 @@ impl SharedEventPathFilter {
                 .map(|last| last.load(Ordering::Acquire))
                 .min()
         };
+        let is_needed = |number: u64| last.is_some_and(|last| number > last);
         self.replaced_rules
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|(number, _)| last.is_some_and(|last| *number > last));
+            .retain(|(number, _)| is_needed(*number));
+        self.changes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|(number, _)| is_needed(*number));
     }
 
     /// Whether a rebuild was asked for, runs, or failed and waits for
@@ -903,13 +934,16 @@ impl SharedEventPathFilter {
                 return;
             }
         };
-        let (changed, unknown_before) = {
+        let change = {
+            let before = self.rules();
+            (before.digest() != rebuilt.digest()).then(|| rebuilt.change_from(&before))
+        };
+        let unknown_before = {
             let mut filter = self
                 .filter
                 .write()
                 .expect("SharedEventPathFilter lock poisoned");
-            let changed = filter.digest() != rebuilt.digest();
-            (changed, std::mem::replace(&mut *filter, rebuilt))
+            std::mem::replace(&mut *filter, rebuilt)
         };
         self.log_the_change_of_unknown_rules(&unknown_before);
         {
@@ -946,11 +980,21 @@ impl SharedEventPathFilter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         self.forget_folder_answers();
+        let changed = change.is_some();
         // The first rules replace nothing that was acted on, so they
         // free nothing a reconcile would have to find.
-        if changed && !first {
-            // A profile can still have to mark the rows that these hide.
-            let number = 1 + self.rules_generation.fetch_add(1, Ordering::AcqRel);
+        if let Some(change) = change
+            && !first
+        {
+            // A profile can still have to mark the rows that these hide. The
+            // change is here before its number is: a profile that sees the
+            // number asks for it.
+            let number = 1 + self.rules_generation.load(Ordering::Acquire);
+            self.changes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((number + 1, change));
+            self.rules_generation.fetch_add(1, Ordering::AcqRel);
             self.replaced_rules
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1640,6 +1684,41 @@ mod tests {
         let events = recorder.events.lock().expect("events mutex poisoned");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, FsEventKind::Renamed);
+    }
+
+    /// Two changes in a row name the folders of both. A profile that asks for a change
+    /// that no set of rules is left of gets the answer "everywhere".
+    #[test]
+    fn a_change_of_rules_is_known_until_every_profile_marked_for_it() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let root = vapor_shared::paths::canonicalize(temp.path()).expect("root");
+        let write = |folder: &str, rules: &str| {
+            std::fs::create_dir_all(root.join(folder)).expect("folder");
+            std::fs::write(root.join(folder).join(".gitignore"), rules).expect("rules");
+        };
+        let under = |folders: &[&str]| {
+            RulesChange::Under(folders.iter().map(|folder| root.join(folder)).collect())
+        };
+        let filter =
+            SharedEventPathFilter::with_ignore_files_read(&root, EventPathFilterOptions::default());
+        let marked = filter.marks_rows();
+        marked.store(1, Ordering::Release);
+        for (folder, rules) in [("a", "*.log\n"), ("b", "*.log\n")] {
+            write(folder, rules);
+            filter.request_reload();
+            assert!(filter.rebuild_if_requested());
+        }
+        assert_eq!(filter.rules_number(), 3);
+        assert_eq!(filter.change_between(1, 2), under(&["a"]));
+        assert_eq!(filter.change_between(2, 3), under(&["b"]));
+        assert_eq!(filter.change_between(1, 3), under(&["a", "b"]));
+        for (last, upto) in [(0, 1), (0, 3), (3, 3), (3, 4)] {
+            assert_eq!(filter.change_between(last, upto), RulesChange::Everywhere);
+        }
+        marked.store(2, Ordering::Release);
+        filter.forget_marked_rules();
+        assert_eq!(filter.change_between(1, 3), RulesChange::Everywhere);
+        assert_eq!(filter.change_between(2, 3), under(&["b"]));
     }
 
     #[test]

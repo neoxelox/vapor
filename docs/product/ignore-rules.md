@@ -287,8 +287,12 @@ The full list is `DEFAULT_PRE_IGNORE_RULES` in
 ## When a rule changes
 
 - A change applies within seconds, in an ignore file or in
-  `vapor.json`, with no restart. A scan of both folders follows, so a
-  file that a rule frees starts to sync.
+  `vapor.json`, with no restart. A scan follows, so a file that a rule
+  frees starts to sync. In `two-way`, after a change of an ignore file it
+  most often covers only the folder of that file, here and in the cloud.
+  After a change in `vapor.json` or in an ignore file at the top it covers
+  everything. The number of ignored entries in the status is the one of the
+  last scan of everything.
 - A file that already synced and that a new rule hides stays where it
   is on both sides. Vapor stops syncing it; it deletes nothing.
 - What you do to such a file while the rule hides it is not a change
