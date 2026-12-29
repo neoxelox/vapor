@@ -62,10 +62,10 @@ Testing runs in five tiers. Authoritative definition:
   `test` check). Black-box run of the real `vapor` + `vapord` binaries
   in a sandbox under the repo-local `.vapor/e2e/`: the daemon
   scenarios run on macOS (FSEvents) and Linux (inotify) and skip by
-  name on Windows until its watcher ships. Also part of the local
-  validation loop for runtime-affecting changes (`AGENTS.md §9.8`;
-  process in `docs/development/e2e-verification.md`), where
-  contributors run it *without* `--full`: that flag appends the
+  name on Windows until its watcher ships. For a runtime-affecting
+  change, contributors run its scenarios locally by name (`AGENTS.md
+  §9.8`; process in `docs/development/e2e-verification.md`), and
+  *without* `--full`: that flag appends the
   host-mutating `vapor service` round-trip against real `launchd`,
   which installs a real LaunchAgent and is therefore meant for
   disposable CI runners only.

@@ -35,10 +35,11 @@ license: GPL-3.0-only
 
 ## Before the commit
 
-- Check what the commit changes: `./scripts/lint.sh --changed` and
-  `./scripts/test.sh --changed`. The optional pre-commit hook
-  (`./scripts/hooks.sh`) runs both. The full ladder of `vapor-validate`
-  runs one time before the pull request opens. Git starts the hook for
+- Check and compile what the commit changes: `./scripts/lint.sh
+  --changed` and `./scripts/test.sh --changed --no-run`. The optional
+  pre-commit hook (`./scripts/hooks.sh`) runs both. A commit runs no
+  test: run the ones that you wrote by name (`vapor-validate`), and
+  GitHub runs all of them for the pull request. Git starts the hook for
   `git commit`, for `--amend`, and for the `--continue` of a cherry-pick,
   a merge, and a revert. It does not start it for a cherry-pick, a merge,
   or a revert with no conflict, or for any step of a rebase, so after

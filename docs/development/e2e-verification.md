@@ -127,8 +127,9 @@ LaunchAgent on every exit path.
 
 ## When an agent must run it
 
-After Tier 1 passes, run `./scripts/e2e.sh` before committing when the
-change plausibly alters end-to-end runtime behavior:
+The pull request runs the whole suite on each system. Before it opens, run
+the scenarios that the change adds or changes (`./scripts/e2e.sh --only
+Sxx`) when the change plausibly alters end-to-end runtime behavior:
 
 - new features in `core/daemon`, `core/cli`, `core/ipc`, `core/shared`
   (config, paths, logging), `core/lifecycle`, `core/providers`, or

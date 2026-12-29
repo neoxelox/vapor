@@ -12,7 +12,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$ROOT_DIR/scripts/tests/cases.sh"
 explain_failures
 
-# A commit runs this test, and git tells its hook which repository it is
+# Git tells a hook that runs this test which repository it is
 # in. With those variables the git commands of the case of the hook would
 # act on that repository. The names are the ones of version.sh.
 # shellcheck disable=SC2046
@@ -1114,12 +1114,12 @@ case_the_hook_is_a_job() {
   text_of_the_hook >"$here/pre-commit"
   has "$here/pre-commit" "vapor_heavy_script build" || fail "the hook takes no lock"
   printf 'echo "lint in the hook"\n' >"$here/scripts/lint.sh"
-  printf 'echo "test in the hook"\n' >"$here/scripts/test.sh"
+  printf 'echo "test.sh $* in the hook"\n# --no-run\n' >"$here/scripts/test.sh"
   chmod +x "$here"/scripts/*.sh
   # A branch from before heavy.sh.
   mv "$here/scripts/heavy.sh" "$here/heavy.sh"
   said="$(cd "$here" && "$BASH" pre-commit 2>&1)" || fail "status $?: $said"
-  [[ "$said" == *"lint in the hook"*"test in the hook"* ]] || fail "$said"
+  [[ "$said" == *"lint in the hook"*"test.sh --no-run in the hook"* ]] || fail "$said"
 
   printf 'vapor_heavy_script() { echo "job in $1"; exit 0; }\n' >"$here/scripts/heavy.sh"
   said="$(cd "$here" && "$BASH" pre-commit 2>&1)" || fail "status $?: $said"
@@ -1127,14 +1127,14 @@ case_the_hook_is_a_job() {
 }
 
 # A repository of the case with the hook in it, and with stand-ins for
-# lint and the tests. The branches `main` and `side` change one line.
+# lint and the compile. The branches `main` and `side` change one line.
 prepare_commits() {
   prepare "$1"
   export GIT_EDITOR=true GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
   export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
   cat "$here/scripts/of-the-test.sh" >>"$here/scripts/heavy.sh"
   printf '#!/bin/sh\necho "lint" >>"%s"\n' "$here/log" >"$here/scripts/lint.sh"
-  printf '#!/bin/sh\necho "tests" >>"%s"\n' "$here/log" >"$here/scripts/test.sh"
+  printf '#!/bin/sh\n# --no-run\necho "compile" >>"%s"\n' "$here/log" >"$here/scripts/test.sh"
   chmod +x "$here"/scripts/*.sh
   git init --quiet --initial-branch=main "$here"
   cd "$here"
@@ -1154,7 +1154,7 @@ commit_line() {
 }
 
 # Runs git while another job has the lane, and lets it go on when git
-# waits or ended. Lint and the tests must not start before.
+# waits or ended. Lint and the compile must not start before.
 git_beside_a_job() {
   local first call
   : >"$here/log"
@@ -1176,7 +1176,7 @@ git_beside_a_job() {
 waits_or_ended() { has "$here/git.out" "[heavy] waits for" || ! kill -0 "$1"; }
 the_hook_waited() {
   has "$here/git.out" "[heavy] waits for job.sh" || fail "$1 did not wait: $(cat "$here/git.out")"
-  log_is "first starts,first ends,lint,tests,"
+  log_is "first starts,first ends,lint,compile,"
 }
 last_is() { [[ "$(git log -1 --format=%s)" == "$1" ]] || fail "the last commit is $(git log -1 --format=%s)"; }
 

@@ -216,14 +216,15 @@ to scripts.
 
 ## Local parity command set
 
-Run the validation ladder locally before opening a PR (`AGENTS.md`
-§8.4; the `vapor-validate` skill says which tier a change needs):
+No full local run comes before a PR: the nine checks are that run
+(`AGENTS.md` §8.4; the `vapor-validate` skill says what a contributor
+runs of a change). These scripts do on a contributor's machine what the
+checks do, for a red one that you look into:
 
-- `./scripts/format.sh`
 - `./scripts/lint.sh`
 - `./scripts/test.sh`
-- `./scripts/e2e.sh` for a change that alters daemon- or CLI-observable
-  behaviour
+- `./scripts/e2e.sh`
+- `./scripts/build.sh`
 
 For performance-sensitive changes, run `./scripts/perf.sh` after the
 PR opens, next to CI and the review (the `vapor-pr` skill, step 3).

@@ -22,7 +22,7 @@
 - Lint both stacks: `./scripts/lint.sh` (`--changed` for what the next commit changes only, `docs` for the text checks only)
 - Format both stacks: `./scripts/format.sh`
 - Format check both stacks: `./scripts/format.sh check`
-- Test both stacks: `./scripts/test.sh` (`--changed` for what the next commit changes only)
+- Test both stacks: `./scripts/test.sh` (`--changed` for what the next commit changes only, `--no-run` to compile the tests and run none)
 - Sync `assets/` (locale catalogs, brand images) into every app surface: `./scripts/resources.sh`
 - Install git pre-commit hook: `./scripts/hooks.sh` (uninstall: `./scripts/hooks.sh uninstall`)
 - Version helper: `./scripts/version.sh`
@@ -144,17 +144,19 @@ consent screen, and what happens when a sign-in expires.
 `./scripts/hooks.sh` installs a git `pre-commit` hook into the local
 clone (worktrees included: the hooks directory is resolved through
 git, so `.git`-as-a-file layouts work). The hook runs
-`./scripts/lint.sh --changed` and `./scripts/test.sh --changed` before a
-commit lands. They check what the commit changes:
+`./scripts/lint.sh --changed` and `./scripts/test.sh --changed --no-run`
+before a commit lands. It checks and compiles what the commit changes, and
+it runs no test: GitHub runs them for the pull request. The last column is
+what `./scripts/test.sh --changed` runs when you ask for it:
 
-| The commit changes | Lint | Tests |
-|---|---|---|
-| A crate | clippy for it and for every crate that uses it, the Rust format | its tests |
-| The Mac app, an asset that it can use, or the driver of Tier VM | the Swift lint | the Swift tests |
-| A script | none of its own | the script tests that read it |
-| A `Cargo.toml` or `deny.toml` | the dependency check too | as for its crate |
-| Documents only | none of its own | none |
-| The workspace `Cargo.toml`, `Cargo.lock`, `VERSION`, a toolchain file, the scripts of these checks, or a file that no rule names | everything | everything |
+| The commit changes | Lint | Compile | Tests, by hand only |
+|---|---|---|---|
+| A crate | clippy for it and for every crate that uses it, the Rust format | the same crates and their tests | its tests |
+| The Mac app, an asset that it can use, or the driver of Tier VM | the Swift lint | the app and the driver with their tests | the Swift tests |
+| A script | none of its own | none | the script tests that read it |
+| A `Cargo.toml` or `deny.toml` | the dependency check too | as for its crate | as for its crate |
+| Documents only | none of its own | none | none |
+| The workspace `Cargo.toml`, `Cargo.lock`, `VERSION`, a toolchain file, the scripts of these checks, or a file that no rule names | everything | everything | everything |
 
 The text checks always run: the locale catalogs parse, the titles of the
 Mac app are in title case, and no tracked file holds an em dash. The
@@ -164,30 +166,41 @@ sources. It does not see a label or a sentence in title case, the title
 of a sheet, a control that is made in a new way, or a text that the
 catalog does not hold.
 
-A test that reads a file of another part runs for that file too.
-`scripts/parts.sh` has the rules, and `cargo metadata` the crates. One
-line of each script says what runs:
+With `./scripts/test.sh --changed`, a test that reads a file of another
+part runs for that file too. `scripts/parts.sh` has the rules, and `cargo
+metadata` the crates. One line of each script says what runs:
 
 ```
-[test] the next commit changes crate vapor-daemon. This runs the tests of vapor-daemon. CI runs every check before a merge.
+[test] the next commit changes crate vapor-daemon. This runs no test, and compiles the Rust code with its tests. CI runs every check before a merge.
 ```
 
 Cargo always compiles the whole workspace, which means the changed
 crates and the crates that use them. A build of selected crates (`-p`)
 would compile the dependencies again with other features, into a second
-copy. `scripts/rust/only.sh` then runs the tests of the changed crates.
+copy. `scripts/rust/only.sh` then runs the tests of the named crates.
+To run a few tests, give a part of their names after `--`:
+
+```sh
+./scripts/rust/test.sh run vapor-daemon -- <part of a name>
+```
+
+A name that no test has gives a green run of 0 tests, so read how many ran.
 
 With nothing staged, `--changed` takes every change of the checkout, so
 you can ask before `git add`. In a clean checkout it takes the whole
 branch: every file that differs from the commit where the branch left
-`origin/main`. `--branch` does that whatever is in the checkout. The full `./scripts/lint.sh` and
-`./scripts/test.sh` run one time before a pull request opens.
+`origin/main`. `--branch` does that whatever is in the checkout.
 
 The hook is one build job, so a commit can wait for the jobs that run
-(see "Heavy jobs take turns"). Any failure aborts the commit. The hook does
-no release build and no
-e2e run: e2e is the contributor's step when the change needs it
-(`AGENTS.md` §8.4), and CI builds what ships from a fresh checkout.
+(see "Heavy jobs take turns"). Any failure aborts the commit. On a Mac
+with 12 cores and a warm build folder, a change of `core/shared`, which
+every crate uses, compiles its tests in 17 s and a change of `core/daemon`
+in 8 s, after clippy.
+
+Before a pull request opens, run the tests and the e2e scenarios that the
+change adds or changes, by name. The full `./scripts/lint.sh`,
+`./scripts/test.sh`, and `./scripts/e2e.sh` are for GitHub (`AGENTS.md`
+§8.4), which builds what ships from a fresh checkout.
 
 Operational notes:
 
@@ -196,7 +209,8 @@ Operational notes:
   stay staged. `git cherry-pick --continue` and `git merge --continue`
   run the hook and wait the same way. `git rebase --continue` runs no
   `pre-commit` hook, so it runs no checks either.
-- A commit of documents only takes no lane, so it waits for nobody.
+- A commit of documents or scripts only compiles nothing and takes no
+  lane, so it waits for nobody.
 - `git commit --amend` with a new staged fix checks that fix only, and CI
   runs the rest. After a rebase, amend with nothing staged to check the
   whole branch on this device.
@@ -218,7 +232,7 @@ Operational notes:
 - An installed hook is a copy. Run `./scripts/hooks.sh` again after
   `scripts/hooks.sh` changes. A hook from before the rule for heavy jobs
   takes no lock for itself: lint and Tier 1 take it one after the other.
-  One from before `--changed` runs every check at each commit.
+  One from before `--no-run` runs tests at each commit.
 
 ## Notes
 
@@ -258,7 +272,8 @@ Fast facts for local dev:
   took.
 - **On CI** the script tests run in the `lint` jobs
   (`./scripts/test.sh --scripts`), and the rest of Tier 1 in the `test`
-  jobs (`--suites`). Here `./scripts/test.sh` runs all of it.
+  jobs (`--suites`). Here `./scripts/test.sh` runs all of it. No commit
+  and no pull request asks for that run.
 - **Stack-specific:** `./scripts/rust/test.sh` or
   `./scripts/swift/test.sh` if you want to run just one side.
 - **No network, no `~/.vapor`.** Tests use `tempfile::TempDir` for
@@ -292,10 +307,11 @@ Fast facts for local dev:
   gate in `soak.yml` and on demand; see
   `docs/development/soak-testing.md`.
 - **End-to-end verification** runs via `./scripts/e2e.sh` (Tier E2E,
-  the `tools/e2e` harness) after Tier 1 passes, whenever a change
+  the `tools/e2e` harness), whenever a change
   alters runtime behavior a user would observe through the daemon or
   CLI. One sandbox per scenario under `.vapor/e2e/`; `--only Sxx`
-  runs one scenario; see `docs/development/e2e-verification.md`.
+  runs one scenario, which is what a contributor does, and the pull
+  request runs all of them; see `docs/development/e2e-verification.md`.
 - **Virtual machine verification** runs via `./scripts/vm.sh` (Tier
   VM, the `tools/vm` harness) for a change to the Mac app or its
   install. It installs the packaged installer in a macOS guest and

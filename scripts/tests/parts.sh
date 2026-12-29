@@ -10,7 +10,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$ROOT_DIR/scripts/tests/cases.sh"
 explain_failures
 
-# A commit runs this test, and git tells its hook which repository it is
+# Git tells a hook that runs this test which repository it is
 # in. The names are the ones of version.sh.
 # shellcheck disable=SC2046
 unset $(git rev-parse --local-env-vars 2>/dev/null || true) \
@@ -285,7 +285,7 @@ case_a_clean_checkout_checks_the_whole_branch() {
   # A new document in the checkout is not in the commit.
   echo draft >docs/draft.md
   git commit --quiet --amend --no-edit >commit.out 2>&1 || fail "$(cat commit.out)"
-  grep -qx 'rust/test run vapor-daemon' log || fail "an amend runs $(cat log)"
+  a_commit_runs "rust/format check,rust/lint clippy,rust/test build,"
   rm docs/draft.md
   # A new fix that is staged is checked alone.
   echo second >docs/a.md
@@ -339,6 +339,32 @@ case_the_runner_starts_the_programs_of_the_named_crates() {
   [[ "$status" == 7 ]] || fail "status $status"
 }
 
+# The tests of a change by their names: cargo gets the crates as the list
+# of its runner, and the names go to the test programs.
+case_a_test_runs_by_its_name() {
+  local cargo_got
+  here="$TEST_ROOT/by-name"
+  mkdir -p "$here/scripts/rust" "$here/bin"
+  cp "$ROOT_DIR/scripts/rust/test.sh" "$here/scripts/rust/"
+  echo 'vapor_heavy_script() { :; }' >"$here/scripts/heavy.sh"
+  printf '#!/bin/sh\n' >"$here/scripts/version.sh"
+  printf '#!/bin/sh\nprintf "<%%s>" "$@" >"%s/cargo.out"\n' "$here" >"$here/bin/cargo"
+  chmod +x "$here/bin/cargo" "$here/scripts/version.sh"
+  export PATH="$here/bin:$PATH" VAPOR_DIR="$here/.vapor"
+
+  bash "$here/scripts/rust/test.sh" run vapor-cli vapor-daemon -- a_name "two words" >"$here/said" 2>&1 || fail "$(cat "$here/said")"
+  cargo_got="$(cat "$here/cargo.out")"
+  [[ "$cargo_got" == *"only.sh', 'vapor-cli', 'vapor-daemon', '--']>"* ]] || fail "$cargo_got"
+  [[ "$cargo_got" == *"<--no-fail-fast><--><a_name><two words>" ]] || fail "$cargo_got"
+  # Names with no crate, and a crate with no name.
+  bash "$here/scripts/rust/test.sh" run -- a_name >"$here/said" 2>&1 || fail "$(cat "$here/said")"
+  cargo_got="$(cat "$here/cargo.out")"
+  [[ "$cargo_got" != *only.sh* && "$cargo_got" == *"<--><a_name>" ]] || fail "$cargo_got"
+  bash "$here/scripts/rust/test.sh" run vapor-cli >"$here/said" 2>&1 || fail "$(cat "$here/said")"
+  cargo_got="$(cat "$here/cargo.out")"
+  [[ "$cargo_got" == *"'vapor-cli', '--']>"*"<--no-fail-fast>" ]] || fail "$cargo_got"
+}
+
 # The job of CI that runs them says at its end which one failed, and the
 # others run all the same.
 case_a_script_test_that_fails_names_itself() {
@@ -358,7 +384,36 @@ install_the_hook() {
   chmod +x .git/hooks/pre-commit
 }
 
-case_a_commit_with_a_broken_test_is_refused() {
+# What the commit before this line ran, in one line. No commit runs a test.
+a_commit_runs() {
+  local got
+  got="$(LC_ALL=C sort log | tr '\n' ',')"
+  [[ "$got" == "$1" ]] || fail "the commit runs $got: $(cat commit.out)"
+}
+
+case_a_commit_compiles_and_runs_no_test() {
+  prepare no-test
+  install_the_hook
+  : >log
+  echo second >core/shared/src/lib.rs
+  git commit --quiet -am crate >commit.out 2>&1 || fail "$(cat commit.out)"
+  a_commit_runs "rust/format check,rust/lint clippy,rust/test build,"
+  : >log
+  echo second >apps/macos/Sources/Vapor/App.swift
+  git commit --quiet -am app >commit.out 2>&1 || fail "$(cat commit.out)"
+  a_commit_runs "swift/lint,swift/test build,"
+  # A script compiles to nothing.
+  : >log
+  echo '# more' >>scripts/tests/notes.sh
+  git commit --quiet -am script >commit.out 2>&1 || fail "$(cat commit.out)"
+  a_commit_runs ""
+  : >log
+  echo second >Cargo.lock
+  git commit --quiet -am lock >commit.out 2>&1 || fail "$(cat commit.out)"
+  a_commit_runs "rust/format check,rust/lint clippy,rust/lint deny,rust/test build,swift/lint,swift/test build,"
+}
+
+case_a_commit_that_does_not_compile_is_refused() {
   prepare refused
   install_the_hook
   echo second >core/daemon/src/lib.rs
@@ -375,8 +430,8 @@ case_a_commit_with_a_broken_test_is_refused() {
   [[ ! -s log ]] || fail "it runs $(cat log)"
 }
 
-# A commit of documents only compiles nothing, so its hook takes no lane.
-case_a_commit_of_documents_takes_no_lane() {
+# A commit that compiles nothing takes no lane.
+case_a_commit_with_nothing_to_compile_takes_no_lane() {
   prepare no-lane
   echo "vapor_heavy_script() { echo \"lane \$1\" >>\"$here/log\"; }" >scripts/heavy.sh
   git commit --quiet -am lock
@@ -392,22 +447,29 @@ case_a_commit_of_documents_takes_no_lane() {
   # The hook, lint.sh, and test.sh each ask for it. In the hook the two
   # others are inside its job.
   [[ "$(grep -c '^lane build$' log)" == 3 ]] || fail "a commit of a crate runs $(cat log)"
+  # A script compiles to nothing either.
+  : >log
+  echo '# more' >>scripts/tests/notes.sh
+  git commit --quiet -am script >commit.out 2>&1 || fail "$(cat commit.out)"
+  [[ ! -s log ]] || fail "a commit of a script runs $(cat log)"
   # Nothing is staged, and the checkout has a changed document. The branch
-  # has nothing over `main`, so only the hook asks for a lane.
+  # has nothing over `main`.
   git update-ref refs/remotes/origin/main HEAD
   : >log
   echo fourth >docs/a.md
   git commit --quiet --allow-empty -m empty >commit.out 2>&1 || fail "$(cat commit.out)"
-  [[ "$(cat log)" == "lane build" ]] || fail "an empty commit runs $(cat log)"
+  [[ ! -s log ]] || fail "an empty commit runs $(cat log)"
 }
 
 # The worktrees of a clone share the hook, so it also runs on a branch
 # whose scripts are older.
 case_the_hook_works_with_older_scripts() {
   prepare older
-  sed -i.bak -e 's/ | --branch//' -e '/--branch/d' scripts/lint.sh scripts/test.sh
+  sed -i.bak -e 's/ | --branch//' -e '/--branch/d' scripts/lint.sh
+  # A test.sh that cannot compile without a run. The hook must not start it.
+  printf '#!/bin/sh\necho "the old test.sh $*" >>"%s/log"\n' "$here" >scripts/test.sh
   rm scripts/*.bak
-  ! grep -e --branch scripts/lint.sh scripts/test.sh || fail "the scripts still know --branch"
+  ! grep -e --branch scripts/lint.sh || fail "lint.sh still knows --branch"
   git commit --quiet -am older
   git update-ref refs/remotes/origin/main HEAD
   echo second >core/daemon/src/lib.rs
@@ -415,7 +477,7 @@ case_the_hook_works_with_older_scripts() {
   install_the_hook
   : >log
   git commit --quiet --amend -m reworded >commit.out 2>&1 || fail "$(cat commit.out)"
-  grep -qx 'rust/test run vapor-daemon' log || fail "an amend runs $(cat log)"
+  a_commit_runs "rust/format check,rust/lint clippy,"
 }
 
 # A script that runs three parts side by side.
@@ -553,8 +615,10 @@ cases=(
   case_with_no_option_everything_runs
   case_a_script_test_that_fails_names_itself
   case_the_runner_starts_the_programs_of_the_named_crates
-  case_a_commit_with_a_broken_test_is_refused
-  case_a_commit_of_documents_takes_no_lane
+  case_a_test_runs_by_its_name
+  case_a_commit_compiles_and_runs_no_test
+  case_a_commit_that_does_not_compile_is_refused
+  case_a_commit_with_nothing_to_compile_takes_no_lane
   case_the_hook_works_with_older_scripts
   case_the_parts_run_side_by_side
   case_with_few_cores_the_parts_run_in_order

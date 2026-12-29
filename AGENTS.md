@@ -490,24 +490,24 @@ the "latest stable" policy above.
 ## 8.4) Script-first validation
 
 Contributors run the repository wrapper scripts under `scripts/`, never
-raw tool commands, in the order `format`, `lint`, `test`, then `e2e` for
-runtime-affecting changes and `vm` for changes to the Mac app or to its
-install. The wrappers set the project environment
+raw tool commands. The wrappers set the project environment
 (`VAPOR_DIR`, `VAPOR_ENV`, log routing). `lint` includes the dependency
 check (`cargo deny`), which needs that tool installed and a network
 connection. Which tier a change needs and
 how to read a red run: the `vapor-validate` skill.
 
-A commit checks what it changes (owner, 2026-12-23). The pre-commit hook
-runs `lint` and `test` with `--changed`: the text checks, clippy for the
-changed crates and for every crate that uses them, and the tests of the
-changed crates, of the app, or of the scripts. `scripts/parts.sh` says
-what a file belongs to, and a file that it cannot place runs everything.
-The full `./scripts/lint.sh` and `./scripts/test.sh` run one time before
-a pull request opens, and again after a rebase that brings other code
-under the change. CI runs every check before a merge. A test that starts
-to read a file outside its own crate gets a rule in `scripts/parts.sh` in
-the same change.
+A commit checks and compiles what it changes, and runs no test (owner,
+2026-12-29). The pre-commit hook runs the text checks, the format check,
+clippy for the changed crates and for every crate that uses them, and the
+compile of their tests or of the Mac app. `scripts/parts.sh` says what a
+file belongs to, and a file that it cannot place checks everything.
+
+GitHub runs the tests. No full local run of `lint`, `test`, or `e2e` comes
+before a pull request (owner, 2026-12-29). Before it opens, a contributor
+runs only the tests that the change adds or changes, and the Tier E2E
+scenarios that it adds or changes, by name. CI runs every check and every
+test before a merge. A test that starts to read a file outside its own
+crate gets a rule in `scripts/parts.sh` in the same change.
 
 Heavy jobs take turns on a contributor's machine, three at one time at
 most: two build jobs run next to one guest run, and a script that takes
@@ -874,9 +874,8 @@ If a test's failure mode is "I typo'd a default value", skip it.
   in a release). Runs on every PR that changes what it covers;
   required check on `main` (`docs/ci/required-checks.md`). Budget:
   under 5 minutes per OS on CI. Its script tests run in the jobs of
-  `lint.yml` there. A commit runs the part of it that the
-  commit changes, `./scripts/test.sh --changed` (§8.4; owner,
-  2026-12-23).
+  `lint.yml` there. No commit runs it, and no pull request waits for
+  a local run of it (§8.4; owner, 2026-12-29).
 - **Tier 2**: `scripts/perf.sh` via `perf.yml`, a release gate and on
   demand.
   The property tests at 4 000 cases each, then one bounded soak cell
@@ -897,8 +896,8 @@ If a test's failure mode is "I typo'd a default value", skip it.
 - **Tier E2E**: `./scripts/e2e.sh` (the `tools/e2e` harness), in
   every `test.yml` OS job that runs for a PR (macOS adds `--full`, which
   installs a real LaunchAgent and is for disposable runners only;
-  scenarios whose needs the host cannot meet skip by name) and locally
-  by the contributor (host-safe default). Contract in §9.8; procedure
+  scenarios whose needs the host cannot meet skip by name). Locally the
+  contributor runs the scenarios of the change, by name. Contract in §9.8; procedure
   in the `vapor-e2e` skill.
 - **Tier VM**: `./scripts/vm.sh` (the `tools/vm` harness), run by the
   contributor: required for a change to the Mac app or its install,
@@ -980,10 +979,12 @@ work once, end to end. Procedure: the `vapor-e2e` skill and
   login items), launch packaged apps, or use the network. The harness
   points `HOME` at the sandbox for every process it starts, so a
   default path cannot reach the real home.
-- Required after Tier 1 passes for: features or fixes in `core/*` that
-  change daemon/CLI-observable behavior, startup/shutdown/IPC/schema
-  changes, and build changes to the shipping binaries. Not required
-  for doc-only, UI-only, or test-only changes.
+- Required for features or fixes in `core/*` that change
+  daemon/CLI-observable behavior, startup/shutdown/IPC/schema changes,
+  and build changes to the shipping binaries. The contributor runs the
+  scenarios of the change by name, and the pull request runs the whole
+  suite (owner, 2026-12-29). Not required for doc-only, UI-only, or
+  test-only changes.
 - When a change adds e2e-observable behavior, add a scenario for it
   under `tools/e2e/src/scenarios/` in the same change set, and run it
   once against the base commit: it must fail before the change and
@@ -1300,7 +1301,7 @@ carries its own trigger conditions in its description.
 | `unslop` | Writing anything a human reads: docs, comments, commit messages, replies. Always. |
 | `vapor-design` | The owner asks for a feature, a change to sync semantics, or any change with more than one reasonable answer; before building one; when a change would contradict a recorded decision. |
 | `vapor-validate` | Before committing a change under `core/*`, `apps/*`, or `scripts/*`; when a script run is red. |
-| `vapor-e2e` | A change alters daemon- or CLI-observable behaviour and Tier 1 is green; to watch a feature in the real product. |
+| `vapor-e2e` | A change alters daemon- or CLI-observable behaviour; to watch a feature in the real product. |
 | `vapor-vm` | A change touches the Mac app or its install; to see the installed app or reproduce a bug in it; to get screenshots of a UI change for the owner. |
 | `vapor-soak` | Proving the product is safe for real data: hours of seeded churn with faults and a no-loss oracle, watched on a loop and triaged at the first violation. |
 | `vapor-debug` | The daemon crashed, will not start, sync is stuck, or a status looks wrong; a bug or a failing test has no obvious cause. |

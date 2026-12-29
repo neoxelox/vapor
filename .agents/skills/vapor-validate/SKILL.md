@@ -1,6 +1,6 @@
 ---
 name: vapor-validate
-description: Runs Vapor's validation ladder in the required order (format, lint, test, then e2e for runtime-affecting changes and vm for changes to the Mac app or its install), explains which tier a change needs, and reads a red run. Use before committing any change under core/*, apps/*, or scripts/*, and whenever a script run fails and the failure needs classifying.
+description: Runs Vapor's validation ladder (the checks and the compile of a commit, the tests and scenarios of the change by name, everything else on GitHub, and vm for changes to the Mac app or its install), explains which tier a change needs, and reads a red run. Use before committing any change under core/*, apps/*, or scripts/*, and whenever a script run fails and the failure needs classifying.
 license: GPL-3.0-only
 ---
 
@@ -13,11 +13,11 @@ Always the wrapper scripts, never the raw tools; they set `VAPOR_DIR`
 relies on.
 
 ```
-./scripts/format.sh   # applies rustfmt and swift-format
-./scripts/lint.sh     # clippy -D warnings, swift-format lint, format check, version sync
-./scripts/test.sh     # Tier 1: Rust + Swift + version checks
-./scripts/e2e.sh      # Tier E2E: real vapor + vapord, one sandbox per scenario (see below)
-./scripts/vm.sh       # Tier VM: the installer and the app in a macOS virtual machine (see below)
+./scripts/format.sh                    # applies rustfmt and swift-format
+./scripts/lint.sh --changed            # clippy -D warnings, swift-format lint, format check, version sync
+./scripts/test.sh --changed --no-run   # compiles the change with its tests, and runs none
+./scripts/e2e.sh --only Sxx            # Tier E2E: real vapor + vapord, the scenarios of the change (see below)
+./scripts/vm.sh                        # Tier VM: the installer and the app in a macOS virtual machine (see below)
 ```
 
 Heavy jobs take turns on the machine, whatever checkout they come from
@@ -31,22 +31,36 @@ names it. Run a long one
 in the background and do not start it again. Never start `cargo` or
 `swift` by hand to get past the wait.
 
-Two sizes (owner, 2026-12-23):
+What runs where (owner, 2026-12-29):
 
-- **Each commit** checks the parts that it changes: `./scripts/lint.sh
-  --changed` and `./scripts/test.sh --changed`. The pre-commit hook runs
-  both, so with the hook installed do not run them by hand too. The line
+- **Each commit** checks and compiles the parts that it changes, and runs
+  no test. The pre-commit hook runs the second and the third command
+  above, so with the hook installed do not run them by hand too. The line
   `the next commit changes ...` says what runs. A file that
-  `scripts/parts.sh` cannot place runs everything.
-- **One time before the pull request opens**, `./scripts/lint.sh` and
-  `./scripts/test.sh` with no option run everything, on the tree that you
-  push. The same after a rebase that brings other code under the change.
-  Quote this run in the pull request, not the one of a commit.
+  `scripts/parts.sh` cannot place checks everything.
+- **Before the pull request opens**, run the tests that you add or
+  change, and the scenarios that you add or change, by name. Do not run
+  the full `./scripts/lint.sh`, `./scripts/test.sh`, or
+  `./scripts/e2e.sh`. Quote the runs that you made in the pull request.
+- **GitHub** runs every check, every test, and every scenario for the pull
+  request. Open it as soon as the change is complete, so that this run
+  and the review start early.
 
-A green `--changed` run does not say that the crates which use a changed
-crate still pass their tests. It says that they and their tests compile.
+One test, or a few, by a part of their names. Read how many ran: a name
+that no test has gives a green run of 0 tests.
 
-With 8 cores or more, Rust, Swift, and the script tests run side by side. The output
+```
+./scripts/rust/test.sh run vapor-daemon -- <part of a name>
+bash scripts/tests/<name>.sh
+```
+
+`./scripts/test.sh --changed` runs all the tests of what you changed. It
+is there for a red run of GitHub that you look into.
+
+A commit that passes says that the change and every crate that uses it
+compile, with their tests. It says nothing about a test.
+
+With 8 cores or more, Rust, Swift, and the texts run side by side. The output
 is one line for each, and the log of a part is
 `.vapor/logs/<step>-<part>.log`. When a part fails, its log is in the
 output, and the last line names it. On CI the script tests run in the
@@ -55,16 +69,16 @@ file.
 
 `format` first because `lint` fails on unformatted code. A green run from
 before an edit proves nothing. A rebase is not an edit of yours: `vapor-pr` step 2 says what
-runs again after one.
+runs after one.
 
 ## Which tier a change needs
 
 | Change | Tiers |
 |---|---|
 | Docs only, `assets/locales` only | `./scripts/lint.sh docs`, the text checks of `lint`: the locale catalogs parse, the titles of the Mac app are in title case, and no tracked file holds an em dash |
-| Tests only | `format`, `lint`, `test` |
-| Anything under `core/*` or `scripts/*` that a user could observe through the daemon or CLI, including startup, shutdown, IPC, schema, config and build changes to the shipping binaries | `format`, `lint`, `test`, `e2e` |
-| `apps/macos`, the packaging scripts, or the installer | `format`, `lint`, `test`, `vm`; hand the owner the screenshots of the run and a list of what to judge, since an agent verifies behaviour and never the look |
+| Tests only | the checks of the commit, and the tests that changed |
+| Anything under `core/*` or `scripts/*` that a user could observe through the daemon or CLI, including startup, shutdown, IPC, schema, config and build changes to the shipping binaries | the above, and the scenarios of the change (`./scripts/e2e.sh --only Sxx`) |
+| `apps/macos`, the packaging scripts, or the installer | the checks of the commit, the tests that changed, and `vm`; hand the owner the screenshots of the run and a list of what to judge, since an agent verifies behaviour and never the look |
 | Performance-sensitive engine changes | the above plus `./scripts/perf.sh` (Tier 2, release gate; not a PR gate: the property tests at 4 000 cases each, one release-profile soak cell with the SLO checks, and the latency suite, which gates on a host only with `--budgets <class>`; `--only <groups>` runs a part of the suite for a second look) |
 | Changes to the executor, reconcile, deletion, or conflict paths | the above plus a soak (`vapor-soak` skill); quote its report. When a kill of the daemon can cut the changed step, also the loop that kills it while a program saves (`tools/vm/workloads/drive_kills.py`, in a guest): it found faults that the soak and the reviews missed |
 
@@ -100,18 +114,18 @@ account) can start after the PR opens, next to CI and the review
   an issue naming the invariant it covered.
 - A script test under `scripts/tests/` that makes a git repository
   first drops git's hook variables (`GIT_DIR`, `GIT_INDEX_FILE`, and
-  the others at the head of `scripts/tests/version.sh`). The
-  pre-commit hook runs the script tests with them set, and with them every git
-  command of the test acts on the real repository.
+  the others at the head of `scripts/tests/version.sh`). A git hook
+  that starts the test sets them, and with them every git command of the
+  test acts on the real repository.
 - A script test is a list of cases that `scripts/tests/cases.sh` runs
   side by side, because a case starts tens of processes. A case is a
   function with a fixture of its own, and a new case goes into the
   list. A case that needs the state of another one builds that state
   in its own fixture.
 - A test that reads a file outside its own crate, and a script test that
-  reads a script, need a rule in `scripts/parts.sh`, or a commit that
-  changes the file does not run the test. `scripts/tests/parts.sh` fails
-  when one has none.
+  reads a script, need a rule in `scripts/parts.sh`, or
+  `./scripts/test.sh --changed` does not run the test for a change of the
+  file. `scripts/tests/parts.sh` fails when one has none.
 - A script test that starts hundreds of processes or more does not run
   on Windows (`scripts/test.sh` skips it there): the bash of Git for
   Windows can run the body of a `$( )` twice, each process is one more
@@ -144,7 +158,7 @@ account) can start after the PR opens, next to CI and the review
   `disk` skips
   by name (owner, 2026-12-23). When the change touches what one of them
   proves, run it in a guest: `./scripts/vm.sh --e2e --only Sxx`. Report
-  that run next to the one of `./scripts/e2e.sh`.
+  that run too.
 - A change that adds e2e-observable behaviour adds a scenario under
   `tools/e2e/src/scenarios/` in the same change set, run once against
   the base commit (must fail) and once after (must pass). A green run

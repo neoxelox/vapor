@@ -48,11 +48,10 @@ cat >"$PRE_COMMIT_HOOK" <<'HOOK'
 #!/usr/bin/env bash
 # vapor-managed-hook: pre-commit
 #
-# Installed by scripts/hooks.sh. Runs lint, then the tests, for what the
-# commit changes (scripts/parts.sh); a failure aborts the commit. CI runs
-# every check before a merge. The release build and the e2e suite are not
-# part of a commit: the contributor runs e2e when the change needs it
-# (AGENTS.md §8.4), and CI builds from a fresh checkout.
+# Installed by scripts/hooks.sh. Runs lint for what the commit changes
+# (scripts/parts.sh) and compiles it with its tests; a failure aborts the
+# commit. It runs no test: CI runs every check and every test before a
+# merge (AGENTS.md §8.4).
 #
 # The hook never runs clean.sh, which removes `.vapor` and with it a
 # preserved or running e2e sandbox.
@@ -65,21 +64,22 @@ REPO_ROOT="$(git rev-parse --show-toplevel)"
 
 # Every worktree of the clone runs this hook. A branch from before
 # parts.sh checks the whole repository, one whose lint.sh has no --branch
-# gets --changed, and one from before heavy.sh has no lock to take.
+# gets --changed, one whose test.sh has no --no-run compiles only what
+# clippy compiles, and one from before heavy.sh has no lock to take.
 changed=()
 takes_a_lane=true
 if [[ -f "$REPO_ROOT/scripts/parts.sh" ]]; then
   changed=(--changed)
   # shellcheck source=scripts/parts.sh
   source "$REPO_ROOT/scripts/parts.sh"
-  if git diff --cached --quiet; then
-    # An amend after a rebase: what is in the checkout is not in the
-    # commit, and the branch says what to check.
-    ! grep -q -e --branch "$REPO_ROOT/scripts/lint.sh" || changed=(--branch)
-  elif [[ "$(vapor_changed_parts --changed)" == docs ]]; then
-    # It compiles nothing, so it waits for nobody.
-    takes_a_lane=false
+  # An amend after a rebase has nothing staged: what is in the checkout is
+  # not in the commit, and the branch says what to check.
+  if git diff --cached --quiet && grep -q -e --branch "$REPO_ROOT/scripts/lint.sh"; then
+    changed=(--branch)
   fi
+  # Documents and scripts compile to nothing, so they wait for nobody.
+  vapor_has_part '(everything|crate|app|driver|deny)' "$(vapor_changed_parts "${changed[@]}")" ||
+    takes_a_lane=false
 fi
 if [[ "$takes_a_lane" == true && -f "$REPO_ROOT/scripts/heavy.sh" ]]; then
   # shellcheck source=scripts/heavy.sh
@@ -92,12 +92,14 @@ cd "$REPO_ROOT"
 echo "Linting source files..."
 "$REPO_ROOT/scripts/lint.sh" ${changed[@]+"${changed[@]}"}
 
-echo "Running test suite..."
-"$REPO_ROOT/scripts/test.sh" ${changed[@]+"${changed[@]}"}
+if grep -q -e --no-run "$REPO_ROOT/scripts/test.sh"; then
+  echo "Compiling..."
+  "$REPO_ROOT/scripts/test.sh" ${changed[@]+"${changed[@]}"} --no-run
+fi
 
 echo "All checks passed."
 HOOK
 
 chmod +x "$PRE_COMMIT_HOOK"
 echo "[hooks] installed pre-commit hook at $PRE_COMMIT_HOOK"
-echo "[hooks] runs: lint -> test"
+echo "[hooks] runs: lint -> compile, and no test"

@@ -17,8 +17,8 @@ workspace.
 - **Running the same checks as CI?** `docs/ci/README.md` maps every
   workflow to the same `./scripts/*` entry points listed in the
   runbook, so local and CI validation stay identical.
-- **Shipping a feature or fix that changes runtime behavior?** After
-  Tier 1 passes, run `./scripts/e2e.sh` and read
+- **Shipping a feature or fix that changes runtime behavior?** Run its
+  scenarios with `./scripts/e2e.sh --only Sxx`, and read
   `e2e-verification.md` for when the tier is required and how to
   extend it.
 - **Changing the Mac app or its install?** Run `./scripts/vm.sh` and

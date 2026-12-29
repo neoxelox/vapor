@@ -7,25 +7,32 @@ export VAPOR_DIR="${VAPOR_DIR:-$ROOT_DIR/.vapor}"
 export VAPOR_ENV="${VAPOR_ENV:-dev}"
 mkdir -p "$VAPOR_DIR/logs" "$VAPOR_DIR/state"
 
-# usage: test.sh [--changed | --branch | --suites | --scripts]
+# usage: test.sh [--changed | --branch] [--no-run]
+#        test.sh --suites | --scripts
 #   (none)     Tier 1
 #   --changed  the tests of what the next commit changes: the staged
 #              files, or every change of the checkout when nothing is
 #              staged, or the whole branch when the checkout is clean. The
 #              tests of the crates that use a changed crate compile and do
-#              not run. The pre-commit hook runs this, and CI runs all of
-#              Tier 1.
+#              not run.
 #   --branch   the same for the whole branch, whatever is in the checkout.
-#              The hook runs it for a commit with nothing staged, such as
-#              an amend after a rebase.
+#   --no-run   compile the tests and run none. The pre-commit hook does
+#              this for what the commit changes, and CI runs all of Tier 1.
 #   --suites   Tier 1 without the script tests: the `test` jobs of CI
 #   --scripts  the script tests alone: the `lint` jobs of CI. There they
 #              share no cores with the suites, which have a time budget.
-MODE="${1:-all}"
-case "$MODE" in
-  all | --changed | --branch | --suites | --scripts) ;;
-  *)
-    echo "usage: $0 [--changed | --branch | --suites | --scripts]" >&2
+MODE=all
+no_run=false
+for option in "$@"; do
+  case "$MODE $option" in
+    "$MODE --no-run") no_run=true ;;
+    "all --changed" | "all --branch" | "all --suites" | "all --scripts") MODE="$option" ;;
+    *) MODE=unknown ;;
+  esac
+done
+case "$MODE $no_run" in
+  unknown* | "--suites true" | "--scripts true")
+    echo "usage: $0 [--changed | --branch] [--no-run] | --suites | --scripts" >&2
     exit 2
     ;;
 esac
@@ -86,9 +93,12 @@ elif [[ "$MODE" == --* ]]; then
   if ! vapor_has_part everything "$parts"; then
     rust=false swift=false script_tests=()
     plan=""
+    # A file that a test only reads gives the compiler nothing to do.
+    kinds="crate|reader"
+    [[ "$no_run" == false ]] || kinds=crate
     while read -r name; do
       [[ -z "$name" ]] || crates+=("$name")
-    done <<<"$(vapor_names_of 'crate|reader' "$parts")"
+    done <<<"$(vapor_names_of "$kinds" "$parts")"
     if [[ ${#crates[@]} -gt 0 ]]; then
       rust=true
       plan+=", the tests of ${crates[*]}"
@@ -106,6 +116,19 @@ elif [[ "$MODE" == --* ]]; then
     [[ ${#script_tests[@]} -eq 0 ]] || plan+=", the script tests of ${script_tests[*]}"
     plan="${plan#, }"
     plan="${plan:-no test}"
+  fi
+fi
+
+if [[ "$no_run" == true ]]; then
+  script_tests=()
+  if [[ -n "$plan" ]]; then
+    plan="no test, and compiles"
+    case "$rust $swift" in
+      "true true") plan+=" the Rust and the Swift code with its tests" ;;
+      "true false") plan+=" the Rust code with its tests" ;;
+      "false true") plan+=" the Swift code with its tests" ;;
+      *) plan+=" nothing" ;;
+    esac
   fi
 fi
 
@@ -150,6 +173,10 @@ fi
 # shellcheck source=scripts/chains.sh
 source "$ROOT_DIR/scripts/chains.sh"
 vapor_side_by_side build ${steps[@]+"${steps[@]}"}
+if [[ "$no_run" == true ]]; then
+  echo "[test] compiled, and no test ran"
+  exit 0
+fi
 
 started_at="$(date +%s)"
 [[ ${#script_tests[@]} -eq 0 ]] || steps+=(scripts)
