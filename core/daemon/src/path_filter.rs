@@ -211,7 +211,9 @@ enum OfARepository {
 impl OfARepository {
     /// For the rule `pattern`. `is_for_git` says that a `.gitignore` holds it.
     fn decided_by(pattern: &str, is_for_git: bool, fold: NameFold) -> Self {
-        let key = fold.widest(pattern.trim_end_matches('/'));
+        // `\.git` names a `.git` too.
+        let plain = pattern.replace('\\', "");
+        let key = fold.widest(plain.trim_end_matches('/'));
         let mut names = key.rsplit('/');
         let last = names.next();
         if names.any(|name| name == GIT_FOLDER_NAME) {
@@ -1008,6 +1010,11 @@ impl EventPathFilter {
         .map_or_else(|| path.to_path_buf(), |name| path.with_file_name(name))
     }
 
+    /// See [`is_git_folder`].
+    pub(crate) fn is_git_folder(&self, path: &Path) -> bool {
+        is_git_folder(path, self.fold)
+    }
+
     /// Whether the entry at `path` is the one that the volume finds under
     /// the name `wanted` of an ignore file.
     pub(crate) fn is_named(&self, path: &Path, wanted: &str) -> bool {
@@ -1118,7 +1125,8 @@ impl EventPathFilter {
         let rules = self.rules.iter().flat_map(|rule| {
             rule.globs.iter().map(move |rule_glob| {
                 format!(
-                    "{:?}{}{}{}",
+                    "{:?}{:?}{}{}{}",
+                    rule.of_a_repository,
                     rule_glob.spelling,
                     match rule.action {
                         RuleAction::Ignore => '-',
@@ -1391,7 +1399,7 @@ impl FoundIgnoreFiles {
             let nearest = found.enter(watch_root, options, folder, above, &ignore_file, first);
             for (path, file_type) in entries {
                 if file_type.is_dir()
-                    && !is_git_folder(&path)
+                    && !is_git_folder(&path, first.fold)
                     && found.let_sync(watch_root, &path, true, nearest, first, last)
                 {
                     pending.push((path, nearest));
@@ -1587,8 +1595,14 @@ impl<'a> RulesOnTheWay<'a> {
     /// folder that is not there has none.
     pub(crate) fn enter(&mut self, folder: &Path, above: Entered) -> Option<Entered> {
         let is_known = std::cell::Cell::new(true);
+        let is_in_git = folder.strip_prefix(self.watch_root).is_ok_and(|below| {
+            (below.ancestors()).any(|above| is_git_folder(above, self.first.fold))
+        });
         // The disk finds the file under each name that it takes for this one.
         let ignore_file = |file_name: &str| {
+            if is_in_git {
+                return None;
+            }
             let path = folder.join(file_name);
             match fs::symlink_metadata(&path) {
                 Ok(found) => (!found.is_dir()).then_some(path),
@@ -1632,8 +1646,9 @@ impl<'a> RulesOnTheWay<'a> {
 /// Whether `path` names the folder of a git repository. It syncs, and it
 /// has many folders and no ignore file of the user, so none is looked
 /// for in it.
-pub(crate) fn is_git_folder(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| name == GIT_FOLDER_NAME)
+fn is_git_folder(path: &Path, fold: NameFold) -> bool {
+    path.file_name()
+        .is_some_and(|name| fold.finds(name, GIT_FOLDER_NAME))
 }
 
 fn append_rules_from_bytes(
@@ -2526,6 +2541,14 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(held(&options), ["build"]);
+        fs::create_dir(root.join(".git/pkg")).expect("create a folder");
+        std::os::unix::fs::symlink("nowhere", root.join(".git/pkg/.gitignore"))
+            .expect("a link to nothing");
+        let mut walk = RulesOnTheWay::new(&root, &options);
+        for (folder, is_known) in [("build", false), (".git", true), (".git/pkg", true)] {
+            let entered = walk.enter(&root.join(folder), Entered::default());
+            assert_eq!(entered.is_some(), is_known, "{folder}");
+        }
         assert_eq!(held(&EventPathFilterOptions::default()), [""; 0]);
     }
 
@@ -2643,7 +2666,7 @@ mod tests {
             &root,
             &[
                 ("app/.gitignore", "logs/\nlocal_*\n"),
-                ("app/.vaporignore", "*.pack\n.git/hooks/\n"),
+                ("app/.vaporignore", "*.pack\n.git/hooks/\n\\.git/lfs-2/\n"),
                 ("private/.vaporignore", ".git\n"),
                 ("other/.vaporignore", ".git/\n"),
             ],
@@ -2670,6 +2693,7 @@ mod tests {
             // Rules that name what is in `.git`.
             ("app/.git/hooks/pre-push", Some(".git/hooks/")),
             ("app/.git/lfs/objects/a", Some("**/.git/lfs/")),
+            ("app/.git/lfs-2/a", Some(r"\.git/lfs-2/")),
             // A `.git` that is left out, and one in a hidden folder.
             ("private/.git/HEAD", Some(".git")),
             ("other/.git/logs/HEAD", Some(".git/")),
@@ -2686,7 +2710,7 @@ mod tests {
     #[test]
     fn a_gitignore_hides_a_repository_only_when_it_names_it() {
         for rule in [
-            "*", "/*", ".*", ".g*", "*/", ".git", ".git/", "/.git", "**/.git/",
+            "*", "/*", ".*", ".g*", "*/", ".git", ".git/", "/.git", "**/.git/", r"\.git",
         ] {
             let names_it = rule.trim_end_matches('/').ends_with(".git");
             for (place, hides) in [(".gitignore", names_it), (".vaporignore", true)] {
@@ -2782,6 +2806,15 @@ mod tests {
             assert_eq!(hides("app/.git/hooks/pre-push"), is_a_repository);
             assert!(!hides("app/.git/logs/HEAD"), "{fold:?}");
             assert!(hides("app/.github/logs/a"), "{fold:?}");
+        }
+        // Vapor looks for no ignore file in such a folder.
+        write_files(&root, &[("lib/.GIT/pkg/.vaporignore", "a.txt\n")]);
+        for (fold, is_read) in [
+            (NameFold::Nothing, true),
+            (NameFold::FormsAndCapitals, false),
+        ] {
+            let filter = on_a_volume(&root, &[], fold);
+            assert_eq!(!filter.ignore_files.is_empty(), is_read, "{fold:?}");
         }
         assert!(
             !on_a_volume(&root, &["*.log"], NameFold::Nothing)
@@ -3615,6 +3648,13 @@ mod tests {
             filter_with_rules(&watch_root, &["build", "!build/keep", "*.log"]).signature(),
             "`build` and `build/` decide a file named build two ways"
         );
+        // `*` hides a `.git` in one of the two files only.
+        let signature_with = |place: &str| {
+            let (_guard, root) = create_test_directory();
+            write_files(&root, &[(place, "*\n")]);
+            EventPathFilter::for_watch_root(&root, &EventPathFilterOptions::default()).signature()
+        };
+        assert_ne!(signature_with(".gitignore"), signature_with(".vaporignore"));
     }
 
     #[test]

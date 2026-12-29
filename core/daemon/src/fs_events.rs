@@ -658,7 +658,7 @@ impl SharedEventPathFilter {
             Some(parent) if folder != self.watch_root => {
                 let above = self.folder_answer(parent);
                 let read = above.read
-                    && !crate::path_filter::is_git_folder(folder)
+                    && !self.is_git_folder(folder)
                     && !self.should_ignore_kind(folder, true)
                     && !fs::symlink_metadata(folder)
                         .is_ok_and(|metadata| metadata.file_type().is_symlink());
@@ -744,6 +744,10 @@ impl SharedEventPathFilter {
             .read()
             .expect("SharedEventPathFilter lock poisoned")
             .should_ignore_kind(path, is_folder)
+    }
+
+    fn is_git_folder(&self, path: &Path) -> bool {
+        self.rules().is_git_folder(path)
     }
 
     /// [`EventPathFilter::may_hide_another_spelling_of`].

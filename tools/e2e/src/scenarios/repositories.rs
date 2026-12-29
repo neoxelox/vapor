@@ -205,7 +205,8 @@ fn ignore_rules_stay_out_of_a_repository(ctx: &mut Ctx) -> Result<(), Failure> {
         "left-out/.git",
         "logs/",
         "local_*",
-        "few/*.*",
+        "few/.gitignore",
+        "few/notes.txt",
     ] {
         ctx.oracle_ignore(rule);
     }
