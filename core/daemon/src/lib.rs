@@ -45,6 +45,8 @@ pub mod folder_names;
 pub mod folder_waits;
 pub(crate) mod follow_ups;
 pub mod fs_events;
+pub mod git_index;
+pub mod git_objects;
 pub mod ipc_server;
 pub mod ipc_service;
 pub mod lane_pace;

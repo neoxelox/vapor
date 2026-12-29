@@ -1366,6 +1366,7 @@ dependencies = [
 name = "vapor-daemon"
 version = "1.0.0-alpha.2"
 dependencies = [
+ "flate2",
  "globset",
  "md-5",
  "proptest",
