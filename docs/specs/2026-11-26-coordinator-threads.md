@@ -184,7 +184,9 @@ fix. Every other small fix gets none, as now."
   so are the numbers that two stages can both take (a scenario id, a
   schema version). Each stage also gets an anchor in `CHANGELOG.md`: a
   line of `Unreleased` that its own line follows, so that two stages
-  do not both add a line at the end of one group.
+  do not both add a line at the end of one group. (Replaced by the owner
+  on 2026-12-29: each pull request has a file of its own under
+  `.changelogs/`, and no stage gets an anchor.)
 - Round 6 lives in the skills. `vapor-pr` holds what a worker does:
   D25 at the opening (step 3), D26 for the long runs (steps 3 and 7),
   D28 after a rebase (step 2), and D30 and D31 in the review (step 5).

@@ -420,7 +420,16 @@ tests is the tree that merges, and the tag step checks it.
      delete the release branch. Fix the bug in a pull request. When
      that pull request is merged, update `main` and start again at
      step 1. The same version can be prepared again, because `main`
-     never got it.
+     never got it. To keep the text that you edited, take it from the old
+     release commit before you delete the branch, together with the
+     removal of the files that it holds. Lines of files that are newer come
+     in at the next call:
+
+     ```
+     old="$(git rev-parse release/v<VERSION>)"
+     git restore --source "$old" -- CHANGELOG.md
+     git diff --name-only --diff-filter=D "$old^" "$old" -- .changelogs | xargs git rm --quiet --
+     ```
    - Optionally run local package rehearsal: `./scripts/build.sh package`.
 
 4. Push the release branch and open its pull request
@@ -481,7 +490,7 @@ tests is the tree that merges, and the tag step checks it.
 6. Workflow execution (`.github/workflows/release.yml`)
      - Triggered on `push.tags: ["v*"]`.
      - Preflight looks for a run of `prove.yml` on the tree of the tag (`./scripts/proof.sh`). With none, and for now with one too (`COUNTS` is `false`), the workflow calls `prove.yml`, which runs `lint.yml`, `test.yml`, `perf.yml`, and `soak.yml`, about two hours. The summary of the job says which one it is, and why.
-     - Preflight verifies the tag ref is valid, exactly matches `VERSION`, the tag commit is reachable from `origin/main`, the tag commit is the release commit (`./scripts/version.sh check-release`: its subject is `release: v<version>`, with or without ` (#N)`; a later commit of `main` holds the same `VERSION` and fails here), `CHANGELOG.md` holds the tag's section, and every published release still holds its installers (`./scripts/rollback.sh`, see "Rollback and corrective release policy").
+     - Preflight verifies the tag ref is valid, exactly matches `VERSION`, the tag commit is reachable from `origin/main`, the tag commit is the release commit (`./scripts/version.sh check-release`: its subject is `release: v<version>`, with or without ` (#N)`; a later commit of `main` holds the same `VERSION` and fails here), `CHANGELOG.md` holds the tag's section, no file is left under `.changelogs/`, and every published release still holds its installers (`./scripts/rollback.sh`, see "Rollback and corrective release policy").
      - `package (<platform>)` runs once per shipping platform (`macos` on `macos-latest` under the `release-macos` environment today; Windows and Linux entries join the matrix when those surfaces ship, each under its own environment) and declares `needs: [preflight, prove]`, so packaging does not begin unless ref validation and every test pass, here or in the run that preflight found.
      - The macOS entry imports the Developer ID certificate into a temporary keychain and creates the `notarytool` profile on-runner when signing/notarization is configured, verifies the imported keychain actually contains `VAPOR_SIGN_IDENTITY` and `VAPOR_INSTALLER_SIGN_IDENTITY` before packaging begins, and passes the temporary keychain path into packaging so `notarytool submit` resolves the stored profile explicitly.
      - Every entry runs `./scripts/build.sh package`, validates its own artifact structure, and uploads its assets as the `release-<platform>` workflow artifact. The macOS entry runs `apps/macos/scripts/verify-package.sh --install`: it checks what the installer holds, installs it on the runner, and checks that `vapor` is on the `PATH` and finds the daemon inside the app.
