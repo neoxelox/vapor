@@ -64,6 +64,7 @@ struct CompiledRule {
     action: RuleAction,
     globs: Vec<RuleGlob>,
     wildcards: Wildcards,
+    names_what_is_in_git: bool,
     /// The rule as it was written (`build/`, `*.log`), for the list of
     /// what the rules hide.
     pattern: String,
@@ -94,6 +95,7 @@ impl CompiledRule {
                 action: self.action,
                 reach: glob.reach,
                 has_written,
+                names_what_is_in_git: self.names_what_is_in_git,
             };
             (&glob.glob, owner)
         })
@@ -148,6 +150,8 @@ struct AskedPath<'p> {
     /// The key that an ignore rule is matched with: a rule hides each
     /// spelling that the volume can take for the name.
     hides: Cow<'p, str>,
+    /// See [`git_folder_above`].
+    git_folder: Option<&'p str>,
     fold: NameFold,
     /// See [`Self::shows`]. Made at the first question of a `!` rule.
     shows: std::cell::OnceCell<Option<Cow<'p, str>>>,
@@ -155,9 +159,11 @@ struct AskedPath<'p> {
 
 impl<'p> AskedPath<'p> {
     fn new(written: &'p str, fold: NameFold) -> Self {
+        let hides = fold.widest(written);
         Self {
             written,
-            hides: fold.widest(written),
+            git_folder: git_folder_above(written, &hides),
+            hides,
             fold,
             shows: Default::default(),
         }
@@ -174,6 +180,29 @@ impl<'p> AskedPath<'p> {
         });
         key.as_deref()
     }
+}
+
+/// The `.git` that `path` is in, the outermost one. `None` for a path in no
+/// repository folder, and for a `.git` itself. `key` is the path under the
+/// key of the ignore rules: on a volume that folds capitals, `.GIT` is that
+/// folder too, as for git.
+fn git_folder_above<'p>(path: &'p str, key: &str) -> Option<&'p str> {
+    let folders = path.match_indices('/').map(|(end, _)| &path[..end]);
+    folders
+        .zip(key.split('/'))
+        .find_map(|(folder, name)| (name == GIT_FOLDER_NAME).then_some(folder))
+}
+
+/// Whether the rule `pattern` names something in the `.git` of a repository,
+/// as `.git/hooks/` does. `.git/` names the folder itself.
+///
+/// git asks its rules about no file of `.git`, so a rule of a project is not
+/// written for one: `logs/` would hide the reflogs, and `build/` a branch
+/// `build/x`. So in a `.git` only the rules that name it count.
+fn names_what_is_in_git(pattern: &str, fold: NameFold) -> bool {
+    let key = fold.widest(pattern.trim_end_matches('/'));
+    key.rsplit_once('/')
+        .is_some_and(|(above, _)| above.split('/').any(|name| name == GIT_FOLDER_NAME))
 }
 
 /// What a glob says about a path that it matches.
@@ -198,6 +227,8 @@ struct GlobOwner {
     /// The rule also has globs for a path that is not ASCII as it is
     /// written.
     has_written: bool,
+    /// See [`names_what_is_in_git`].
+    names_what_is_in_git: bool,
 }
 
 #[derive(Debug)]
@@ -232,6 +263,9 @@ fn lookup_key(path: &Path) -> PathBuf {
         })
         .collect()
 }
+
+/// The folder in which git keeps a repository.
+const GIT_FOLDER_NAME: &str = ".git";
 
 /// How the reason ends of a folder whose ignore file cannot be read.
 const UNREAD_IGNORE_FILE_END: &str = "; its folder syncs when Vapor can read it";
@@ -466,6 +500,8 @@ fn each_match(sets: &GlobSets, path: &str, mut found: impl FnMut(GlobOwner)) {
 /// The last rules that match one path.
 #[derive(Clone, Copy, Debug, Default)]
 struct LastMatches {
+    /// The path is in a `.git`, where only the rules that name it count.
+    is_in_git: bool,
     /// The last rule that names the path when it is a file.
     as_file: Option<usize>,
     /// The last rule that names the path when it is a folder.
@@ -478,6 +514,9 @@ struct LastMatches {
 
 impl LastMatches {
     fn add(&mut self, owner: GlobOwner) {
+        if self.is_in_git && !owner.names_what_is_in_git {
+            return;
+        }
         let rule = Some(owner.rule);
         match owner.reach {
             GlobReach::Path => {
@@ -540,7 +579,10 @@ impl RuleMatcher {
     }
 
     fn last_matches(&self, path: &AskedPath<'_>) -> LastMatches {
-        let mut last = LastMatches::default();
+        let mut last = LastMatches {
+            is_in_git: path.git_folder.is_some(),
+            ..Default::default()
+        };
         let is_ascii = path.written.is_ascii();
         let mut shown_as_written = Vec::new();
         if is_ascii {
@@ -631,6 +673,14 @@ fn ignoring_rule(
     path: &AskedPath<'_>,
     is_folder: &dyn Fn() -> bool,
 ) -> Option<usize> {
+    // Every rule counts for a `.git` itself and for the folders above it.
+    if let Some(git_folder) = path.git_folder {
+        let git_folder = AskedPath::new(git_folder, fold);
+        let hidden = ignoring_rule(rules, matcher, fold, &git_folder, &|| true);
+        if hidden.is_some() {
+            return hidden;
+        }
+    }
     let hides = |rule: &usize| rules[*rule].action == RuleAction::Ignore;
     let own = matcher.last_matches(path);
     if own.hides_above.is_some() {
@@ -1554,7 +1604,7 @@ impl<'a> RulesOnTheWay<'a> {
 /// has many folders and no ignore file of the user, so none is looked
 /// for in it.
 pub(crate) fn is_git_folder(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| name == ".git")
+    path.file_name().is_some_and(|name| name == GIT_FOLDER_NAME)
 }
 
 fn append_rules_from_bytes(
@@ -1758,6 +1808,7 @@ fn compile_rule(
         action,
         globs,
         wildcards,
+        names_what_is_in_git: names_what_is_in_git(raw_pattern, fold),
         pattern: match action {
             RuleAction::Ignore => raw_pattern.to_string(),
             RuleAction::Allow => format!("!{raw_pattern}"),
@@ -2526,6 +2577,142 @@ mod tests {
             assert!(filter.should_ignore_kind(&root.join("logs/old"), true));
             assert!(filter.should_ignore_kind(&root.join("logs/old/a.txt"), false));
         }
+    }
+
+    /// The rule that hides `path`, by the filter of the whole tree. A walk
+    /// that reads the rules on its way must give the same answer.
+    fn hidden_by(root: &Path, options: &EventPathFilterOptions, path: &str) -> Option<String> {
+        let filter = EventPathFilter::for_watch_root(root, options);
+        let (above, _) = path.rsplit_once('/').expect("a file in a folder");
+        let mut walk = RulesOnTheWay::new(root, options);
+        let mut entered = walk.enter(root, Entered::default()).expect("known rules");
+        let mut way = root.to_path_buf();
+        let comes_to_it = above.split('/').all(|name| {
+            way.push(name);
+            let syncs = walk.let_sync(&way, true, entered);
+            entered = walk.enter(&way, entered).expect("known rules");
+            syncs
+        }) && walk.let_sync(&root.join(path), false, entered);
+        let rule = filter.ignored_by_rule(&root.join(path), false);
+        assert_eq!(comes_to_it, rule.is_none(), "{path}: the walk and {rule:?}");
+        rule.map(str::to_string)
+    }
+
+    /// git asks its rules about no file of `.git`. A rule for the logs, the
+    /// build output, or the scratch files of a project would take the
+    /// reflogs, a branch, or a submodule out of the copy of the repository.
+    #[test]
+    fn only_a_rule_that_names_what_is_in_git_hides_a_part_of_a_repository() {
+        let (_guard, root) = create_test_directory();
+        write_files(
+            &root,
+            &[
+                ("app/.gitignore", "logs/\nlocal_*\n"),
+                ("app/.vaporignore", "*.pack\n.git/hooks/\n"),
+                ("private/.vaporignore", ".git\n"),
+                ("other/.vaporignore", ".git/\n"),
+            ],
+        );
+        let options = EventPathFilterOptions {
+            post_user_rules: rules(&["info", "**/.git/lfs/"]),
+            ..EventPathFilterOptions::default()
+        };
+        #[rustfmt::skip]
+        let cases = [
+            // A rule for a folder, one with a wildcard, two built-in ones, one
+            // of a `.vaporignore`, and one of the settings.
+            ("app/.git/logs/refs/heads/main", None),
+            ("app/.git/refs/heads/local_try", None),
+            ("app/.git/refs/heads/build/first", None),
+            ("app/.git/modules/target/library/HEAD", None),
+            ("app/.git/objects/pack/a.pack", None),
+            ("app/.git/info/exclude", None),
+            // The same rules in the project.
+            ("app/logs/today.txt", Some("logs/")),
+            ("app/local_notes.txt", Some("local_*")),
+            ("app/build/program", Some("build/")),
+            ("app/a.pack", Some("*.pack")),
+            // Rules that name what is in `.git`.
+            ("app/.git/hooks/pre-push", Some(".git/hooks/")),
+            ("app/.git/lfs/objects/a", Some("**/.git/lfs/")),
+            // A `.git` that is left out, and one in a hidden folder.
+            ("private/.git/HEAD", Some(".git")),
+            ("other/.git/logs/HEAD", Some(".git/")),
+            ("app/target/tool/.git/HEAD", Some("target/")),
+        ];
+        for (path, rule) in cases {
+            assert_eq!(hidden_by(&root, &options, path).as_deref(), rule, "{path}");
+        }
+    }
+
+    /// What an OS writes into a folder by itself stays here in a `.git` too:
+    /// git takes such a file in `refs` for a branch with a broken name.
+    #[test]
+    fn a_file_of_an_os_is_hidden_in_git_at_each_depth() {
+        use constants::filtering::{OS_FILES_IN_GIT_RULES, OS_FOLDER_FILES};
+        let (_guard, root) = create_test_directory();
+        let options = EventPathFilterOptions::default();
+        let names = OS_FOLDER_FILES.iter().chain(&["._HEAD"]);
+        for (name, rule) in names.zip(OS_FILES_IN_GIT_RULES) {
+            for folder in [".git", "app/.git", "a/b/app/.git/refs/heads"] {
+                let path = format!("{folder}/{name}");
+                let hidden = hidden_by(&root, &options, &path);
+                assert_eq!(hidden.as_deref(), Some(*rule), "{path}");
+            }
+        }
+        assert_eq!(OS_FILES_IN_GIT_RULES.len(), OS_FOLDER_FILES.len() + 1);
+    }
+
+    /// A `!` rule brings back a part of `.git` that another rule hides only
+    /// when it names what is in `.git` too.
+    #[test]
+    fn a_rule_that_shows_counts_in_git_as_one_that_hides() {
+        let (_guard, root) = create_test_directory();
+        let hidden_with = |show: &str| {
+            let options = EventPathFilterOptions {
+                pre_user_rules: rules(&["**/.git/hooks/", show]),
+                ..EventPathFilterOptions::default()
+            };
+            hidden_by(&root, &options, "app/.git/hooks/pre-push").is_some()
+        };
+        for show in ["!hooks/", "!*", "!.git/"] {
+            assert!(hidden_with(show), "{show}");
+        }
+        assert!(!hidden_with("!**/.git/hooks/"));
+        // A `!` rule for the folder brings all of it back.
+        let options = EventPathFilterOptions {
+            pre_user_rules: rules(&[".git/", "!/app/.git/"]),
+            ..EventPathFilterOptions::default()
+        };
+        assert_eq!(hidden_by(&root, &options, "app/.git/HEAD"), None);
+        assert_eq!(
+            hidden_by(&root, &options, "lib/.git/HEAD").as_deref(),
+            Some(".git/")
+        );
+    }
+
+    /// On a volume that folds capitals, `.GIT` is the folder of a repository
+    /// too, for git and for a rule. A file `.git` has nothing in it.
+    #[test]
+    fn the_folder_of_a_repository_is_known_as_the_volume_finds_it() {
+        let (_guard, root) = create_test_directory();
+        let rules = ["logs/", "**/.GIT/hooks/"];
+        for (fold, is_a_repository) in [
+            (NameFold::Nothing, false),
+            (NameFold::Forms, false),
+            (NameFold::FormsAndCapitals, true),
+        ] {
+            let filter = on_a_volume(&root, &rules, fold);
+            let hides = |path: &str| filter.should_ignore_kind(&root.join(path), false);
+            assert_eq!(!hides("app/.GIT/logs/HEAD"), is_a_repository, "{fold:?}");
+            assert_eq!(hides("app/.git/hooks/pre-push"), is_a_repository);
+            assert!(!hides("app/.git/logs/HEAD"), "{fold:?}");
+            assert!(hides("app/.github/logs/a"), "{fold:?}");
+        }
+        assert!(
+            !on_a_volume(&root, &["*.log"], NameFold::Nothing)
+                .should_ignore_kind(&root.join("module/.git"), false)
+        );
     }
 
     /// The rules as `vapor.json` gives them, on a volume that folds names

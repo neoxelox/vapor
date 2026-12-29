@@ -84,6 +84,14 @@ struct IgnoreRule {
     /// path; otherwise matched against each path component.
     path_scoped: bool,
     directory_only: bool,
+    /// The rule names something in the `.git` of a repository. No other
+    /// rule counts there.
+    names_what_is_in_git: bool,
+}
+
+/// Whether `path`, one of a file or of a rule, leads into a `.git`.
+fn is_in_git(path: &str) -> bool {
+    path.starts_with(".git/") || path.contains("/.git/")
 }
 
 pub struct TreeOracle {
@@ -118,6 +126,7 @@ impl TreeOracle {
                 matcher: glob.compile_matcher(),
                 path_scoped,
                 directory_only,
+                names_what_is_in_git: is_in_git(body),
             });
         }
         Ok(Self {
@@ -131,8 +140,9 @@ impl TreeOracle {
         if is_internal_name(name) {
             return true;
         }
+        let in_git = is_in_git(relative);
         for rule in &self.rules {
-            if rule.directory_only && !is_dir {
+            if (rule.directory_only && !is_dir) || (in_git && !rule.names_what_is_in_git) {
                 continue;
             }
             let hit = if rule.path_scoped {
@@ -458,6 +468,32 @@ mod tests {
         let report = oracle().compare(&local, &cloud).expect("compare");
         assert!(report.is_clean(), "{}", report.summary(10));
         assert_eq!(report.files_compared, 2);
+    }
+
+    /// A copy of a repository that misses a part is no clean copy, also
+    /// when the part has a name that a rule hides elsewhere.
+    #[test]
+    fn a_rule_hides_a_part_of_a_repository_only_when_it_names_the_folder_of_it() {
+        let temp = TempDir::new().expect("temp");
+        let (local, cloud) = (temp.path().join("local"), temp.path().join("cloud"));
+        fs::create_dir_all(&cloud).unwrap();
+        for file in ["build/x", "p/.git/refs/heads/build/x", "p/.git/hooks/x"] {
+            let file = local.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"x").unwrap();
+        }
+        let oracle = TreeOracle::new(&OracleOptions {
+            extra_ignore_rules: vec!["**/.git/hooks/".to_string()],
+            compare_mode: true,
+        })
+        .expect("oracle");
+        let report = oracle.compare(&local, &cloud).expect("compare");
+        let missing: Vec<&str> = report
+            .differences
+            .iter()
+            .map(|difference| difference.relative.as_str())
+            .collect();
+        assert_eq!(missing, ["p/.git/refs/heads/build/x"]);
     }
 
     #[test]

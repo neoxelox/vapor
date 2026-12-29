@@ -1791,12 +1791,14 @@ pub mod filtering {
         {
             OS_FOLDER_FILES.len()
                 + APPLE_DOUBLE_RULES.len()
+                + OS_FILES_IN_GIT_RULES.len()
                 + OS_VOLUME_RULES.len()
                 + OTHER_PRE_IGNORE_RULES.len()
         },
     >(&[
         OS_FOLDER_FILES,
         APPLE_DOUBLE_RULES,
+        OS_FILES_IN_GIT_RULES,
         OS_VOLUME_RULES,
         OTHER_PRE_IGNORE_RULES,
     ]);
@@ -1819,6 +1821,17 @@ pub mod filtering {
     /// folder into a file `._<name>` next to it. Vapor syncs no extended
     /// attributes, so they are ignored by default.
     const APPLE_DOUBLE_RULES: &[&str] = &["._*"];
+
+    /// The files of an OS in the `.git` of a repository, where only a rule
+    /// that names it counts. git takes one in `refs/` for a branch with a
+    /// broken name, and `._pack-<id>.idx` for the index of a pack.
+    pub const OS_FILES_IN_GIT_RULES: &[&str] = &[
+        "**/.git/**/.DS_Store",
+        "**/.git/**/Thumbs.db",
+        "**/.git/**/desktop.ini",
+        "**/.git/**/.directory",
+        "**/.git/**/._*",
+    ];
 
     /// Whether `name` is the name of an AppleDouble file. A user can have
     /// files with such names too, so the name alone does not say that a

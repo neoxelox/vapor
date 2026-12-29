@@ -1037,6 +1037,13 @@ the user wrote: the question named those files, and the removal rests on their
 rows. The scan after the end of a rule takes the mark away from a file that is
 on both sides, so a later removal reaches the cloud.
 
+In the `.git` of a repository only a rule counts that names something in
+it, with `.git/` written in the rule (`names_what_is_in_git` in
+`path_filter.rs`), from each source and for a `!` rule too. git asks its
+rules about no file there, so `logs/` or `build/` of a project is not
+written for the reflogs or for a branch `build/x`. For the `.git` itself
+and for the folders above it, each rule counts as for every folder.
+
 A folder that the rules hide, a link, and `.git` with its folders
 hold no ignore file that is read, so nothing
 waits for one there, and nothing behind a link is looked at. The answer
