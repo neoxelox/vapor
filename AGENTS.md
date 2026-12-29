@@ -297,6 +297,10 @@ The release procedure itself is the `vapor-release` skill and
   sign-in. The pair never enters the repository; local builds read it
   from the gitignored `.env`, and test builds leave it out
   (`docs/operations/provider-auth-operations.md`).
+- GitHub tests a release one time, before its tag: `prove.yml`, by hand on
+  the release branch. The tag takes that run only when it tested exactly
+  the tree of the tag (`scripts/proof.sh`), and runs every test in each
+  other case (owner, 2026-12-27).
 - `release.yml` packages through one `package (<platform>)` matrix
   entry per shipping platform, under that platform's environment, and
   one shared `publish` job. A platform joins by adding its entry and

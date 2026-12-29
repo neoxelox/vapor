@@ -98,10 +98,10 @@ is inherited from an already-configured platform.
 
 - Move each platform's signing and notarization secrets into its own environment instead of leaving them as repository-wide secrets.
 - Keep workflow permissions least-privilege:
-  - `contents: read` for preflight, lint, test, perf, soak, and package
-  - `actions: read` for test too: `test.yml` asks for it to read the
-    records of earlier passes on a pull request, and a called workflow
-    gets no more than its caller gives
+  - `contents: read` for preflight, prove, and package
+  - `actions: read` for preflight, which looks for the run that tested
+    this tree, and for prove: `lint.yml` and `test.yml` ask for it, and a
+    called workflow gets no more than its caller gives
   - `contents: write` only for the `publish` job
 - Release preflight relies on the default authenticated checkout credentials for `git fetch origin main`.
 
@@ -183,7 +183,7 @@ policy has no such restriction, so on a private repository apply the tag rule
 immediately and treat the reviewer gate as blocked rather than optional.
 
 With the reviewer gate active, a release no longer runs straight through:
-pushing the tag runs preflight, lint, test, perf, and soak, then **pauses** for
+pushing the tag runs preflight, and every test when no run of `prove.yml` tested this tree, then **pauses** for
 approval in the Actions UI before the platform's `package` job starts and
 signing material is imported. A release that looks stuck at that point is waiting on
 a human, not broken. This has not been exercised yet: the environment was
@@ -423,6 +423,17 @@ tests is the tree that merges, and the tag step checks it.
    - `git push origin refs/heads/release/v$(cat VERSION):refs/heads/release/v$(cat VERSION)`
    - `gh pr create --base main --head release/v$(cat VERSION) --title "release: v$(cat VERSION)" --label release`
      (the script prints the full command).
+   - Start the tests of GitHub on the branch:
+     `gh workflow run prove.yml --ref release/v$(cat VERSION)`. They take
+     about two hours and can run next to the gate on the Mac. **No tag goes
+     out before this run is green.** `perf`, the fuzz targets, and the soak
+     cells of GitHub run nowhere else before a tag, and a pushed tag does
+     not move: `v1.0.0-alpha.1` has no release, because its `perf` was red
+     after the tag. A red job stops the release as a red gate does. When the
+     tag comes within a day of the start of the run, it builds the package
+     with no second test (`docs/ci/overview.md`, "A tag of a tree that was
+     tested"). The first release with this only writes the answer down, and
+     tests again.
    - The nine required checks run on the pull request. A red check
      stops the release as a red gate does: close the pull request,
      delete the branch, fix in a pull request, and start again.
@@ -453,14 +464,21 @@ tests is the tree that merges, and the tag step checks it.
      `./scripts/version.sh tag --gated <commit>`. The step checks that
      `<commit>` is the release commit of `origin/main`. The same two
      steps apply to a checkout without the release branch.
+   - `./scripts/proof.sh v$(cat VERSION)` has to print the id of a run. It
+     looks for the green run of `prove.yml` on the tree of the tag. When it
+     says "not proved", do not push the tag. The line names the cause: a red
+     job, a run that is not over, or a run that is older than a day. When it
+     is only too old, start `prove.yml` again on the release branch. When
+     something else reached `main` before the merge, the release branch has
+     another tree: start it on `main` then, before anything more merges.
    - `git push origin refs/tags/v$(cat VERSION)`: the tag alone, with a
      full target. This push starts the release workflow.
 
 6. Workflow execution (`.github/workflows/release.yml`)
      - Triggered on `push.tags: ["v*"]`.
-     - Calls reusable `lint.yml`, `test.yml`, `perf.yml`, and `soak.yml` in parallel; the soak matrix takes about an hour.
+     - Preflight looks for a run of `prove.yml` on the tree of the tag (`./scripts/proof.sh`). With none, and for now with one too (`COUNTS` is `false`), the workflow calls `prove.yml`, which runs `lint.yml`, `test.yml`, `perf.yml`, and `soak.yml`, about two hours. The summary of the job says which one it is, and why.
      - Preflight verifies the tag ref is valid, exactly matches `VERSION`, the tag commit is reachable from `origin/main`, the tag commit is the release commit (`./scripts/version.sh check-release`: its subject is `release: v<version>`, with or without ` (#N)`; a later commit of `main` holds the same `VERSION` and fails here), `CHANGELOG.md` holds the tag's section, and every published release still holds its installers (`./scripts/rollback.sh`, see "Rollback and corrective release policy").
-     - `package (<platform>)` runs once per shipping platform (`macos` on `macos-latest` under the `release-macos` environment today; Windows and Linux entries join the matrix when those surfaces ship, each under its own environment) and declares `needs: [preflight, lint, test, perf, soak]`, so packaging does not begin unless ref validation and all four gates pass.
+     - `package (<platform>)` runs once per shipping platform (`macos` on `macos-latest` under the `release-macos` environment today; Windows and Linux entries join the matrix when those surfaces ship, each under its own environment) and declares `needs: [preflight, prove]`, so packaging does not begin unless ref validation and every test pass, here or in the run that preflight found.
      - The macOS entry imports the Developer ID certificate into a temporary keychain and creates the `notarytool` profile on-runner when signing/notarization is configured, verifies the imported keychain actually contains `VAPOR_SIGN_IDENTITY` and `VAPOR_INSTALLER_SIGN_IDENTITY` before packaging begins, and passes the temporary keychain path into packaging so `notarytool submit` resolves the stored profile explicitly.
      - Every entry runs `./scripts/build.sh package`, validates its own artifact structure, and uploads its assets as the `release-<platform>` workflow artifact. The macOS entry runs `apps/macos/scripts/verify-package.sh --install`: it checks what the installer holds, installs it on the runner, and checks that `vapor` is on the `PATH` and finds the daemon inside the app.
      - `publish` (on `ubuntu-latest`, the only job with `contents: write`) downloads every platform's assets into `dist/`, writes one `Checksums.txt` with a SHA-256 line per asset, builds the release body with `scripts/notes.sh` (one line on what the Mac app runs on, then the changelog section of the tag, cut at GitHub's limit with a link to the changelog when it is longer), and creates or updates the GitHub Release. Assets are uploaded with replacement (`--clobber`) while the release is a draft. The job refuses to replace the assets of a published release. Its last step, `./scripts/rollback.sh --draft <tag>`, proves that the draft holds every file that `Checksums.txt` names, with the same SHA-256, and no other.
@@ -599,8 +617,10 @@ see a release that a person deleted. So the rules are:
 - [ ] No fix was committed on `main` for this release; every gate fix went through a pull request.
 - [ ] Nothing else merged into `main` between the gate and the merge of the release pull request.
 - [ ] The release pull request merged with its nine checks green.
-- [ ] `./scripts/version.sh tag` tagged the merged commit, and the tag alone was pushed: `git push origin refs/tags/v$(cat VERSION)`.
-- [ ] Release gates passed (`lint`, `test`, `perf`, `soak` reusable workflows / local script equivalents).
+- [ ] `prove.yml` is green on the release branch.
+- [ ] `./scripts/version.sh tag` tagged the merged commit, and `./scripts/proof.sh v$(cat VERSION)` printed the id of that run.
+- [ ] The tag alone was pushed: `git push origin refs/tags/v$(cat VERSION)`.
+- [ ] Every test passed at the tag too (the job `prove` of the release run), while `COUNTS` in `release.yml` is `false`.
 - [ ] Deployment to the platform release environment approved in the Actions
       UI (the run pauses there after the gates pass, before signing).
 - [ ] Release workflow succeeded.

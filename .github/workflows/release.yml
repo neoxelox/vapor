@@ -24,6 +24,11 @@ jobs:
       release_version: ${{ steps.release_meta.outputs.release_version }}
       release_stable: ${{ steps.release_meta.outputs.release_stable }}
       release_prerelease: ${{ steps.release_meta.outputs.release_prerelease }}
+      proved: ${{ steps.proof.outputs.proved }}
+    permissions:
+      contents: read
+      # scripts/proof.sh reads the runs of prove.yml.
+      actions: read
 
     steps:
       - name: Checkout
@@ -120,29 +125,43 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: ./scripts/rollback.sh
 
-  lint:
+      # The summary names the run that tested this tree, or says why none
+      # counts, and it names each red run on the tree. Who approves the
+      # package reads it there.
+      - name: Look for a run that tested this tree
+        id: proof
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # With `false` a yes is only written down, and every test runs
+          # again. One release shows first that the answer is right.
+          COUNTS: "false"
+        run: |
+          set -euo pipefail
+
+          proved=false
+          if run="$(./scripts/proof.sh "$GITHUB_SHA" 2>"$RUNNER_TEMP/proof.txt")" && [[ "$run" =~ ^[0-9]+$ ]]; then
+            echo "Tested before the tag: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run" >> "$GITHUB_STEP_SUMMARY"
+            if [[ "$COUNTS" == true ]]; then
+              proved=true
+            else
+              echo "This answer does not count yet, so every test runs again." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            echo "No earlier run counts for this tree, so every test runs now." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/proof.txt"
+          echo "proved=$proved" >> "$GITHUB_OUTPUT"
+
+  # Every test of a release. A run of the same file by hand, on exactly
+  # this tree, stands for it (scripts/proof.sh).
+  prove:
     needs: preflight
-    # lint.yml and test.yml ask for `actions: read`, and a called workflow
-    # gets no more than its caller gives.
+    if: ${{ needs.preflight.outputs.proved != 'true' }}
+    # A called workflow gets no more than its caller gives.
     permissions:
       contents: read
       actions: read
-    uses: ./.github/workflows/lint.yml
-
-  test:
-    needs: preflight
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/test.yml
-
-  perf:
-    needs: preflight
-    uses: ./.github/workflows/perf.yml
-
-  soak:
-    needs: preflight
-    uses: ./.github/workflows/soak.yml
+    uses: ./.github/workflows/prove.yml
 
   # One packaging job per shipping platform. Each runs on that
   # platform's runner under that platform's protected environment, which
@@ -151,7 +170,14 @@ jobs:
   # produces travel to the publish job as a workflow artifact.
   package:
     name: package (${{ matrix.platform }})
-    needs: [preflight, lint, test, perf, soak]
+    needs: [preflight, prove]
+    # The tests are left out only when an earlier run did them all, and
+    # `preflight` says so with the word `true`. With each other answer they
+    # have to be green here. `success()` is no help: it is false after a
+    # job that was left out.
+    if: >-
+      ${{ !cancelled() && needs.preflight.result == 'success'
+      && needs.prove.result == (needs.preflight.outputs.proved == 'true' && 'skipped' || 'success') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     environment: ${{ matrix.environment }}
@@ -416,6 +442,8 @@ jobs:
   # token: the release is created as a draft and published by hand.
   publish:
     needs: [preflight, package]
+    # A job that was left out before `package` would leave this one out too.
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.package.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

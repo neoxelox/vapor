@@ -696,7 +696,8 @@ a change of capitals in a name is another operation on each runner.
 The workflow also runs by
 hand through `workflow_dispatch`, with a duration, a seed, the systems
 (`all`, `macos`, or `linux`), and one cell or all; it never runs on a
-schedule. A release always runs every cell. The cell with `disk-full`
+schedule. `at_once` limits how many cells run at the same time, so that a
+caller keeps macOS runners for its other jobs. A release always runs every cell. The cell with `disk-full`
 runs on macOS only, and the one without it on Linux only: choose the
 system that has it. `linux` alone leaves the
 macOS runners to the open pull requests, and one cell replays a seed that

@@ -47,7 +47,7 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   matrix names its class of host, because a budget is a figure that
   this class measured
   (`docs/performance/acceptance-budgets-and-benchmark-harness.md`).
-  `release.yml` calls it through `workflow_call`; `workflow_dispatch`
+  `prove.yml` calls it through `workflow_call`; `workflow_dispatch`
   takes a duration and a seed for a run by hand, with the release
   numbers as defaults, and `rounds`: more than one runs the soak cell
   and the latency suite that many times to measure budgets, and gates
@@ -79,7 +79,7 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   cannot run are excluded from the matrix, so a skip means that a runner
   changed, for example that the driver no longer knows it as a virtual
   Mac, and the gate must not pass with a cell that did not run.
-  `release.yml` calls it through `workflow_call`;
+  `prove.yml` calls it through `workflow_call`;
   `workflow_dispatch` takes a duration and a seed for a run by hand.
 - `search.yml`: hours of random work of real tools against a Google Drive in
   memory (`./scripts/perf.sh --search`), on up to 18 `ubuntu-latest` machines
@@ -91,7 +91,13 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   `search-<machine>` artifact, with a line in the summary of the job. How to read
   one: `docs/development/runbook.md`. It has no build cache, which would push out
   the ones of the pull requests.
-- `release.yml`: the tag-driven pipeline: preflight, the four gates,
+- `prove.yml`: every test of a release that GitHub runs: `lint.yml`,
+  `test.yml`, `perf.yml`, and `soak.yml`, with no cache. A person starts it
+  on the release branch, and `release.yml` calls it at a tag whose tree no
+  such run tested ("A tag of a tree that was tested"). The soak takes three
+  of the five macOS runners at most, so a red test shows early.
+- `release.yml`: the tag-driven pipeline: preflight, `prove.yml` when it is
+  needed,
   one `package (<platform>)` job per shipping platform under that
   platform's environment, then one `publish` job that assembles the
   GitHub Release.
@@ -337,9 +343,9 @@ and 7.5 to 9 for `build (macos-latest)`.
   pull request keeps the force push and the run of that head. The gain
   is small: `main` runs every test after the merge, so the break shows
   there, at that merge or at the next one that touches code.
-- `release.yml` calls `lint.yml` and `test.yml`, so it gives those jobs
-  `actions: read` too. A called workflow cannot ask for more than its
-  caller gives.
+- `release.yml` calls `prove.yml`, which calls `lint.yml` and `test.yml`, so
+  both give `actions: read` on. A called workflow cannot ask for more than
+  its caller gives.
 
 ## A merge of a tree that was tested
 
@@ -385,6 +391,42 @@ everybody who can push.
 `scripts/ran.sh` lists the steps of the work of each job. A step that runs
 a command and is not in the list fails the test of `scope.sh`, so a new
 check cannot be left out with no notice.
+
+## A tag of a tree that was tested
+
+A release is tested one time, before its tag (owner, 2026-12-27). A person
+starts `prove.yml` on the release branch. The squash of the release pull
+request keeps the tree, as long as `main` did not move. At the tag,
+`preflight` asks `scripts/proof.sh` for a run on exactly the tree of the tag.
+With one, the package starts at once. Without one, `release.yml` calls
+`prove.yml` and waits for it, about two hours.
+
+A wrong yes would ship code that nobody tested. So each of these has to
+hold, and whatever is not known is a no:
+
+- The run tested the tree of the tag. The workflows are files of that tree,
+  so the run used exactly the workflows of the release. The name of a
+  workflow proves nothing: a branch can change what stands under it.
+- It is a run by hand of `prove.yml`, of this repository, and each run on
+  this tree that was not green ended before it. So a red run after a green
+  one is a no, and so is a run on this tree that still goes on.
+  `prove.yml` has no inputs, because the entry of a run does not say which
+  ones it got.
+- It is green, and somebody started it a day ago at most, because the runner
+  images, Rust, and Xcode change. A repeat of the failed jobs keeps the good
+  jobs of the first attempt, so it does not make the run younger.
+- Each job of the list in `scripts/proof.sh` is green, on a runner of GitHub,
+  and did the steps of its work (`scripts/ran.sh`). The test of `proof.sh`
+  compares the jobs and the steps with the workflows.
+
+Nobody can write the entry of a run. Who has write access can start a run,
+repeat it, or delete it, and a deleted one means that every test runs at the
+tag. The summary of `preflight` links the run that counts and names each red
+run on the same tree, for the person who approves the package.
+
+The answer does not count yet. `COUNTS` in `release.yml` is `false`: the
+summary has the answer, and every test runs at the tag. After one release
+where the answer was right, a change sets it to `true`.
 
 ## Toolchain defaults in CI
 
@@ -521,8 +563,8 @@ Pull requests from forks do not start these workflows until a maintainer approve
 
 The files and the tag of a published release are locked (repository setting *Immutable releases*, on since 2026-12-11). Inspect it with `gh api repos/neoxelox/vapor/immutable-releases`, as an admin of the repository. `./scripts/release.sh` reads it at its start, because the token of a workflow cannot. What it means for a release: `docs/operations/release-process.md`, "Immutable releases".
 
-`perf.yml` and `soak.yml` have no schedule and no PR trigger: `release.yml` calls both through `workflow_call` for versioned release runs, and `workflow_dispatch` runs either by hand with a duration and a seed (`perf.yml` also with `rounds`, `soak.yml` with the `systems` to run on, `all`, `macos`, or `linux`, and with one `cell`).
+`perf.yml` and `soak.yml` have no schedule and no PR trigger: `prove.yml` calls both through `workflow_call` for a release, and `workflow_dispatch` runs either by hand with a duration and a seed (`perf.yml` also with `rounds`, `soak.yml` with the `systems` to run on, `all`, `macos`, or `linux`, one `cell`, and `at_once`, the number of cells that run at the same time).
 
-`release.yml` runs on pushed tags matching `v*`. Preflight validates that the tag exactly matches `VERSION`, that the tagged commit is on `main` and is the release commit that the release pull request merged (`./scripts/version.sh check-release`), that `CHANGELOG.md` has the tag's section, and that every published release still holds its installers (`./scripts/rollback.sh`, read only, with the workflow token); then `lint.yml`, `test.yml`, `perf.yml`, and `soak.yml` run in parallel. The soak matrix is the long leg: ten cells of 45 minutes each, side by side. After all four gates pass, `package (<platform>)` runs once per shipping platform, on that platform's runner and under its protected environment (`release-macos` in the matrix today; `release-windows` and `release-linux` exist with the same protection and join the matrix when those surfaces ship), and uploads its assets as the `release-<platform>` artifact (`Vapor-macos-arm64.pkg` on macOS, after the same install check as the `build` job); `./scripts/build.sh package` stays the source of truth. The `publish` job then downloads every platform's assets, writes one `Checksums.txt` over all of them, creates or updates the draft GitHub Release, and compares the files of the draft with `Checksums.txt` (`./scripts/rollback.sh --draft <tag>`, read only). A person publishes the draft. Preflight and `publish` run on `ubuntu-latest`: nothing in them is platform work.
+`release.yml` runs on pushed tags matching `v*`. Preflight validates that the tag exactly matches `VERSION`, that the tagged commit is on `main` and is the release commit that the release pull request merged (`./scripts/version.sh check-release`), that `CHANGELOG.md` has the tag's section, and that every published release still holds its installers (`./scripts/rollback.sh`, read only, with the workflow token); then it looks for a run of `prove.yml` on the tree of the tag, and calls that workflow when there is none ("A tag of a tree that was tested"). After that, `package (<platform>)` runs once per shipping platform, on that platform's runner and under its protected environment (`release-macos` in the matrix today; `release-windows` and `release-linux` exist with the same protection and join the matrix when those surfaces ship), and uploads its assets as the `release-<platform>` artifact (`Vapor-macos-arm64.pkg` on macOS, after the same install check as the `build` job); `./scripts/build.sh package` stays the source of truth. The `publish` job then downloads every platform's assets, writes one `Checksums.txt` over all of them, creates or updates the draft GitHub Release, and compares the files of the draft with `Checksums.txt` (`./scripts/rollback.sh --draft <tag>`, read only). A person publishes the draft. Preflight and `publish` run on `ubuntu-latest`: nothing in them is platform work.
 
 The `main` ruleset (required checks, bypass policy, how to inspect and recreate it) is documented in `docs/ci/required-checks.md`.

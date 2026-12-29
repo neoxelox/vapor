@@ -1,0 +1,58 @@
+name: prove
+
+# Every test of a release that GitHub runs. A person starts it by hand on
+# the release branch, before the tag. At the tag, scripts/proof.sh looks
+# for that run. When it tested exactly the tree of the tag, release.yml
+# builds the package and tests nothing again. In each other case
+# release.yml calls this file and waits for it.
+#
+# It has no inputs, on purpose. GitHub's entry of a run does not say which
+# inputs the run got, so a soak of one minute would look like a whole one.
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # lint.yml and test.yml ask for it, and a called workflow gets no more
+  # than its caller gives.
+  actions: read
+
+# A second run on the same branch waits. Without this, the groups of
+# lint.yml and test.yml would cancel jobs of the first one.
+concurrency:
+  group: prove-${{ github.ref }}
+  cancel-in-progress: false
+
+# `fresh`: no cache. GitHub does not check what a cache holds, and an
+# earlier run on the branch can have written one.
+jobs:
+  lint:
+    uses: ./.github/workflows/lint.yml
+    with:
+      fresh: true
+
+  test:
+    uses: ./.github/workflows/test.yml
+    with:
+      fresh: true
+
+  perf:
+    uses: ./.github/workflows/perf.yml
+    with:
+      fresh: true
+
+  soak-linux:
+    uses: ./.github/workflows/soak.yml
+    with:
+      fresh: true
+      systems: linux
+
+  # GitHub runs five macOS jobs at one time. The limit leaves two of them
+  # to the jobs above, so a red test shows early.
+  soak-macos:
+    uses: ./.github/workflows/soak.yml
+    with:
+      fresh: true
+      systems: macos
+      at_once: "3"
