@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use vapor_shared::device_id::DeviceId;
-use vapor_shared::{RunState, ThrottleState, constants};
+use vapor_shared::{RunState, ThrottleState, constants, waits};
 
 use crate::DaemonApp;
 use crate::clock::SharedClock;
@@ -508,13 +508,21 @@ impl MultiProfileRuntime {
         self.composer.statistics.clone()
     }
 
-    /// Writes what is counted and not written yet, and notes that this run
-    /// ended in order. It waits for the disk, so it comes after the last
-    /// tick.
-    pub fn end_statistics(&self) {
+    /// The end after the last tick. It writes what is counted and not
+    /// written yet, and notes that this run ended in order. Then it ends one
+    /// part after another, each under its name, so that the log can say
+    /// which one takes too long.
+    pub fn end(mut self) {
         if let Some(statistics) = &self.composer.statistics {
+            let _waits = waits::begin("the last write of the statistics");
             statistics.end(self.clock.now_system());
         }
+        for slot in self.slots.drain(..) {
+            let _waits = waits::begin("the end of a profile");
+            drop(slot);
+        }
+        let _waits = waits::begin("the end of what the profiles share");
+        drop(self);
     }
 
     fn count_the_tick(&mut self, now: SystemTime) {
@@ -2628,6 +2636,9 @@ impl MultiProfileRuntime {
             self.tick_waker
                 .wait_timeout(message_in.map_or(wait, |message_in| message_in.min(wait)));
         }
+        // Before the stop, which also waits for a profile that is on its way
+        // out, with the watch of its cloud folder.
+        vapor_platform::fs_watch::keep_watches();
         let flushed = self.stop_every_profile();
         logging::info(
             "Received shutdown signal; exiting multi-profile runtime loop cleanly",

@@ -4051,6 +4051,10 @@ The longest stop adds the tick under way, the two saves, the wait of 4 seconds, 
 | launchd (a bootout, a logout) | 20 seconds, the default `ExitTimeOut`, which the job of Vapor does not change |
 | systemd (`vapor service stop` on Linux) | 30 seconds, the `TimeoutStopSec` of the unit of Vapor |
 
+When the process has waited these 5 seconds, it writes one line to the log that names what still runs and how long, such as `an upload (7.2 s), the end of a profile (5.0 s), the workers of a profile (5.0 s)`, and ends. One of these held it. The line names no file.
+
+A stop does not end the watches of the folders. On macOS the end of a watch (`FSEventStreamStop`) waits for an answer of `fseventsd` with no limit. No answer is needed: the state is stored, and the watch goes with the process. A watch that ends while the daemon runs is ended, and its thread waits. When that is the thread of a profile that left a moment before, a stop waits for it until the deadline of 4 seconds.
+
 The last save ends at about 4 seconds and a tick, before each bound. The wait for the deletions and the wait for the workers together stay under the shortest bound, and `constants.rs` asserts that at compile time.
 
 **What the record cannot do.**

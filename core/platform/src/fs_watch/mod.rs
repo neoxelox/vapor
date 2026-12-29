@@ -6,6 +6,7 @@ use std::error::Error;
 use std::fmt::{self, Display};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::SystemTime;
 
@@ -110,6 +111,21 @@ impl Error for FsWatcherError {
 ///   reported too, whether the disk came before the watcher or later.
 pub trait FsWatcher: Send + 'static {
     fn watch_root(&self) -> &Path;
+}
+
+static KEEPS_WATCHES: AtomicBool = AtomicBool::new(false);
+
+/// For a process that ends now: a watcher that is dropped after this keeps its
+/// watch, and the watch goes with the process. To end a watch, macOS asks the
+/// service that sends the events and waits for its answer with no limit.
+pub fn keep_watches() {
+    KEEPS_WATCHES.store(true, Ordering::SeqCst);
+}
+
+/// Whether a dropped watcher keeps its watch, and with it the sender of the
+/// events.
+pub fn keeps_watches() -> bool {
+    KEEPS_WATCHES.load(Ordering::SeqCst)
 }
 
 /// Hook that engine code uses to construct the right watcher for the

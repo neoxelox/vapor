@@ -3,7 +3,7 @@
 //! starts from a state the harness sets, so their order does not
 //! matter.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use vapor_e2e::wait::{hold_for, wait_until};
 use vapor_e2e::{Failure, ensure};
@@ -11,10 +11,10 @@ use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 use vapor_shared::constants::service::{DAEMON_LABEL, HEALTH_TICK_INTERVAL_SECONDS};
 
 use crate::scenario::{
-    APP_MENU_SETTINGS, Ctx, DIAGNOSTICS_VERSION, GuestKind, LOCAL_ROOT, LONG_PRESS, MAIN_WINDOW,
-    MENU, MENU_OPEN, MENU_PAUSE, MENU_QUIT, MENU_STATUS, OVERVIEW_STATUS, PROCESS_TIMEOUT,
-    SETTINGS_AUTO_LAUNCH, SETTINGS_USE_GITIGNORE, SETUP_WINDOW, SIDEBAR_OVERVIEW, STATUS_TIMEOUT,
-    Scenario, SettingsPage, Start,
+    APP_MENU_SETTINGS, CLOUD_ROOT, Ctx, DIAGNOSTICS_VERSION, GuestKind, LOCAL_ROOT, LONG_PRESS,
+    MAIN_WINDOW, MENU, MENU_OPEN, MENU_PAUSE, MENU_QUIT, MENU_STATUS, OVERVIEW_STATUS,
+    PROCESS_TIMEOUT, SETTINGS_AUTO_LAUNCH, SETTINGS_USE_GITIGNORE, SETUP_WINDOW, SIDEBAR_OVERVIEW,
+    STATUS_TIMEOUT, Scenario, SettingsPage, Start,
 };
 use crate::scenarios::decisions::{resize_and_save, window_size};
 use crate::scenarios::menu::in_front;
@@ -75,6 +75,13 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "Quit Vapor stops the daemon and ends the app, and nothing starts them again",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: quit,
+        },
+        Scenario {
+            id: "V180",
+            name: "quit-with-no-answer-of-macos",
+            proves: "while the service of macOS that tells of changed files gives no answer, Quit Vapor ends the daemon within its limit, and nothing is left behind; the next daemon uploads a file that comes right after its first scan",
+            guest: GuestKind::Shared(Start::Profile),
+            run: quit_with_no_answer,
         },
         Scenario {
             id: "V30",
@@ -377,6 +384,65 @@ fn quit(ctx: &mut Ctx) -> Result<(), Failure> {
         || !ctx.process_runs("Vapor") && !ctx.process_runs("vapord"),
     )?;
     ctx.shot("after-quit")
+}
+
+fn quit_with_no_answer(ctx: &mut Ctx) -> Result<(), Failure> {
+    const LOG: &str = "~/.vapor/logs/vapord.log";
+    ctx.wait_service_running()?;
+    wait_file_in_the_cloud(ctx, "before.txt")?;
+    let lines = ctx.guest.sh_ok(&format!("wc -l < {LOG}"))?;
+    let lines = lines.trim();
+
+    ctx.open_menu()?;
+    let service = ctx.guest.sh_ok("pgrep -x fseventsd")?;
+    let service = service.trim();
+    ctx.guest.sh_ok(&format!("sudo kill -STOP {service}"))?;
+    let clicked = Instant::now();
+    let ended = ctx.click_menu_item(MENU_QUIT).and_then(|_| {
+        wait_until(PROCESS_TIMEOUT, "the daemon to stop", || {
+            !ctx.process_runs("vapord")
+        })
+    });
+    let took = clicked.elapsed().as_secs_f64();
+    // The whole guest needs this service, also after a failure.
+    ctx.guest.sh_ok(&format!("sudo kill -CONT {service}"))?;
+    ended?;
+    ctx.note(format!("the daemon ended {took:.1} s after the click"));
+    let ends = ctx.guest.sh_ok(&format!(
+        "tail -n +$(({lines} + 1)) {LOG} | grep -E 'did not end within|loop cleanly' || true"
+    ))?;
+    // A daemon that is killed writes neither line.
+    ensure!(
+        ends.contains("loop cleanly"),
+        "the daemon did not end by itself: {ends}"
+    );
+    ensure!(
+        !ends.contains("did not end within"),
+        "the daemon left something behind: {ends}"
+    );
+    wait_until(PROCESS_TIMEOUT, "the app to end", || {
+        !ctx.process_runs("Vapor")
+    })?;
+
+    ctx.launch_app()?;
+    ctx.wait_service_running()?;
+    // No scan comes after this one, so the watch alone finds the second file.
+    wait_file_in_the_cloud(ctx, "after-the-scan.txt")?;
+    wait_file_in_the_cloud(ctx, "by-the-watch.txt")
+}
+
+fn wait_file_in_the_cloud(ctx: &Ctx, name: &str) -> Result<(), Failure> {
+    ctx.guest
+        .sh_ok(&format!("echo {name} > ~/{LOCAL_ROOT}/{name}"))?;
+    wait_until(
+        STATUS_TIMEOUT,
+        &format!("{name} to reach the cloud folder"),
+        || {
+            ctx.guest.succeeds(&format!(
+                "cmp -s ~/{LOCAL_ROOT}/{name} ~/{CLOUD_ROOT}/{name}"
+            ))
+        },
+    )
 }
 
 fn provider_after_the_move(ctx: &mut Ctx) -> Result<(), Failure> {

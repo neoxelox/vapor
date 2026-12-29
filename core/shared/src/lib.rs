@@ -10,6 +10,7 @@ pub mod logging;
 pub mod paths;
 pub mod runtime_paths;
 pub mod statistics;
+pub mod waits;
 
 /// The two largest units of a time, without a zero: `45 s`, `12 min 5 s`,
 /// `2 h`. A part of a second counts as one, so a wait never says `0 s` too
