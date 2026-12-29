@@ -2156,6 +2156,41 @@ Vapor's trash off, such a file is gone at once.
       Done when a test loses the answer of a move and saves the file before
       the next try, and the save goes over the moved object with no conflict
       copy. 2026-12-26.
+- [ ] P-325 (fault) Take the late news of an own move that the user took back for old
+      news. Two forms of a repair were built and stopped, because each made another order
+      worse. It waits behind the repair of P-282. No text is lost.
+      What a user sees: with one device alone, they give a folder another name, take
+      it back, and remove or rename a file in it. Some seconds later the removed file
+      is there again on both sides, or the renamed one is there under both names.
+      Sometimes a second copy of another file is there too, under the name that the
+      user took back.
+      The order:
+      1. Vapor makes both moves of the folder in the cloud.
+      2. The news of the first one comes only now, without the second. Vapor takes it
+         for a move by another device and moves the folder here again.
+      3. Work under the old place makes a folder there. The news of the second move
+         comes, and its place is taken, so there are two folders.
+      4. The download of the removed file waits 3 seconds for a removal at its own
+         path. The removal waits at the other path, so the file comes back.
+      It is older than #353. Not proved: that Google Drive gives such news. The cloud of
+      the tests does it on purpose. First step: on the test account, move a folder and
+      move it back within a second, and look in the feed for an entry with the place in
+      between. A cloud folder on a disk is open too.
+      Both forms kept the places that this device gave to an entry, by its id, and followed
+      no news of an earlier one. That closes this order: 0 red in 26 800 repeats on Linux.
+      It breaks another one: Google Drive often names no own move, so a note stays for
+      hours. Then another device takes the folder back, the news looks old, and a file with
+      an edit that waits is there two times at the end. On `main` there is one.
+      What the next form must have: an own move is old news only while nothing else happened
+      to that entry since. It asks the cloud by the id where the folder is now, and the
+      other changes of the page wait for that answer. It holds for folders only, or the look
+      finds a file by its id too. It is not worse than `main` in the orders that stopped the
+      two forms.
+      The test of this shape, `late_news_of_a_folder_move_brings_no_removed_file_back`, does
+      not run since 2026-12-29, because it was red now and then on GitHub's Macs. So nothing
+      holds this until the repair is there. Done when the `#[ignore]` of that test is gone,
+      and the test is green in a loop next to the other tests, on macOS and on Linux: it was
+      red in 185 of 412 such runs on macOS and in 57 of 874 on Linux. 2026-12-27.
 
 ### A change comes late, waits, or goes file by file
 
