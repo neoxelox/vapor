@@ -32,6 +32,8 @@ pub struct Work {
     pub queue: QueueCount,
     /// The work that Vapor stopped trying.
     pub failed: u64,
+    /// How often the profile began anew with other folders.
+    pub first_contacts: u64,
     /// A scan waits or runs, and it can still find files.
     pub scans: bool,
     /// The bytes of the queued files, less what the transfers that run moved
@@ -66,12 +68,13 @@ struct Round {
     /// What came into the queue, and what had failed, before the round.
     files_before: u64,
     failed_before: u64,
+    first_contacts: u64,
     rests_since: Option<Instant>,
     samples: VecDeque<Sample>,
     /// The most files that it had, and the most that were done.
     files: u64,
     done: u64,
-    /// The last time that a file ended or a byte moved.
+    /// The last time that a file ended, a byte moved, or no file waited.
     moved_at: (Instant, SystemTime),
 }
 
@@ -102,12 +105,17 @@ impl SyncRound {
         now: Instant,
         at: SystemTime,
     ) -> Option<vapor_ipc::SyncRoundStatus> {
+        // Nothing of the files before is in the other folder.
+        if (self.round.as_ref()).is_some_and(|round| round.first_contacts != work.first_contacts) {
+            self.round = None;
+        }
         if self.round.is_none() && work.is_at_rest() {
             return None;
         }
         let round = self.round.get_or_insert_with(|| Round {
             files_before: work.queue.files.saturating_sub(work.queue.waiting),
             failed_before: work.failed,
+            first_contacts: work.first_contacts,
             rests_since: None,
             samples: VecDeque::new(),
             files: 0,
@@ -144,7 +152,8 @@ impl SyncRound {
             .samples
             .back()
             .is_none_or(|last| last.done != done || last.moved != work.moved);
-        if moved {
+        // A scan with no file to sync does not stand still.
+        if moved || work.goes_on() == 0 {
             round.moved_at = (now, at);
         }
         round.sample(Sample {
@@ -428,6 +437,28 @@ mod tests {
         fixture.ends(1, 1);
         fixture.after(0);
         assert_eq!(fixture.after(3_600).and_then(|s| s.still_since_ms), None);
+        // The file that comes then has just begun to wait.
+        fixture.comes(1, 1);
+        for _ in 0..179 {
+            assert_eq!(fixture.after(1).and_then(|s| s.still_since_ms), None);
+        }
+        assert!(fixture.after(1).is_some_and(|s| s.still_since_ms.is_some()));
+    }
+
+    /// The folders of an answer are other ones, and nothing is done in them.
+    #[test]
+    fn an_answer_about_a_folder_starts_the_numbers_again() {
+        let mut fixture = Fixture::new();
+        fixture.work.first = Some(FirstSyncCount::default());
+        fixture.comes(100, 1);
+        fixture.ends(60, 1);
+        assert_eq!(fixture.numbers(), (60, 100));
+        fixture.work.first_contacts += 1;
+        fixture.work.first = Some(FirstSyncCount {
+            synced: 0,
+            waiting: 40,
+        });
+        assert_eq!(fixture.numbers(), (0, 40));
     }
 
     /// A file that synced and changed again waits, and it is no new one.

@@ -140,10 +140,15 @@ impl ProfileSlot {
         now: Instant,
         at: SystemTime,
     ) -> Option<vapor_ipc::SyncRoundStatus> {
-        if self.failed.is_some() {
+        let work = match self.failed {
+            None => self.runtime.sync_work(status, at).ok(),
+            Some(_) => None,
+        };
+        let Some(work) = work else {
+            // A round that nobody looks at would never end.
+            self.round = Default::default();
             return None;
-        }
-        let work = self.runtime.sync_work(status, at).ok()?;
+        };
         let reason = || self.runtime.why_nothing_moves(at);
         let numbers = self.round.look(&work, reason, now, at);
         if !self.round.goes_on()
@@ -4401,8 +4406,23 @@ mod tests {
         let mut fixture = MultiFixture::new(&[("work", SyncMode::TwoWay, false)]);
         let status = Arc::new(LastStatus::default());
         fixture.multi.attach_status_publisher(status.clone());
+        for file in 0..30 {
+            let path = fixture.local_roots["work"].join(format!("first-{file}.txt"));
+            std::fs::write(&path, b"text").expect("a file");
+        }
         fixture.tick(300);
         assert!(status.round().is_some_and(|round| round.first));
+        // The files end some milliseconds after a count.
+        let mut first = None;
+        for _ in 0..200 {
+            let report = fixture.tick(20);
+            first = status.round().or(first);
+            if !report.any_pending_work {
+                break;
+            }
+        }
+        let first = first.expect("the numbers of the first sync");
+        assert_eq!((first.done, first.files), (30, 30), "{first:?}");
         fixture.converge(8);
         fixture.tick(11_000);
         fixture.tick(11_000);
@@ -15275,8 +15295,13 @@ mod tests {
         let read = || std::mem::take(&mut *app.read.lock().expect("read"));
 
         fixture.converge(40);
-        fixture.tick(6_000);
         assert!(!read().is_empty(), "the first answer of the daemon");
+        // The numbers of a sync go when it rested for a while.
+        for _ in 0..15 {
+            fixture.tick(1_000);
+        }
+        assert!(!fixture.multi.slots[0].round.goes_on());
+        read();
         for _ in 0..600 {
             fixture.tick(1_000);
         }

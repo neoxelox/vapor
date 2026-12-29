@@ -3038,11 +3038,18 @@ fn numbers_of_a_first_sync(ctx: &mut Ctx) -> Result<(), Failure> {
     };
     let mut seen = (0, 0);
     let mut went_back = None;
+    // The bytes that were left at the last look, while one daemon runs.
+    let bytes = std::cell::Cell::new(None);
     let mut look = || {
         let round = round()?;
         let now = (round.files, round.done);
-        if now.0 < seen.0 || now.1 < seen.1 || now.1 > now.0 || !round.first {
-            went_back.get_or_insert_with(|| format!("{round:?} after {seen:?}"));
+        let left = (!round.counting && round.bytes_left > 0).then_some(round.bytes_left);
+        let before = bytes.replace(left);
+        let more_bytes = before.is_some_and(|before| round.bytes_left > before);
+        if now.0 < seen.0 || now.1 < seen.1 || now.1 > now.0 || !round.first || more_bytes {
+            went_back.get_or_insert_with(|| {
+                format!("{round:?} after {seen:?} with {before:?} bytes left")
+            });
         }
         seen = now;
         Some(round)
@@ -3065,6 +3072,8 @@ fn numbers_of_a_first_sync(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.kill_daemon(first_daemon)?;
 
     ctx.start_daemon()?;
+    // The uploads that the kill cut off begin again.
+    bytes.set(None);
     let mut after = None;
     ctx.wait_until(CONVERGE_TIMEOUT, "the numbers after the restart", || {
         after = look();

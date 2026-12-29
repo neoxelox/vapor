@@ -266,15 +266,16 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
     again, and one that is asked for again while it runs does not. `done`
     is what left the queue. The rest waits, runs, or cannot sync.
   - `counting: true` means that a scan can still find files, so `files` is
-    not all of them. A surface shows no total and no time then.
-  - `bytesLeft` counts the files whose size is known. A transfer that runs
-    counts with what it has left.
+    not all of them. A surface shows no total and no time then. A scan that
+    is due later than in 10 seconds, or that is blocked, does not count.
+  - `bytesLeft` counts the files whose size is known and whose last try did
+    not fail. A transfer that runs counts with what it has left.
   - `secondsLeft` is the time at the speed of the last 5 minutes. It is
     absent while `counting`, in the first minute, and while nothing moves.
   - `stillSinceMs` and `stillReason` come when files wait and no file ended
     and no byte moved for 3 minutes (`SYNC_STANDS_STILL_SECONDS`): since
-    when, and what holds the profile, or else what most of the waiting
-    files say. They go with the next byte.
+    when, and what holds the profile, or else the error that most of the
+    waiting files have. They go with the next byte.
   - `first: true` is the first sync of the profile, from its first contact
     until nothing waits that goes on by itself, after a whole scan. Then
     `done` is each file in the sync index, and `files` is these and the

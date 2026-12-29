@@ -5,9 +5,9 @@
 //! slower, measured with 100 000 rows, so the count lives here: rows come
 //! in at one place of the code, and what still waits is one query.
 //!
-//! Rows leave the table at many places, some of them many at a time. A
-//! size whose row went that way stays here until [`QueueTally::has_strays`]
-//! sees it, and the rows that are there then say which sizes to keep.
+//! Rows leave the table at many places, some of them many at a time. So the
+//! count of the rows is here too. When the table has another number, rows
+//! went that nobody told of, and the ones that are there say what to keep.
 //!
 //! A scan can queue a file that runs one more time, in a row of its own.
 //! That is no other file, so the row counts nowhere until it runs itself.
@@ -21,6 +21,8 @@ use crate::event_intents::PendingIntentKind;
 pub(crate) struct QueueTally {
     /// Every file that came in since the open.
     files: u64,
+    /// The rows of the table, scans included.
+    rows: u64,
     /// The bytes that a queued transfer moves, by the id of its row.
     sizes: HashMap<i64, u64>,
     bytes: u64,
@@ -29,13 +31,17 @@ pub(crate) struct QueueTally {
     /// The files that run, each with its rows: a second one is tried now
     /// and then, and waits again while the first runs.
     running: HashMap<PathBuf, Vec<i64>>,
+    /// The rows whose last try failed. Their size does not count until a
+    /// transfer begins: nobody knows whether one ever will.
+    failed: HashSet<i64>,
 }
 
 impl QueueTally {
     /// What waited at the open came in too.
-    pub fn starting_with(waiting: u64) -> Self {
+    pub fn starting_with(files: u64, rows: u64) -> Self {
         Self {
-            files: waiting,
+            files,
+            rows,
             ..Self::default()
         }
     }
@@ -64,11 +70,14 @@ impl QueueTally {
     /// A row came in for `path`, or one that waits there was asked for
     /// again: its size is the one that is offered now.
     pub fn came(&mut self, id: i64, kind: PendingIntentKind, path: &Path, is_new: bool) {
+        self.rows += u64::from(is_new);
         if kind == PendingIntentKind::ReconcileSubtree || self.running.contains_key(path) {
             return;
         }
         self.files += u64::from(is_new);
-        if let Some(size) = self.offered.get(path).copied() {
+        if !self.failed.contains(&id)
+            && let Some(size) = self.offered.get(path).copied()
+        {
             let before = self.sizes.insert(id, size).unwrap_or(0);
             self.bytes = self.bytes - before + size;
         }
@@ -87,7 +96,19 @@ impl QueueTally {
     }
 
     pub fn went(&mut self, id: i64) {
+        self.rows = self.rows.saturating_sub(1);
         self.keep_running(|running| running != id);
+        self.failed.remove(&id);
+        self.drop_size(id);
+    }
+
+    /// The try of a row failed, and it waits for the next one.
+    pub fn failed(&mut self, id: i64) {
+        self.failed.insert(id);
+        self.drop_size(id);
+    }
+
+    fn drop_size(&mut self, id: i64) {
         if let Some(size) = self.sizes.remove(&id) {
             self.bytes -= size;
         }
@@ -100,13 +121,15 @@ impl QueueTally {
         });
     }
 
-    /// There are more sizes than rows that wait.
-    pub fn has_strays(&self, waiting: u64) -> bool {
-        self.sizes.len() as u64 > waiting
+    /// The table has another number of rows than came and went here.
+    pub fn misses_rows(&self, rows: u64) -> bool {
+        self.rows != rows
     }
 
     pub fn keep_only(&mut self, rows: &HashSet<i64>) {
+        self.rows = rows.len() as u64;
         self.sizes.retain(|id, _| rows.contains(id));
+        self.failed.retain(|id| rows.contains(id));
         self.bytes = self.sizes.values().sum();
     }
 }
@@ -119,11 +142,13 @@ pub struct QueueCount {
     pub files: u64,
     /// The files that wait or run. One that runs and waits again is one.
     pub waiting: u64,
-    /// The files of them that cannot sync for now.
+    /// The files of them that cannot sync for now, also while Vapor tries one
+    /// of them again.
     pub blocked: u64,
-    /// The scans of folders that wait or run and are not blocked.
+    /// The scans of folders that run or are due, and are not blocked.
     pub scans: u64,
-    /// The bytes of them, where the size is known.
+    /// The bytes of the files whose size is known and whose last try did not
+    /// fail.
     pub bytes: u64,
 }
 

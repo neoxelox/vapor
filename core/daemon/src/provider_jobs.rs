@@ -84,8 +84,14 @@ impl TransferMeter {
         }
     }
 
+    /// The transfer is given up. The next one begins with all of the file.
     fn ended(&self, intent_id: i64) {
         self.running().remove(&intent_id);
+    }
+
+    /// No transfer runs any more, and none is held.
+    pub fn nothing_runs(&self) {
+        self.running().clear();
     }
 
     /// Every byte that moved since the start.
@@ -2426,8 +2432,13 @@ fn run_transfer(
     also: Option<TransferDirection>,
 ) -> ProviderJobOutcome {
     let outcome = step_transfer(context, gates, generation, session, direction, also);
-    if !matches!(outcome, ProviderJobOutcome::TransferHeld { .. }) {
-        gates.meter.ended(context.intent_id);
+    match outcome {
+        ProviderJobOutcome::TransferHeld { .. } => {}
+        // Its row stays until the outcome is stored, and has nothing left.
+        ProviderJobOutcome::TransferCompleted { .. } => {
+            gates.meter.stepped(context.intent_id, 0, Some(0));
+        }
+        _ => gates.meter.ended(context.intent_id),
     }
     outcome
 }

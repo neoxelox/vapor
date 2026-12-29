@@ -7124,6 +7124,7 @@ impl StagedExecutor {
             }
             None => {}
         }
+        self.jobs.meter().nothing_runs();
         let active = std::mem::take(&mut self.active);
         self.active_paths.clear();
         self.respells_running.clear();
