@@ -122,9 +122,12 @@ Detection:
 
 What the daemon does by itself:
 
-- Each rate-limited item waits. The wait starts at 15 seconds and
-  doubles, up to 15 minutes. A `Retry-After` from the provider is
-  honoured up to 1 hour.
+- An item that is refused now and then waits about 2 seconds, and only
+  the lanes of small work get narrower. When the provider refuses again
+  and again (`docs/architecture/data-flow.md` §One refusal and many), a
+  slowdown begins, and each item that is refused then waits 15 seconds,
+  doubled up to 15 minutes. A `Retry-After` from the provider is honoured
+  up to 1 hour, and begins a slowdown at once.
 - While a slowdown is in force, the daemon makes one upload, one
   download, and one planner request at a time, because a provider
   counts every kind of request against one quota.

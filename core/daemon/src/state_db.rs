@@ -2263,6 +2263,20 @@ impl DurableStateDb {
         last_error: &str,
         now: SystemTime,
     ) -> Result<Option<ScheduledRetryRecord>, StateDbError> {
+        self.schedule_retry_unless(id, failure_kind, last_error, now, |_| false)
+    }
+
+    /// [`Self::schedule_retry`]. `is_one_refusal` gets the number of this try,
+    /// and says whether the provider refused it only because the requests of the
+    /// moment were too many ([`RetryPolicy::after_one_refusal`]).
+    pub fn schedule_retry_unless(
+        &mut self,
+        id: i64,
+        failure_kind: RetryFailureKind,
+        last_error: &str,
+        now: SystemTime,
+        is_one_refusal: impl FnOnce(u32) -> bool,
+    ) -> Result<Option<ScheduledRetryRecord>, StateDbError> {
         let leased_intent = self
             .intent_record(id)?
             .ok_or(StateDbError::MissingIntentRecord(id))?;
@@ -2273,8 +2287,11 @@ impl DurableStateDb {
             )));
         }
         let next_attempt_count = leased_intent.attempt_count.saturating_add(1);
-        let decision =
-            RetryPolicy::default().decide(leased_intent.id, next_attempt_count, failure_kind, now);
+        let policy = RetryPolicy::default();
+        let decision = match is_one_refusal(next_attempt_count) {
+            true => policy.after_one_refusal(leased_intent.id, next_attempt_count, now),
+            false => policy.decide(leased_intent.id, next_attempt_count, failure_kind, now),
+        };
         if !decision.retryable {
             return Err(StateDbError::InvalidIntentState(format!(
                 "non-retryable '{}' failure must be finalized separately",

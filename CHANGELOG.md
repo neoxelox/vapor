@@ -17,6 +17,7 @@ in its pull request and in the documents under `docs/`.
 - A folder that another device removed goes here within seconds, also while this device is busy. It could stay, empty, for a quarter of an hour.
 - Files that you save in a renamed folder, while a large file in it still goes up, no longer hold a first sync back. The other files stood still until the large one was done.
 - A file or a folder that you remove in a folder that came back a moment ago leaves the cloud at once. It could stay there until the next scan of everything.
+- One refusal of Google Drive for too many requests costs about two seconds. Each one slowed the whole sync down for 15 seconds or more, and a large first sync gets many of them.
 - Files keep going up while Vapor scans folders. In a large first sync with somebody at the device, nothing moved for many minutes while the scans of many folders waited for each other. A scan that waits says so, and no longer shows as "Retrying".
 - Vapor needs much less memory for a folder with many projects. Each `.gitignore` and `.vaporignore` in it cost memory, and a few hundred of them took hundreds of megabytes.
 - Sync no longer stops for a moment, with a warning about `deviceId` in the log, when another program saves `vapor.json` at the moment that Vapor reads it.

@@ -800,7 +800,7 @@ Resolution and enforcement sequence on every tick:
 2. Sample device-level CPU, memory, and network utilization plus user-idle duration at the same 1s cadence as the throttle controller.
 3. Run the idle-boost state machine. Boost reads the state of the host: the throttle state of every input except the daemon's own CPU, held through the same dwell. The daemon's own CPU is left out because boost is what lets it go higher: on an idle device, a daemon that is `Throttled` for its own CPU keeps its boost and holds to the boosted ceiling. Boost engages only when: the state of the host is `Idle`, user has been idle for at least `minIdleSeconds`, and non-Vapor utilization is at or below each `headroom*Percent`. Effective ceilings linearly ramp from `resourceLimits.*Percent` toward `idleBoost.*Percent` over `rampUpSeconds`; any condition break ramps back down over `rampDownSeconds` (bounded to `<= rampUpSeconds` so activity resumption is non-invasive).
 4. Publish effective ceilings and reason codes to the workgate, the bandwidth shaper, and the memory-reactive caches:
-   - **Small transfers.** A transfer of 256 KiB at most, and a deletion in the cloud, costs its commit and not its bytes. On a provider whose commit is one flush of a drive that the transfers of a moment share (`small_transfers_share_a_commit`: the `filesystem` provider), such transfers have a lane of their own next to the transfer slots: five for each slot of the throttle state, in each direction, so `Throttled` has the narrowest lane and `Suspended` none. A flush that carries more files is fewer flushes for the same work. The planner and the hash stage have lanes of the same width next to their places, on the same providers. A probe that reads no content, such as the look for a new file, plans in the lane of probes. A probe that reads content trades its place in the lane for a planner place before it goes. While no planner place is free, it waits in its place in the lane, so the waits are as many as the lane is wide. A plan takes a place in the lane first, so the planner places stay free for such probes and for a reconcile. A planner place that comes free goes to a scan first, then to the probes that wait, oldest intent first; no new plan takes one while a probe waits. The hash of a file of 256 KiB at most runs in the lane of hashes and takes no read token. On a provider whose requests count against a rate limit of the account (`paced_small_lanes`: Google Drive), the small transfers and the probes that plan them have lanes too, and each profile sets their width from the answers of the cloud. A lane starts at the slots of the throttle state, so a profile starts as it would with no lane. Each job that sends requests and ends while the account has had no rate-limit answer widens it by one place. After the first answer it grows by one place for each round of jobs as many as its width. A rate-limit answer halves the width, at most one time a second, and never below the slots; the daemon logs each halving at INFO with the width, the floor, and the cap, and `vapor status --json` shows the width of each profile (`smallLanes`). The lane of a provider that shares a commit bounds it: the slots and five places for each slot, six times the slots in all. That bound is a ceiling of the engine and no measure of the cloud. Google documents a limit of 325,000 quota units a minute for each user of a Cloud project (https://developers.google.com/workspace/drive/api/guides/limits, read on 2026-12-07). Every device of the user signs in with the same client of Vapor, so each device counts against that one limit, and a daemon cannot see what the others send. The width therefore follows the answers and never a figure. The answers are those of the account: two profiles on one account read one count. A lower throttle state cuts the width to what that state allows at once, and a higher one keeps it. The hash of a small file on such a provider runs in a hash slot, because it sends no request. The lanes are closed while `resourceLimits.concurrentTransfers` is set, which counts every transfer, and while a provider asked for fewer requests.
+   - **Small transfers.** A transfer of 256 KiB at most, and a deletion in the cloud, costs its commit and not its bytes. On a provider whose commit is one flush of a drive that the transfers of a moment share (`small_transfers_share_a_commit`: the `filesystem` provider), such transfers have a lane of their own next to the transfer slots: five for each slot of the throttle state, in each direction, so `Throttled` has the narrowest lane and `Suspended` none. A flush that carries more files is fewer flushes for the same work. The planner and the hash stage have lanes of the same width next to their places, on the same providers. A probe that reads no content, such as the look for a new file, plans in the lane of probes. A probe that reads content trades its place in the lane for a planner place before it goes. While no planner place is free, it waits in its place in the lane, so the waits are as many as the lane is wide. A plan takes a place in the lane first, so the planner places stay free for such probes and for a reconcile. A planner place that comes free goes to a scan first, then to the probes that wait, oldest intent first; no new plan takes one while a probe waits. The hash of a file of 256 KiB at most runs in the lane of hashes and takes no read token. On a provider whose requests count against a rate limit of the account (`paced_small_lanes`: Google Drive), the small transfers and the probes that plan them have lanes too, and each profile sets their width from the answers of the cloud. A lane starts at the slots of the throttle state, so a profile starts as it would with no lane. Each job that sends requests and ends while the account has had no rate-limit answer widens it by one place. After the first answer it grows by one place for each round of jobs as many as its width. A rate-limit answer halves the width, at most one time a second, and never below the slots; the daemon logs each halving at INFO with the width, the floor, and the cap, and `vapor status --json` shows the width of each profile (`smallLanes`). The lane of a provider that shares a commit bounds it: the slots and five places for each slot, six times the slots in all. That bound is a ceiling of the engine and no measure of the cloud. Google documents a limit of 325,000 quota units a minute for each user of a Cloud project (https://developers.google.com/workspace/drive/api/guides/limits, read on 2026-12-07). Every device of the user signs in with the same client of Vapor, so each device counts against that one limit, and a daemon cannot see what the others send. The width therefore follows the answers and never a figure. The answers are those of the account: two profiles on one account read one count. A lower throttle state cuts the width to what that state allows at once, and a higher one keeps it. The hash of a small file on such a provider runs in a hash slot, because it sends no request. The lanes are closed while `resourceLimits.concurrentTransfers` is set, which counts every transfer, and during a slowdown (§One refusal and many).
    - **CPU.** While the daemon's own measured CPU is above the ceiling, each sample cuts the widest concurrency cap to the share of it that the ceiling allows, and takes one worker at least, down to one: at twice the ceiling, half the workers go in one sample. A wide tier, such as the `Idle` tier under idle boost, is then back under its ceiling in one or two samples. A device that is full hides how far over the ceiling the work is: the reading cannot pass 100%, so the cut can only halve the cap at least each sample, and one worker is left after three samples from 12 workers and four from 26. Below three quarters of the ceiling the workers come back one a sample. When one worker is left and the CPU is still above the ceiling, the throttle state steps to `Throttled`.
    - **Bandwidth.** Uploads and downloads have a token bucket each, set to `bandwidthPercent` of the capacity of that direction (`core/daemon/src/bandwidth.rs`). The capacity starts from the interface speed the OS reports, which is an upper bound. From the first transfer on it is measured: the highest rate that a transfer step with no limiter on it reached in the last five minutes. A step that the limiter sized is short, and most of its time is the round trip to the provider, so it reads low: it can raise the estimate and never lowers it, and the same holds for the step that ends a transfer. When no step measured the link for five minutes, one step runs without the limiter as a probe, sized to last about a second on the link as it was last measured (1 MiB at least). A faster link gives a higher rate with no setting to change, and a direction with no known capacity has no limit until its first measure. Test harnesses pin the capacity with the static throttle inputs.
    - **Memory.** The ceiling is a share of device memory. While the daemon's measured resident size sits above it, `self_write_cache` TTLs and the lists of the timeline trim to their documented floors, and they restore once usage falls below half the budget. The timeline goes back to the `timelineLimit` of that moment.
@@ -4642,8 +4642,11 @@ The retry class of the failure decides what the walk does:
 | The folder that the walk is about | ends the walk with the failure |
 
 A walk that stops keeps its place. Its scan waits for the retry delay of
-the class (a rate limit also slows the rest of the queue) and goes on
-from the folder where it stopped. The listings that were on their way
+the class and goes on from the folder where it stopped. One refusal for a
+rate limit costs it two seconds: the listing is asked for again, and
+nothing else slows down. When the provider names a time, or refuses
+again and again, the wait is longer and the rest of the queue slows
+down too (§One refusal and many). The listings that were on their way
 are asked for again then, since their answers would be old. What the
 walk found before the stop (a question, a folder set aside) is acted on
 at the stop. The count of failures in a row starts again at zero. A stop
@@ -4691,8 +4694,8 @@ durable queue for each folder, so a restart keeps its wait and its
 count of tries. The wait follows the retry class of the failure and
 grows with each one, as for a transfer: 2 seconds doubled up to 15
 minutes for a transient failure (a network fault, a folder that cannot
-be read, a folder that changed while it was listed), 15 seconds or the
-wait that the provider asks for after a rate limit, and 15 minutes each
+be read, a folder that changed while it was listed), the wait of §One
+refusal and many after a rate limit, and 15 minutes each
 time after a permanent failure (`RECONCILE_UNREADABLE_RETRY_SECONDS`).
 After five failures of its own scan, six with the listing of the walk,
 the folder counts as blocked, as a file does: `vapor status` names it
@@ -4709,6 +4712,43 @@ a permanent failure, which the user may have to act on, and INFO for a
 failure that passes on its own. It has one INFO line when the folder
 can be listed again ("A cloud folder that was set aside can be listed
 again").
+
+### One refusal and many
+
+A provider that counts requests refuses some of them when many go out at
+one time, and says nothing more. Google Drive did so for 327 of about
+211,000 requests of a large first sync. The retry rule
+(`core/daemon/src/retry.rs`) tells such a refusal from a provider that
+wants a pause:
+
+| Refusal | The work waits | The rest of the profile |
+|---|---|---|
+| With no time named, now and then | about 2 seconds | goes on; the lanes of small work get narrower by half, and grow back |
+| With no time named, again and again | 15 seconds, doubled with each try up to 15 minutes | a slowdown: one transfer in each direction and one planner request at a time, and no lanes, until that wait ends |
+| With a time (`Retry-After`) | at least that time, up to 1 hour | the same slowdown |
+
+A refusal comes again and again when one of these holds:
+
+- It is the tenth one of the profile in 10 seconds, or the profile had
+  refusals in three different seconds of them. The refusals of one second
+  count as one moment, because the requests that were under way together
+  are refused together.
+- It is the third try of its work.
+- A slowdown is in force.
+
+The profile counts, and not only each piece of work. A file that was
+refused goes behind the files that wait, so with a long queue no file is
+refused twice, also when the provider refuses all of them. Each profile
+counts for itself, also when two of them have the same account.
+
+By a model of the lanes, one refusal by chance each half minute takes
+about a twentieth of the speed. With one rule for all, each refusal
+closed the lanes for 15 seconds or more, and took about a third. A
+provider that refuses everything gets as many requests as with that rule.
+One that refuses a part of them gets about twice as many, and twice as
+much gets done. Two forms get more, a few requests a second at most:
+refusals that take more than 5 seconds each, in a long queue, and a scan
+that compares folders between its refusals.
 
 ### A file where the other side has a folder
 
