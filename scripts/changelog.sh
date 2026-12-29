@@ -126,6 +126,10 @@ def ships(path):
     """Whether a user gets this file. A test and a document reach nobody."""
     if re.search(r"\.md$|/tests/|/Tests/|(^|/|_)tests\.rs$", path):
         return False
+    # Of the artwork, these three folders are for the people who draw it, the site, and
+    # the page on GitHub.
+    if re.match(r"assets/(?!source/|web/|github/)", path):
+        return True
     return bool(re.match(r"(core|apps)/|scripts/(build|resources|rust/shipping|swift/build)\.sh$", path))
 
 

@@ -145,14 +145,16 @@ case_a_test_a_document_or_a_script_needs_none() {
   git switch --quiet -c work
   local file
   for file in core/daemon/tests/one.rs core/daemon/src/runtime_late_tests.rs core/providers/src/gdrive/tests.rs \
-    core/providers/src/gdrive/tests/twins.rs core/daemon/README.md apps/macos/Tests/One.swift docs/one.md scripts/try.sh; do
+    core/providers/src/gdrive/tests/twins.rs core/daemon/README.md apps/macos/Tests/One.swift docs/one.md scripts/try.sh \
+    assets/source/one.png assets/web/head.html assets/github/one.png assets/README.md; do
     mkdir -p "$(dirname "$file")"
     echo one >"$file"
   done
   commit change
   as_a_pull_request
   is 0
-  for file in apps/macos/Sources/Vapor/One.swift core/daemon/Cargo.toml core/shared/src/contests.rs scripts/build.sh; do
+  for file in apps/macos/Sources/Vapor/One.swift core/daemon/Cargo.toml core/shared/src/contests.rs scripts/build.sh \
+    assets/locales/en.json assets/macos/Vapor.icon/icon.json; do
     git switch --quiet work
     mkdir -p "$(dirname "$file")"
     echo one >"$file"

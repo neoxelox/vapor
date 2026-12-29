@@ -1045,8 +1045,8 @@ STAND_IN
   done
   : >"$here/the last.pkg"
   # The text checks read the sources of the Mac app, which are not here.
-  printf '#!/bin/sh\n' >"$here/scripts/titles.sh"
-  chmod +x "$here/scripts/titles.sh"
+  printf '#!/bin/sh\n' | tee "$here/scripts/titles.sh" >"$here/scripts/changelog.sh"
+  chmod +x "$here/scripts/titles.sh" "$here/scripts/changelog.sh"
   # What lint.sh and test.sh are made of.
   cp "$ROOT_DIR/scripts/chains.sh" "$ROOT_DIR/scripts/parts.sh" "$here/scripts/"
 
