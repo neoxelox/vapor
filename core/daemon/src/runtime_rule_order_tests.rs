@@ -463,8 +463,21 @@ impl World {
                 self.renamed_here.insert(moved);
             }
         }
-        std::fs::rename(&old, &new).expect("move");
-        self.tick_if_running();
+        // A worker can put the part of a download at the free place meanwhile, and then
+        // the user removes it first. A whole file lands in a tick only.
+        for _ in 0..100 {
+            match std::fs::rename(&old, &new) {
+                Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                    let _ = std::fs::remove_dir_all(&new);
+                }
+                moved => {
+                    moved.expect("move");
+                    self.tick_if_running();
+                    return;
+                }
+            }
+        }
+        panic!("the place {to} is never free");
     }
 
     fn write_here(&mut self, name: &str, body: &[u8]) {

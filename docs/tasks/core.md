@@ -611,6 +611,9 @@ Vapor's trash off, such a file is gone at once.
          `Rule(5, 0)`, `HoldLandings`, `MoveFolder(0)`, ticks until the cloud has
          `pics/in/x.raw`, `RemoveFile(1)`, `NoRule(0)`, the cloud moves `pics/in` to `in`,
          `Ticks(1, 1000)`, `HoldLandings` for the answer, `Ticks(3, 1000)`.
+      Random programs around the rules that begin with such a move: 24 of 28 800 lose the
+      file on `main` (`8218785f3`), each with an act of another device. Of 88 800 programs
+      with any beginning, 11 lose a file. Nobody looked yet which order each of them has.
       Two more things about the rules that Vapor keeps during a move, from two reviews that
       read the code. No test forces them, and no file is lost. With two moves at the same
       time, a file that came with the second one can get the mark of a rule that went
@@ -651,7 +654,8 @@ Vapor's trash off, such a file is gone at once.
       the old folder the same new name while Vapor does not run, and the
       other device puts a copy with the same content at the old name: the
       copy goes to the trash of the cloud, and the folder under the new
-      name has the content. Found by reading, not reproduced. A way to
+      name has the content. Found by reading, not reproduced. A change of
+      an ignore file in a folder starts such a scan too since #415. A way to
       repair both: when the id of a cloud folder says that it is another
       one than the index knew at the path, the old rows there go before
       the comparison, also when this device has nothing at the path. Done

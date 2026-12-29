@@ -1166,6 +1166,19 @@ impl DurableStateDb {
             ])?)
     }
 
+    /// Whether work at `path`, or at something under it, failed for good.
+    pub fn a_failure_is_at_or_under(&self, path: &Path) -> Result<bool, StateDbError> {
+        let (lower, upper) = rows_under_bounds(path)?;
+        let found = params![path_to_text(path)?, lower, upper];
+        Ok(self
+            .connection
+            .prepare_cached(
+                "SELECT 1 FROM failed_intents
+                 WHERE path_text = ?1 OR (path_text >= ?2 AND path_text < ?3) LIMIT 1",
+            )?
+            .exists(found)?)
+    }
+
     /// Whether the deletion of `path` failed for good since `since`: no try of
     /// its own comes after that.
     pub fn deletion_failed_since(

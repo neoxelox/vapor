@@ -11811,6 +11811,65 @@ fn a_new_file_goes_up_when_the_file_left_before_its_removal() {
     assert!(new.is_some(), "{:#?}", run.told);
 }
 
+/// A rule of a folder hides a synced file, and another device gives the object of the file a
+/// place in another folder, where a rule can hide it too. Then the rules go, and each folder
+/// gets a scan of its own. When the feed told of the new place, the file is there and
+/// nowhere else. When it is silent for hours, Vapor can take the two names for two files.
+/// The text is at the new place in each order, and the two sides are equal, with no conflict
+/// copy.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_file_that_a_rule_frees_is_at_the_place_that_the_cloud_gave_it() {
+    let rule = |folder: &str| format!("{folder}/.vaporignore");
+    let mut wrong = String::new();
+    for (from, to) in [("lib", "src"), ("src", "lib")] {
+        for hides_the_new_name in [false, true] {
+            for found_by in ["the feed", "a scan before", "a scan after"] {
+                let mut run = Run::in_sync();
+                let (old, new) = (format!("{from}/x.txt"), format!("{to}/x.txt"));
+                run.step(Who::Here, &write(&old, "own h00001"));
+                run.rest("the file");
+                run.step(Who::Here, &write(&rule(from), "x.txt\n"));
+                if hides_the_new_name {
+                    run.step(Who::Here, &write(&rule(to), "x.txt\n"));
+                }
+                run.rest("the rule");
+                if found_by != "the feed" {
+                    run.drive.book().lag_ms = 36_000_000;
+                }
+                run.step(Who::Cloud, &Step::Rename(old.clone(), new.clone()));
+                if found_by == "a scan before" {
+                    run.asks_for_a_scan();
+                    run.run_out(60_000);
+                }
+                run.told.lock().expect("lines").clear();
+                run.step(Who::Here, &write(&rule(from), "another.txt\n"));
+                if hides_the_new_name {
+                    run.step(Who::Here, &write(&rule(to), "another.txt\n"));
+                }
+                run.run_out(60_000);
+                let told = run.told.lock().expect("lines").join("\n");
+                assert!(told.contains("a scan of each one"), "{told}");
+                run.asks_for_a_scan();
+                run.run_out(60_000);
+
+                let (here, there) = run.both_sides();
+                let [here, there] = [here, there].map(|files| names_with(&files, "own h00001"));
+                let is_right = here == there
+                    && here.contains(&new)
+                    && (here.len() == 1 || (found_by != "the feed" && here.contains(&old)));
+                if !is_right || here.len() > 2 {
+                    wrong += &format!(
+                        "\n{old} to {new}, hidden there too: {hides_the_new_name}, {found_by}: \
+                         here {here:?}, in the cloud {there:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
 /// An ignore rule hides the older file that has the name of a folder, and not the folder. The user is
 /// asked about the name only. The new file in the folder waits, and it is not tried again and again. It
 /// goes up when the name is free, with no scan.

@@ -1015,6 +1015,44 @@ the state database (`ignore_rules.marked`), so a start under the same rules
 looks at no row. Transfers that run go on during a pass, and `vapor status`
 answers.
 
+A change of an ignore file decides something in another way only in its
+folder. So the two sets of rules are compared folder by folder
+(`EventPathFilter::change_from`). Equal ignore files share one list in
+memory, so for each folder this compares two pointers. The scan that syncs
+what the new rules free covers the folders that differ, and no other one. A
+folder in another one of them counts with it. When a folder is gone, the
+nearest folder above it that is here gets the scan, and a folder whose name
+is not UTF-8 is scanned with the one above it. The rules are asked about every
+row all the same: a row can be at an older name than its file, and it decides
+whether the cloud keeps a file.
+
+Everything is scanned when nobody can say where the change ends:
+
+- a rule or a switch in `vapor.json` changed, or an ignore file at the top
+  of the local folder;
+- the volume folds names in another way than before;
+- a folder has the name of a conflict copy: the rules of the original folder
+  decide what is in it too;
+- two folders next to each other have names that a volume can take for one,
+  such as `Masse` and `Maße`: the rules of one can decide in the other;
+- the rules changed in more than 256 folders (`RULE_CHANGE_MAX_FOLDERS`): each
+  one is a row in the queue and a turn of the one walk that a profile has, and
+  so many cost about as much as a scan of everything;
+- the profile does not know a set of rules that came between.
+
+A scan of a folder does less than one of everything, so two more cases get the
+latter. In a one-way profile, a mirror removes a folder that is new on its side as
+a whole, and only a scan from the top does that. And a question or a failure is
+open in a folder of the change: new rules can settle it, and only the end of a
+scan of everything closes it.
+
+Three things wait for the next scan of everything. The status keeps the number of
+ignored entries that the last one counted. An upload that ran when the rule came
+can fail after that, and its failure stays. And the rules of a folder here can hide
+what is in another one that only the cloud has: its conflict copy, or a folder whose
+name a volume can take for this one. No read of the ignore files of this device sees
+that folder, so what the end of the rule frees there comes later.
+
 The storage notes each row that it writes or moves
 (`DurableStateDb::take_rows_written`), and the profile asks the rules about
 those rows in the same tick: a transfer that ran when the rule came, a look

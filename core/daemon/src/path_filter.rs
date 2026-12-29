@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -357,6 +357,77 @@ pub struct EventPathFilter {
     /// force yet.
     ignore_files: std::collections::BTreeMap<PathBuf, IgnoreFileState>,
     unknown_rules: UnknownRulesByFolder,
+    /// What tells where other rules differ from these ([`Self::change_from`]);
+    /// `None` when the ignore files were not read.
+    origin: Option<RulesOrigin>,
+}
+
+/// Where the rules of a tree come from.
+#[derive(Debug)]
+struct RulesOrigin {
+    options: EventPathFilterOptions,
+    /// The list of the `.gitignore` and of the `.vaporignore` of each folder
+    /// that has rules. Equal files share one list.
+    lists: BTreeMap<PathBuf, [Option<Arc<RuleList>>; 2]>,
+    /// See [`FoundIgnoreFiles::rules_reach_another_folder`].
+    rules_reach_another_folder: bool,
+}
+
+/// Where two sets of rules can decide a path in another way.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum RulesChange {
+    /// Anywhere, or nobody can say where.
+    Everywhere,
+    /// Only in these folders. None of them is in another one.
+    Under(BTreeSet<PathBuf>),
+}
+
+impl RulesChange {
+    /// A change in `folders` of the tree at `watch_root`.
+    fn under(watch_root: &Path, folders: impl IntoIterator<Item = PathBuf>) -> Self {
+        let mut outermost: BTreeSet<PathBuf> = BTreeSet::new();
+        // The queue holds a path as text. For a folder whose name is none, the
+        // nearest one above it counts.
+        let is_text = |folder: &&Path| folder.to_str().is_some();
+        let folders = folders.into_iter().filter_map(|folder| {
+            let named = folder.ancestors().find(is_text);
+            named.map(Path::to_path_buf)
+        });
+        // A folder comes right before what is in it.
+        for folder in folders.collect::<BTreeSet<_>>() {
+            if outermost
+                .last()
+                .is_none_or(|last| !folder.starts_with(last))
+            {
+                outermost.insert(folder);
+            }
+        }
+        let is_everywhere = outermost.is_empty()
+            || (outermost.iter()).any(|folder| watch_root.starts_with(folder))
+            || outermost.len() > constants::engine::RULE_CHANGE_MAX_FOLDERS;
+        match is_everywhere {
+            true => Self::Everywhere,
+            false => Self::Under(outermost),
+        }
+    }
+
+    /// Whether this change can decide in another way at `path`.
+    pub(crate) fn is_at(&self, path: &Path) -> bool {
+        match self {
+            Self::Everywhere => true,
+            Self::Under(folders) => folders.iter().any(|folder| path.starts_with(folder)),
+        }
+    }
+
+    /// Where this change or `other` can decide in another way.
+    pub(crate) fn and(self, other: Self, watch_root: &Path) -> Self {
+        match (self, other) {
+            (Self::Under(here), Self::Under(there)) => {
+                Self::under(watch_root, here.into_iter().chain(there))
+            }
+            _ => Self::Everywhere,
+        }
+    }
 }
 
 /// The folders whose rules are not known, by their [`lookup_key`].
@@ -1290,6 +1361,11 @@ impl EventPathFilter {
         // Made here, on the thread that read the rules: the text of the ones of
         // hundreds of ignore files takes some milliseconds.
         let digest = digest_of(&rules.as_text(fold));
+        let origin = read_ignore_files.then(|| RulesOrigin {
+            options: options.clone(),
+            lists: found.lists,
+            rules_reach_another_folder: found.rules_reach_another_folder,
+        });
         Self {
             watch_root: watch_root.to_path_buf(),
             rules,
@@ -1297,7 +1373,39 @@ impl EventPathFilter {
             fold,
             ignore_files: found.states,
             unknown_rules: found.unknown_rules,
+            origin,
         }
+    }
+
+    /// Where these rules can decide a path in another way than the rules
+    /// `before` them did. A list of an ignore file is asked about paths in its
+    /// folder only. The answer is [`RulesChange::Everywhere`] in every doubt.
+    pub(crate) fn change_from(&self, before: &Self) -> RulesChange {
+        let (Some(here), Some(there)) = (&self.origin, &before.origin) else {
+            return RulesChange::Everywhere;
+        };
+        if self.watch_root != before.watch_root
+            || self.fold != before.fold
+            || here.options != there.options
+            || here.rules_reach_another_folder
+            || there.rules_reach_another_folder
+        {
+            return RulesChange::Everywhere;
+        }
+        let is_one_list =
+            |one: &Option<Arc<RuleList>>, other: &Option<Arc<RuleList>>| match (one, other) {
+                (Some(one), Some(other)) => Arc::ptr_eq(one, other),
+                (one, other) => one.is_none() && other.is_none(),
+            };
+        let differs = |folder: &&PathBuf| {
+            let (Some(here), Some(there)) = (here.lists.get(*folder), there.lists.get(*folder))
+            else {
+                return true;
+            };
+            !(here.iter().zip(there)).all(|(one, other)| is_one_list(one, other))
+        };
+        let folders = here.lists.keys().chain(there.lists.keys());
+        RulesChange::under(&self.watch_root, folders.filter(differs).cloned())
     }
 
     /// Whether the rules of some folder are not known.
@@ -1713,6 +1821,12 @@ struct FoundIgnoreFiles {
     states: std::collections::BTreeMap<PathBuf, IgnoreFileState>,
     unknown_rules: UnknownRulesByFolder,
     folders_listed: usize,
+    /// See [`RulesOrigin`].
+    lists: BTreeMap<PathBuf, [Option<Arc<RuleList>>; 2]>,
+    /// Whether the rules of one folder can decide what is in another one next to
+    /// it: a folder has the name of a conflict copy, and the rules of the original
+    /// decide there too, or a volume can take the names of two folders for one.
+    rules_reach_another_folder: bool,
 }
 
 impl FoundIgnoreFiles {
@@ -1753,7 +1867,14 @@ impl FoundIgnoreFiles {
                     .map(|(path, _)| path.clone())
             };
             let nearest = found.enter(watch_root, options, folder, above, &ignore_file, fold);
+            let mut names = std::collections::HashSet::new();
             for (path, file_type) in entries {
+                if file_type.is_dir() {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    found.rules_reach_another_folder |= name
+                        .contains(constants::conflict::COPY_MARKER)
+                        || !names.insert(fold.widest(&name).into_owned());
+                }
                 if file_type.is_dir()
                     && !is_git_folder(&path, fold)
                     && found.let_sync(watch_root, &path, true, nearest, first, last)
@@ -1891,6 +2012,13 @@ impl FoundIgnoreFiles {
                 rules.folder.as_os_str().to_os_string(),
             )
         });
+        self.lists = (folders.iter())
+            .map(|rules| {
+                let files = [&rules.gitignore, &rules.vaporignore];
+                let lists = files.map(|file| file.as_ref().map(|rules| rules.list.clone()));
+                (rules.folder.clone(), lists)
+            })
+            .collect();
         let (gitignore, vaporignore): (Vec<_>, Vec<_>) = folders
             .into_iter()
             .map(|folder| (folder.gitignore, folder.vaporignore))
@@ -2234,7 +2362,6 @@ fn normalize_relative_path(path: &Path) -> String {
 mod tests {
     use super::*;
     use proptest::prelude::*;
-    use std::collections::BTreeSet;
     use tempfile::TempDir;
 
     #[test]
@@ -3551,6 +3678,229 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The name of a conflict copy of the folder `a`.
+    const COPY_OF_A: &str = "a~conflict-dev-1750000000000";
+
+    /// Some ignore files of a tree: the folder of each one, whether it is a
+    /// `.gitignore`, and its rules.
+    type IgnoreFiles = std::collections::BTreeMap<(Vec<&'static str>, bool), Vec<String>>;
+
+    fn ignore_files() -> impl Strategy<Value = IgnoreFiles> {
+        let name = prop_oneof![
+            12 => proptest::sample::select(vec!["a", "b", "c"]),
+            1 => Just(COPY_OF_A),
+        ];
+        let folder = proptest::collection::vec(name, 0..4);
+        proptest::collection::btree_map((folder, any::<bool>()), overlapping_rules(), 1..6)
+    }
+
+    /// Makes `files` the ignore files of the tree at `root`, and reads them.
+    fn rules_of(root: &Path, before: &IgnoreFiles, files: &IgnoreFiles) -> EventPathFilter {
+        let path = |(folder, is_gitignore): &(Vec<&str>, bool)| {
+            let name = if *is_gitignore {
+                ".gitignore"
+            } else {
+                ".vaporignore"
+            };
+            folder
+                .iter()
+                .fold(root.to_path_buf(), |path, name| path.join(name))
+                .join(name)
+        };
+        for gone in before.keys().filter(|file| !files.contains_key(*file)) {
+            fs::remove_file(path(gone)).expect("the file goes");
+        }
+        for (file, rules) in files {
+            let file = path(file);
+            fs::create_dir_all(file.parent().expect("a folder")).expect("create folders");
+            fs::write(file, rules.join("\n")).expect("write rules");
+        }
+        EventPathFilter::for_watch_root(root, &files_only())
+    }
+
+    proptest! {
+        /// Outside of the folders that a change names, the rules before and after
+        /// it decide each path the same way.
+        #[test]
+        fn a_change_names_each_folder_where_the_rules_decide_in_another_way(
+            before in ignore_files(),
+            changed in ignore_files(),
+            stay in proptest::collection::vec(any::<bool>(), 6),
+        ) {
+            let (_guard, root) = create_test_directory();
+            let mut after = changed;
+            after.extend(before.clone().into_iter().zip(&stay).filter_map(
+                |(file, stays)| stays.then_some(file),
+            ));
+            let old = rules_of(&root, &IgnoreFiles::new(), &before);
+            let new = rules_of(&root, &before, &after);
+            let RulesChange::Under(folders) = new.change_from(&old) else {
+                return Ok(());
+            };
+            let mut paths = vec![root.clone()];
+            for _ in 0..5 {
+                let below = |path: &PathBuf| ["a", "b", "c"].map(|name| path.join(name));
+                paths.extend(paths.clone().iter().flat_map(below));
+                paths.sort();
+                paths.dedup();
+            }
+            for path in paths {
+                if folders.iter().any(|folder| path.starts_with(folder)) {
+                    continue;
+                }
+                for is_folder in [false, true] {
+                    prop_assert_eq!(
+                        new.should_ignore_kind(&path, is_folder),
+                        old.should_ignore_kind(&path, is_folder),
+                        "{} is outside of {:?}", path.display(), folders
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_names_the_folders_of_the_ignore_files_that_came_went_or_changed() {
+        let (_guard, root) = create_test_directory();
+        let all = [
+            "stays/.gitignore",
+            "changes/.gitignore",
+            "changes/deep/.gitignore",
+            "goes/below/.vaporignore",
+        ];
+        write_files(&root, &all.map(|file| (file, "*.tmp\n")));
+        let read = || EventPathFilter::for_watch_root(&root, &files_only());
+        let old = read();
+        write_files(
+            &root,
+            &[
+                ("changes/.gitignore", "*.log\n"),
+                ("comes/.gitignore", "x\n"),
+            ],
+        );
+        write_files(&root, &[("changes/deep/.gitignore", "*.log\n")]);
+        fs::remove_file(root.join("goes/below/.vaporignore")).expect("it goes");
+        let new = read();
+        let folders = ["changes", "comes", "goes/below"].map(|folder| root.join(folder));
+        let wanted = RulesChange::Under(folders.into());
+        assert_eq!(
+            new.change_from(&old),
+            wanted,
+            "a folder stands for what is in it"
+        );
+        assert_eq!(old.change_from(&new), wanted, "and the other way round");
+        let again = read();
+        let is_one = |one: &RulesChange| *one == RulesChange::Under([root.join("stays")].into());
+        write_files(&root, &[("stays/.gitignore", "*.log\n")]);
+        assert!(is_one(&read().change_from(&again)));
+    }
+
+    /// The queue holds a path as text. A folder with another name gets no row there, and
+    /// the nearest folder above it that has a text gets the scan.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_whose_name_is_no_text_counts_as_the_one_above_it() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::OsStr::from_bytes(b"caf\xe9");
+        let root = Path::new("/sync");
+        let under = |folder: PathBuf| RulesChange::under(root, [folder]);
+        let above = || RulesChange::Under([root.join("menus")].into());
+        assert_eq!(under(root.join("menus").join(name)), above());
+        assert_eq!(under(root.join("menus").join(name).join("old")), above());
+        assert_eq!(under(root.join(name)), RulesChange::Everywhere);
+        let root = Path::new("/").join(name);
+        let change = RulesChange::under(&root, [root.join("menus")]);
+        assert_eq!(change, RulesChange::Everywhere);
+    }
+
+    /// Nobody can say where such a change ends, so it is one of everything.
+    #[test]
+    fn a_change_that_no_folder_holds_is_one_of_everything() {
+        let (_guard, root) = create_test_directory();
+        write_files(
+            &root,
+            &[("a/.gitignore", "*.tmp\n"), ("b/.gitignore", "*.tmp\n")],
+        );
+        let options = files_only();
+        let read =
+            |options: &EventPathFilterOptions| EventPathFilter::for_watch_root(&root, options);
+        let old = read(&options);
+        write_files(&root, &[("a/.gitignore", "*.log\n")]);
+        assert_ne!(read(&options).change_from(&old), RulesChange::Everywhere);
+
+        let everywhere = |what: &str, new: &EventPathFilter, old: &EventPathFilter| {
+            assert_eq!(new.change_from(old), RulesChange::Everywhere, "{what}");
+        };
+        let others = [
+            EventPathFilterOptions {
+                pre_user_rules: rules(&["*.log"]),
+                ..files_only()
+            },
+            EventPathFilterOptions {
+                post_user_rules: rules(&["*.log"]),
+                ..files_only()
+            },
+            EventPathFilterOptions {
+                use_vaporignore: false,
+                ..files_only()
+            },
+        ];
+        for other in &others {
+            everywhere("the rules of `vapor.json`", &read(other), &old);
+        }
+        let folds = [NameFold::Nothing, NameFold::FormsAndCapitals];
+        let [apart, joined] = folds.map(|fold| EventPathFilter::on_a_volume(&root, &options, fold));
+        everywhere("another fold of names", &joined, &apart);
+        let unread = EventPathFilter::without_ignore_files(&root, &options);
+        everywhere("no ignore file was read", &read(&options), &unread);
+        everywhere("the same rules", &read(&options), &read(&options));
+        write_files(&root, &[(".gitignore", "*.log\n")]);
+        everywhere("a file at the top", &read(&options), &old);
+        fs::remove_file(root.join(".gitignore")).expect("it goes");
+
+        // The rules of `a` decide what is in the copy of `a` too.
+        write_files(&root, &[(format!("{COPY_OF_A}/x.log").as_str(), "text")]);
+        let new = read(&options);
+        let in_the_copy = root.join(COPY_OF_A).join("x.log");
+        assert_ne!(
+            new.should_ignore(&in_the_copy),
+            old.should_ignore(&in_the_copy)
+        );
+        everywhere("a copy of the folder", &new, &old);
+        fs::remove_dir_all(root.join(COPY_OF_A)).expect("it goes");
+
+        // A Mac disk takes these two names for one folder. An exFAT disk has both.
+        for name in ["Masse", "Ma\u{df}e"] {
+            write_files(&root, &[(format!("{name}/.gitignore").as_str(), "*.tmp\n")]);
+        }
+        let read = || EventPathFilter::on_a_volume(&root, &options, NameFold::FormsAndCapitals);
+        let old = read();
+        write_files(&root, &[("Masse/.gitignore", "*.log\n")]);
+        let has_both = fs::read_dir(&root).expect("folders").count() == 4;
+        if has_both {
+            everywhere("two folders that a volume can take for one", &read(), &old);
+        } else {
+            assert_ne!(read().change_from(&old), RulesChange::Everywhere);
+        }
+        for name in ["Masse", "Ma\u{df}e"] {
+            let _ = fs::remove_dir_all(root.join(name));
+        }
+        let read =
+            |options: &EventPathFilterOptions| EventPathFilter::for_watch_root(&root, options);
+
+        let folder = |number: usize| format!("many/{number}/.gitignore");
+        for number in 0..constants::engine::RULE_CHANGE_MAX_FOLDERS {
+            write_files(&root, &[(folder(number).as_str(), "*.log\n")]);
+        }
+        let old = read(&options);
+        for number in 0..constants::engine::RULE_CHANGE_MAX_FOLDERS {
+            write_files(&root, &[(folder(number).as_str(), "*.tmp\n")]);
+        }
+        assert_ne!(read(&options).change_from(&old), RulesChange::Everywhere);
+        write_files(&root, &[("a/.gitignore", "one folder more\n")]);
+        everywhere("many folders", &read(&options), &old);
     }
 
     #[test]
