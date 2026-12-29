@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Says what a CI job has to run for the change under test. Prints two
-# lines in the form of `$GITHUB_OUTPUT`: `mode=<full|docs|skip|passed|tested>`
+# lines in the form of `$GITHUB_OUTPUT`: `mode=<full|docs|skip|passed|tested|later>`
 # and `record=<name>`.
 #
 #   usage: scope.sh <workflow> <os> [<os>...]
@@ -22,8 +22,9 @@ set -euo pipefail
 #   skip    run nothing: the change touches nothing that the job checks
 #   passed  an earlier run of this pull request ran the job in full on
 #           this system, green, on the same code (below)
-#   tested  the job has nothing to do on `main`: a run of the pull request
-#           did all of its work on exactly this tree (below)
+#   tested  the job has nothing to do: a run of the pull request did all of
+#           its work on exactly this tree (below)
+#   later   a job of macOS waits: the pull request is a draft (below)
 #
 #   record  the name of the artifact that says "this code passed this
 #           job in full on this system". A job that ran in full and is
@@ -101,6 +102,18 @@ set -euo pipefail
 #     requests read the caches of `main`, and only a full run on `main`
 #     writes them.
 
+#
+# A draft waits with macOS, whose machines are few (owner, 2026-12-29). Its
+# review and the jobs of Linux and Windows send most changes back one time, and
+# a Mac that tested the first form worked for nothing. The workflows give a job
+# that waits another name, so the check that `main` requires is missing and not
+# green. "Ready for review" starts the workflows again: macOS runs in full, and
+# another system repeats nothing when a run of this head did its work on exactly
+# this tree, the merge into `main`. With another `main` it is another tree, and it
+# runs in full. GitHub makes that merge at a push, and not at "ready". A record of
+# the same code is not enough here: it says nothing about what `main` changed, and
+# these machines wait for nobody.
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TAB=$'\t'
 
@@ -125,7 +138,7 @@ esac
 # answer that is not known the job keeps the runner of its system.
 runner_for() {
   case "$2:$WORKFLOW:$1" in
-    skip:* | tested:*) echo ubuntu-latest ;;
+    skip:* | tested:* | later:*) echo ubuntu-latest ;;
     # It compiles the Swift tests, which no other system can.
     passed:test:macos-*) echo "$1" ;;
     passed:*) echo ubuntu-latest ;;
@@ -384,6 +397,45 @@ the_run_did_the_work() {
   done <<<"$parts"
 }
 
+# Whether an earlier run of this workflow on the head of this pull request did
+# the work of the job on the runner `$1`, on exactly the tree of this merge. So
+# `main` did not move either. Prints the id of that run. Fails, and says why,
+# when that is not known.
+tested_on_this_head() {
+  local label="$1" gh="${VAPOR_SCOPE_GH:-gh}" head tree lines line run repo head_repo branch
+  if [[ "${GITHUB_RUN_ATTEMPT:-1}" != 1 ]]; then
+    echo "[scope] this run is attempt ${GITHUB_RUN_ATTEMPT}: a run again runs in full" >&2
+    return 1
+  fi
+  if [[ -z "${GITHUB_REPOSITORY:-}" || -z "${VAPOR_SCOPE_HEAD_REF:-}" ]] || ! command -v "$gh" >/dev/null 2>&1; then
+    echo "[scope] the repository or the head branch is not known, or $gh is not installed" >&2
+    return 1
+  fi
+  if ! head="$(git -C "$ROOT_DIR" rev-parse --verify --quiet 'HEAD^2')" ||
+    ! tree="$(git -C "$ROOT_DIR" rev-parse --verify --quiet 'HEAD^{tree}')" || [[ -z "$head" || -z "$tree" ]]; then
+    echo "[scope] the checkout is not the merge of a pull request" >&2
+    return 1
+  fi
+  if ! lines="$("$gh" api "repos/$GITHUB_REPOSITORY/actions/workflows/$WORKFLOW.yml/runs?event=pull_request&status=success&head_sha=$head&per_page=100" \
+    --jq '.workflow_runs[] | [.id, .repository.id, .head_repository.id, .head_branch]
+      | map(if . == null then "" else tostring end) | join(":")')"; then
+    echo "[scope] the API did not list the runs of this head" >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    IFS=: read -r run repo head_repo branch <<<"${line%$'\r'}"
+    if [[ -z "$repo" || "$repo" != "$head_repo" || "$branch" != "$VAPOR_SCOPE_HEAD_REF" ]]; then
+      echo "[scope] run $run is not one of this pull request: not counted" >&2
+    elif the_run_did_the_work "$run" "$label" "$tree"; then
+      echo "$run"
+      return 0
+    fi
+  done <<<"$lines"
+  echo "[scope] no run of this head did the work of this job on this tree" >&2
+  return 1
+}
+
 # Whether a pull request run of this workflow did the work of the job on the
 # runner `$1`, on exactly the tree of this push to `main` (see the top of
 # this file). Prints the id of that run. Fails, and says why, when that is
@@ -472,16 +524,23 @@ say() {
 # in full, so it never skips its work for such an answer.
 MODE="$(decide)"
 [[ -n "$MODE" ]] || MODE=full
+# Only the word `true` makes a job wait: with no answer it runs.
+if [[ "$OS:${GITHUB_EVENT_NAME:-}:${VAPOR_SCOPE_DRAFT:-}" == macos:pull_request:true && "$MODE" == full ]]; then
+  MODE=later
+  say "$WORKFLOW on $OS: later. This pull request is a draft, and no Mac works for one. \`gh pr ready\` starts this job."
+fi
 RECORD=""
+AT_READY=false
+[[ "${GITHUB_EVENT_NAME:-}:${VAPOR_SCOPE_ACTION:-}" != pull_request:ready_for_review ]] || AT_READY=true
 if [[ "$MODE" == full ]] && reuses_a_pass; then
   if CODE="$(code_of_change)" && [[ -n "$CODE" ]]; then
     RECORD="vapor-$WORKFLOW-passed-$OS-$CODE"
-    if PASS="$(passed_before "$RECORD")" && [[ -n "$PASS" ]]; then
+    if [[ "$AT_READY" == false ]] && PASS="$(passed_before "$RECORD")" && [[ -n "$PASS" ]]; then
       MODE=passed
       RUN="${PASS%%"$TAB"*}"
       HEAD="${PASS#*"$TAB"}"
       say "$WORKFLOW on $OS: passed. Run ${GITHUB_SERVER_URL:-https://github.com}/$GITHUB_REPOSITORY/actions/runs/$RUN ran this job in full on head ${HEAD:0:12}, on the same code, and it was green. This run does not repeat it (record $RECORD)."
-    else
+    elif [[ "$AT_READY" == false ]]; then
       say "$WORKFLOW on $OS: full. No earlier pass of this code is known. A green run records one as $RECORD."
     fi
   fi
@@ -490,6 +549,14 @@ if [[ "$MODE" == full && "${GITHUB_EVENT_NAME:-}:${GITHUB_REF:-}" == push:refs/h
   if RUN="$(tested_before_the_merge "$2")" && [[ -n "$RUN" ]]; then
     MODE=tested
     say "$WORKFLOW on $OS: tested. Run ${GITHUB_SERVER_URL:-https://github.com}/$GITHUB_REPOSITORY/actions/runs/$RUN did all the work of this job on exactly this tree. This run does not repeat it."
+  fi
+fi
+if [[ "$MODE:$AT_READY" == full:true ]]; then
+  if RUN="$(tested_on_this_head "$2")" && [[ -n "$RUN" ]]; then
+    MODE=tested
+    say "$WORKFLOW on $OS: tested. Run ${GITHUB_SERVER_URL:-https://github.com}/$GITHUB_REPOSITORY/actions/runs/$RUN did all the work of this job on this head, on exactly this tree. This run does not repeat it."
+  else
+    say "$WORKFLOW on $OS: full. No run of this head did all the work of this job on exactly this tree."
   fi
 fi
 echo "[scope] $WORKFLOW on $OS: $MODE" >&2

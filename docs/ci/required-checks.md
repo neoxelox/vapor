@@ -29,7 +29,8 @@ Linux and Windows run only the Rust workspace (Swift wrappers skip on
 non-Darwin); macOS runs both stacks. A regression on any host fails the PR
 because `fail-fast` is disabled in the matrix.
 
-Each of the nine checks reports on every pull request, and a job runs
+Each of the nine checks reports on every pull request that is ready for
+review (a draft waits with macOS, below), and a job runs
 only what the change touches: with nothing to check, it passes in
 seconds (`scripts/scope.sh`; `overview.md`, "What a job runs for a
 change"). A push that keeps the code of an earlier green run of the
@@ -39,6 +40,11 @@ passed (`overview.md`, "A push with the same code"). The gate is a
 condition on the steps of a job. A workflow with a `paths` filter, or a
 matrix job that a condition leaves out, would leave a required check
 with no report, and that blocks every merge.
+
+In a draft the three checks of macOS are missing, and jobs named `macOS waits
+for "ready"` stand in their place. They are green and are no pass. The checks
+come when the pull request is ready for review (`overview.md`, "A draft waits
+with macOS").
 
 `test (macos-latest)` adds up two jobs, `daemon (macos-latest)` and `others
 (macos-latest)`, which report under their own names too. They are not

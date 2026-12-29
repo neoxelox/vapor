@@ -39,13 +39,15 @@ What runs where (owner, 2026-12-29):
   above, so with the hook installed do not run them by hand too. The line
   `the next commit changes ...` says what runs. A file that
   `scripts/parts.sh` cannot place checks everything.
-- **Before the pull request opens**, run the tests that you add or
-  change, and the scenarios that you add or change, by name. Do not run
-  the full `./scripts/lint.sh`, `./scripts/test.sh`, or
-  `./scripts/e2e.sh`. Quote the runs that you made in the pull request.
-- **GitHub** runs every check, every test, and every scenario for the pull
-  request. Open it as soon as the change is complete, so that this run
-  and the review start early.
+- **As soon as the change compiles**, the pull request opens as a draft.
+  GitHub runs every check, every test, and every scenario of Linux and
+  Windows for it, next to the review (`vapor-pr`).
+- **At "ready for review"** the Macs of GitHub run theirs. They are few, so
+  no Mac works for a draft (owner, 2026-12-29).
+- **Your machine** runs, by name, the tests and scenarios of the change that
+  only a Mac shows, and never the full `./scripts/lint.sh`,
+  `./scripts/test.sh`, or `./scripts/e2e.sh`. Quote the runs that you made in
+  the pull request.
 
 One test, or a few, by a part of their names. Read how many ran: a name
 that no test has gives a green run of 0 tests.
@@ -61,13 +63,14 @@ take minutes of its build lane, and GitHub runs them again for the pull request.
 Push the branch, which needs no pull request, and then:
 
 ```
-./scripts/try.sh --changed --scenarios S137        # before the pull request opens
+./scripts/try.sh --changed --scenarios S137        # a branch with no pull request yet
 ./scripts/try.sh --tests "<part of a name> <another one>" --rounds 5
 ./scripts/try.sh --tests "<part of a name>" --on windows
 ./scripts/try.sh --tests all --crates vapor-providers
 ```
 
-`--changed` is the one to run before a pull request opens and after its review:
+A draft runs all of that by itself. The script is for a branch with no pull
+request, for more rounds, and for a run on code that must be red. `--changed` is
 clippy, and every test of the crates and scripts that the branch changes, on
 both systems at the same time. Your Mac compiles neither system, so a red
 Windows shows here and not after a round of the pull request. A crate that only
@@ -110,7 +113,7 @@ runs after one.
 | Changes to the executor, reconcile, deletion, or conflict paths | the above plus a soak (`vapor-soak` skill); quote its report. When a kill of the daemon can cut the changed step, also the loop that kills it while a program saves (`tools/vm/workloads/drive_kills.py`, in a guest): it found faults that the soak and the reviews missed |
 
 The long runs (`vm`, a soak, `perf`, a check with the Google Drive test
-account) can start after the PR opens, next to CI and the review
+account) can start when the draft is open, next to CI and the review
 (`vapor-pr` step 3).
 
 ## Tier 1 rules

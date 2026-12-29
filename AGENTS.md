@@ -515,9 +515,12 @@ compile of their tests or of the Mac app. `scripts/parts.sh` says what a
 file belongs to, and a file that it cannot place checks everything.
 
 GitHub runs the tests. No full local run of `lint`, `test`, or `e2e` comes
-before a pull request (owner, 2026-12-29). Before it opens, a contributor
-runs only the tests that the change adds or changes, and the Tier E2E
-scenarios that it adds or changes, by name. CI runs every check and every
+before a pull request (owner, 2026-12-29). A pull request opens as a draft
+as soon as the change compiles, and Linux and Windows run all its tests
+there while the review reads it. The Macs run theirs when it is "ready for
+review", and nothing merges without all three (owner, 2026-12-29). A
+contributor's machine runs, by name, the tests and the Tier E2E scenarios of
+the change that only a Mac shows. CI runs every check and every
 test before a merge. A test that starts to read a file outside its own
 crate gets a rule in `scripts/parts.sh` in the same change.
 
@@ -886,7 +889,8 @@ If a test's failure mode is "I typo'd a default value", skip it.
 
 - **Tier 1**: `./scripts/test.sh` via `test.yml` (and `workflow_call`
   in a release). Runs on every PR that changes what it covers;
-  required check on `main` (`docs/ci/required-checks.md`). Budget:
+  required check on `main` (`docs/ci/required-checks.md`). A draft
+  runs it on Linux and Windows only (owner, 2026-12-29). Budget:
   under 5 minutes per OS on CI. Its script tests run in the jobs of
   `lint.yml` there. No commit runs it, and no pull request waits for
   a local run of it (§8.4; owner, 2026-12-29).
@@ -911,7 +915,8 @@ If a test's failure mode is "I typo'd a default value", skip it.
   every `test.yml` OS job that runs for a PR (macOS adds `--full`, which
   installs a real LaunchAgent and is for disposable runners only;
   scenarios whose needs the host cannot meet skip by name). Locally the
-  contributor runs the scenarios of the change, by name. Contract in §9.8; procedure
+  contributor runs, by name, the scenarios of the change that only a Mac
+  shows (§8.4). Contract in §9.8; procedure
   in the `vapor-e2e` skill.
 - **Tier VM**: `./scripts/vm.sh` (the `tools/vm` harness), run by the
   contributor: required for a change to the Mac app or its install,
@@ -925,7 +930,8 @@ to documents runs the text checks of lint. A change to the app of one
 system runs the jobs of that system: macOS, Windows, or Linux. A
 change to the core, the CLI, or anything that the systems share runs
 everything, and so does a release. Each required check still reports
-on every PR (`scripts/scope.sh`, `docs/ci/overview.md`).
+on every PR that is ready for review; a draft waits with the three of
+macOS (`scripts/scope.sh`, `docs/ci/overview.md`).
 A push that keeps the code of a green run of the same PR, on a `main`
 that changed none of its files of code, does not repeat `test` and
 `build`: `lint` and the macOS `test` job compile the rebased tree, and
@@ -995,9 +1001,9 @@ work once, end to end. Procedure: the `vapor-e2e` skill and
   default path cannot reach the real home.
 - Required for features or fixes in `core/*` that change
   daemon/CLI-observable behavior, startup/shutdown/IPC/schema changes,
-  and build changes to the shipping binaries. The contributor runs the
-  scenarios of the change by name, and the pull request runs the whole
-  suite (owner, 2026-12-29). Not required for doc-only, UI-only, or
+  and build changes to the shipping binaries. The pull request runs the
+  whole suite, and the contributor runs, by name, the scenarios of the
+  change that only a Mac shows (§8.4; owner, 2026-12-29). Not required for doc-only, UI-only, or
   test-only changes.
 - When a change adds e2e-observable behavior, add a scenario for it
   under `tools/e2e/src/scenarios/` in the same change set, and run it
@@ -1135,6 +1141,11 @@ The invariants behind them:
   2026-11-14). A branch that was rewritten on purpose is pushed with
   `--force-with-lease --force-if-includes`, never a bare `--force`
   (the exact command is in the `vapor-pr` skill).
+- A PR has two states (owner, 2026-12-29). It opens as a draft as soon
+  as the change compiles, and the review, Linux, and Windows start at
+  once. When every finding is closed and both systems are green, it goes
+  to "ready for review", which starts the Macs. A Mac job that waits has
+  another name and is no pass, so nothing merges without the nine checks.
 - A branch is one commit when its PR opens, and the PR title is that
   commit's subject. A PR merges as a squash, the only method the
   repository allows, so that subject is the commit on `main`. The
@@ -1153,8 +1164,9 @@ The invariants behind them:
   only, never a contributor's machine (owner, 2026-11-21).
 - Every PR gets one full adversarial review by reviewers that the
   agent starts and briefs (owner, 2026-11-14). It starts the moment
-  the PR opens, not before, and runs while CI runs, so it adds no time
-  to the wait. The agent verifies the fixes itself. For now the
+  the draft opens, not before, and runs while Linux and Windows test
+  it, so it adds no time to the wait. The agent verifies the fixes
+  itself. For now the
   reviewers run on the latest Gemini Neon model, so that a review is
   not always biased towards Claude, which implements (owner,
   2026-11-26). The other cases are in §8.12.

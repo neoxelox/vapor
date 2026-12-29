@@ -101,7 +101,11 @@ to another model does not change it, and the block wins over the
 general rule of `vapor-pr` step 5. When that family cannot run (no
 usage left, a provider error), the worker's own subagents review, as
 `vapor-pr` step 5 says, and the final report names the model that
-reviewed. In two cases the family that reviewed also wrote a part of
+reviewed. A family with no usage left often shows as a reviewer that never
+starts. When the first worker reports that, tell every worker at once which
+model reviews now, and again when the other one is back: on 29 December nine
+PRs waited 4 to 48 minutes, each one for itself. In two cases the family that
+reviewed also wrote a part of
 the change: the other family could not review, or you moved the worker
 to the family of its reviewer. The PR cell of the stage then says
 `review by the same family`, so that the owner knows it before a
@@ -226,10 +230,9 @@ What you do to keep a stage short. What the worker does is in
 - Check a PR when it opens, while CI and the reviewer work, and not at
   "ready". At "ready", read only what changed since that head. After a
   rebase, compare the patch before and after it (`git range-diff`).
-- GitHub gives the repository a small number of macOS runners at a
-  time (five on 2026-12-05), and each push of code takes three of
-  them. In a fleet, the macOS queue is the longest wait, so each worker
-  puts every fix of a round into one push.
+- GitHub gives the repository five macOS runners at a time, and a PR that
+  is ready takes four of them. No Mac works for a draft, so a PR goes to
+  "ready" after its review and a green Linux and Windows, and not before.
 
 ## The order and the test of a merge
 
@@ -481,15 +484,15 @@ Include:
 6. local run isolation (below);
 7. the owner's request for the PR: the sentence of the approval
    card, the owner's reply, word for word, and its date. Then: "Open
-   the PR with `vapor-pr` as soon as the stage is complete, its commit
-   passed the hook, and the tests and scenarios that it adds or changes
-   were green by name. Run no full `lint`, `test`, or `e2e` on the
+   the PR with `vapor-pr` as a draft, as soon as the stage compiles and its
+   commit passed the hook. The review, Linux, and Windows start at once.
+   Say `gh pr ready` when they are content: that starts the Macs. Run no
+   full `lint`, `test`, or `e2e` on the
    machine: GitHub does (owner, 2026-12-29). The long runs that the stage needs (Tier VM, a soak, `perf`,
-   a check with the Google Drive test account) start after the PR
-   opens, next to CI and the review. The request covers this one PR
-   and the pushes of its branch. Every push to an open PR starts the
-   nine jobs of CI, so put every fix that is ready into one push. Do not
-   merge." For a stage that builds on the head of another PR, add:
+   a check with the Google Drive test account) start when the draft is
+   open, next to CI and the review. The request covers this one PR
+   and the pushes of its branch. Put every fix that is ready into one
+   push. Do not merge." For a stage that builds on the head of another PR, add:
    "Start with `git fetch origin && git reset --hard <that head>`.
    Open no PR before that PR merges. When I tell you that it merged,
    run `git fetch origin && git rebase --onto origin/main <that
@@ -764,7 +767,9 @@ With the permission:
    (`pull_request_read` with `include:["checks","threads","comments"]`):
    open, no conflict, nine green checks on the head (`test (macos-latest)`
    comes last and is missing until then, and a merge with admin rights does
-   not wait for it), no open review
+   not wait for it), no run of that head that still goes on or is red after
+   the green one (`gh run list --commit <head SHA>`: a second "ready" leaves
+   the old checks there until the new ones report), no draft, no open review
    thread, no human comment without an answer, and no changes
    requested. The rules of "The order and the test of a merge" hold
    too. A local run counts only for the head that it merged.

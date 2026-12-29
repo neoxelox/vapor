@@ -7,7 +7,9 @@ on:
         description: "Read and write no cache"
         type: boolean
         default: false
+  # A draft runs on Linux and Windows. "Ready for review" adds macOS.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   push:
     branches:
       - main
@@ -66,11 +68,16 @@ jobs:
             macOS-cargo-lint-deny${{ env.CARGO_DENY_VERSION }}-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
             Linux-cargo-lint-deny${{ env.CARGO_DENY_VERSION }}-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
             Windows-cargo-lint-deny${{ env.CARGO_DENY_VERSION }}-
+          VAPOR_SCOPE_HEAD_REF: ${{ github.head_ref }}
+          VAPOR_SCOPE_DRAFT: ${{ github.event.pull_request.draft }}
+          VAPOR_SCOPE_ACTION: ${{ github.event.action }}
           GH_TOKEN: ${{ github.token }}
         run: ./scripts/scope.sh lint macos-latest ubuntu-latest windows-latest >> "$GITHUB_OUTPUT"
 
   lint:
-    name: lint (${{ matrix.os }})
+    # In a draft the job of macOS waits under another name. A check that is green
+    # under the name that `main` requires would say that a Mac did the work.
+    name: ${{ needs.scope.outputs[format('{0}-mode', matrix.os)] == 'later' && 'lint (macOS waits for "ready")' || format('lint ({0})', matrix.os) }}
     needs: scope
     # Also after a `scope` that failed: without this the matrix is left
     # out, no check reports under its name, and nothing can merge. Each
@@ -78,7 +85,7 @@ jobs:
     if: ${{ !cancelled() }}
     # A run again takes the runner of its system, because the answer is
     # the one of the first attempt.
-    runs-on: ${{ github.run_attempt == 1 && needs.scope.outputs[format('{0}-runner', matrix.os)] || matrix.os }}
+    runs-on: ${{ (github.run_attempt == 1 || needs.scope.outputs[format('{0}-mode', matrix.os)] == 'later') && needs.scope.outputs[format('{0}-runner', matrix.os)] || matrix.os }}
     timeout-minutes: 30
 
     strategy:
