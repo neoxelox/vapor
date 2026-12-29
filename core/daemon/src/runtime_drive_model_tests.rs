@@ -2853,6 +2853,8 @@ struct Run {
     strict: bool,
     /// How many files the user wrote: no two have the same time.
     written: u32,
+    /// What becomes of a request that waits, and when ([`Self::run_on_a_network`]).
+    on_the_way: BTreeMap<u64, (u64, Fault)>,
     /// It counts the workers of the daemon that runs.
     waker: Arc<TickWaker>,
 }
@@ -2890,6 +2892,7 @@ impl Run {
             told,
             strict: true,
             written: 0,
+            on_the_way: BTreeMap::new(),
             waker: Arc::default(),
         };
         for (count, path) in FILES.iter().enumerate() {
@@ -3494,6 +3497,62 @@ impl Run {
                 None => return false,
             }
         }
+    }
+
+    /// The user makes `count` files with names that begin with `new-`.
+    fn has_new_files(&mut self, count: usize) {
+        for file in 0..count {
+            self.here(&Step::Write {
+                path: format!("new/new-{file}.txt"),
+                body: format!("own n{file:05}"),
+                at_one_time: false,
+            });
+        }
+    }
+
+    /// How many of them are in the cloud.
+    fn new_files_up(&self) -> usize {
+        let book = self.drive.book();
+        let all = book.objects.values();
+        all.filter(|object| object.name.starts_with("new-")).count()
+    }
+
+    /// Runs on a network where `fate` says what becomes of each request, and at what
+    /// time the device knows: an answer takes one tick. Ends when `is_over`, and gives
+    /// how many seconds that took. `None` after `limit_s` seconds.
+    fn run_on_a_network(
+        &mut self,
+        limit_s: u64,
+        mut fate: impl FnMut(&mut Rng, u64, &str) -> (u64, Fault),
+        is_over: impl Fn(&Self) -> bool,
+    ) -> Option<u64> {
+        let began = self.device.now_ms;
+        while self.device.now_ms < began + limit_s * 1_000 {
+            self.tick(constants::engine::DEBOUNCE_TICK_MILLIS);
+            let now = self.device.now_ms;
+            let mut waiting: Vec<(String, u64)> = {
+                let state = self.drive.gate.state();
+                let all = state.waiting.iter();
+                all.map(|(ticket, waiting)| (waiting.label.clone(), *ticket))
+                    .collect()
+            };
+            waiting.sort();
+            for (label, ticket) in waiting {
+                let (at, fault) = match self.on_the_way.get(&ticket) {
+                    Some(known) => *known,
+                    None => fate(&mut self.rng, now, &label),
+                };
+                self.on_the_way.insert(ticket, (at, fault));
+                if at <= now {
+                    self.on_the_way.remove(&ticket);
+                    self.let_go(ticket, fault);
+                }
+            }
+            if is_over(self) {
+                return Some((self.device.now_ms - began) / 1_000);
+            }
+        }
+        None
     }
 
     /// Lets everything end, and gives why it does not.
@@ -4378,6 +4437,164 @@ fn the_whole_table_of_orders_on_google_drive() {
     a_save_with_no_answer_that_lands_in_the_trash(Part::All);
     each_of_two_equal_files_keeps_its_object(Part::All);
     swap_two_names_and_swap_back(Part::All);
+}
+
+/// An answer within one tick, for each request.
+fn a_good_network(_: &mut Rng, now: u64, _: &str) -> (u64, Fault) {
+    (now, Fault::None)
+}
+
+/// For ten minutes no request gets an answer, and none is refused: each one hangs until
+/// its time is over. The next file is up soon after the network is back, though a check
+/// of the cloud folder hangs then. On a network that is slow from then on, the status
+/// says no longer that the cloud is away.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn files_go_up_soon_after_a_time_with_no_answer() {
+    let mut run = Run::in_sync();
+    run.has_new_files(20);
+    let limit_ms = constants::provider::HTTP_SOCKET_TIMEOUT_SECONDS * 1_000;
+    let silent = |_: &mut Rng, now: u64, _: &str| (now + limit_ms, Fault::NotMade);
+    run.run_on_a_network(600, silent, |_| false);
+    assert_eq!(run.new_files_up(), 0);
+    let runtime = run.device.runtime();
+    let blocked = runtime.state_db().blocked_depth();
+    assert_eq!(blocked.expect("count"), 0, "an outage blocks no file");
+    assert!(runtime.cloud_unreachable(), "the status says so");
+
+    let took = run.run_on_a_network(600, a_good_network, |run| run.new_files_up() > 0);
+    assert!(took.is_some_and(|seconds| seconds <= 20), "{took:?}");
+
+    run.run_on_a_network(600, silent, |run| run.device.runtime().cloud_unreachable());
+    let slow = |_: &mut Rng, now: u64, _: &str| (now + 8_000, Fault::None);
+    let says_no_more = |run: &Run| !run.device.runtime().cloud_unreachable();
+    let took = run.run_on_a_network(600, slow, says_no_more);
+    assert!(took.is_some_and(|seconds| seconds <= 180), "{took:?}");
+}
+
+/// An upload gets no answer, and no request after it ends at all, as when each one waits
+/// for the one before it. The checks of the cloud folder do not pile up.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn checks_that_never_end_do_not_pile_up() {
+    let mut run = Run::in_sync();
+    run.has_new_files(1);
+    let is_silent = std::cell::Cell::new(false);
+    let fate = |_: &mut Rng, now: u64, label: &str| {
+        if is_silent.get() {
+            return (now + 86_400_000, Fault::NotMade);
+        }
+        is_silent.set(label.starts_with("POST"));
+        let is_lost = is_silent.get();
+        (now, if is_lost { Fault::NotMade } else { Fault::None })
+    };
+    run.run_on_a_network(600, fate, |_| false);
+    let hung = run.device.runtime().hung_checks.len();
+    assert_eq!(hung, constants::engine::HUNG_CLOUD_CHECKS_KEPT);
+}
+
+/// The uploads of one file never get an answer, and all other requests do. That file
+/// counts as one that cannot sync, and it stops no other file.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_file_whose_uploads_get_no_answer_cannot_sync_and_stops_no_other() {
+    const FILES: usize = 20;
+    let mut run = Run::in_sync();
+    run.has_new_files(FILES);
+    let fate = |_: &mut Rng, now: u64, label: &str| {
+        let is_it = label.starts_with("POST") && label.ends_with("name new-0.txt");
+        (now, if is_it { Fault::NotMade } else { Fault::None })
+    };
+    let others = |run: &Run| run.new_files_up() == FILES - 1;
+    let took = run.run_on_a_network(300, fate, others);
+    assert!(took.is_some_and(|seconds| seconds <= 60), "{took:?}");
+    let cannot = |run: &Run| {
+        run.device
+            .runtime()
+            .state_db()
+            .blocked_depth()
+            .expect("count")
+            == 1
+    };
+    let took = run.run_on_a_network(300, fate, cannot);
+    assert!(
+        took.is_some(),
+        "the file never counted as one that cannot sync"
+    );
+}
+
+/// The network goes while a scan has asked for folders. Their failures come after the
+/// network is back, and say nothing about that moment: the scan asks again, and finds
+/// what no feed told.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_scan_asks_again_for_the_folders_of_a_time_with_no_answer() {
+    let mut run = Run::in_sync();
+    {
+        let mut book = run.drive.book();
+        for folder in ["lib/a", "lib/b", "src"] {
+            let parent = book.at(folder).expect("a folder");
+            let body = format!("found in {folder}").into_bytes();
+            book.make(&parent, "found.txt", false, body, BTreeMap::new());
+            book.log.pop();
+        }
+    }
+    let now = run.now();
+    let runtime = &mut run.device.running().runtime;
+    runtime.enqueue_whole_scope_reconcile(now).expect("a scan");
+    // The scan has the list of the root, and the lists of its folders hang.
+    let began = run.device.now_ms;
+    let of_the_root = format!("'{ROOT}' in parents");
+    let hung = std::cell::Cell::new(0);
+    let the_lists_hang = |_: &mut Rng, now: u64, label: &str| {
+        let of_the_scan = label.contains("in parents") && !label.contains("name = ");
+        if !of_the_scan || label.contains(&of_the_root) {
+            return (now, Fault::None);
+        }
+        hung.set(hung.get() + 1);
+        (began + 60_000, Fault::NotMade)
+    };
+    run.run_on_a_network(20, the_lists_hang, |_| hung.get() > 1);
+    assert!(hung.get() > 1, "lists on their way: {}", hung.get());
+
+    // Now an upload meets the outage, which ends long before these lists do.
+    run.has_new_files(5);
+    let outage = |_: &mut Rng, now: u64, _: &str| (now, Fault::NotMade);
+    let is_away = |run: &Run| run.device.runtime().the_cloud_is_away();
+    let took = run.run_on_a_network(20, outage, is_away);
+    assert!(took.is_some(), "the cloud is away");
+    run.run_on_a_network(120, a_good_network, |_| false);
+    for folder in ["lib/a", "lib/b", "src"] {
+        let found = run.device.local(&format!("{folder}/found.txt"));
+        assert!(found.is_file(), "the scan compared {folder}");
+    }
+    let queued = run.device.runtime().state_db().queue_depth();
+    assert_eq!(queued.expect("depth"), 0, "the scan ended");
+    let told = run.told.lock().expect("lines").clone();
+    let failed = |line: &&String| line.contains("log:") && line.contains("scan");
+    let failed: Vec<_> = told.iter().filter(failed).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// One request of ten gets no answer, as on a weak network, and the others go on. New work
+/// does not wait for the ones that are lost: nine files of ten are up nearly as soon as on a
+/// good network, which takes 9 seconds. A wait for the next check at each lost one takes 15 to
+/// 40.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_weak_network_holds_no_new_work_back() {
+    const FILES: usize = 200;
+    for order in 1..=3 {
+        let mut run = Run::in_sync_after(order);
+        run.has_new_files(FILES);
+        let weak = |rng: &mut Rng, now: u64, _: &str| match rng.one_in(10) {
+            true => (now, Fault::NotMade),
+            false => (now, Fault::None),
+        };
+        let most_are_up = |run: &Run| run.new_files_up() >= FILES * 9 / 10;
+        let took = run.run_on_a_network(300, weak, most_are_up);
+        assert!(took.is_some_and(|seconds| seconds <= 20), "{took:?}");
+    }
 }
 
 /// Three files have one content. Both sides remove the folder with two of them,

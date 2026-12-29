@@ -146,8 +146,8 @@ pub(crate) struct FailedTries {
     pub work: Vec<ChangeKey>,
     /// How many of them the cloud refused, because it wants fewer requests.
     pub refused: u64,
-    /// How many of them got no answer.
-    pub unanswered: u64,
+    /// The queue rows of the ones that got no answer.
+    pub unanswered: Vec<i64>,
 }
 
 /// What a tick did, for the counts.
@@ -519,7 +519,7 @@ impl ProfileStatistics {
         self.conditions = tick.conditions;
         self.counts.failed_tries += tick.put_off.work.len() as u64;
         self.counts.refused_tries += tick.put_off.refused;
-        self.counts.unanswered_tries += tick.put_off.unanswered;
+        self.counts.unanswered_tries += tick.put_off.unanswered.len() as u64;
         self.counts.failed += tick.failed as u64;
         self.counts.conflicts += tick.conflicts as u64;
 
