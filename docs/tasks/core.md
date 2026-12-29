@@ -118,21 +118,6 @@ says "design first" has more than one good answer: it goes through the
       and a shell the other one. The two then look for the sign-in under two names, and Vapor
       asks for it for ever. Done when both spellings find the secret, and a secret that an older
       version stored under its old name still works. 2026-12-29.
-- [ ] P-331 (speed) Ask Google Drive less often where a folder is. Small files moved at 1 to 2 a
-      second, with the link and the processor almost idle. 97 % of the files were 256 KiB or
-      smaller. After the full scan was over, each upload cost 9 to 13 list requests with the Mac
-      idle and 4 with the Mac in use, and the files a second were the same. The measure of
-      2026-12-07 had 2.9. So more places at one time only asked more there. But in the night,
-      with the device idle and no scan waiting any more, up to 31 000 files an hour were done, at
-      4 lists for each file. Waiting scans no longer take the turns of uploads, so measure again
-      before a build.
-      Suspected and not proved: a write trusts a folder for 5 s (`FOLDER_WRITE_TRUST` in
-      `core/providers/src/gdrive/mod.rs`), then each upload walks the path again from the root,
-      and uploads that run together each ask for themselves. The folders were five and more
-      levels deep. First force it: a deep tree, all the lanes, and the count of lists for each
-      file. Done when a burst of small files in deep folders costs 3 lists for each file or fewer
-      with every lane in use, more lanes give more files a second, and a file sent into a folder
-      that just went to the trash still lands right. 2026-12-28.
 - [ ] P-333 (gap) Keep the device awake while Vapor syncs. A Mac on its charger sleeps soon after
       its screen goes off, and a first sync stops there for the night. The owner wants that
       Vapor keeps the Mac from sleep while a sync is in progress (owner, 2026-12-28). Design
@@ -160,10 +145,13 @@ says "design first" has more than one good answer: it goes through the
       open while the user is at the device, with up to five more for small files, also in a first
       sync. Design first: which limits (CPU, memory, network, files at one time, the throttle
       state for a user at the device), when it ends, and what still slows it down: heat, battery,
-      Low Power Mode. It needs P-331 first, because more places gave no more files. The switch in
-      the setup is `macos.md` M3-43, and `vapor init` asks the same (`AGENTS.md` §2). Done when a
-      first sync with the user at the device is about as fast as with the device idle, and the
-      usual limits hold after it. 2026-12-28.
+      Low Power Mode. Measured on the test account on 2026-12-29, with files of 1 KB in folders six
+      deep: in folders that are there, 8.3 files a second with all lanes, 3.0 with a user at the
+      device, and 0.5 with one lane, at 3.0, 3.4, and 4.1 lists for each file. In new folders 3.4,
+      1.3, and 0.4 files a second, at 4.3 to 5.7 lists: there the folders come first (P-362). The
+      switch in the setup is `macos.md` M3-43, and `vapor init` asks the same (`AGENTS.md` §2).
+      Done when a first sync with the user at the device is about as fast as with the device idle,
+      and the usual limits hold after it. 2026-12-28.
 - [ ] P-335 (improvement) Offer to fix a name that cannot sync. A file in Google Drive with a `/`
       in its name gets a question with one answer, "Skip This Name". The owner wants an answer
       that gives the file a name that works, with common replacements, such as `plan 3-4.pdf` for

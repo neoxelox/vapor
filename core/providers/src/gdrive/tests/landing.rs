@@ -796,3 +796,71 @@ fn the_end_of_an_upload_notes_the_path_of_the_new_file() {
         }
     }
 }
+
+/// One small file into `t/p`, as the engine sends it. The folder is trusted, so the
+/// first request looks for the file itself.
+fn uploads_one(provider: &GoogleDriveProvider, transport: &ScriptedHttpTransport, name: &str) {
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let before = transport.recorded_requests().len();
+    transport.push_response(200, NONE);
+    transport.push_response(200, committed(name, false));
+    transport.push_response(200, BOTH_FOLDERS);
+    let path = format!("t/p/{name}");
+    let request = an_upload_into(&scratch, &path, Some("t/p"), RemotePrecondition::Absent);
+    let mut session = provider.begin_upload(request).expect("the upload begins");
+    end_of(&mut session).expect("the file landed");
+    let asked = last_requests(transport, before);
+    assert_eq!(
+        asked.len(),
+        3,
+        "the file, its commit, the folders: {asked:?}"
+    );
+}
+
+fn the_time_is(seconds: u64) {
+    crate::time::run_ahead_by(crate::time::Ahead {
+        by: Duration::from_secs(seconds),
+        asleep: Duration::ZERO,
+    });
+}
+
+#[test]
+fn the_check_after_an_upload_confirms_the_folders_for_the_next_one() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_that_asks(&transport);
+    // Each file comes 40 seconds after the one before, and the first walk is
+    // long over. The path is never walked again.
+    for number in 0..5 {
+        the_time_is(number * 40);
+        uploads_one(&provider, &transport, &format!("{number}.txt"));
+    }
+    // With no upload for a minute, the next look walks it from the root.
+    the_time_is(4 * 40 + 61);
+    provider.take_in_what_landings_found();
+    assert_eq!(provider.trusted_folder_id("t/p"), None);
+    the_time_is(0);
+}
+
+#[test]
+fn a_folder_that_lost_its_trust_after_the_question_is_not_confirmed_by_the_answer() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    for path_that_changed in [None, Some("t"), Some("t/p"), Some("elsewhere")] {
+        let provider = provider_that_asks(&transport);
+        the_time_is(40);
+        uploads_one(&provider, &transport, "a.txt");
+        // The feed, or a look, says that a folder has another place.
+        if let Some(path) = path_that_changed {
+            provider.distrust_folders_at(path);
+        }
+        // The walk before the first upload is too old by now.
+        the_time_is(61);
+        provider.take_in_what_landings_found();
+        let trusted = provider.trusted_folder_id("t/p");
+        assert_eq!(
+            trusted.is_some(),
+            path_that_changed.is_none(),
+            "{path_that_changed:?}"
+        );
+        the_time_is(0);
+    }
+}

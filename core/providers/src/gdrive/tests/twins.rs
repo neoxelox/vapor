@@ -1925,6 +1925,13 @@ fn no_request_that_makes_an_object_sets_the_time_that_orders_two_objects() {
     assert!(stored.iter().any(|record| record.contains(token)));
 }
 
+/// The trust in a folder just made is over: a look lists it again.
+fn some_seconds_later(provider: &GoogleDriveProvider) {
+    for (_, at) in (provider.folder_confirmed_at.lock().expect("lock")).values_mut() {
+        *at -= super::super::NEW_FOLDER_TRUST + Duration::from_secs(1);
+    }
+}
+
 /// What the folder tests start from: this device made the folder
 /// `docs` (`fx`) for an upload and put `a.txt` and `z.txt` into it.
 /// The answer holds the token of the folder and the records.
@@ -1951,6 +1958,7 @@ fn after_a_new_folder(
         .as_str()
         .expect("a token")
         .to_string();
+    some_seconds_later(&provider);
     make_file(
         &provider,
         transport,
@@ -1963,6 +1971,7 @@ fn after_a_new_folder(
             nothing_listed(),
         ],
     );
+    some_seconds_later(&provider);
     let stored = stored_after(&provider, Vec::new());
     assert_eq!(stored.len(), 3, "the folder and two files");
     (provider, token, stored)
@@ -4611,6 +4620,7 @@ fn after_a_new_folder_in_a_new_folder(
             .to_string()
     };
     let (docs_token, sub_token) = (token_of(&sent[2]), token_of(&sent[4]));
+    some_seconds_later(&provider);
     let stored = stored_after(&provider, Vec::new());
     assert_eq!(stored.len(), 3);
     (provider, docs_token, sub_token, stored)
@@ -5676,6 +5686,7 @@ fn a_file_in_the_second_folder_of_one_name_is_not_the_file_at_the_path() {
             r#"{"id":"fx"}"#.to_string(),
         ],
     );
+    some_seconds_later(&provider);
     transport.push_response(
         200,
         listed(&[folder("fx", "docs", ROOT, "token-x", &FIRST)]),
@@ -6281,4 +6292,44 @@ fn a_check_that_fails_twenty_times_takes_its_object_out_of_the_trash_and_ends() 
     assert!(sent[4].url.contains("/files/x-own?"));
     assert_eq!(body_of(&sent[4])["trashed"], false);
     assert!(stored_after(&provider, stored).is_empty());
+}
+
+/// This device made `docs` a moment ago, and its check for a second folder of the
+/// name is owed. That folder has the trust of a few seconds, however often an upload
+/// into it lands. Another `docs`, in another folder, has the usual one.
+#[test]
+fn only_the_new_folder_itself_is_trusted_for_a_shorter_time() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, ..) = after_a_new_folder(&transport);
+    let the_time_is = |seconds| {
+        crate::time::run_ahead_by(crate::time::Ahead {
+            by: Duration::from_secs(seconds),
+            asleep: Duration::ZERO,
+        });
+    };
+    let name = "docs";
+    let elsewhere = format!("other/{name}");
+    provider.cache_mapping("other", "id-other");
+    provider.cache_mapping(&elsewhere, "id-elsewhere");
+    let below = format!("{name}/deep");
+    provider.cache_mapping(&below, "id-deep");
+    let now = crate::time::instant();
+    let seen = provider.trust_changes_so_far();
+    let id = provider.id_by_path.lock().expect("lock")[name].clone();
+    for (path, id) in [
+        (name, id.as_str()),
+        ("other", "id-other"),
+        (&elsewhere, "id-elsewhere"),
+        (&below, "id-deep"),
+    ] {
+        assert!(provider.trust_folder(seen, path, id, now), "{path}");
+    }
+    for (seconds, is_new_one_trusted) in [(4, true), (6, false), (59, false)] {
+        the_time_is(seconds);
+        let trusted = |path: &str| provider.trusted_folder_id(path).is_some();
+        assert_eq!(trusted(name), is_new_one_trusted, "after {seconds} s");
+        assert_eq!(trusted(&below), is_new_one_trusted, "after {seconds} s");
+        assert!(trusted(&elsewhere), "after {seconds} s");
+    }
+    the_time_is(0);
 }

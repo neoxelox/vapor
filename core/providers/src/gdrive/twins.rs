@@ -34,7 +34,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    API_BASE, DUPLICATE_NAME_PAGE, FILE_FIELDS, FOLDER_ID_TRUST, FOLDER_MIME, GdFile, GdFileList,
+    API_BASE, DUPLICATE_NAME_PAGE, FILE_FIELDS, FOLDER_MIME, GdFile, GdFileList,
     GoogleDriveProvider, OP_ID_PROPERTY, OP_MOVED_PROPERTY, REPLACED_CHECK_MAX_AGE,
     REPLACED_WORK_ATTEMPTS, REPLACED_WORK_PER_POLL, WalkFrom, bare_change, epoch_millis_now,
     escape_query, is_google_native_non_folder, moved_mark, names_the_path_first, oauth,
@@ -1187,20 +1187,41 @@ impl GoogleDriveProvider {
             .collect()
     }
 
-    /// Whether this provider made a folder named `name` whose check is
-    /// owed. The name can then stand for a folder that another device
-    /// made first, which the own one joins
-    /// ([`Self::own_folders_that_join`]), and a walk from the folder
-    /// above it reads which one it stands for. With none, no folder
-    /// joins a folder of that name.
-    pub(super) fn owes_the_check_of_a_folder_named(&self, name: &str) -> bool {
-        self.twin_state()
-            .made
-            .values()
-            .any(|made| match &made.record {
-                TwinRecord::NewFolder(record) => record.name == name && record.id.is_some(),
-                _ => false,
+    /// Whether this provider made a folder on the way to `path`, `path`
+    /// included, whose check is owed. The name can then stand for a folder
+    /// that another device made first, which the own one joins
+    /// ([`Self::own_folders_that_join`]), and only a walk from the folder
+    /// above it reads which one it stands for.
+    pub(super) fn owes_the_check_of_a_folder_on(&self, path: &str) -> bool {
+        let owed: Vec<(String, String)> = (self.twin_state().made.values())
+            .filter_map(|made| match &made.record {
+                TwinRecord::NewFolder(record) if record.id.is_some() => {
+                    Some((record.parent_id.clone(), record.name.clone()))
+                }
+                _ => None,
             })
+            .collect();
+        if owed.is_empty() {
+            return false;
+        }
+        let Ok(root_id) = self.require_root_id() else {
+            return true;
+        };
+        let ids = (self.id_by_path.lock()).unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut above = Some(root_id);
+        let mut walked = String::new();
+        path.split('/').any(|name| {
+            // With no id for the folder above, the name alone says it.
+            let is_owed = (owed.iter()).any(|(parent, made)| {
+                made == name && above.as_ref().is_none_or(|above| above == parent)
+            });
+            if !walked.is_empty() {
+                walked.push('/');
+            }
+            walked.push_str(name);
+            above = ids.get(&walked).cloned();
+            is_owed
+        })
     }
 
     /// Whether `file` is the object of a create of a file by this
@@ -1435,7 +1456,7 @@ impl GoogleDriveProvider {
                     }
                     match known.map_or_else(
                         || {
-                            self.resolve_folder_id(&folder, WalkFrom::Confirmed(FOLDER_ID_TRUST))
+                            self.resolve_folder_id(&folder, WalkFrom::Confirmed)
                                 .map(|resolved| resolved.map(|(id, _)| id))
                         },
                         |id| Ok(Some(id)),

@@ -4370,6 +4370,7 @@ fn the_whole_table_of_orders_on_google_drive() {
     a_file_that_nobody_removed_counts(Part::All);
     what_goes_into_a_cloud_folder_that_leaves(Part::All);
     two_files_stay_when_a_move_has_no_answer(Part::All);
+    two_devices_make_one_new_folder(Part::All);
     a_write_with_the_old_date_goes_up_when_its_folder_took_a_name(Part::All);
     a_list_and_a_rename_of_this_device(Part::All);
     a_save_with_no_answer_that_lands_in_the_trash(Part::All);
@@ -13137,5 +13138,160 @@ fn a_daemon_that_adopts_its_folder_in_the_cloud_writes_no_id_to_the_log() {
     assert_eq!(
         vapor_shared::logging::given_out::find(&format!("identity={adopted}")),
         Some(adopted)
+    );
+}
+
+/// The files of the cloud folder `from` go into the folder `to` of the same name, as the
+/// other device moves them when its folder is the later one.
+fn the_other_device_gives_way(book: &mut Book, from: &str, to: &str) {
+    let of = |book: &Book, parent: &str| -> Vec<(String, String, bool)> {
+        let children = book.children(parent).into_iter();
+        let live = children.filter(|child| !child.trashed);
+        live.map(|child| (child.id.clone(), child.name.clone(), child.folder))
+            .collect()
+    };
+    for (id, name, is_folder) in of(book, from) {
+        let there = (of(book, to).into_iter())
+            .find(|(_, other, other_is_folder)| *other == name && is_folder && *other_is_folder);
+        match there {
+            Some((there, ..)) => the_other_device_gives_way(book, &id, &there),
+            None => book.objects.get_mut(&id).expect("the child").parent = to.to_string(),
+        }
+        book.note_tree(&id);
+    }
+    book.objects.get_mut(from).expect("the folder").trashed = true;
+    book.note_tree(from);
+}
+
+/// This device and another one make the same new folder, and the first files of both are
+/// on their way. The folder that was made first stays, and the device of the later one
+/// moves its files over. The other device comes in after each number of requests, so
+/// before the first look of this one, between the look and the folder, and long after.
+fn two_devices_make_one_new_folder(part: Part) {
+    let made_by_vapor =
+        || BTreeMap::from([("vaporMade".to_string(), "the-other-device".to_string())]);
+    let (mut wrong, mut ours_stayed, mut theirs_stayed) = (String::new(), 0, 0);
+    for order in (0..100).filter(|order| part.takes(*order, 12)) {
+        let mut run = Run::in_sync_after(order as u64 + 1);
+        let mut expected = run.both_sides().0;
+        for file in 0..6 {
+            let (path, body) = (
+                format!("fresh/deep/own{file}.txt"),
+                format!("own h{file:05}"),
+            );
+            run.step(Who::Here, &write(&path, &body));
+            expected.push((path, body));
+        }
+        let pass = |run: &mut Run, mut requests: usize| {
+            for _ in 0..4_000 {
+                if requests == 0 {
+                    return;
+                }
+                if run.grant(false) {
+                    requests -= 1;
+                } else if !run.waits_for_a_worker(None) {
+                    run.tick(250);
+                }
+            }
+        };
+        pass(&mut run, order % 34);
+        let (theirs, deep) = {
+            let mut book = run.drive.book();
+            let theirs = book.make(ROOT, "fresh", true, Vec::new(), made_by_vapor());
+            let deep = book.make(&theirs, "deep", true, Vec::new(), made_by_vapor());
+            book.note_tree(&theirs);
+            (theirs, deep)
+        };
+        for (file, folder) in [&theirs, &deep, &theirs, &deep].into_iter().enumerate() {
+            let (name, body) = (format!("their{file}.txt"), format!("own c{file:05}"));
+            let mut book = run.drive.book();
+            let id = book.make(
+                folder,
+                &name,
+                false,
+                body.clone().into_bytes(),
+                BTreeMap::new(),
+            );
+            book.note(&id);
+            drop(book);
+            let above = if *folder == deep {
+                "fresh/deep"
+            } else {
+                "fresh"
+            };
+            expected.push((format!("{above}/{name}"), body));
+            pass(&mut run, order % 5);
+        }
+        let folders = |run: &Run| -> Vec<(u64, String)> {
+            let book = run.drive.book();
+            let all = book.children(ROOT).into_iter();
+            let live = all.filter(|one| one.name == "fresh" && !one.trashed);
+            live.map(|one| (one.made_ms, one.id.clone())).collect()
+        };
+        run.run_for(20_000);
+        let mut both = folders(&run);
+        both.sort();
+        if let [(_, first), (_, later)] = &both[..]
+            && *later == theirs
+        {
+            the_other_device_gives_way(&mut run.drive.book(), later, first);
+        }
+        run.run_for(300_000);
+        run.rest("the merge");
+        run.asks_for_a_scan();
+        run.rest("the scan");
+        expected.sort();
+        let ((here, there), left) = (run.both_sides(), folders(&run));
+        match &left[..] {
+            [(_, id)] if *id == theirs => theirs_stayed += 1,
+            [_] => ours_stayed += 1,
+            _ => {}
+        }
+        if here != expected || there != expected || left.len() != 1 {
+            wrong += &format!("\n{order}: {left:?}\nhere {here:?}\nthere {there:?}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+    assert!(
+        ours_stayed > 0 && theirs_stayed > 0,
+        "{ours_stayed} {theirs_stayed}"
+    );
+}
+
+#[test]
+fn two_devices_that_make_one_new_folder_end_with_one_folder_and_every_file() {
+    // With [`ORDERS`] the test runs each order, as the release gate does.
+    two_devices_make_one_new_folder(match std::env::var(ORDERS) {
+        Ok(_) => Part::All,
+        Err(_) => Part::TierOne,
+    });
+}
+
+/// Many small files in deep folders. Each one costs the planner a list for its name, the
+/// upload another one, and a share of the one that looks after its folders. The way to
+/// the folder costs nothing more, however deep it is. Only the looks that start together
+/// in folders that nobody looked at for a minute walk it, each one for itself.
+#[test]
+fn small_files_in_deep_folders_cost_few_lists() {
+    let mut run = Run::in_sync();
+    let mut lists_for = |batch: usize, files: usize| {
+        run.told.lock().expect("lines").clear();
+        for file in 0..files {
+            let path = format!("deep/a/b/c/d/e{}/f{batch}-{file}.txt", file % 6);
+            run.step(Who::Here, &write(&path, &format!("own h{batch}{file:04}")));
+        }
+        run.rest("the files are up");
+        let told = run.told.lock().expect("lines");
+        let lists = |line: &&String| line.trim_start().starts_with("GET files '");
+        told.iter().filter(lists).count()
+    };
+    let new = lists_for(1, 48);
+    assert!(new <= 4 * 48, "{new} lists for 48 files in new folders");
+    // One file in each folder, and the others right after it.
+    lists_for(2, 6);
+    let known = lists_for(3, 48);
+    assert!(
+        known <= 3 * 48,
+        "{known} lists for 48 files in known folders"
     );
 }

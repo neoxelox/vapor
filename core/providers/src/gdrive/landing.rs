@@ -24,7 +24,8 @@
 //! ([`GoogleDriveProvider::look_up`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use vapor_shared::ProviderErrorKind;
@@ -91,6 +92,18 @@ pub(super) struct Landings {
     /// Held by the one write that asks. The writes that wait for it find its
     /// answer.
     asking: Mutex<()>,
+    /// The count of the provider that moves when a folder loses its trust
+    /// ([`GoogleDriveProvider::trust_folder`]).
+    trust_changes: Arc<AtomicU64>,
+}
+
+/// A folder that a question found at its path.
+struct Confirmed {
+    /// What the count of the lost trusts was before the question went out.
+    seen: u64,
+    path: String,
+    id: String,
+    asked_at: Instant,
 }
 
 #[derive(Default)]
@@ -108,6 +121,8 @@ struct LandingState {
     /// The paths under which a write found no folder, or got no answer. The
     /// cache of the provider still trusts the folders on their way.
     doubts: Vec<RemotePath>,
+    /// The folders that the last questions found, for the cache of the provider.
+    confirmed: Vec<Confirmed>,
     /// The op-ids of the writes that got no answer, in this run or before the start of
     /// the daemon. One that landed leaves when a look finds it, and one that Drive
     /// never made stays. There is no limit: without its op-id a write in the trash
@@ -172,6 +187,13 @@ fn no_outcome(error: ProviderError) -> ProviderError {
 }
 
 impl Landings {
+    pub(super) fn new(trust_changes: Arc<AtomicU64>) -> Self {
+        Self {
+            trust_changes,
+            ..Self::default()
+        }
+    }
+
     fn state(&self) -> MutexGuard<'_, LandingState> {
         self.state
             .lock()
@@ -290,13 +312,28 @@ impl Landings {
     ) -> Result<bool, ProviderError> {
         let (places, folders) = self.state().take_those_that_fit(place);
         let asked_at = crate::time::instant();
+        let seen = self.trust_changes.load(Ordering::SeqCst);
         match the_list_shows(handle, &folders) {
             Ok(shown) => {
                 let mut state = self.state();
                 (state.there).retain(|_, at| asked_at.saturating_duration_since(*at) < KEPT_FOR);
                 for there in places.iter().filter(|place| place.is_in(&shown)) {
+                    let mut path = String::new();
                     for folder in there.on_the_way.iter().flatten() {
-                        state.there.insert(folder.id.clone(), asked_at);
+                        let is_new =
+                            state.there.insert(folder.id.clone(), asked_at) != Some(asked_at);
+                        if !path.is_empty() {
+                            path.push('/');
+                        }
+                        path.push_str(&folder.name);
+                        if is_new {
+                            state.confirmed.push(Confirmed {
+                                seen,
+                                path: path.clone(),
+                                id: folder.id.clone(),
+                                asked_at,
+                            });
+                        }
                     }
                 }
                 if place.is_in(&shown) {
@@ -414,12 +451,28 @@ impl GoogleDriveProvider {
 
     /// Ends the trust in the folders above each write that found no folder or
     /// got no answer: a look that trusted them would find the object in the
-    /// trash and call it live.
-    pub(super) fn drop_what_a_landing_doubts(&self) {
-        let doubts = std::mem::take(&mut self.landings.state().doubts);
+    /// trash and call it live. The folders that the other questions found are
+    /// trusted from their time on, so the next upload walks no path that the last
+    /// one just showed. A folder that lost its trust since the question, by the
+    /// feed or by a look, stays without it.
+    pub(super) fn take_in_what_landings_found(&self) {
+        let (doubts, confirmed) = {
+            let mut state = self.landings.state();
+            (
+                std::mem::take(&mut state.doubts),
+                std::mem::take(&mut state.confirmed),
+            )
+        };
         for object in doubts {
             if let Some(top) = object.as_str().split('/').next() {
                 self.distrust_folders_at(top);
+            }
+        }
+        for folder in confirmed {
+            // The name of a folder just made can stand for another one, which
+            // only a walk finds.
+            if !self.owes_the_check_of_a_folder_on(&folder.path) {
+                self.trust_folder(folder.seen, &folder.path, &folder.id, folder.asked_at);
             }
         }
     }

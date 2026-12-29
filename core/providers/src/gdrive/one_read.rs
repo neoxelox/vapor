@@ -1,0 +1,95 @@
+//! One read for the looks that need the same folder at the same moment.
+//!
+//! The files of a burst are looked for together, one on each lane. When nobody
+//! looked at their folder for a while, each of these looks would walk the path to
+//! it for itself: a list for each level, times the number of lanes.
+
+use std::collections::BTreeMap;
+use std::sync::{Condvar, Mutex, MutexGuard};
+
+/// The folders that are read at this moment, by their path.
+#[derive(Default)]
+pub(super) struct FolderReads {
+    state: Mutex<State>,
+    ended: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    /// The number of the read of each path.
+    under_way: BTreeMap<String, u64>,
+    next: u64,
+}
+
+/// The read of one folder. It ends with this value, also when the request
+/// failed.
+pub(super) struct FolderRead<'a> {
+    reads: &'a FolderReads,
+    path: String,
+}
+
+impl FolderReads {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The caller reads the folder `path` when nobody does. Otherwise this waits
+    /// for the end of that read and gives `None`: the folder is confirmed then, or
+    /// the caller reads it too. It waits one time only, so the looks at a folder
+    /// that is not there do not stand in a line.
+    pub(super) fn read_or_wait(&self, path: &str) -> Option<FolderRead<'_>> {
+        let mut state = self.state();
+        let Some(number) = state.under_way.get(path).copied() else {
+            let number = state.next;
+            state.next += 1;
+            state.under_way.insert(path.to_string(), number);
+            return Some(FolderRead {
+                reads: self,
+                path: path.to_string(),
+            });
+        };
+        while state.under_way.get(path) == Some(&number) {
+            state = self
+                .ended
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        None
+    }
+}
+
+impl Drop for FolderRead<'_> {
+    fn drop(&mut self) {
+        self.reads.state().under_way.remove(&self.path);
+        self.reads.ended.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn a_look_waits_for_the_read_that_is_under_way_and_no_longer() {
+        let reads = FolderReads::default();
+        let first = reads.read_or_wait("docs").expect("nobody reads it");
+        // Another folder goes on next to it.
+        drop(reads.read_or_wait("docs/deep").expect("nobody reads it"));
+        let is_over = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    // One that starts late finds nobody, and reads by itself.
+                    drop(reads.read_or_wait("docs"));
+                    assert!(is_over.load(Ordering::SeqCst), "the first read goes on");
+                });
+            }
+            is_over.store(true, Ordering::SeqCst);
+            drop(first);
+        });
+        assert!(reads.read_or_wait("docs").is_some(), "nobody reads it");
+    }
+}

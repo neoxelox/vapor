@@ -2774,9 +2774,10 @@ file at the place of a folder, and a folder in it is another one than the
 index knows, the user is asked, as for a folder that never synced.
 
 There is one gap: Google Drive takes an upload into a folder that the
-provider found up to 5 seconds before by its id (`FOLDER_WRITE_TRUST`), and
-when another device moved the folder in these seconds, a new folder whose
-file goes up then counts as the moved one.
+provider knows by its id. When another device moved the folder, and the feed
+did not tell it yet, a new folder whose file goes up then counts as the moved
+one. In the minute after each transfer Vapor reads the feed every 5 seconds, and
+no folder is trusted for longer than 60 seconds (`FOLDER_ID_TRUST`).
 
 A folder that another device puts in the trash in that time is no gap.
 Google Drive takes a write for an object in the trash, and makes a new file
