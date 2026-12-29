@@ -370,6 +370,7 @@ func aMessageReadsTheStatusAlone() {
   // The setting that the last whole read found can be another one by now.
   var expected = reading(.running, .sample(runState: "paused"))
   expected.service.autoLaunchEnabled = nil
+  expected.isForAMessage = true
   #expect(reads.readings.last == expected)
 }
 
@@ -411,6 +412,8 @@ func aMessageReadsTheServiceTooWhenThatReadIsOld() {
     reads.send("state")
     reads.drain()
     #expect(reads.controller.operations == operations, "at \(time)")
+    // Messages that never end take no read of the timer away.
+    #expect(reads.readings.last?.isForAMessage == (operations.count == 1), "at \(time)")
   }
 }
 
@@ -427,6 +430,7 @@ func aMessageOfADaemonThatStartsOrEndsIsFollowedUntilItHasArrived() {
   reads.drain()
   #expect(reads.readings.last?.service.health == .stoppedExpected)
   #expect(reads.readings.last?.isFollowedUp == false)
+  let count = reads.readings.count
 
   // A terminal starts it again.
   reads.controller.healths = [.running]
@@ -435,6 +439,17 @@ func aMessageOfADaemonThatStartsOrEndsIsFollowedUntilItHasArrived() {
   reads.drain()
   #expect(reads.readings.last?.status == .sample())
   #expect(reads.readings.last?.isFollowedUp == false)
+  #expect(
+    reads.readings.dropFirst(count).map(\.isForAMessage) == [true, true],
+    "also the read that follows")
+
+  // An action of the user next to a message is no read for the message.
+  reads.controller.statuses = [nil, .sample()]
+  reads.send("state")
+  reads.queue.sync {}
+  reads.monitor.readNow()
+  reads.drain()
+  #expect(reads.readings.last?.isForAMessage == false)
 }
 
 @Test

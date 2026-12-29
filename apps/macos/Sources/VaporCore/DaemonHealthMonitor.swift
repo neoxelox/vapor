@@ -16,6 +16,9 @@ public struct DaemonReading: Equatable, Sendable {
   /// Another read follows within seconds, because the daemon was
   /// between two states in this one.
   public var isFollowedUp: Bool
+  /// Only a message of the daemon asked for this read. A command in a
+  /// terminal can be the cause, and it can still be at work.
+  public var isForAMessage: Bool
 
   public init(
     service: ServiceStatusSnapshot,
@@ -23,7 +26,8 @@ public struct DaemonReading: Equatable, Sendable {
     profiles: [SyncProfile]? = nil,
     questions: OpenQuestionList? = OpenQuestionList(),
     loginItemIsBlocked: Bool = false,
-    isFollowedUp: Bool = false
+    isFollowedUp: Bool = false,
+    isForAMessage: Bool = false
   ) {
     self.service = service
     self.status = status
@@ -31,6 +35,7 @@ public struct DaemonReading: Equatable, Sendable {
     self.questions = questions
     self.loginItemIsBlocked = loginItemIsBlocked
     self.isFollowedUp = isFollowedUp
+    self.isForAMessage = isForAMessage
   }
 
   /// There are profiles, and each one is switched off. The status has
@@ -117,6 +122,7 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
   private struct Request {
     let id = UUID()
     let startedAt: TimeInterval
+    let isForAMessage: Bool
     let isSettled: Settled
   }
 
@@ -404,28 +410,35 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
     }
     let lastRequest = self.lastRequest
     let start = clock()
-    guard let service, service.status.health == .running, start - service.readAt < interval,
+    // It is time for the read of the timer. Without this, messages that
+    // come all the time would put it off for as long as a sync lasts.
+    if let service, start - service.readAt >= interval {
+      serve { reading, _ in reading.isSettled }
+      return
+    }
+    guard let service, service.status.health == .running,
       let status = try? manager.daemonStatus()
     else {
       // A daemon that starts or ends takes a moment to get there.
-      serve { reading, _ in reading.isSettled }
+      serve(forAMessage: true) { reading, _ in reading.isSettled }
       return
     }
     // The setting can have changed since, and the app reads it from the
     // file itself.
     var known = service.status
     known.autoLaunchEnabled = nil
-    take(known, .success(status), since: start, lastRequest: lastRequest)
+    take(known, .success(status), since: start, lastRequest: lastRequest, isForAMessage: true)
     restartTimer()
   }
 
   /// Reads for a new request. One that needs more reads starts the waits
   /// between them again, for every request that is open.
-  private func serve(_ isSettled: @escaping Settled) {
+  private func serve(forAMessage isForAMessage: Bool = false, _ isSettled: @escaping Settled) {
     guard !isStopped, !isPaused else {
       return
     }
-    let request = Request(startedAt: clock(), isSettled: isSettled)
+    let request = Request(
+      startedAt: clock(), isForAMessage: isForAMessage, isSettled: isSettled)
     open.append(request)
     read()
     if open.last?.id == request.id {
@@ -442,12 +455,14 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
     }
     let lastRequest = self.lastRequest
     let start = clock()
+    let isForAMessage = !open.isEmpty && open.allSatisfy(\.isForAMessage)
     do {
       let service = try manager.serviceStatus()
       self.service = (service, start)
       follow(service.messages)
       let answer = service.health == .running ? Result { try manager.daemonStatus() } : nil
-      take(service, answer, since: start, lastRequest: lastRequest)
+      take(
+        service, answer, since: start, lastRequest: lastRequest, isForAMessage: isForAMessage)
     } catch {
       open.removeAll { start - $0.startedAt >= VaporConstants.Daemon.effectWaitSeconds }
       logger.error(
@@ -468,14 +483,15 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
   /// Gives what a read that began at `start` found.
   private func take(
     _ service: ServiceStatusSnapshot, _ answer: Result<DaemonStatusSnapshot, any Error>?,
-    since start: TimeInterval, lastRequest: Int
+    since start: TimeInterval, lastRequest: Int, isForAMessage: Bool
   ) {
     open.removeAll { start - $0.startedAt >= VaporConstants.Daemon.effectWaitSeconds }
     var reading = DaemonReading(
       service: service, status: try? answer?.get(), profiles: readProfiles(),
       // A terminal can turn the setting off, and the item of the app
       // stays until its next start.
-      loginItemIsBlocked: service.autoLaunchEnabled == true && manager.loginItemIsBlocked())
+      loginItemIsBlocked: service.autoLaunchEnabled == true && manager.loginItemIsBlocked(),
+      isForAMessage: isForAMessage)
     if let status = reading.status {
       reading.questions = questions(for: status)
     }

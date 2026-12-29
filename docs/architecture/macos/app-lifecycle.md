@@ -276,6 +276,12 @@ arrived, as after an action. Messages that come during a read give one
 more read. So an app with no window starts one process for a change of the
 state, and none for a file that syncs.
 
+A read that only a message caused shows what it finds and starts nothing.
+When a terminal sets the first profile up while the app is open, the app
+registers its jobs and its login item at the next read of the timer, and
+not at the message: the terminal can still register the same jobs at that
+moment, and two installs at one time fail.
+
 The first read after an action can come too early: a daemon that just
 started does not answer yet. The monitor then reads again after 1, 2,
 4, 8, and 8 seconds, and stops as soon as the daemon shows where it
