@@ -4023,16 +4023,19 @@ impl StagedExecutor {
                                 .as_ref()
                                 .and_then(|seen| seen.id.as_deref());
                             the_user_removed_the_folder_with(state_db, &plan.local_path, id, now);
-                            if let Err(error) =
-                                make_kept_folder_again(env.local_root, &plan.local_path)
-                            {
-                                crate::logging::warning(
+                            match make_kept_folder_again(env.local_root, &plan.local_path) {
+                                Ok(()) if is_a_folder_here(env.local_root, &plan.local_path) => {
+                                    env.local_echoes.note_put(&plan.local_path);
+                                }
+                                // Something else has a name on its way.
+                                Ok(()) => {}
+                                Err(error) => crate::logging::warning(
                                     "Could not make a folder again that the cloud kept",
                                     &[
                                         ("path", plan.local_path.display().to_string()),
                                         ("error", error),
                                     ],
-                                );
+                                ),
                             }
                             crate::logging::info(
                                 "Kept a cloud folder: it holds files that do not sync",
@@ -5180,6 +5183,12 @@ impl StagedExecutor {
         };
         match StreamingFileHash::open(&plan.local_path, env.hash_algorithm) {
             Ok(hasher) => {
+                // The file is here, and no report has to say so: a scan can
+                // find it. On a volume that folds case, the open also finds a
+                // file with another spelling.
+                if crate::name_collision::exactly_present(&plan.local_path) {
+                    env.local_echoes.note_put(&plan.local_path);
+                }
                 plan.hashed_local_state =
                     metadata.map(|metadata| (metadata.len(), LocalVersion::of(&metadata)));
                 Ok(Some(self.dispatch_hash(

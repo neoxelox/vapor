@@ -1116,12 +1116,13 @@ fn a_folder_that_vapor_made_again_leaves_the_cloud_when_the_user_removes_it() {
     for came in [Came::Down, Came::ByARename, Came::InARenamedFolder] {
         for leaves in ["in", "in/sub"] {
             let before: &[(&str, &[u8])] = &[("x.txt", STAYS.1), ("was/sub/b.txt", CAME[1].1)];
-            let mut device = Device::synced_on(SyncMode::TwoWay, before, true);
-            device.cloud.book().folders_have_ids = true;
-            device.start();
-            device.converge_in_steps_of(1_000);
-            let waker = Arc::new(TickWaker::default());
-            (device.running().runtime).enable_transfer_workers(Some(waker.clone()));
+            // With an id for each object the cloud says one thing of a folder that
+            // got another name, and Vapor renames it as one.
+            let ids = match came {
+                Came::InARenamedFolder => Ids::ForEachObject,
+                Came::Down | Came::ByARename => Ids::ForFolders,
+            };
+            let (mut device, waker) = device_that_synced(before, ids);
             device.cloud.book().download_fails = Some(name.to_string());
             std::fs::create_dir_all(device.cloud.root.join("in/sub")).expect("a folder");
             device.cloud.create(name, body);
@@ -1130,6 +1131,7 @@ fn a_folder_that_vapor_made_again_leaves_the_cloud_when_the_user_removes_it() {
                 let begins = device.cloud.book().download_begins.passes();
                 begins > 0 && !retry.expect("read").is_empty() && !device.local("in").exists()
             });
+            let taken_back_at_ms = device.now_ms;
 
             let mut stays = vec![("was/sub/b.txt", CAME[1].1), ("x.txt", STAYS.1)];
             let lands = match came {
@@ -1144,19 +1146,27 @@ fn a_folder_that_vapor_made_again_leaves_the_cloud_when_the_user_removes_it() {
                     "in/sub/x.txt"
                 }
                 Came::InARenamedFolder => {
-                    device.cloud.remove(name);
-                    std::fs::remove_dir_all(device.cloud.root.join("in")).expect("empty");
-                    give_the_folder_another_name_in_the_cloud(
-                        &device,
-                        Ids::ForFolders,
-                        "was",
-                        "in",
-                    );
+                    device.cloud.remove_folder("in");
+                    // Vapor renames a folder as one only when no work waits at
+                    // its new name.
+                    wait_until(&mut device, &waker, has_no_work);
+                    give_the_folder_another_name_in_the_cloud(&device, ids, "was", "in");
                     stays.remove(0);
                     "in/sub/b.txt"
                 }
             };
             wait_until(&mut device, &waker, |device| device.has_row(lands));
+            let renamed_to = (device.runtime().local_echoes)
+                .own_rename_that_made(&device.local(lands), timestamp_ms(device.now_ms))
+                .map(Path::to_path_buf);
+            let way = match came {
+                Came::Down => None,
+                Came::ByARename => Some(device.local(lands)),
+                Came::InARenamedFolder => Some(device.local("in")),
+            };
+            if renamed_to != way {
+                wrong += &format!("\n{came:?}, {leaves}: came by {renamed_to:?}");
+            }
             let echoes = device.running().suppressed_echoes;
             for _ in 0..4 {
                 // A watcher tells of a folder again for each entry that comes into it.
@@ -1173,6 +1183,7 @@ fn a_folder_that_vapor_made_again_leaves_the_cloud_when_the_user_removes_it() {
 
             let aside = device.watch_root.with_file_name("aside");
             moved(&mut device, &place, &aside);
+            assert_that_the_record_lives(&device, taken_back_at_ms);
             wait_until(&mut device, &waker, has_no_work);
             let stays: Vec<_> = (stays.iter())
                 .map(|(name, body)| (name.to_string(), body.to_vec()))
@@ -1183,4 +1194,197 @@ fn a_folder_that_vapor_made_again_leaves_the_cloud_when_the_user_removes_it() {
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// A device with `before` in sync. Workers do the requests.
+fn device_that_synced(before: &[(&str, &[u8])], ids: Ids) -> (Device, Arc<TickWaker>) {
+    let mut device = Device::synced_on(SyncMode::TwoWay, before, ids != Ids::ForEachObject);
+    device.cloud.book().folders_have_ids = ids == Ids::ForFolders;
+    device.start();
+    device.converge_in_steps_of(1_000);
+    let waker = Arc::new(TickWaker::default());
+    (device.running().runtime).enable_transfer_workers(Some(waker.clone()));
+    (device, waker)
+}
+
+/// Ticks until `done`, and the watcher tells of nothing in that time.
+fn wait_with_no_report(
+    device: &mut Device,
+    waker: &TickWaker,
+    mut done: impl FnMut(&Device) -> bool,
+) {
+    crate::test_wait::until("the device gets there", || {
+        let step = match device.runtime().staged_executor.waits_for_a_worker() {
+            true => 0,
+            false => 1_000,
+        };
+        device.now_ms += step;
+        device.cloud.book().now_ms = device.now_ms;
+        let (now, host) = (timestamp_ms(device.now_ms), device.host);
+        let running = device.running();
+        running.clock.advance(Duration::from_millis(step));
+        (running.runtime.tick_with_inputs(now, host)).expect("runtime tick");
+        let is_done = done(device);
+        if !is_done {
+            waker.wait_for_a_worker(Duration::from_millis(100));
+        }
+        is_done
+    });
+    let root = device.watch_root.clone();
+    device.running().watched = local_tree_state(&root);
+}
+
+/// Ticks until Vapor gave the folder `from` the name `to`. The watcher of macOS names
+/// the folder then, and nothing that is in it.
+fn vapor_renames(device: &mut Device, waker: &TickWaker, from: &str, to: &str) {
+    let places = [from, to].map(|name| device.local(name));
+    wait_with_no_report(device, waker, |_| places[1].exists() && !places[0].exists());
+    for place in &places {
+        device.report_local_event(place, FsEventKind::Renamed);
+    }
+}
+
+/// Another device removes the folder `in`, and gives the folder `was` its name. Both
+/// hold `sub/a.txt`. Vapor removes the first one here, and then renames the second one.
+/// What the user removes in it right then is no removal of Vapor.
+#[test]
+fn a_removal_in_a_folder_that_took_the_name_of_a_removed_one_goes_to_the_cloud() {
+    let mut wrong = String::new();
+    for leaves in ["in/sub/a.txt", "in/sub"] {
+        let before: [(&str, &[u8]); 3] = [
+            ("in/sub/a.txt", b"of the folder that goes"),
+            ("was/sub/a.txt", CAME[0].1),
+            ("was/x.txt", STAYS.1),
+        ];
+        let (mut device, waker) = device_that_synced(&before, Ids::ForEachObject);
+        device.cloud.remove_folder("in");
+        wait_until(&mut device, &waker, |device| !device.local("in").exists());
+        let removed_at_ms = device.now_ms;
+        wait_until(&mut device, &waker, has_no_work);
+        device.cloud.rename("was", "in");
+        vapor_renames(&mut device, &waker, "was", "in");
+        wait_until(&mut device, &waker, no_report_is_on_its_way);
+        let renamed_to = (device.runtime().local_echoes)
+            .own_rename_that_made(&device.local("in/sub/a.txt"), timestamp_ms(device.now_ms))
+            .map(Path::to_path_buf);
+        assert_eq!(renamed_to, Some(device.local("in")), "one rename");
+        let (place, aside) = (
+            device.local(leaves),
+            device.watch_root.with_file_name("aside"),
+        );
+        moved(&mut device, &place, &aside);
+        assert_that_the_record_lives(&device, removed_at_ms);
+        wait_until(&mut device, &waker, has_no_work);
+        let stays = [("in/x.txt".to_string(), STAYS.1.to_vec())];
+        if let Err(found) = holds(&mut device, &waker, &stays) {
+            wrong += &format!("\n{leaves}: {found}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Vapor removed a folder here, and the watcher tells of it only when another folder has
+/// the name: one that Vapor renamed, or one that the user made and a scan found. What only
+/// the first folder held is not there, and no user removed it. A third device just made a
+/// folder with such a name.
+#[test]
+fn a_late_report_of_a_removal_by_vapor_takes_nothing_out_of_the_cloud() {
+    for the_user_made_it in [false, true] {
+        let before: [(&str, &[u8]); 4] = [
+            ("in/gone/b.txt", CAME[1].1),
+            ("in/sub/a.txt", b"of the folder that goes"),
+            ("was/sub/a.txt", CAME[0].1),
+            ("was/x.txt", STAYS.1),
+        ];
+        let (mut device, waker) = device_that_synced(&before, Ids::ForEachObject);
+        device.cloud.remove_folder("in");
+        wait_with_no_report(&mut device, &waker, |device| !device.local("in").exists());
+        let removed_at_ms = device.now_ms;
+        let holds_then: [(&str, &[u8]); 2] = if the_user_made_it {
+            let new = device.local("in/sub/new.txt");
+            std::fs::create_dir_all(new.parent().expect("a folder")).expect("folders");
+            std::fs::write(&new, b"new").expect("file");
+            a_scan_of_everything_waits(&mut device);
+            wait_with_no_report(&mut device, &waker, |device| {
+                device.has_row("in/sub/new.txt")
+            });
+            device.cloud.remove_folder("was");
+            [("in/sub/new.txt", b"new"), ("in/sub/new.txt", b"new")]
+        } else {
+            device.cloud.rename("was", "in");
+            vapor_renames(&mut device, &waker, "was", "in");
+            [("in/sub/a.txt", CAME[0].1), ("in/x.txt", STAYS.1)]
+        };
+        let made = device.cloud.root.join("in/gone");
+        std::fs::create_dir_all(&made).expect("a folder of a third device");
+        assert_that_the_record_lives(&device, removed_at_ms);
+        for name in ["in/gone/b.txt", "in/gone", "in/sub/a.txt", "in/sub", "in"] {
+            let path = device.local(name);
+            device.report_local_event(&path, FsEventKind::Removed);
+        }
+        wait_until(&mut device, &waker, has_no_work);
+        assert!(made.is_dir(), "the user made it: {the_user_made_it}");
+        let mut stays = holds_then
+            .map(|(name, body)| (name.to_string(), body.to_vec()))
+            .to_vec();
+        stays.dedup();
+        assert_eq!(holds(&mut device, &waker, &stays), Ok(()));
+    }
+}
+
+/// A scan of the whole folder is due.
+fn a_scan_of_everything_waits(device: &mut Device) {
+    let scan = [(
+        device.watch_root.clone(),
+        PendingIntentKind::ReconcileSubtree,
+        timestamp_ms(device.now_ms),
+    )];
+    (device.running().runtime.state_db_mut())
+        .enqueue_intents_coalesced(&scan, crate::safeguards::IntentSource::Fresh)
+        .expect("a scan");
+}
+
+/// Another device removes the folder `in`, and Vapor removes it here. The user makes a
+/// file at the same place. The watcher names only the file, or a scan finds it, as
+/// after many changes at one time. Then the user removes the folder.
+#[test]
+fn a_removal_of_a_folder_that_the_user_made_again_goes_to_the_cloud() {
+    let cases = [
+        ("in", false),
+        ("in/sub", false),
+        ("in", true),
+        ("in/sub", true),
+    ];
+    for (leaves, a_scan_finds_it) in cases {
+        let before: [(&str, &[u8]); 2] = [("in/sub/a.txt", CAME[0].1), ("x.txt", STAYS.1)];
+        let (mut device, waker) = device_that_synced(&before, Ids::ForFolders);
+        device.cloud.remove_folder("in");
+        wait_until(&mut device, &waker, |device| {
+            !device.local("in").exists() && has_no_work(device)
+        });
+        let removed_at_ms = device.now_ms;
+        let new = device.local("in/sub/new.txt");
+        std::fs::create_dir_all(new.parent().expect("a folder")).expect("folders");
+        std::fs::write(&new, b"new").expect("file");
+        let root = device.watch_root.clone();
+        device.running().watched = local_tree_state(&root);
+        if a_scan_finds_it {
+            a_scan_of_everything_waits(&mut device);
+        } else {
+            device.report_local_event(&new, FsEventKind::Created);
+        }
+        wait_until(&mut device, &waker, |device| {
+            device.has_row("in/sub/new.txt") && has_no_work(device)
+        });
+        let (place, aside) = (
+            device.local(leaves),
+            device.watch_root.with_file_name("aside"),
+        );
+        moved(&mut device, &place, &aside);
+        assert_that_the_record_lives(&device, removed_at_ms);
+        wait_until(&mut device, &waker, has_no_work);
+        let stays = [("x.txt".to_string(), STAYS.1.to_vec())];
+        let case = format!("{leaves}, found by a scan: {a_scan_finds_it}");
+        assert_eq!(holds(&mut device, &waker, &stays), Ok(()), "{case}");
+    }
 }

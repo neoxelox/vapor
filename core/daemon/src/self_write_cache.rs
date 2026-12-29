@@ -341,6 +341,35 @@ impl SelfWriteCache {
         }
     }
 
+    /// The daemon put a whole folder at `path`. What it removed before in the folder that
+    /// had this name is over where the new folder has the same path. The other records
+    /// stay: the report of such a removal can still come.
+    fn note_put_with_all_in_it(&mut self, path: &Path) {
+        self.note_put(path);
+        self.forget_all_under(&path.to_string_lossy(), |key, kind| {
+            kind == SelfWriteKind::Delete
+                && std::fs::symlink_metadata(key).is_ok()
+                && crate::name_collision::exactly_present(Path::new(key))
+        });
+    }
+
+    /// Drops each record under the folder `key` that `is_over`.
+    fn forget_all_under(&mut self, key: &str, is_over: impl Fn(&str, SelfWriteKind) -> bool) {
+        let under = format!("{key}{}", std::path::MAIN_SEPARATOR);
+        let over: Vec<String> = (self.entries.range(under.clone()..))
+            .take_while(|(key, _)| key.starts_with(&under))
+            .filter(|(key, record)| is_over(key, record.kind))
+            .map(|(key, _)| key.clone())
+            .collect();
+        if over.is_empty() {
+            return;
+        }
+        for key in &over {
+            self.entries.remove(key);
+        }
+        (self.insertion_order).retain(|key| self.entries.contains_key(key));
+    }
+
     /// The caller saw that nothing is at `path` any more, so nothing is under it
     /// either. What comes there later is no write and no rename of the daemon,
     /// also when it looks the same: a file that the user puts back from the trash
@@ -348,18 +377,7 @@ impl SelfWriteCache {
     pub fn note_left(&mut self, path: &Path) {
         let key = path.to_string_lossy();
         self.forget(&key, SelfWriteKind::Write);
-        let under = format!("{key}{}", std::path::MAIN_SEPARATOR);
-        let writes: Vec<String> = (self.entries.range(under.clone()..))
-            .take_while(|(key, _)| key.starts_with(&under))
-            .filter(|(_, record)| record.kind == SelfWriteKind::Write)
-            .map(|(key, _)| key.clone())
-            .collect();
-        if !writes.is_empty() {
-            for key in &writes {
-                self.entries.remove(key);
-            }
-            (self.insertion_order).retain(|key| self.entries.contains_key(key));
-        }
+        self.forget_all_under(&key, |_, kind| kind == SelfWriteKind::Write);
         for rename in &mut self.renames {
             if path.starts_with(&rename.to) {
                 rename.left.insert(path.to_path_buf());
@@ -380,7 +398,7 @@ impl SelfWriteCache {
     /// to `to` on this device.
     pub fn record_rename(&mut self, from: &Path, to: &Path, now: SystemTime) {
         self.recorded_count += 1;
-        self.note_put(to);
+        self.note_put_with_all_in_it(to);
         if self.renames.len() >= OWN_RENAMES_MAX {
             self.renames.pop_front();
         }
@@ -798,6 +816,31 @@ mod tests {
         );
         cache.purge_expired(ts(late + window));
         assert!(cache.renames.is_empty());
+    }
+
+    #[test]
+    fn a_folder_that_takes_a_name_ends_the_deletions_of_the_paths_that_it_has() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let folder = temp.path().join("pack");
+        std::fs::create_dir_all(folder.join("sub")).expect("folders");
+        std::fs::write(folder.join("sub/a.txt"), b"a").expect("file");
+        let mut cache = SelfWriteCache::new();
+        let key = |name: &str| {
+            let path: std::path::PathBuf = name.split('/').collect();
+            temp.path().join(path).to_string_lossy().into_owned()
+        };
+        // Of the folder that had the name, and of one whose name begins alike.
+        let removed = ["pack", "pack/sub", "pack/sub/a.txt", "pack/sub/old.txt"];
+        for name in removed.into_iter().chain(["pack-2"]) {
+            cache.record_delete(key(name), ts(0));
+        }
+
+        cache.record_rename(&temp.path().join("later"), &folder, ts(1));
+
+        let still_vapors = |name: &&str| cache.matches_delete(&key(name), ts(2));
+        let left: Vec<_> = removed.into_iter().filter(still_vapors).collect();
+        assert_eq!(left, ["pack/sub/old.txt"], "its report can still come");
+        assert!(cache.matches_delete(&key("pack-2"), ts(2)));
     }
 
     #[test]

@@ -13834,9 +13834,10 @@ fn is_local_self_write_echo(
         return local_echoes.matches_delete(&key, now);
     };
 
-    // The path is here. A delete the daemon made at it is over: what
-    // is here now came after, and its removal will be a real one.
-    local_echoes.forget_delete(&key);
+    // The path is here, and so is each folder above it. A delete the daemon
+    // made at one of them is over: what is here now came after, and its
+    // removal will be a real one.
+    local_echoes.note_put(&event.path);
 
     // A write echo is the file exactly as the daemon applied it: the
     // size and the modification time the apply recorded. The op-id tag
@@ -38322,6 +38323,33 @@ mod tests {
         let history = cloud_only_questions(&fixture.runtime, true);
         assert_eq!(history.len(), 1);
         assert!(history[0].applied_at.is_some());
+    }
+
+    /// The answer removes the file in the cloud and the folder here. Before the
+    /// folder goes in the cloud, another file that does not sync comes into it.
+    /// So the cloud keeps the folder, and Vapor makes it here again.
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_of_a_folder_right_after_the_cloud_kept_it_is_one_of_the_user() {
+        let (mut fixture, plans, odd, question) = a_folder_kept_for_a_file_that_does_not_sync();
+        let answered_at_ms = fixture.now_ms;
+        (fixture.runtime.state_db_mut())
+            .resolve_decision(question.id, "remove", timestamp_ms(answered_at_ms))
+            .expect("resolve");
+        assert!(fixture.tick_until(100, |_| !plans.exists()));
+        let late = odd.with_file_name("late\\name");
+        std::fs::write(&late, b"cloud only").expect("the folder is still in the cloud");
+        assert!(fixture.tick_until(100, |_| plans.is_dir()), "it comes back");
+
+        vapor_platform::fs_ops::remove_empty_folder(&plans).expect("the user removes it");
+        fixture.record_local_event(&plans, FsEventKind::Removed, fixture.now_ms);
+        assert!(
+            fixture.tick_until(500, |_| plans.is_dir()),
+            "the cloud keeps it again, so it comes back"
+        );
+        let after_ms = fixture.now_ms - answered_at_ms;
+        assert!(after_ms < constants::self_write_cache::DEFAULT_TTL_MILLIS);
+        assert!(late.is_file());
     }
 
     /// The answer removes the files in the cloud. The folder on this device
