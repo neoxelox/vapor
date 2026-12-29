@@ -519,19 +519,42 @@ say() {
   fi
 }
 
+# Whether the pull request is a draft now. The message of a push says what it was at
+# the push. For a push and "ready" in one second GitHub started only the runs of the
+# push (2026-12-29), and the Macs waited for a "ready" that was over. With no answer
+# the message counts.
+is_a_draft() {
+  local gh="${VAPOR_SCOPE_GH:-gh}" now=""
+  [[ "${GITHUB_EVENT_NAME:-}:${VAPOR_SCOPE_DRAFT:-}" == pull_request:true ]] || return 1
+  if [[ "${VAPOR_SCOPE_PULL:-}" =~ ^[0-9]+$ && -n "${GITHUB_REPOSITORY:-}" ]] && command -v "$gh" >/dev/null 2>&1; then
+    now="$("$gh" api "repos/$GITHUB_REPOSITORY/pulls/$VAPOR_SCOPE_PULL" --jq .draft)" || now=""
+    now="${now%$'\r'}"
+    echo "[scope] GitHub says that this pull request is a draft now: ${now:-no answer}" >&2
+  fi
+  [[ "$now" != false ]]
+}
+
 # An answer with no text is no answer, whatever its status: the bash of
 # Git for Windows can end a `$( )` early with status 0. The job then runs
 # in full, so it never skips its work for such an answer.
 MODE="$(decide)"
 [[ -n "$MODE" ]] || MODE=full
+# The message of the push said "draft", and "ready" came before this job: it is the
+# run of "ready".
+AT_READY=false
+[[ "${GITHUB_EVENT_NAME:-}:${VAPOR_SCOPE_ACTION:-}" != pull_request:ready_for_review ]] || AT_READY=true
+DRAFT=false
+if is_a_draft; then
+  DRAFT=true
+elif [[ "${GITHUB_EVENT_NAME:-}:${VAPOR_SCOPE_DRAFT:-}" == pull_request:true ]]; then
+  AT_READY=true
+fi
 # Only the word `true` makes a job wait: with no answer it runs.
-if [[ "$OS:${GITHUB_EVENT_NAME:-}:${VAPOR_SCOPE_DRAFT:-}" == macos:pull_request:true && "$MODE" == full ]]; then
+if [[ "$OS:$DRAFT:$MODE" == macos:true:full ]]; then
   MODE=later
   say "$WORKFLOW on $OS: later. This pull request is a draft, and no Mac works for one. \`gh pr ready\` starts this job."
 fi
 RECORD=""
-AT_READY=false
-[[ "${GITHUB_EVENT_NAME:-}:${VAPOR_SCOPE_ACTION:-}" != pull_request:ready_for_review ]] || AT_READY=true
 if [[ "$MODE" == full ]] && reuses_a_pass; then
   if CODE="$(code_of_change)" && [[ -n "$CODE" ]]; then
     RECORD="vapor-$WORKFLOW-passed-$OS-$CODE"

@@ -915,6 +915,42 @@ no name of the branch|VAPOR_SCOPE_HEAD_REF|
 CHANGES
 }
 
+# A push and "ready" in one second: GitHub starts only the runs of the push, and
+# their message says that the pull request is a draft. The script asks what it is now.
+case_a_draft_that_is_ready_by_now() {
+  local workflow
+  main_repo ready-by-now
+  git_in "$repo" checkout --quiet -b change
+  merge_into "$repo" "$(git_in "$repo" rev-parse HEAD^)"
+  after_the_push() {
+    : >"$FAKE_GH_LOG"
+    run_in "$repo" "$WORKFLOW" "macos-latest ubuntu-latest windows-latest" GITHUB_EVENT_NAME=pull_request \
+      GITHUB_REPOSITORY=example/vapor VAPOR_SCOPE_HEAD_REF=change VAPOR_SCOPE_DRAFT=true \
+      VAPOR_SCOPE_ACTION=synchronize VAPOR_SCOPE_PULL=413 VAPOR_SCOPE_GH="$fake_gh" \
+      MAIN_CACHES="" WORKFLOW="$WORKFLOW" PR_HEAD="$(git_in "$repo" rev-parse change)" RUNS='.workflow_runs = []' "$@"
+  }
+  for workflow in lint test build; do
+    a_tested_main "$workflow"
+    expect_runners "$workflow, ready by now" "$(after_the_push IS_DRAFT=false)" \
+      full:macos-latest full:ubuntu-latest full:windows-latest
+    # The end of a line on Windows is no part of the answer.
+    expect_runners "$workflow, ready by now, with a carriage return" "$(after_the_push IS_DRAFT=false CARRIAGE_RETURN=1)" \
+      full:macos-latest full:ubuntu-latest full:windows-latest
+    expect_runners "$workflow, still a draft" "$(after_the_push IS_DRAFT=true)" \
+      later:ubuntu-latest full:ubuntu-latest full:windows-latest
+    expect_runners "$workflow with no answer" "$(after_the_push FAIL_AT=pull)" \
+      later:ubuntu-latest full:ubuntu-latest full:windows-latest
+    expect_runners "$workflow with no number" "$(after_the_push IS_DRAFT=false VAPOR_SCOPE_PULL=)" \
+      later:ubuntu-latest full:ubuntu-latest full:windows-latest
+  done
+  # It is the run of "ready" then: a tree that the draft tested is not repeated.
+  expect_runners "ready by now, on a tested tree" "$(after_the_push IS_DRAFT=false RUNS=. JOBS='del(.jobs[] | select(.name | contains("macos")))')" \
+    full:macos-latest tested:ubuntu-latest tested:ubuntu-latest
+  # Nobody asks when the message says that it is no draft.
+  after_the_push VAPOR_SCOPE_DRAFT=false >/dev/null
+  if grep -q pulls/413 "$FAKE_GH_LOG"; then fail "it asked about a pull request that is no draft"; fi
+}
+
 # The name of a job is what `main` requires, so the job of a Mac that waits has
 # another one. GitHub makes the name from this text.
 case_a_mac_that_waits_has_another_name() {
@@ -941,6 +977,7 @@ case_a_mac_that_waits_has_another_name() {
     grep -Fxq '    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]' "$file" ||
       fail "$workflow.yml does not start at ready"
     grep -Fxq '          VAPOR_SCOPE_DRAFT: ${{ github.event.pull_request.draft }}' "$file" || fail "$workflow.yml does not say what a draft is"
+    grep -Fxq '          VAPOR_SCOPE_PULL: ${{ github.event.pull_request.number }}' "$file" || fail "$workflow.yml does not name the pull request"
     grep -Fxq '          VAPOR_SCOPE_ACTION: ${{ github.event.action }}' "$file" || fail "$workflow.yml does not say what happened"
     grep -Fxq '          VAPOR_SCOPE_HEAD_REF: ${{ github.head_ref }}' "$file" || fail "$workflow.yml does not name the branch"
     # No step works for a mode that this test does not know.
@@ -976,6 +1013,7 @@ case "$2" in
   "$at/workflows/$WORKFLOW.yml/runs?event=pull_request&status=success&head_sha=${PR_HEAD:-none}&per_page=100")
     question=runs json="$(jq "${RUNS:-.}" "$ANSWERS/runs.json")"
     ;;
+  repos/example/vapor/pulls/413) question=pull json="{\"draft\": ${IS_DRAFT:-null}}" ;;
   "$at/runs/201/jobs?per_page=100") question=jobs json="$(jq "${JOBS:-.}" "$ANSWERS/jobs.json")" ;;
   *) question=unknown json="" ;;
 esac
@@ -1434,6 +1472,7 @@ CASES=(
   case_the_runner_of_each_job
   case_a_draft_waits_with_macos
   case_ready_repeats_nothing_on_the_same_tree
+  case_a_draft_that_is_ready_by_now
   case_a_mac_that_waits_has_another_name
   case_main_with_a_job_that_did_not_do_its_work
   case_main_with_a_part_that_did_not_do_its_work

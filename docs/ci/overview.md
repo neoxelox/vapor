@@ -320,6 +320,10 @@ Macs.
 - A change with nothing to do on macOS does not wait: its three checks are green
   in the draft, as for each pull request.
 - Only the word `true` of GitHub makes a Mac wait. With any other answer it runs.
+- When the message of a run says "draft", `scripts/scope.sh` asks GitHub what the
+  pull request is now. On 2026-12-29 a push and "ready" came in one second: GitHub
+  started the runs of the push alone, their message said "draft", and the Macs
+  waited for a "ready" that was over. With no answer the message counts.
 - A second "ready" with no push leaves the older green checks of the head there
   until the new ones report, and `test (macos-latest)` reports last. So nine green
   names count only when no run of the head goes on.

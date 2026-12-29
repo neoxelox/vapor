@@ -76,6 +76,7 @@ jobs:
           VAPOR_SCOPE_HEAD_REF: ${{ github.head_ref }}
           VAPOR_SCOPE_DRAFT: ${{ github.event.pull_request.draft }}
           VAPOR_SCOPE_ACTION: ${{ github.event.action }}
+          VAPOR_SCOPE_PULL: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ github.token }}
         run: ./scripts/scope.sh test macos-latest ubuntu-latest windows-latest >> "$GITHUB_OUTPUT"
 
