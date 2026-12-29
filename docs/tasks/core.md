@@ -77,10 +77,13 @@ says "design first" has more than one good answer: it goes through the
       and 20 of them are the end-to-end tests on macOS, which wait for the unit tests. The app
       tests in a guest take 75 minutes, and one of the two guest places is empty for 50 of them.
       Decided: each version is tested one time, the tag comes last, a small repair repeats only
-      what it can touch, and no run changes, loads, or litters the Mac of a contributor. Design
-      first, in rounds with the owner. Done when the spec has the owner's decisions, a pull
-      request is green in about 12 minutes, a release takes about one hour of waiting, and the
-      list of all tests is the same before and after. 2026-12-29.
+      what it can touch, and no run changes, loads, or litters the Mac of a contributor. Decided
+      on 2026-12-29: the app tests run on throwaway Macs of GitHub after a trial, a commit runs
+      no test on the Mac, the daemon tells the app what changed, and the large random search is a
+      fixed step between releases. The Google Drive tests stay off GitHub, because its logs are
+      public, and a check looks for private words before each upload. Done when the spec has the
+      owner's decisions, a pull request is green in about 12 minutes, a release takes about 95
+      minutes, and the list of all tests is the same before and after. 2026-12-29.
 - [ ] P-345 (improvement) Design with the owner, and build, updates from inside Vapor (owner,
       2026-12-26). It comes in `1.0.0-alpha.4`, after the repairs and the faster releases of
       `1.0.0-alpha.3` (owner, 2026-12-29). A button in the app finds the newest version,
@@ -93,6 +96,20 @@ says "design first" has more than one good answer: it goes through the
       needs P-341 first, so that an update never makes Vapor forget what it synced. Done when a
       Tier VM guest updates from the prerelease before with one button, keeps its folders,
       settings, and sync index, and installs nothing when the signature is wrong. 2026-12-29.
+- [ ] P-348 (improvement) Give the supervisor a process name of its own, `vapors` (owner,
+      2026-12-29), next to the app `Vapor`, the CLI `vapor`, and the daemon `vapord`. Today it is
+      the CLI that stays (`vapor service check --loop`), so Activity Monitor shows a process
+      "vapor" after Quit, and it looks as if Vapor still ran. The label `sh.arn.vapor.supervisor`
+      and the log file keep their names. It adds an executable to the bundle, so `AGENTS.md` §2.2
+      and §7.2, the packaging, the seal, and the uninstall change with it. An update has to hold:
+      the job file of `1.0.0-alpha.2` starts the CLI with the old arguments, and the new build
+      must work under it until the next ordinary start of the app writes the new job file
+      (`docs/operations/macos/launchagent-policy.md`). On the way back to an older build the job
+      names a program that is not there, so nothing watches the daemon until the app starts: find
+      an answer to that. Done when a Tier VM guest updates from `1.0.0-alpha.2` with one
+      supervisor at each moment, shows `vapors` after the next start of the app, restarts a
+      killed daemon before and after it, and goes back to the older build with a supervisor that
+      runs. 2026-12-29.
 - [ ] P-331 (speed) Ask Google Drive less often where a folder is. Small files moved at 1 to 2 a
       second, with the link and the processor almost idle. 97 % of the files were 256 KiB or
       smaller. After the full scan was over, each upload cost 9 to 13 list requests with the Mac
@@ -179,27 +196,30 @@ says "design first" has more than one good answer: it goes through the
       open in Office or LibreOffice), and `.claude/worktrees/`. (3) So do the parts of `.git`
       that only this device can use: `worktrees/`, `rr-cache/`, the `*.lock` files, and what
       agents write there, `refs/t3/` with `logs/refs/t3/` and `t3-checkpoint-indexes/` (T3 Code),
-      `refs/conductor-*/` (Conductor), and `cursor/` (Cursor). Each turn of an agent in a synced
-      project made Vapor scan the whole `.git` again. The commits still sync. Codex, Factory, and
-      the Conductor of today keep their worktrees in the home folder. Look up the other tools
-      first. (4) A built-in rule with a `/` inside works at the top of the synced folder only, so
-      `.yarn/cache/` and `.yarn/unplugged/` do nothing for a project in a folder below
-      (`expand_glob_patterns` in `core/daemon/src/path_filter.rs`). Each such rule needs `**/`
-      before it, and a test puts each one three folders deep. Left out on purpose, because the
-      name can be a person's own: `Lib/`, `db/`, `Debug/`, `Release/`, `cache/`, and `*.obj`,
-      which is also a 3D model. A tool that few people use gets no rule. A person puts such a
-      rule into a `.vaporignore`, which syncs. The constant, its Swift mirror,
-      `docs/product/ignore-rules.md`, and the e2e scenarios change together. A user who saved a
-      list of their own keeps it. A file that synced before a rule came stays on both sides. Done
-      when a new install syncs a folder `vendor`, leaves the others out at each depth, and a
-      commit in a project with 5 000 checkpoints makes no scan of its whole `.git`. 2026-12-29.
+      `refs/conductor-*/` (Conductor), and `cursor/` (Cursor). Also the names that live some
+      seconds: `t3-checkpoint-index-*` and `objects/tmp_objdir-*`, which is a folder of git
+      itself. Each turn of an agent in a synced project made Vapor scan the whole `.git` again.
+      The commits still sync. Codex, Factory, and the Conductor of today keep their worktrees in
+      the home folder. Look up the other tools first. (4) A built-in rule with a `/` inside works
+      at the top of the synced folder only, so `.yarn/cache/` and `.yarn/unplugged/` do nothing
+      for a project in a folder below (`expand_glob_patterns` in
+      `core/daemon/src/path_filter.rs`). Each such rule needs `**/` before it, and a test puts
+      each one three folders deep. Left out on purpose, because the name can be a person's own:
+      `Lib/`, `db/`, `Debug/`, `Release/`, `cache/`, and `*.obj`, which is also a 3D model. A
+      tool that few people use gets no rule. A person puts such a rule into a `.vaporignore`,
+      which syncs. The constant, its Swift mirror, `docs/product/ignore-rules.md`, and the e2e
+      scenarios change together. A user who saved a list of their own keeps it. A file that
+      synced before a rule came stays on both sides. Done when a new install syncs a folder
+      `vendor`, leaves the others out at each depth, and a commit in a project with 5 000
+      checkpoints makes no scan of its whole `.git`. 2026-12-29.
 - [ ] P-340 (gap) Give the numbers of a long sync: files done, files in all, bytes left, and the
       time left at the speed of now. The status has only the queue, which grows while the scan
       still finds files, so a first sync looks as if it went backwards. It also says "running"
       while no file moves. And the app calls a change stuck that only waits some seconds, as the
-      removal of a folder whose files leave first. Done when `vapor status --json` has these
-      numbers, says after some minutes without one finished file that nothing moves and why, and
-      the app can show both (`macos.md` M3-37). 2026-12-28.
+      removal of a folder whose files leave first, and "Retrying" a scan that only waits for its
+      turn. A scan that waits for a folder that is ignored by now goes at once. Done when `vapor
+      status --json` has these numbers, says after some minutes without one finished file that
+      nothing moves and why, and the app can show both (`macos.md` M3-37). 2026-12-28.
 - [ ] P-341 (gap) Prove that an update keeps everything, and build the first migration before the
       format of the state database changes. Decided on 2026-12-29
       (`docs/specs/2026-12-29-updates-keep-state.md`): an update from `1.0.0-alpha.2` or later
