@@ -1182,6 +1182,23 @@ enum PlanOutcome {
         failure: RetryFailureKind,
         message: String,
     },
+    /// The plan needed the cloud, and the cloud gave no answer.
+    NoAnswer { message: String },
+}
+
+impl PlanOutcome {
+    /// The plan of an intent ends at `error` of the cloud. `what` says what
+    /// the plan could not do.
+    fn failed_by(error: &ProviderError, what: &str) -> Self {
+        let message = format!("{what}: {}", error.message);
+        if error.unanswered {
+            return Self::NoAnswer { message };
+        }
+        Self::Fail {
+            failure: error.kind.retry_classification(),
+            message,
+        }
+    }
 }
 
 impl StagedExecutor {
@@ -2760,6 +2777,10 @@ impl StagedExecutor {
             }
             PlanOutcome::Fail { failure, message } => {
                 self.resolve_failure(app, state_db, &intent, failure, &message, now, report)?;
+                Ok(None)
+            }
+            PlanOutcome::NoAnswer { message } => {
+                self.resolve_no_answer(app, state_db, &intent, &message, now, report)?;
                 Ok(None)
             }
         }
@@ -5000,6 +5021,10 @@ impl StagedExecutor {
                 self.resolve_failure(app, state_db, intent, failure, &message, now, report)?;
                 return Ok(None);
             }
+            PlanOutcome::NoAnswer { message } => {
+                self.resolve_no_answer(app, state_db, intent, &message, now, report)?;
+                return Ok(None);
+            }
             // The folder holds a disk: the removal waits for it to
             // leave.
             PlanOutcome::Defer { delay, reason } => {
@@ -6971,10 +6996,26 @@ impl StagedExecutor {
             return Ok(());
         }
         if error.unanswered {
-            app.note_try_with_no_answer();
+            return self.resolve_no_answer(app, state_db, intent, &error.message, now, report);
         }
         let failure = error.kind.retry_classification();
         self.resolve_failure(app, state_db, intent, failure, &error.message, now, report)
+    }
+
+    /// A try that got no answer of the cloud: it is tried again, and the
+    /// runtime asks whether the cloud is away.
+    fn resolve_no_answer(
+        &mut self,
+        app: &mut DaemonApp,
+        state_db: &mut DurableStateDb,
+        intent: &DurableIntentRecord,
+        message: &str,
+        now: SystemTime,
+        report: &mut StagedExecutorReport,
+    ) -> Result<(), StateDbError> {
+        app.note_try_with_no_answer(intent.id);
+        let failure = RetryFailureKind::Transient;
+        self.resolve_failure(app, state_db, intent, failure, message, now, report)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9625,13 +9666,10 @@ fn continue_plan_delete(
                     RetryFailureKind::Permanent
                 )
             {
-                return PlanOutcome::Fail {
-                    failure: error.kind.retry_classification(),
-                    message: format!(
-                        "cannot read the hash of the remote file before delete: {}",
-                        error.message
-                    ),
-                };
+                return PlanOutcome::failed_by(
+                    error,
+                    "cannot read the hash of the remote file before delete",
+                );
             }
             let remote_hash = remote_entry
                 .content_hash
@@ -9798,10 +9836,7 @@ fn continue_plan_delete(
                 PlanOutcome::Noop("the cloud file was never compared on this device; kept")
             }
         }
-        Err(error) => PlanOutcome::Fail {
-            failure: error.kind.retry_classification(),
-            message: format!("cannot stat remote before delete: {}", error.message),
-        },
+        Err(error) => PlanOutcome::failed_by(error, "cannot stat remote before delete"),
     }
 }
 
@@ -9895,13 +9930,7 @@ fn continue_plan_directory_delete(
             return PlanOutcome::LeftBothSides(plan);
         }
         Some(Err(error)) => {
-            return PlanOutcome::Fail {
-                failure: error.kind.retry_classification(),
-                message: format!(
-                    "cannot list remote directory before delete: {}",
-                    error.message
-                ),
-            };
+            return PlanOutcome::failed_by(error, "cannot list remote directory before delete");
         }
         None => {
             return PlanOutcome::Fail {
@@ -10698,10 +10727,7 @@ fn continue_plan_mirror_upload(
             });
             PlanOutcome::Upload(plan)
         }
-        Err(error) => PlanOutcome::Fail {
-            failure: error.kind.retry_classification(),
-            message: format!("cannot stat remote before upload: {}", error.message),
-        },
+        Err(error) => PlanOutcome::failed_by(error, "cannot stat remote before upload"),
     }
 }
 
@@ -10871,10 +10897,7 @@ fn continue_plan_upload(
                 PlanOutcome::Upload(plan)
             }
         },
-        Err(error) => PlanOutcome::Fail {
-            failure: error.kind.retry_classification(),
-            message: format!("cannot stat remote before upload: {}", error.message),
-        },
+        Err(error) => PlanOutcome::failed_by(error, "cannot stat remote before upload"),
     }
 }
 
@@ -11488,13 +11511,9 @@ fn continue_plan_under_a_file(
             "a file here holds the name of a folder above; the walk compares them",
         ),
         Some(Ok(None)) => PlanOutcome::Noop("the cloud file under a file here is gone"),
-        Some(Err(error)) => PlanOutcome::Fail {
-            failure: error.kind.retry_classification(),
-            message: format!(
-                "cannot stat the cloud file under a file here: {}",
-                error.message
-            ),
-        },
+        Some(Err(error)) => {
+            PlanOutcome::failed_by(error, "cannot stat the cloud file under a file here")
+        }
         None => PlanOutcome::Fail {
             failure: RetryFailureKind::Transient,
             message: "internal error: the probe under a file here carried no stat".to_string(),
@@ -12914,13 +12933,10 @@ fn continue_apply_remote_delete(
             return PlanOutcome::Noop("remote object exists again; deletion is stale");
         }
         Some(Err(error)) => {
-            return PlanOutcome::Fail {
-                failure: error.kind.retry_classification(),
-                message: format!(
-                    "cannot confirm the cloud deletion before removing the local copy: {}",
-                    error.message
-                ),
-            };
+            return PlanOutcome::failed_by(
+                error,
+                "cannot confirm the cloud deletion before removing the local copy",
+            );
         }
         None => {
             return PlanOutcome::Fail {
@@ -13323,13 +13339,10 @@ fn continue_mirror_remote_delete(
         }
         // An error is no answer, as for a two-way removal.
         Some(Err(error)) => {
-            return PlanOutcome::Fail {
-                failure: error.kind.retry_classification(),
-                message: format!(
-                    "cannot confirm the cloud deletion before removing the local folder: {}",
-                    error.message
-                ),
-            };
+            return PlanOutcome::failed_by(
+                error,
+                "cannot confirm the cloud deletion before removing the local folder",
+            );
         }
         // No object, or a file where this device holds a folder: its
         // download is in the queue behind this removal.
@@ -13407,13 +13420,10 @@ fn removal_must_not_go_on(
                 | vapor_shared::ProviderErrorKind::Authentication
         )
     {
-        return Some(PlanOutcome::Fail {
-            failure: error.kind.retry_classification(),
-            message: format!(
-                "cannot confirm the cloud folder before removing the local copy: {}",
-                error.message
-            ),
-        });
+        return Some(PlanOutcome::failed_by(
+            error,
+            "cannot confirm the cloud folder before removing the local copy",
+        ));
     }
     // "No object" came from whatever folder is at the cloud root now.
     // In a root that was swapped, every file is "gone".
@@ -25704,7 +25714,10 @@ mod tests {
                 .expect("the queue");
             let tries = fixture.app.take_failed_tries();
             assert_eq!(tries.work.len(), 1);
-            assert_eq!((tries.refused, tries.unanswered), (refused, unanswered));
+            assert_eq!(
+                (tries.refused, tries.unanswered.len()),
+                (refused, unanswered)
+            );
         }
     }
 

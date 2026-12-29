@@ -2094,6 +2094,22 @@ impl DurableStateDb {
         )?)
     }
 
+    /// Takes the last try of a queue row back and makes the row due: the try
+    /// failed because the cloud was away, and that says nothing of the file.
+    /// The tries from before stay.
+    pub fn take_back_a_try(&mut self, id: i64, now: SystemTime) -> Result<(), StateDbError> {
+        self.connection.execute(
+            &format!(
+                "UPDATE queue_intents
+                 SET attempt_count = MAX(attempt_count - 1, 0),
+                     available_at_ms = MIN(available_at_ms, ?1)
+                 WHERE id = ?2 AND state = '{STATE_PENDING}'"
+            ),
+            params![system_time_to_millis(now)?, id],
+        )?;
+        Ok(())
+    }
+
     /// Makes every retry due now: the user asked for a sync.
     pub fn wake_all_retries(&mut self, now: SystemTime) -> Result<usize, StateDbError> {
         Ok(self.connection.execute(

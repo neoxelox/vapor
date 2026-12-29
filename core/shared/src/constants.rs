@@ -2225,6 +2225,16 @@ pub mod engine {
     /// profile runs; work that runs longer is stopped, and its rows go
     /// back to the queue.
     pub const ROOT_MERGE_DRAIN_SECONDS: u64 = 120;
+    /// The cloud counts as away after this many checks of the cloud root in
+    /// a row that got no answer, with no answer to any other request
+    /// meanwhile. One check can lose its answer on a weak network.
+    pub const CLOUD_AWAY_AFTER_CHECKS: u32 = 2;
+    /// How many checks of the cloud root can hang and give way to another
+    /// one: as many as start while one request hangs until its time limit.
+    /// Only checks that wait for each other get there.
+    pub const HUNG_CLOUD_CHECKS_KEPT: usize = ((super::provider::HTTP_CONNECT_TIMEOUT_SECONDS
+        + super::provider::HTTP_SOCKET_TIMEOUT_SECONDS)
+        / ROOT_CHECK_INTERVAL_SECONDS) as usize;
     /// How often the cloud root is checked while the changes feed of
     /// its provider reports each change that can move the root and
     /// polls with no gap. The feed asks for a check when the root

@@ -623,9 +623,14 @@ impl DaemonApp {
         Ok(scheduled)
     }
 
-    /// The try that fails now got no answer from the cloud.
-    pub(crate) fn note_try_with_no_answer(&mut self) {
-        self.failed_tries.unanswered += 1;
+    /// The try of the queue row `id` that fails now got no answer from the
+    /// cloud.
+    pub(crate) fn note_try_with_no_answer(&mut self, id: i64) {
+        self.failed_tries.unanswered.push(id);
+    }
+
+    pub(crate) fn failed_tries(&self) -> &statistics::FailedTries {
+        &self.failed_tries
     }
 
     pub(crate) fn take_failed_tries(&mut self) -> statistics::FailedTries {

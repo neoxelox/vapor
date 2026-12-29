@@ -177,10 +177,20 @@ enum CloudRootOutcome {
     /// no folder is there. Nothing was made: the profile first records
     /// that it makes the folder, and the next probe makes it.
     NewPlaceIsFree,
-    Unreachable(String),
+    Unreachable {
+        message: String,
+        no_answer: bool,
+    },
     /// The cloud gave no answer for now: no route to it, a rate limit,
     /// a server error. It goes away by itself, so it is no error.
-    Away(String),
+    ///
+    /// Here and in the two like it, `no_answer` says that nothing answered
+    /// at all, so no other request gets through now either. A rate limit
+    /// and a server error are answers.
+    Away {
+        message: String,
+        no_answer: bool,
+    },
     /// A try that makes the cloud folder, or takes the one that the
     /// profile made, failed: unreachable as [`Self::Unreachable`], or
     /// away as [`Self::Away`] when `away`. The tick records the identity
@@ -192,6 +202,7 @@ enum CloudRootOutcome {
         message: String,
         made: Option<String>,
         away: bool,
+        no_answer: bool,
     },
     Replaced {
         found: Option<String>,
@@ -226,6 +237,49 @@ impl CloudRootOutcome {
             source: None,
             names,
         }
+    }
+
+    /// Unreachable for a cause that is not a request with no answer.
+    fn unreachable(message: String) -> Self {
+        Self::Unreachable {
+            message,
+            no_answer: false,
+        }
+    }
+
+    fn got_no_answer(&self) -> bool {
+        matches!(
+            self,
+            Self::Unreachable {
+                no_answer: true,
+                ..
+            } | Self::Away {
+                no_answer: true,
+                ..
+            } | Self::TryFailed {
+                no_answer: true,
+                ..
+            }
+        )
+    }
+}
+
+/// A request got no answer, and no other one has got one since.
+#[derive(Debug)]
+struct NoAnswer {
+    /// How many answers the cloud had given by then.
+    answers: u64,
+    /// How many checks of the cloud folder in a row got none either.
+    checks: u32,
+    /// The queue rows whose try got no answer, each one until its try is
+    /// taken back.
+    tries: Vec<i64>,
+}
+
+impl NoAnswer {
+    /// The cloud is away. A weak network can lose the answer of one check.
+    fn is_an_outage(&self) -> bool {
+        self.checks >= constants::engine::CLOUD_AWAY_AFTER_CHECKS
     }
 }
 
@@ -516,8 +570,14 @@ fn probe_cloud_root(
         vapor_shared::ProviderErrorKind::StoreUnavailable => {
             CloudRootOutcome::StoreUnavailable(error.message)
         }
-        _ if error.passes() => CloudRootOutcome::Away(error.message),
-        _ => CloudRootOutcome::Unreachable(error.message),
+        _ if error.passes() => CloudRootOutcome::Away {
+            no_answer: error.unanswered,
+            message: error.message,
+        },
+        _ => CloudRootOutcome::Unreachable {
+            no_answer: error.unanswered,
+            message: error.message,
+        },
     };
     let noted = adopted
         .as_ref()
@@ -533,7 +593,7 @@ fn probe_cloud_root(
     // before the adoption read it is not adopted. A failure after the
     // read carries the identity.
     let changed = || {
-        CloudRootOutcome::Unreachable(format!(
+        CloudRootOutcome::unreachable(format!(
             "the cloud folder {cloud_root} changed while it was adopted"
         ))
     };
@@ -594,9 +654,9 @@ fn probe_cloud_root(
             read,
             may_have_made,
         } = failed;
-        let (message, away) = match *outcome {
-            CloudRootOutcome::Unreachable(message) => (message, false),
-            CloudRootOutcome::Away(message) => (message, true),
+        let (message, away, no_answer) = match *outcome {
+            CloudRootOutcome::Unreachable { message, no_answer } => (message, false, no_answer),
+            CloudRootOutcome::Away { message, no_answer } => (message, true, no_answer),
             outcome => return outcome,
         };
         match read.or_else(|| found.cloned()) {
@@ -604,14 +664,16 @@ fn probe_cloud_root(
                 message,
                 made: Some(made),
                 away,
+                no_answer,
             },
             None if saw_none && may_have_made => CloudRootOutcome::TryFailed {
                 message,
                 made: None,
                 away,
+                no_answer,
             },
-            None if away => CloudRootOutcome::Away(message),
-            None => CloudRootOutcome::Unreachable(message),
+            None if away => CloudRootOutcome::Away { message, no_answer },
+            None => CloudRootOutcome::Unreachable { message, no_answer },
         }
     };
     let first_contact = |found: Option<&String>, saw_none: bool| match adopt(true, found) {
@@ -749,7 +811,7 @@ fn probe_cloud_root(
         RootStatus::Unreachable(message)
         | RootStatus::Unknown(crate::root_identity::UnknownRoot {
             reason: message, ..
-        }) => CloudRootOutcome::Unreachable(message),
+        }) => CloudRootOutcome::unreachable(message),
         // The folder that this profile made before a stop that came
         // ahead of the record of its adoption: at a place that the user
         // set, or for the answer `recreate`.
@@ -1481,6 +1543,9 @@ pub struct DaemonRuntime {
     provider_call_mode: crate::provider_jobs::ProviderCallMode,
     /// A cloud-root ensure or identity probe started on an earlier tick.
     cloud_root_call: Option<crate::provider_jobs::ProviderCall<CloudRootOutcome>>,
+    /// The checks that hung and gave way to another one, until each ends for
+    /// itself. Nobody reads what they find.
+    hung_checks: Vec<crate::provider_jobs::ProviderCall<CloudRootOutcome>>,
     /// Whether that call may move files between two cloud folders of
     /// the root's name ([`ProbeLeave::merge_may_act`]).
     cloud_root_call_may_merge: bool,
@@ -1523,6 +1588,9 @@ pub struct DaemonRuntime {
     /// starts, and a running one keeps running. Any other cause of
     /// `cloud_root_error` is an error.
     cloud_root_away: bool,
+    /// The cloud gives no answer. No new work is leased until a request
+    /// gets one.
+    no_answer: Option<NoAnswer>,
     /// What the secret store said when the last probe of the cloud root
     /// could not read the sign-in. While the profile waits for a
     /// sign-in, the run reason gives it: the store comes first.
@@ -2180,6 +2248,7 @@ impl DaemonRuntime {
             (now, self.clock.now()),
         )?;
         self.reap_stale_temp_folders(now);
+        self.look_for_an_answer();
         self.retry_cloud_root_if_needed(now)?;
         self.clear_cloud_full_if_over(now)?;
         self.look_at_device_room(now)?;
@@ -2367,8 +2436,13 @@ impl DaemonRuntime {
         // or its probe held the root, or the feed refused the sign-in:
         // no new work is leased. In the daemon the probe runs on a
         // worker, and the root stays in question until it lands.
-        let paused =
-            paused || self.waits_for_a_root() || self.cloud_ancestry_unjudged || self.sign_in_hold;
+        // While the cloud gives no answer each try would fail, and a file
+        // that fails some times in a row counts as one that cannot sync.
+        let paused = paused
+            || self.waits_for_a_root()
+            || self.cloud_ancestry_unjudged
+            || self.sign_in_hold
+            || self.no_answer.is_some();
 
         // One view of the renames in flight for the whole tick.
         let mut move_hints = crate::executor::MoveHints::default();
@@ -2971,6 +3045,7 @@ impl DaemonRuntime {
 
         report.staged_executor = self.staged_executor.snapshot();
         self.emit_timeline_events(&report, now);
+        self.follow_the_lost_tries(now)?;
         self.count_the_tick(&report, now);
 
         self.publish_status();
@@ -3006,9 +3081,10 @@ impl DaemonRuntime {
             conditions: Conditions {
                 paused,
                 held: !paused && self.waits_for_the_user(),
-                cloud_is_away: self.cloud_unreachable(),
+                cloud_is_away: self.cloud_unreachable() || self.the_cloud_is_away(),
                 slowed_by: self.slowed_by(now),
                 place_is_free: !admits_no_work
+                    && self.no_answer.is_none()
                     && self.staged_executor.admission_capacity(&self.app) > 0,
                 has_work: self.has_pending_work(report),
             },
@@ -3064,7 +3140,7 @@ impl DaemonRuntime {
         if self.app.snapshot().run_state == RunState::Paused {
             return None;
         }
-        if self.cloud_unreachable() {
+        if self.cloud_unreachable() || self.the_cloud_is_away() {
             return Some(SlowCause::Connection);
         }
         if self
@@ -4504,7 +4580,7 @@ impl DaemonRuntime {
             ))
         };
         let cloud_outcome = if first_cloud_probe_pending {
-            CloudRootOutcome::Unreachable("not probed yet".to_string())
+            CloudRootOutcome::unreachable("not probed yet".to_string())
         } else if sync_scope.local_root.is_some() {
             match probe(&state_db)? {
                 // The record that the profile makes the folder is
@@ -4615,8 +4691,8 @@ impl DaemonRuntime {
             }
             CloudRootOutcome::NewPlaceIsFree
             | CloudRootOutcome::OnAnotherDisk(_)
-            | CloudRootOutcome::Unreachable(_)
-            | CloudRootOutcome::Away(_)
+            | CloudRootOutcome::Unreachable { .. }
+            | CloudRootOutcome::Away { .. }
             | CloudRootOutcome::StoreUnavailable(_) => false,
             CloudRootOutcome::SignInRequired(message) => {
                 startup_sign_in_hold = Some(message);
@@ -4788,6 +4864,7 @@ impl DaemonRuntime {
             remote_poller: RemotePoller::new(DEFAULT_PROFILE_ID),
             provider_call_mode: crate::provider_jobs::ProviderCallMode::Inline,
             cloud_root_call: None,
+            hung_checks: Vec::new(),
             cloud_root_call_may_merge: false,
             cloud_root_call_is_stale: false,
             cloud_answer_call: None,
@@ -4798,6 +4875,7 @@ impl DaemonRuntime {
             cloud_root_seen_missing: cloud_missing,
             cloud_root_error: None,
             cloud_root_away: false,
+            no_answer: None,
             store_unavailable: None,
             configured_local_root,
             _sync_root: sync_root,
@@ -5331,8 +5409,12 @@ impl DaemonRuntime {
         Ok(Some(count))
     }
 
-    /// The profile rests, whatever still waits for the user.
+    /// The profile rests, whatever still waits for the user. With no answer
+    /// of the cloud it only waits.
     pub fn sync_rests(&mut self) -> Result<(), StateDbError> {
+        if self.no_answer.is_some() {
+            return Ok(());
+        }
         self.state_db.nothing_goes_on()
     }
 
@@ -5340,7 +5422,7 @@ impl DaemonRuntime {
     /// or else the error that most of the waiting files have.
     pub fn why_nothing_moves(&self, now: SystemTime) -> String {
         let held = self.app.snapshot();
-        if held.run_state != RunState::Running {
+        if held.run_state != RunState::Running || self.cloud_unreachable() {
             return held.reason.clone();
         }
         if let Some(decision) = self.app.throttle_decision()
@@ -5472,6 +5554,8 @@ impl DaemonRuntime {
                 IGNORE_RULES_NOT_READ.to_string()
             } else if let Some(reason) = &self.local_root_rules_unknown {
                 reason.clone()
+            } else if self.the_cloud_is_away() {
+                "the cloud cannot be reached now".to_string()
             } else if self.startup_reconstruction_barrier {
                 "waiting for the startup reconstruction reconcile".to_string()
             } else if let Some(reason) = intent
@@ -6131,12 +6215,14 @@ impl DaemonRuntime {
         // root-check cadence (a stat, cheap); one that cannot be asked, or
         // that never existed, at the slower ensure cadence. A probe held by the sign-in fails
         // before any request, so it runs at the fast cadence too and a
-        // new sign-in is noticed quickly.
+        // new sign-in is noticed quickly. So does one with no answer: a
+        // device often starts before its network does.
         let interval = if self
             .root_holds
             .of(crate::root_identity::RootSide::Cloud)
             .is_some()
             || self.sign_in_hold
+            || self.no_answer.is_some()
         {
             Duration::from_secs(constants::engine::ROOT_CHECK_INTERVAL_SECONDS)
         } else {
@@ -6154,6 +6240,7 @@ impl DaemonRuntime {
         let was_away = self.cloud_root_away;
         let cause_before = self.cloud_root_error.clone();
         self.note_the_probe_of_a_root_not_ready(&outcome);
+        self.note_whether_the_cloud_answers(&outcome);
         self.note_store_answer(&outcome);
         // A probe that read the root got through with the sign-in. The
         // run state is derived again, because a hold of the root that
@@ -6180,7 +6267,7 @@ impl DaemonRuntime {
         if answer.is_none() {
             let away_before = std::mem::replace(
                 &mut self.cloud_away_at_the_last_plain_probe,
-                matches!(outcome, CloudRootOutcome::Away(_)),
+                matches!(outcome, CloudRootOutcome::Away { .. }),
             );
             if away_before
                 && matches!(
@@ -6196,7 +6283,7 @@ impl DaemonRuntime {
                     "The cloud answers again; the answers that waited for it are tried at once",
                 );
             }
-        } else if !matches!(outcome, CloudRootOutcome::Away(_)) {
+        } else if !matches!(outcome, CloudRootOutcome::Away { .. }) {
             self.cloud_away_at_the_last_plain_probe = false;
         }
         match outcome {
@@ -6362,8 +6449,8 @@ impl DaemonRuntime {
                 self.first_cloud_probe_pending = first_probe;
                 self.last_cloud_root_attempt_inst = None;
             }
-            CloudRootOutcome::Unreachable(message)
-            | CloudRootOutcome::Away(message)
+            CloudRootOutcome::Unreachable { message, .. }
+            | CloudRootOutcome::Away { message, .. }
             | CloudRootOutcome::TryFailed { message, .. }
             | CloudRootOutcome::StoreUnavailable(message) => {
                 // The root gave no answer: the probe after this one is
@@ -6497,9 +6584,12 @@ impl DaemonRuntime {
             CloudRootOutcome::TryFailed {
                 message,
                 away: true,
+                no_answer,
                 ..
-            } => CloudRootOutcome::Away(message),
-            CloudRootOutcome::TryFailed { message, .. } => CloudRootOutcome::Unreachable(message),
+            } => CloudRootOutcome::Away { message, no_answer },
+            CloudRootOutcome::TryFailed {
+                message, no_answer, ..
+            } => CloudRootOutcome::Unreachable { message, no_answer },
             outcome => outcome,
         }
     }
@@ -6545,7 +6635,7 @@ impl DaemonRuntime {
             self.cloud_root_call = None;
             let outcome = match outcome {
                 Ok(outcome) => outcome,
-                Err(panic) => CloudRootOutcome::Unreachable(panic),
+                Err(panic) => CloudRootOutcome::unreachable(panic),
             };
             if !std::mem::take(&mut self.cloud_root_call_is_stale) {
                 self.note_what_the_provider_holds(&outcome);
@@ -6617,7 +6707,7 @@ impl DaemonRuntime {
         );
         let outcome = match call.take() {
             Some(Ok(outcome)) => outcome,
-            Some(Err(panic)) => CloudRootOutcome::Unreachable(panic),
+            Some(Err(panic)) => CloudRootOutcome::unreachable(panic),
             None => {
                 self.cloud_root_call = Some(call);
                 return None;
@@ -6767,25 +6857,174 @@ impl DaemonRuntime {
         }
     }
 
+    fn the_cloud_is_away(&self) -> bool {
+        self.no_answer.as_ref().is_some_and(NoAnswer::is_an_outage)
+    }
+
+    /// How many requests the cloud answered, whatever the answer said. A
+    /// cloud folder on a disk counts none.
+    fn answers_of_the_cloud(&self) -> u64 {
+        let counts = self.app.provider().request_counts();
+        let answered = |count: &vapor_providers::RequestCount| count.sent - count.unanswered;
+        counts.iter().map(answered).sum()
+    }
+
+    /// A request got no answer. On a weak network that is one of many, and
+    /// the others go on. Or the cloud is away. New work waits until that is
+    /// known.
+    fn note_no_answer(&mut self) -> &mut NoAnswer {
+        let answers = self.answers_of_the_cloud();
+        self.no_answer.get_or_insert(NoAnswer {
+            answers,
+            checks: 0,
+            tries: Vec::new(),
+        })
+    }
+
+    /// Follows the tries of this tick that got no answer. While the cloud is
+    /// away, each one is taken back: it says nothing of the file.
+    fn follow_the_lost_tries(&mut self, now: SystemTime) -> Result<(), StateDbError> {
+        let lost = self.app.failed_tries().unanswered.clone();
+        if !lost.is_empty() {
+            self.note_no_answer().tries.extend(lost);
+        }
+        if let Some(outage) = self.no_answer.as_mut().filter(|it| it.is_an_outage()) {
+            for row in std::mem::take(&mut outage.tries) {
+                self.state_db.take_back_a_try(row, now)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// While the cloud gives no answer: ends the wait when any request got
+    /// one since, and has the cloud folder checked now until it is known
+    /// that the cloud is away.
+    fn look_for_an_answer(&mut self) {
+        let Some(before) = self.no_answer.as_ref().map(|it| it.answers) else {
+            return;
+        };
+        if self.answers_of_the_cloud() > before {
+            self.the_cloud_answers();
+            return;
+        }
+        if !self.cloud_root_ready {
+            return;
+        }
+        let gave_up = self.give_up_a_check_that_hangs();
+        if gave_up || (self.cloud_root_call.is_none() && !self.the_cloud_is_away()) {
+            self.check_the_cloud_root_next();
+        }
+    }
+
+    /// Gives up the check that is on its way when it hangs: its connection
+    /// can be of a network that the device left. It counts as one with no
+    /// answer.
+    fn give_up_a_check_that_hangs(&mut self) -> bool {
+        let limit = Duration::from_secs(constants::engine::ROOT_CHECK_INTERVAL_SECONDS);
+        let now_inst = self.clock.now();
+        let hangs = self
+            .cloud_probe_started_inst
+            .is_some_and(|began| now_inst.saturating_duration_since(began) >= limit);
+        if !hangs || !self.drop_the_check_on_its_way() {
+            return false;
+        }
+        self.note_the_check_of_a_ready_root(&CloudRootOutcome::Away {
+            message: format!("no answer in {} seconds", limit.as_secs()),
+            no_answer: true,
+        });
+        self.note_a_check_with_no_answer();
+        true
+    }
+
+    /// Nobody reads any more what the check on its way finds. One that
+    /// carries an answer of the user goes on. So does the last one while
+    /// many hang: they can all wait for the same thing, such as a new token.
+    fn drop_the_check_on_its_way(&mut self) -> bool {
+        self.hung_checks.retain_mut(|check| check.take().is_none());
+        let may_go = self.cloud_answer_call.is_none()
+            && self.hung_checks.len() < constants::engine::HUNG_CLOUD_CHECKS_KEPT;
+        let Some(check) = self.cloud_root_call.take_if(|_| may_go) else {
+            return false;
+        };
+        self.hung_checks.push(check);
+        self.cloud_probe_started_inst = None;
+        true
+    }
+
+    /// The next look at the roots checks the cloud folder. The changes feed
+    /// vouches for the folder no more, so the checks after it keep the short
+    /// cadence.
+    fn check_the_cloud_root_next(&mut self) {
+        self.cloud_root_found = None;
+        self.last_cloud_root_attempt_inst = None;
+        self.last_root_check_inst = None;
+    }
+
+    /// Notes whether a check of the cloud folder got an answer. One that
+    /// could not ask, because the secret store did not answer, says nothing
+    /// about an outage.
+    fn note_whether_the_cloud_answers(&mut self, outcome: &CloudRootOutcome) {
+        if outcome.got_no_answer() {
+            self.note_a_check_with_no_answer();
+        } else if !(matches!(outcome, CloudRootOutcome::StoreUnavailable(_))
+            && self.the_cloud_is_away())
+        {
+            self.the_cloud_answers();
+        }
+    }
+
+    fn note_a_check_with_no_answer(&mut self) {
+        let no_answer = self.note_no_answer();
+        no_answer.checks = no_answer.checks.saturating_add(1);
+        if no_answer.checks == constants::engine::CLOUD_AWAY_AFTER_CHECKS {
+            logging::info(
+                "The cloud gives no answer; new work waits until it does",
+                &[("profile_id", self.profile_id.clone())],
+            );
+        }
+    }
+
+    /// The cloud gave an answer, so new work goes on.
+    fn the_cloud_answers(&mut self) {
+        if !self.no_answer.take().is_some_and(|it| it.is_an_outage()) {
+            return;
+        }
+        if self.cloud_root_ready && self.cloud_unreachable() {
+            // The status says so until a check gets through. The one on its
+            // way can hang on a connection of before.
+            self.drop_the_check_on_its_way();
+            if self.cloud_root_call.is_none() {
+                self.check_the_cloud_root_next();
+            }
+        }
+        if let Some(walker) = self.reconcile_walker.as_mut() {
+            walker.ask_again_for_listings_on_their_way();
+        }
+        logging::info(
+            "The cloud answers again; work goes on",
+            &[("profile_id", self.profile_id.clone())],
+        );
+    }
+
     /// A check of a ready root that failed keeps the root ready, and
-    /// work goes on. A cloud that does not answer for now keeps the
-    /// profile running, with a reason that says so; a lasting cause (a
-    /// refusal, a secret store that cannot be asked) is an error. The
-    /// reason names the cause of the latest check, and the next check
-    /// that gets through takes either back. A hold or a sign-in that
-    /// the check finds sets its own state.
+    /// work goes on while the cloud answers other requests. A cloud that
+    /// does not answer for now keeps the profile running, with a reason
+    /// that says so; a lasting cause (a refusal, a secret store that
+    /// cannot be asked) is an error. The reason names the cause of the
+    /// latest check, and the next check that gets through takes either
+    /// back. A hold or a sign-in that the check finds sets its own state.
     ///
     /// Returns whether this check wrote the WARNING of a lasting cause
     /// ([`Self::note_the_cloud_cause`]).
     fn note_the_check_of_a_ready_root(&mut self, outcome: &CloudRootOutcome) -> bool {
         let (failure, away) = match outcome {
-            CloudRootOutcome::Away(message)
+            CloudRootOutcome::Away { message, .. }
             | CloudRootOutcome::TryFailed {
                 message,
                 away: true,
                 ..
             } => (Some(message), true),
-            CloudRootOutcome::Unreachable(message)
+            CloudRootOutcome::Unreachable { message, .. }
             | CloudRootOutcome::TryFailed { message, .. }
             | CloudRootOutcome::StoreUnavailable(message) => (Some(message), false),
             CloudRootOutcome::Ready { .. } => (None, false),
@@ -6811,14 +7050,14 @@ impl DaemonRuntime {
     /// ([`Self::note_the_cloud_cause`]).
     fn note_the_probe_of_a_root_not_ready(&mut self, outcome: &CloudRootOutcome) -> bool {
         let failure = match outcome {
-            CloudRootOutcome::Unreachable(message)
-            | CloudRootOutcome::Away(message)
+            CloudRootOutcome::Unreachable { message, .. }
+            | CloudRootOutcome::Away { message, .. }
             | CloudRootOutcome::StoreUnavailable(message) => Some(message),
             _ => None,
         };
         self.note_the_cloud_cause(
             failure,
-            matches!(outcome, CloudRootOutcome::Away(_)),
+            matches!(outcome, CloudRootOutcome::Away { .. }),
             "The cloud folder cannot be checked for a cause that stays; \
              nothing syncs until it answers",
         )
@@ -7999,6 +8238,7 @@ impl DaemonRuntime {
         {
             self.note_store_answer(&outcome);
             self.note_the_check_of_a_ready_root(&outcome);
+            self.note_whether_the_cloud_answers(&outcome);
             match outcome {
                 // A root recorded with an empty identity got one. The
                 // retry records it with the profile held, as another
@@ -8034,8 +8274,8 @@ impl DaemonRuntime {
                 CloudRootOutcome::SignInRequired(message) => {
                     self.mark_sign_in_required(&message, now);
                 }
-                CloudRootOutcome::Unreachable(message)
-                | CloudRootOutcome::Away(message)
+                CloudRootOutcome::Unreachable { message, .. }
+                | CloudRootOutcome::Away { message, .. }
                 | CloudRootOutcome::TryFailed { message, .. }
                 | CloudRootOutcome::StoreUnavailable(message) => logging::debug(
                     "Cloud root check failed; keeping the last known state",
@@ -13840,6 +14080,9 @@ impl DaemonRuntime {
         stop: Option<bool>,
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
+        if error.unanswered {
+            self.app.note_try_with_no_answer(intent_id);
+        }
         if stop == Some(true) {
             self.state_db.restart_try_count(intent_id)?;
         }
@@ -16559,9 +16802,10 @@ mod tests {
                     "authorization is no longer valid (invalid_grant)",
                 ))
             } else if self.offline.load(std::sync::atomic::Ordering::SeqCst) {
-                Err(vapor_providers::ProviderError::transient(
-                    "the cloud is unreachable",
-                ))
+                Err(vapor_providers::ProviderError {
+                    unanswered: true,
+                    ..vapor_providers::ProviderError::transient("the cloud is unreachable")
+                })
             } else {
                 Ok(())
             }
@@ -17873,47 +18117,103 @@ mod tests {
         );
     }
 
-    /// The device may sleep while the cloud is away, also in the middle of a
-    /// first sync: the tries that fail get the sync no further.
-    #[test]
-    fn a_sync_gets_no_further_while_the_cloud_is_away() {
+    /// One tick, and what the daemon does with the numbers after it. Gives
+    /// whether the sync got further, and its work.
+    fn look_after_a_tick(
+        fixture: &mut BidirectionalFixture,
+        round: &mut crate::sync_round::SyncRound,
+        millis: u64,
+    ) -> (bool, crate::sync_round::Work) {
         use crate::clock::Clock as _;
+        fixture.tick(millis);
+        let db = fixture.runtime.state_db();
+        let blocked = db.blocked_depth().expect("blocked") as u64;
+        let status = vapor_ipc::ProfileStatus {
+            queued: db.queue_depth().expect("depth") as u64 - blocked,
+            failed: db.failed_depth().expect("failed") as u64,
+            blocked,
+            ..vapor_ipc::ProfileStatus::default()
+        };
+        let at = timestamp_ms(fixture.now_ms);
+        let now = fixture.clock.now();
+        let work = fixture.runtime.sync_work(&status, at).expect("the work");
+        round.look(&work, String::new, now, at);
+        if !round.goes_on() {
+            fixture.runtime.sync_rests().expect("the end");
+        }
+        (round.advances(now), work)
+    }
+
+    /// The last file of a first sync failed four times for a cause of its
+    /// own. The try that an outage costs is the fifth, and for a moment the
+    /// file counts as one that cannot sync. That does not end the first sync.
+    #[test]
+    fn a_first_sync_does_not_end_at_the_try_that_an_outage_costs() {
         let offline = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let switch = offline.clone();
-        let mut fixture = BidirectionalFixture::new_with_provider(
-            vapor_shared::SyncMode::TwoWay,
-            move |provider| {
-                Box::new(SwitchedProvider {
-                    inner: provider,
-                    signed_out: Arc::default(),
-                    downloads_fail: Arc::default(),
-                    device_full: Arc::default(),
-                    cloud_full: Arc::default(),
-                    offline: switch,
-                    listings_held: Arc::default(),
-                    root_calls: Arc::default(),
-                    owed_copies: Arc::default(),
-                    held_upload: Arc::default(),
-                })
-            },
-        );
+        let mut fixture =
+            BidirectionalFixture::new_with_provider(vapor_shared::SyncMode::TwoWay, |provider| {
+                cloud_behind(provider, &offline)
+            });
         let mut round = crate::sync_round::SyncRound::default();
-        let mut advances_after = |fixture: &mut BidirectionalFixture, millis: u64| {
-            fixture.tick(millis);
-            let db = fixture.runtime.state_db();
-            let blocked = db.blocked_depth().expect("blocked") as u64;
-            let status = vapor_ipc::ProfileStatus {
-                queued: db.queue_depth().expect("depth") as u64 - blocked,
-                failed: db.failed_depth().expect("failed") as u64,
-                blocked,
-                ..vapor_ipc::ProfileStatus::default()
-            };
-            let at = timestamp_ms(fixture.now_ms);
-            let now = fixture.clock.now();
-            let work = fixture.runtime.sync_work(&status, at).expect("the work");
-            assert!(work.first.is_some(), "the first sync goes on");
-            round.look(&work, String::new, now, at);
-            (round.advances(now), work.queue.waiting)
+        let path = fixture.watch_root.join("last.txt");
+        std::fs::write(&path, b"text").expect("a file");
+        let began = timestamp_ms(fixture.now_ms);
+        let db = &mut fixture.runtime.state_db;
+        db.enqueue_intent(&path, PendingIntentKind::Upload, began)
+            .expect("queue");
+        db.a_whole_scan_ended(began).expect("the scan");
+        for hour in 0..constants::state::BLOCKED_AFTER_ATTEMPTS - 1 {
+            let at = began + Duration::from_secs(3_600 * u64::from(hour));
+            let row = db.lease_next_ready(at).expect("lease").expect("the row");
+            db.schedule_retry(
+                row.id,
+                vapor_shared::RetryFailureKind::Transient,
+                "its own fault",
+                at,
+            )
+            .expect("retry");
+        }
+
+        offline.store(true, std::sync::atomic::Ordering::SeqCst);
+        // The file is due, and no check of the roots tells of the outage.
+        fixture.clock.advance(Duration::from_secs(6 * 3_600));
+        fixture.now_ms += 6 * 3_600 * 1_000;
+        fixture.root_check_just_ran();
+        let mut was_blocked = false;
+        for second in 0..120 {
+            let (_, work) = look_after_a_tick(&mut fixture, &mut round, 1_000);
+            was_blocked |= work.queue.blocked > 0;
+            assert!(
+                work.first.is_some(),
+                "second {second}: the first sync goes on"
+            );
+        }
+        assert!(was_blocked, "the outage cost the fifth try");
+        assert_eq!(
+            fixture.runtime.state_db().blocked_depth().expect("count"),
+            0
+        );
+    }
+
+    /// The network goes in the middle of a first sync. The device may sleep
+    /// meanwhile, because the sync gets no further. The files wait, none of
+    /// them counts as one that cannot sync, and the first sync is not over.
+    /// They sync soon after the network is back.
+    #[test]
+    fn a_first_sync_waits_for_a_cloud_that_is_away_and_goes_on_soon_after() {
+        let offline = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut fixture =
+            BidirectionalFixture::new_with_provider(vapor_shared::SyncMode::TwoWay, |provider| {
+                cloud_behind(provider, &offline)
+            });
+        let mut round = crate::sync_round::SyncRound::default();
+        let mut look_after = |fixture: &mut BidirectionalFixture, millis: u64| {
+            let (advances, work) = look_after_a_tick(fixture, &mut round, millis);
+            assert_eq!(
+                work.queue.blocked, 0,
+                "no file counts as one that cannot sync"
+            );
+            (advances, work.queue.waiting, work.first.is_some())
         };
         let save = |fixture: &mut BidirectionalFixture, name: &str| {
             let path = fixture.watch_root.join(name);
@@ -17921,23 +18221,170 @@ mod tests {
             fixture.record_local_event(&path, FsEventKind::Created, fixture.now_ms);
         };
         save(&mut fixture, "before.txt");
-        assert!((0..40).any(|_| advances_after(&mut fixture, 300).0));
+        assert!((0..40).any(|_| look_after(&mut fixture, 300).0));
 
         offline.store(true, std::sync::atomic::Ordering::SeqCst);
         for file in 0..20 {
             save(&mut fixture, &format!("{file}.txt"));
         }
-        let still = constants::engine::SYNC_STANDS_STILL_SECONDS;
-        for _ in 0..=still {
-            advances_after(&mut fixture, 1_000);
-        }
-        for second in 0..600 {
-            let (advances, waiting) = advances_after(&mut fixture, 1_000);
-            assert!(!advances && waiting >= 20, "second {second}: {waiting}");
+        for second in 0..3_600 {
+            let (advances, waiting, first) = look_after(&mut fixture, 1_000);
+            assert!(first, "second {second}: the first sync goes on");
+            if second > constants::engine::SYNC_STANDS_STILL_SECONDS {
+                assert!(!advances && waiting >= 20, "second {second}: {waiting}");
+                assert!(
+                    fixture
+                        .runtime
+                        .why_nothing_moves(timestamp_ms(fixture.now_ms))
+                        .contains("cannot be reached"),
+                    "the reason is the cloud"
+                );
+            }
         }
 
+        let rows = fixture.runtime.state_db().list_queue_intents(100);
+        let tries = rows
+            .expect("rows")
+            .iter()
+            .map(|row| row.attempt_count)
+            .max();
+        assert_eq!(tries, Some(0), "an outage costs no try");
+
         offline.store(false, std::sync::atomic::Ordering::SeqCst);
-        assert!((0..600).any(|_| advances_after(&mut fixture, 1_000).0));
+        let took = (0..600).find(|_| look_after(&mut fixture, 1_000).1 == 0);
+        assert!(
+            took.is_some_and(|seconds| seconds <= 30),
+            "the files are up after {took:?} seconds"
+        );
+        assert!(fixture.cloud_root.join("19.txt").is_file());
+    }
+
+    /// The network goes while a scan is to start. The scan starts soon after
+    /// the network is back, not after the longest wait of a scan that failed.
+    #[test]
+    fn a_scan_waits_for_a_cloud_that_is_away_and_runs_soon_after() {
+        let offline = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut fixture =
+            BidirectionalFixture::new_with_provider(vapor_shared::SyncMode::TwoWay, |provider| {
+                cloud_behind(provider, &offline)
+            });
+        scan_and_settle(&mut fixture);
+        // No event tells of this file: only a scan finds it.
+        std::fs::write(fixture.watch_root.join("found.txt"), b"text").expect("a file");
+        offline.store(true, std::sync::atomic::Ordering::SeqCst);
+        fixture
+            .runtime
+            .enqueue_whole_scope_reconcile(timestamp_ms(fixture.now_ms))
+            .expect("a scan");
+        for _ in 0..3_600 {
+            fixture.tick(1_000);
+        }
+        assert_eq!(
+            fixture.runtime.state_db().blocked_depth().expect("count"),
+            0
+        );
+
+        offline.store(false, std::sync::atomic::Ordering::SeqCst);
+        let up = fixture.cloud_root.join("found.txt");
+        let took = (0..600).find(|_| {
+            fixture.tick(1_000);
+            up.is_file()
+        });
+        assert!(
+            took.is_some_and(|seconds| seconds <= 30),
+            "the file is up after {took:?} seconds"
+        );
+    }
+
+    /// Only the tries of an outage are taken back. A file that fails for a
+    /// cause of its own still counts as one that cannot sync, also on a
+    /// network that comes and goes.
+    #[test]
+    fn a_file_with_a_fault_of_its_own_still_cannot_sync_after_ten_short_outages() {
+        let offline = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let downloads_fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut fixture =
+            BidirectionalFixture::new_with_provider(vapor_shared::SyncMode::TwoWay, |provider| {
+                Box::new(SwitchedProvider {
+                    inner: provider,
+                    signed_out: Arc::default(),
+                    downloads_fail: downloads_fail.clone(),
+                    device_full: Arc::default(),
+                    cloud_full: Arc::default(),
+                    offline: offline.clone(),
+                    listings_held: Arc::default(),
+                    root_calls: Arc::default(),
+                    owed_copies: Arc::default(),
+                    held_upload: Arc::default(),
+                })
+            });
+        std::fs::write(fixture.cloud_root.join("broken.txt"), b"text").expect("a file");
+        let mut blocked_after = None;
+        for outage in 1..=10 {
+            offline.store(true, std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..40 {
+                fixture.tick(1_000);
+            }
+            offline.store(false, std::sync::atomic::Ordering::SeqCst);
+            // Long enough for the next check, and too short for all the
+            // tries that make the file count.
+            for _ in 0..=constants::engine::ROOT_CHECK_INTERVAL_SECONDS {
+                fixture.tick(1_000);
+            }
+            if fixture.runtime.state_db().blocked_depth().expect("count") > 0 {
+                blocked_after = Some(outage);
+                break;
+            }
+        }
+        assert!(
+            blocked_after.is_some_and(|outage| outage > 1),
+            "{blocked_after:?}"
+        );
+        assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 1);
+    }
+
+    /// A check of the cloud folder that got no answer holds new work, for a
+    /// cause that passes and for one that stays (a proxy that asks for a
+    /// sign-in). A check that got a refusal holds none: that cloud answers.
+    #[test]
+    fn work_waits_for_a_cloud_that_gives_no_answer_and_not_for_one_that_refuses() {
+        use vapor_providers::ProviderError;
+        let no_answer = ProviderError {
+            unanswered: true,
+            ..ProviderError::transient("Drive API unreachable: Proxy Failed to connect")
+        };
+        let check = constants::engine::ROOT_CHECK_INTERVAL_SECONDS;
+        for (error, waits) in [
+            (no_answer.clone(), true),
+            (no_answer.lasting(), true),
+            (ProviderError::rate_limited(None, "Drive rate limit"), false),
+            (ProviderError::transient("Drive server error (503)"), false),
+        ] {
+            let (mut fixture, root_calls) = with_root_calls(BidirectionalFixture::new());
+            assert!(
+                fixture.tick_until(1_000, |fixture| fixture.runtime.app().snapshot().run_state
+                    == RunState::Running)
+            );
+            *root_calls.root_fails.lock().expect("fails") = Some(error.clone());
+            assert!(
+                fixture.tick_until(1_000, |fixture| fixture.runtime.cloud_root_error.is_some()),
+                "a check fails"
+            );
+            let local = fixture.watch_root.join("new.txt");
+            std::fs::write(&local, b"text").expect("a file");
+            fixture.record_local_event(&local, FsEventKind::Created, fixture.now_ms);
+            let up = fixture.cloud_root.join("new.txt");
+            for _ in 0..3 * check {
+                fixture.tick(1_000);
+                fixture.runtime.wait_for_a_worker(Duration::from_millis(5));
+            }
+            assert_eq!(up.is_file(), !waits, "{error:?}");
+            *root_calls.root_fails.lock().expect("fails") = None;
+            assert!(
+                fixture.tick_until(1_000, |_| up.is_file()),
+                "{error:?}: the file syncs once a check gets through"
+            );
+        }
     }
 
     #[test]
@@ -18219,13 +18666,15 @@ mod tests {
         let mut warned = |outcome: CloudRootOutcome| {
             fixture.runtime.note_the_probe_of_a_root_not_ready(&outcome)
         };
-        let refused = || CloudRootOutcome::Unreachable(REFUSED.to_string());
+        let refused = || CloudRootOutcome::unreachable(REFUSED.to_string());
+        let away = || CloudRootOutcome::Away {
+            message: "Drive API unreachable: Proxy Failed to connect".to_string(),
+            no_answer: true,
+        };
         assert!(warned(refused()), "the first probe that meets the cause");
         assert!(!warned(refused()), "the next probe");
         assert!(!warned(refused()), "and the one after");
-        assert!(!warned(CloudRootOutcome::Away(
-            "Drive API unreachable: Proxy Failed to connect".to_string()
-        )));
+        assert!(!warned(away()));
         assert!(warned(refused()), "the cause after a cloud that was away");
         assert!(warned(CloudRootOutcome::StoreUnavailable(
             LOCKED.to_string()
@@ -18248,16 +18697,17 @@ mod tests {
         );
         let mut warned =
             |outcome: CloudRootOutcome| fixture.runtime.note_the_check_of_a_ready_root(&outcome);
-        let lasting = |cause: &str| CloudRootOutcome::Unreachable(cause.to_string());
+        let lasting = |cause: &str| CloudRootOutcome::unreachable(cause.to_string());
         assert!(warned(lasting(REFUSED)), "the first lasting cause");
         assert!(
             !warned(lasting(REFUSED)),
             "the same cause at the next check"
         );
         assert!(warned(lasting(DENIED)), "another lasting cause");
-        assert!(!warned(CloudRootOutcome::Away(
-            "Drive API unreachable: Proxy Failed to connect".to_string()
-        )));
+        assert!(!warned(CloudRootOutcome::Away {
+            message: "Drive API unreachable: Proxy Failed to connect".to_string(),
+            no_answer: true,
+        }));
         assert!(!warned(CloudRootOutcome::ready(None, DiskNames::default())));
         assert!(warned(lasting(DENIED)), "a cause that comes back");
         assert_eq!(fixture.runtime.app().snapshot().run_state, RunState::Error);
@@ -18352,8 +18802,8 @@ mod tests {
         assert!(!fixture.runtime.cloud_unreachable());
     }
 
-    /// A check of a ready root that a lasting cause stops (a proxy that
-    /// wants a sign-in, a refusal) is an error that names the cause. The
+    /// A check of a ready root that a lasting cause stops (a cloud folder
+    /// under a file, a refusal) is an error that names the cause. The
     /// root stays ready and work goes on, and the next check that gets
     /// through runs the profile again. A cloud that goes from away to a
     /// refusal, and back, changes the state each time.
@@ -18361,7 +18811,7 @@ mod tests {
     fn a_running_profile_whose_check_meets_a_lasting_cause_shows_an_error_and_works_on() {
         use vapor_providers::ProviderError;
         const AWAY: &str = "Drive API unreachable: Proxy Failed to connect";
-        const REFUSED: &str = "Drive API unreachable: Provided proxy credentials are incorrect";
+        const REFUSED: &str = "the cloud folder lies under a file";
         const DENIED: &str = "Drive denied the operation (403): insufficientFilePermissions";
         let (mut fixture, root_calls) = with_root_calls(BidirectionalFixture::new());
         let fail = |error: Option<ProviderError>| {
@@ -20624,7 +21074,7 @@ mod tests {
             }),
         );
         assert!(
-            matches!(outcome, CloudRootOutcome::Unreachable(_)),
+            matches!(outcome, CloudRootOutcome::Unreachable { .. }),
             "{outcome:?}"
         );
     }
@@ -20677,8 +21127,8 @@ mod tests {
                 assert!(
                     matches!(
                         (&outcome, away),
-                        (CloudRootOutcome::Unreachable(_), false)
-                            | (CloudRootOutcome::Away(_), true)
+                        (CloudRootOutcome::Unreachable { .. }, false)
+                            | (CloudRootOutcome::Away { .. }, true)
                     ),
                     "{refused:?}, {elsewhere}: {outcome:?}"
                 );
@@ -20689,7 +21139,7 @@ mod tests {
             std::fs::create_dir(&root).expect("a folder of someone else");
             let outcome = probe(None, elsewhere);
             assert!(
-                matches!(outcome, CloudRootOutcome::Away(_)),
+                matches!(outcome, CloudRootOutcome::Away { .. }),
                 "{elsewhere}: {outcome:?}"
             );
             vapor_platform::fs_ops::remove_empty_folder(&root).expect("remove");

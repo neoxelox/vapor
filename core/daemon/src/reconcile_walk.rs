@@ -2229,6 +2229,19 @@ impl ReconcileWalker {
                 <= vapor_shared::constants::engine::RECONCILE_HELD_NAMES
     }
 
+    /// A listing that was on its way when the walk stopped, or when the
+    /// cloud was away, is asked for again when the walk goes on: its answer
+    /// is old by then, and a failure in it says nothing about that moment.
+    pub fn ask_again_for_listings_on_their_way(&mut self) {
+        self.transient_failure_before = false;
+        for pending in std::mem::take(&mut self.pending_enumerations)
+            .into_iter()
+            .rev()
+        {
+            self.pending_dirs.push_front(pending.directory);
+        }
+    }
+
     /// What a listing that failed does to the walk. A fault of the
     /// folder (no permission, a folder the provider refuses) sets the
     /// folder aside, and the walk goes on with the others. A fault of
@@ -2260,16 +2273,7 @@ impl ReconcileWalker {
             return Err(WalkError::Provider(error));
         }
         if stops {
-            self.transient_failure_before = false;
-            // A listing that was on its way when the walk stopped is
-            // taken again when the walk goes on: its answer is old by
-            // then, and a failure in it says nothing about that moment.
-            for pending in std::mem::take(&mut self.pending_enumerations)
-                .into_iter()
-                .rev()
-            {
-                self.pending_dirs.push_front(pending.directory);
-            }
+            self.ask_again_for_listings_on_their_way();
             self.pending_dirs.push_front(directory);
             self.stop = Some(WalkStop {
                 error,
