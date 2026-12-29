@@ -224,6 +224,40 @@ pub fn stats() -> Result<StatsResponse, IpcCliError> {
     client.stats().map_err(IpcCliError::from)
 }
 
+/// How far a sync is. While a scan still finds files nobody knows how many
+/// there are, so the words give no total and no time.
+fn round_words(round: &vapor_ipc::SyncRoundStatus, now_ms: u64) -> String {
+    let mut words = if round.counting {
+        format!("{} file(s) done, {} found so far", round.done, round.files)
+    } else {
+        format!("{} of {} file(s) done", round.done, round.files)
+    };
+    if !round.counting && round.bytes_left > 0 {
+        words.push_str(&format!(
+            ", {} left",
+            vapor_shared::size_text(round.bytes_left)
+        ));
+    }
+    if let Some(seconds) = round.seconds_left {
+        words.push_str(&format!(
+            ", about {}",
+            vapor_shared::duration_text(Duration::from_secs(seconds))
+        ));
+    }
+    if let Some(since_ms) = round.still_since_ms {
+        let still = Duration::from_millis(now_ms.saturating_sub(since_ms));
+        words.push_str(&format!(
+            "; nothing moved for {}: {}",
+            vapor_shared::duration_text(still),
+            round
+                .still_reason
+                .as_deref()
+                .unwrap_or("no reason is known")
+        ));
+    }
+    words
+}
+
 /// Render a [`StatusResponse`] as a human-readable string. The `--json`
 /// path uses `serde_json::to_string_pretty` directly; this helper is
 /// the default for plain-text output.
@@ -248,6 +282,18 @@ pub fn render_status(status: &StatusResponse) -> String {
         status.queued,
         status.failed,
     );
+    for profile in &status.profiles {
+        if let Some(round) = &profile.round {
+            // One profile needs no name.
+            let of = if status.profiles.len() > 1 {
+                format!(" [{}]", profile.id)
+            } else {
+                String::new()
+            };
+            let words = round_words(round, super::when::now_ms());
+            rendered.push_str(&format!("\nSync{of}: {words}"));
+        }
+    }
     if status.blocked > 0 {
         let all_tried_again = status
             .blocked_files
@@ -1135,6 +1181,78 @@ mod tests {
         // A provider that does not pace its lanes shows none.
         let none = serde_json::to_value(vapor_ipc::ProfileStatus::default()).expect("json");
         assert!(none.get("smallLanes").is_none());
+    }
+
+    #[test]
+    fn the_json_shape_of_the_numbers_of_a_sync_is_stable() {
+        let of = |round| {
+            serde_json::to_value(vapor_ipc::ProfileStatus {
+                round,
+                ..vapor_ipc::ProfileStatus::default()
+            })
+            .expect("json")
+        };
+        let mut round = vapor_ipc::SyncRoundStatus {
+            first: true,
+            files: 31_310,
+            done: 1_204,
+            counting: true,
+            bytes_left: 7,
+            ..vapor_ipc::SyncRoundStatus::default()
+        };
+        assert_eq!(
+            of(Some(round.clone()))["round"],
+            serde_json::json!({
+                "first": true, "files": 31_310, "done": 1_204, "counting": true, "bytesLeft": 7
+            })
+        );
+        round.seconds_left = Some(60);
+        round.still_since_ms = Some(5);
+        round.still_reason = Some("why".to_string());
+        let all = of(Some(round));
+        assert_eq!(all["round"]["secondsLeft"], 60);
+        assert_eq!(all["round"]["stillSinceMs"], 5);
+        assert_eq!(all["round"]["stillReason"], "why");
+        // A profile at rest has none.
+        assert!(of(None).get("round").is_none());
+    }
+
+    #[test]
+    fn the_numbers_of_a_sync_claim_no_total_while_a_scan_still_finds_files() {
+        let mut round = vapor_ipc::SyncRoundStatus {
+            files: 31_310,
+            done: 1_204,
+            counting: true,
+            bytes_left: 5 * 1024 * 1024,
+            ..vapor_ipc::SyncRoundStatus::default()
+        };
+        let words = round_words(&round, 0);
+        assert_eq!(words, "1204 file(s) done, 31310 found so far");
+        round.counting = false;
+        round.seconds_left = Some(7_200);
+        let words = round_words(&round, 0);
+        assert_eq!(words, "1204 of 31310 file(s) done, 5.0 MiB left, about 2 h");
+        round.seconds_left = None;
+        round.still_since_ms = Some(1_000);
+        round.still_reason = Some("the cloud is away".to_string());
+        assert_eq!(
+            round_words(&round, 301_000),
+            "1204 of 31310 file(s) done, 5.0 MiB left; nothing moved for 5 min: the cloud is away"
+        );
+
+        // The profile has its name only next to another one.
+        let profile = |id: &str| vapor_ipc::ProfileStatus {
+            id: id.to_string(),
+            round: Some(round.clone()),
+            ..vapor_ipc::ProfileStatus::default()
+        };
+        let mut status = StatusResponse {
+            profiles: vec![profile("home")],
+            ..StatusResponse::default()
+        };
+        assert!(render_status(&status).contains("\nSync: 1204 of"));
+        status.profiles.push(profile("work"));
+        assert!(render_status(&status).contains("\nSync [work]: 1204 of"));
     }
 
     #[test]

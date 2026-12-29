@@ -118,7 +118,7 @@ In flight and coming next:
 | Command | Flags | What it does |
 | --- | --- | --- |
 | `vapor init` | `--name <name>`, `--provider <provider>`, `--local <path>`, `--cloud <path>`, `--mode <mode>`, `--token -`, `--stdin`, `--auto-launch <on\|off>`, `--linger <on\|off>` (Linux), `--json` | Sets Vapor up: the cloud, the sign-in, the two folders, and the background service. A terminal asks for each answer and shows the folders to choose from, and nothing but the sign-in is written before your yes to the start; a script gives the answers as flags and has to give `--local` and `--cloud`. A later run does only what is left. Exits with 1 while a step waits for you. |
-| `vapor status` | `--json` | Shows what sync is doing and why: run state, throttle, queue, open questions, the files that cannot sync, the files still being written, and the folders on another disk. |
+| `vapor status` | `--json` | Shows what sync is doing and why: run state, throttle, queue, how far a sync is and about how long it still takes, open questions, the files that cannot sync, the files still being written, and the folders on another disk. |
 | `vapor pause` | `--profile <id>`, `--json` | Pauses sync, for every profile or for one. Changes are still recorded and sync on resume. |
 | `vapor resume` | `--profile <id>`, `--json` | Resumes sync, for every profile or for one. |
 | `vapor reconcile` | `--profile <id>`, `--json` | Compares both folders now and syncs the differences, for every profile or for one. |

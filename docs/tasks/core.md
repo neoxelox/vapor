@@ -110,6 +110,13 @@ says "design first" has more than one good answer: it goes through the
       supervisor at each moment, shows `vapors` after the next start of the app, restarts a
       killed daemon before and after it, and goes back to the older build with a supervisor that
       runs. 2026-12-29.
+- [ ] P-351 (fault) Find the stored sign-in whatever the spelling of the runtime directory. The
+      name of a stored secret has a tag for a runtime directory that is not the default one
+      (`secrets_scope` in `core/shared/src/runtime_paths.rs`), and it compares two spellings of a
+      path. When the home folder is reached through a link, the daemon gets the resolved spelling
+      and a shell the other one. The two then look for the sign-in under two names, and Vapor
+      asks for it for ever. Done when both spellings find the secret, and a secret that an older
+      version stored under its old name still works. 2026-12-29.
 - [ ] P-331 (speed) Ask Google Drive less often where a folder is. Small files moved at 1 to 2 a
       second, with the link and the processor almost idle. 97 % of the files were 256 KiB or
       smaller. After the full scan was over, each upload cost 9 to 13 list requests with the Mac
@@ -177,13 +184,6 @@ says "design first" has more than one good answer: it goes through the
       100 000 files waited in the queue. `vapor stats` itself said "Vapor used more memory than it
       should". Not looked at yet. Done when the cause is known, and the daemon stays inside the
       budget of `docs/performance/` with 100 000 files in the queue. 2026-12-28.
-- [ ] P-340 (gap) Give the numbers of a long sync: files done, files in all, bytes left, and the
-      time left at the speed of now. The status has only the queue, which grows while the scan
-      still finds files, so a first sync looks as if it went backwards. It also says "running"
-      while no file moves. And the app calls a change stuck that only waits some seconds, as the
-      removal of a folder whose files leave first. Done when `vapor status --json` has these
-      numbers, says after some minutes without one finished file that nothing moves and why, and
-      the app can show both (`macos.md` M3-37). 2026-12-28.
 - [ ] P-341 (gap) Prove that the install of an update keeps everything. The state has its proof:
       the recorded state of `1.0.0-alpha.2`, the frame of the migrations, and scenario S329
       (`docs/architecture/state-schema-migrations.md`). What is left is the installer, in Tier VM:

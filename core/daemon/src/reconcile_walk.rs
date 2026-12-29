@@ -3147,7 +3147,9 @@ impl ReconcileWalker {
             });
             folders_on_both_sides.extend(on_both.map(|(name, _)| name.clone()));
         }
+        let mut sizes = QueuedSizes::default();
         for (name, pair) in pairs {
+            sizes.next_pair(&batch, &pair);
             if skipped_aliases.contains(&name) {
                 continue;
             }
@@ -3703,17 +3705,53 @@ impl ReconcileWalker {
             // A merge after a root answer transfers every one-sided
             // file on the user's say-so; its uploads must not be read
             // as cloud deletions by the upload gate.
-            self.stats.intents_enqueued += state_db.enqueue_intents_coalesced_with(
-                &batch,
-                crate::safeguards::IntentSource::ReconcileBacklog,
-                if self.merge_without_deletions {
-                    crate::state_db::Approval::Guards
-                } else {
-                    crate::state_db::Approval::None
-                },
-            )?;
+            let approval = if self.merge_without_deletions {
+                crate::state_db::Approval::Guards
+            } else {
+                crate::state_db::Approval::None
+            };
+            sizes.next_pair(&batch, &EntryPair::default());
+            self.stats.intents_enqueued += state_db.with_sizes(sizes.of, |state_db| {
+                state_db.enqueue_intents_coalesced_with(
+                    &batch,
+                    crate::safeguards::IntentSource::ReconcileBacklog,
+                    approval,
+                )
+            })?;
         }
         Ok(())
+    }
+}
+
+/// The size of each transfer that the walk queues for one folder.
+#[derive(Default)]
+struct QueuedSizes {
+    of: Vec<(PathBuf, u64)>,
+    /// How many entries the batch had before the last pair, and the size of
+    /// that pair on this device and in the cloud.
+    before: usize,
+    here: u64,
+    there: u64,
+}
+
+impl QueuedSizes {
+    /// Takes what the batch got for the pair before, and turns to `pair`.
+    fn next_pair(&mut self, batch: &[(PathBuf, PendingIntentKind, SystemTime)], pair: &EntryPair) {
+        for (path, kind, _) in batch.get(self.before..).unwrap_or_default() {
+            let size = match kind {
+                PendingIntentKind::Upload
+                | PendingIntentKind::Rename
+                | PendingIntentKind::CompareContent => self.here,
+                PendingIntentKind::Download => self.there,
+                PendingIntentKind::Delete
+                | PendingIntentKind::ApplyRemoteDelete
+                | PendingIntentKind::ReconcileSubtree => continue,
+            };
+            self.of.push((path.clone(), size));
+        }
+        self.before = batch.len();
+        self.here = pair.local.as_ref().map_or(0, |local| local.size_bytes);
+        self.there = pair.remote.as_ref().map_or(0, |remote| remote.size_bytes);
     }
 }
 

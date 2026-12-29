@@ -62,6 +62,51 @@ pub(crate) struct TransferGates {
     /// in the queue is not one of them.
     running_jobs: Mutex<usize>,
     job_ended: Condvar,
+    pub meter: TransferMeter,
+}
+
+/// What the transfers of a profile moved, and what the ones that began have
+/// left. The workers write it at each step.
+#[derive(Debug, Default)]
+pub(crate) struct TransferMeter {
+    moved: AtomicU64,
+    /// The bytes that are left of each transfer that began and did not end,
+    /// by its intent.
+    left: Mutex<HashMap<i64, u64>>,
+}
+
+impl TransferMeter {
+    /// A step moved `bytes`, and `left` are still to move.
+    fn stepped(&self, intent_id: i64, bytes: u64, left: Option<u64>) {
+        self.moved.fetch_add(bytes, Ordering::Relaxed);
+        if let Some(left) = left {
+            self.running().insert(intent_id, left);
+        }
+    }
+
+    fn ended(&self, intent_id: i64) {
+        self.running().remove(&intent_id);
+    }
+
+    /// Every byte that moved since the start.
+    pub fn moved(&self) -> u64 {
+        self.moved.load(Ordering::Relaxed)
+    }
+
+    /// The intents of the transfers that began, each with the bytes that are
+    /// left of it. One that was given up between two steps goes with
+    /// `is_queued`.
+    pub fn left(&self, is_queued: impl Fn(i64) -> bool) -> Vec<(i64, u64)> {
+        let mut running = self.running();
+        running.retain(|id, _| is_queued(*id));
+        running.iter().map(|(id, left)| (*id, *left)).collect()
+    }
+
+    fn running(&self) -> std::sync::MutexGuard<'_, HashMap<i64, u64>> {
+        self.left
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 #[derive(Default)]
@@ -81,6 +126,7 @@ impl TransferGates {
             compared_deletion_ended: Condvar::new(),
             running_jobs: Mutex::new(0),
             job_ended: Condvar::new(),
+            meter: TransferMeter::default(),
         }
     }
 
@@ -229,6 +275,8 @@ impl Drop for ComparedDeletionRuns<'_> {
 /// daemon-wide shared instance, so a rate change reaches an in-flight
 /// transfer on its next step and every step feeds one estimate.
 pub(crate) struct JobContext {
+    /// The intent that the job works for. The pool sets it.
+    pub intent_id: i64,
     pub provider: Arc<dyn Provider>,
     pub bandwidth: Arc<crate::bandwidth::TransferBandwidth>,
     pub clock: Arc<dyn Clock>,
@@ -1031,6 +1079,10 @@ pub(crate) struct ProviderJobPool {
 }
 
 impl ProviderJobPool {
+    pub fn meter(&self) -> &TransferMeter {
+        &self.gates.meter
+    }
+
     /// Deterministic pool: jobs run synchronously on the calling
     /// thread, at dispatch, or at the release of a held upload.
     pub fn inline() -> Self {
@@ -1192,11 +1244,12 @@ impl ProviderJobPool {
     fn send(
         &mut self,
         intent_id: i64,
-        context: JobContext,
+        mut context: JobContext,
         kind: ProviderJobKind,
         has_a_record: bool,
         on_record: Option<RequestOut>,
     ) {
+        context.intent_id = intent_id;
         #[cfg(test)]
         {
             self.changes_sent += usize::from(context.rules_are_unknown.is_some());
@@ -2368,6 +2421,21 @@ fn run_transfer(
     context: &JobContext,
     gates: &TransferGates,
     generation: u64,
+    session: Box<dyn TransferSession>,
+    direction: TransferDirection,
+    also: Option<TransferDirection>,
+) -> ProviderJobOutcome {
+    let outcome = step_transfer(context, gates, generation, session, direction, also);
+    if !matches!(outcome, ProviderJobOutcome::TransferHeld { .. }) {
+        gates.meter.ended(context.intent_id);
+    }
+    outcome
+}
+
+fn step_transfer(
+    context: &JobContext,
+    gates: &TransferGates,
+    generation: u64,
     mut session: Box<dyn TransferSession>,
     direction: TransferDirection,
     also: Option<TransferDirection>,
@@ -2496,6 +2564,10 @@ fn run_transfer(
                     charge(context, also, bytes_transferred.saturating_sub(also_grant));
                 }
                 moved_in_job = moved_in_job.saturating_add(bytes_transferred);
+                let left = session.remaining_bytes();
+                gates
+                    .meter
+                    .stepped(context.intent_id, bytes_transferred, left);
                 if promised.is_some_and(|left| moved_in_job > left) {
                     session.abort();
                     return ProviderJobOutcome::TransferFailed {
@@ -2545,6 +2617,9 @@ fn run_transfer(
                 // the provider, and a provider that sends a small file
                 // in one request sends it here: the time covers more
                 // than these bytes.
+                gates
+                    .meter
+                    .stepped(context.intent_id, left_before.unwrap_or(0), None);
                 context.bandwidth.record_step(
                     direction,
                     left_before.unwrap_or(0).min(grant),
@@ -2912,6 +2987,7 @@ mod tests {
 
     fn context(provider: Arc<dyn Provider>) -> JobContext {
         JobContext {
+            intent_id: 0,
             provider,
             bandwidth: Arc::default(),
             clock: Arc::new(SystemClock),

@@ -113,6 +113,10 @@ pub mod state {
     /// read, its target is locked), the tries are minutes apart, and
     /// the user has to be told. `vapor status` counts it apart.
     pub const BLOCKED_AFTER_ATTEMPTS: u32 = 5;
+    /// Work that waits for other work, as the removal of a folder waits for
+    /// its files to leave, looks each two seconds. It is blocked only when it
+    /// waits this long after it came into the queue.
+    pub const BLOCKED_AFTER_WAIT_SECONDS: u64 = 120;
     /// Blocked files `vapor status` names with their reason.
     pub const STATUS_BLOCKED_FILES_MAX: usize = 10;
     /// Folders on another volume that `vapor status` names for one
@@ -213,6 +217,14 @@ pub mod state {
     /// whole-scope reconcile merges the two roots without propagating
     /// any deletion.
     pub const MERGE_WITHOUT_DELETIONS_KEY: &str = "reconcile.merge_without_deletions";
+    /// Whether the first sync of the profile goes on: from its first contact
+    /// with its folders until nothing waits the first time after a whole scan.
+    /// A first contact that starts anew opens it again.
+    pub const FIRST_SYNC_KEY: &str = "first_sync";
+    pub const FIRST_SYNC_OPEN: &str = "open";
+    /// The whole scan of it ended, and files still wait.
+    pub const FIRST_SYNC_SCANNED: &str = "scanned";
+    pub const FIRST_SYNC_ENDED: &str = "ended";
     /// The digest of the ignore rules whose hidden files all have their mark
     /// in the sync index: a start under the same rules looks at no row.
     pub const RULES_MARKED_KEY: &str = "ignore_rules.marked";
@@ -2472,6 +2484,12 @@ pub mod engine {
     /// Work that takes less time does not change the sign of an app: a
     /// saved file would move it two times.
     pub const WORK_SHOWS_AFTER_MILLIS: u64 = 2_000;
+    /// A sync that has nothing to do for this long is over. The next file
+    /// begins a new count.
+    pub const SYNC_ROUND_REST_SECONDS: u64 = 10;
+    /// The status says that a sync stands still, and why, when no file ended
+    /// and no byte moved for this long.
+    pub const SYNC_STANDS_STILL_SECONDS: u64 = 180;
     /// Fallback cadence for re-publishing the IPC status snapshot while
     /// idle. Control requests and per-profile state flips publish
     /// immediately; this heartbeat only bounds the staleness of

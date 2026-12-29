@@ -175,7 +175,11 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
         { "kind": "list", "sent": 24, "rateLimited": 0, "failed": 0 },
         { "kind": "upload", "sent": 400, "rateLimited": 1, "failed": 0 }
       ],
-      "smallLanes": { "width": 12, "floor": 4, "cap": 24 }
+      "smallLanes": { "width": 12, "floor": 4, "cap": 24 },
+      "round": {
+        "first": true, "files": 31310, "done": 1204, "counting": false,
+        "bytesLeft": 9126805504, "secondsLeft": 5400
+      }
     }
   ]
 }
@@ -232,7 +236,9 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   tries minutes apart (a file that cannot be read, a target that is
   locked, a cloud that does not answer), or that was put back that many
   times to wait for other work (a folder whose entries have to leave
-  first). Failed tries and waits count together here and in `attempts`. They are not part of `queued`,
+  first). Failed tries and waits count together here and in `attempts`.
+  Looks that only waited make an item blocked once it waits 2 minutes
+  (`BLOCKED_AFTER_WAIT_SECONDS`). They are not part of `queued`,
   so a surface does not show "syncing" for them. Work in a folder whose
   ignore rules are not known counts at once, with no try, and the folder
   itself is one item (`data-flow.md` §A folder whose ignore rules are
@@ -250,6 +256,35 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   §A cloud folder that cannot be listed). A new event for the path, a
   `vapor reconcile`, and an answer about the path make the next try due
   at once.
+- `round` has the numbers of the sync that goes on. It is there from the
+  moment when the profile has a file to sync until it had none for 10
+  seconds, and absent at rest, for a profile that does not run, and from a
+  daemon of an older build. `queued` says what waits now, and `round` how
+  far the sync is:
+  - `files` is all that came into the queue since the round began, and it
+    never gets smaller. A file that changes again after it was done counts
+    again, and one that is asked for again while it runs does not. `done`
+    is what left the queue. The rest waits, runs, or cannot sync.
+  - `counting: true` means that a scan can still find files, so `files` is
+    not all of them. A surface shows no total and no time then.
+  - `bytesLeft` counts the files whose size is known. A transfer that runs
+    counts with what it has left.
+  - `secondsLeft` is the time at the speed of the last 5 minutes. It is
+    absent while `counting`, in the first minute, and while nothing moves.
+  - `stillSinceMs` and `stillReason` come when files wait and no file ended
+    and no byte moved for 3 minutes (`SYNC_STANDS_STILL_SECONDS`): since
+    when, and what holds the profile, or else what most of the waiting
+    files say. They go with the next byte.
+  - `first: true` is the first sync of the profile, from its first contact
+    until nothing waits that goes on by itself, after a whole scan. Then
+    `done` is each file in the sync index, and `files` is these and the
+    waiting ones that have no row there, so a restart of the daemon loses no
+    number. The state database keeps that it is over (`first_sync` in
+    `state_entries`). A first contact that starts anew, with another folder
+    or after an answer about a root, is a first sync again.
+
+  Why it counts this way:
+  `docs/specs/2026-12-29-numbers-of-a-long-sync.md`.
 - `suspended: true` means the profile is not syncing: it was stopped by
   its configuration or by repeated failures, or its local root is
   missing and Vapor waits for it (`run.reason` says which). A profile

@@ -81,6 +81,8 @@ impl FsEventRecording for FanOutRecorder {
 struct ProfileSlot {
     profile: ResolvedProfile,
     runtime: DaemonRuntime,
+    /// The numbers of the sync that goes on.
+    round: crate::sync_round::SyncRound,
     control: Arc<RuntimeControl>,
     consecutive_tick_errors: u32,
     /// `Some(reason)` once the profile is suspended (panic or repeated
@@ -129,6 +131,35 @@ struct ProfileSlot {
 }
 
 impl ProfileSlot {
+    /// The numbers of the sync, for a status that has the rest of the row. A
+    /// database that cannot be read gives none, and its fault shows at the
+    /// next write.
+    fn look_at_the_round(
+        &mut self,
+        status: &vapor_ipc::ProfileStatus,
+        now: Instant,
+        at: SystemTime,
+    ) -> Option<vapor_ipc::SyncRoundStatus> {
+        if self.failed.is_some() {
+            return None;
+        }
+        let work = self.runtime.sync_work(status, at).ok()?;
+        let reason = || self.runtime.why_nothing_moves(at);
+        let numbers = self.round.look(&work, reason, now, at);
+        if !self.round.goes_on()
+            && let Err(error) = self.runtime.sync_rests()
+        {
+            logging::debug(
+                "Could not store the end of the first sync; the next look tries again",
+                &[
+                    ("profile_id", self.profile.id.clone()),
+                    ("error", error.to_string()),
+                ],
+            );
+        }
+        numbers
+    }
+
     /// The user signed the profile out, or in again. The looks of a held
     /// profile use a provider of their own, with the sign-in in memory.
     fn note_sign_in_change(&mut self, now: Instant) {
@@ -2498,10 +2529,14 @@ impl MultiProfileRuntime {
                 || work_ended
                 || control_forwarded
                 || heartbeat_due
+                || self.slots.iter().any(|slot| slot.round.is_over(now_inst))
                 || slot_states != self.last_published_slot_states
                 || self.config_generation != self.last_published_config_generation;
             if stale {
-                let status = self.aggregate_status(now);
+                let mut status = self.aggregate_status(now);
+                for (slot, row) in self.slots.iter_mut().zip(&mut status.profiles) {
+                    row.round = slot.look_at_the_round(row, now_inst, now);
+                }
                 if let Some(messages) = &mut self.change_messages {
                     messages.look(&status, self.config_generation, now_inst);
                 }
@@ -2947,6 +2982,7 @@ impl MultiProfileRuntime {
                 decisions: decisions.open,
                 decisions_revision: decisions.revision,
                 mirror: vapor_ipc::MirrorCounts { reverts, deletes },
+                round: None,
                 suspended: slot.failed.is_some(),
                 sign_in_required: slot.runtime.sign_in_required(),
                 local_root_unknown: slot.runtime.local_root_unknown().is_some(),
@@ -3715,6 +3751,7 @@ fn compose_slot_next_to(
     });
     ProfileSlot {
         profile,
+        round: Default::default(),
         runtime,
         control,
         consecutive_tick_errors: 0,
@@ -3771,6 +3808,7 @@ fn suspended_placeholder(
     runtime.attach_control(control.clone());
     ProfileSlot {
         profile,
+        round: Default::default(),
         runtime,
         control,
         consecutive_tick_errors: 0,
@@ -4048,6 +4086,7 @@ fn waiting_slot(
     runtime.attach_control(control.clone());
     ProfileSlot {
         profile,
+        round: Default::default(),
         runtime,
         control,
         consecutive_tick_errors: 0,
@@ -4338,6 +4377,93 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[derive(Default)]
+    struct LastStatus(std::sync::Mutex<Option<DaemonStatusSnapshot>>);
+
+    impl StatusPublisher for LastStatus {
+        fn publish(&self, snapshot: DaemonStatusSnapshot) {
+            *self.0.lock().expect("status") = Some(snapshot);
+        }
+    }
+
+    impl LastStatus {
+        fn round(&self) -> Option<vapor_ipc::SyncRoundStatus> {
+            let status = self.0.lock().expect("status");
+            status.as_ref()?.profiles.first()?.round.clone()
+        }
+    }
+
+    /// The workers of the test end every file of the queue in one tick.
+    #[test]
+    fn the_status_has_the_numbers_of_a_sync_until_it_rests_and_says_why_it_stands_still() {
+        let mut fixture = MultiFixture::new(&[("work", SyncMode::TwoWay, false)]);
+        let status = Arc::new(LastStatus::default());
+        fixture.multi.attach_status_publisher(status.clone());
+        fixture.tick(300);
+        assert!(status.round().is_some_and(|round| round.first));
+        fixture.converge(8);
+        fixture.tick(11_000);
+        fixture.tick(11_000);
+        assert_eq!(status.round(), None, "the first sync is over");
+
+        let save = |fixture: &mut MultiFixture, files: std::ops::Range<u64>| {
+            for file in files {
+                let path = fixture.local_roots["work"].join(format!("{file}.txt"));
+                std::fs::write(&path, b"text").expect("a file");
+                fixture.record_local_event("work", &path, WatchEventKind::Created);
+            }
+        };
+        // Ticks until the numbers are these, which never go back.
+        let until = |fixture: &mut MultiFixture, before: &mut (u64, u64), wanted: (u64, u64)| {
+            let mut seen = Vec::new();
+            for _ in 0..40 {
+                fixture.tick(300);
+                let Some(round) = status.round() else {
+                    continue;
+                };
+                let now = (round.done, round.files);
+                assert!(!round.first && now.0 <= now.1, "{round:?}");
+                assert!(
+                    now.0 >= before.0 && now.1 >= before.1,
+                    "{before:?}, {now:?}"
+                );
+                *before = now;
+                seen.push(now);
+                if now == wanted {
+                    return round;
+                }
+            }
+            panic!("never {wanted:?}: {seen:?}");
+        };
+        // A pause ends what runs, so it comes before the files.
+        let mut last = (0, 0);
+        fixture.multi.slots[0].control.request_pause();
+        fixture.tick(300);
+        save(&mut fixture, 0..60);
+        let round = until(&mut fixture, &mut last, (0, 60));
+        assert_eq!(round.still_since_ms, None);
+        for _ in 0..20 {
+            fixture.tick(10_000);
+        }
+        let still = status.round().expect("a pause ends no sync");
+        assert_eq!((still.done, still.files), (0, 60));
+        assert!(still.still_since_ms.is_some() && still.seconds_left.is_none());
+        let reason = still.still_reason.expect("a reason");
+        assert!(reason.contains("pause"), "{reason}");
+
+        fixture.multi.slots[0].control.request_resume();
+        let round = until(&mut fixture, &mut last, (60, 60));
+        assert_eq!((round.still_since_ms, round.bytes_left), (None, 0));
+        // More files before the rest is over are of the same sync.
+        save(&mut fixture, 60..80);
+        until(&mut fixture, &mut last, (60, 80));
+        until(&mut fixture, &mut last, (80, 80));
+        fixture.tick(9_000);
+        assert!(status.round().is_some());
+        fixture.tick(2_000);
+        assert_eq!(status.round(), None, "at rest");
     }
 
     /// The runtime tells the statistics why it is slow, and that a pause is

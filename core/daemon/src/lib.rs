@@ -60,6 +60,7 @@ pub mod path_filter;
 pub mod profile_removal;
 pub mod profiles;
 pub(crate) mod provider_jobs;
+pub mod queue_tally;
 pub mod reconcile;
 pub mod reconcile_walk;
 pub(crate) mod remote_ids;
@@ -82,6 +83,7 @@ mod state_migrations;
 pub mod statistics;
 pub mod storm;
 pub mod sync_directories;
+pub mod sync_round;
 #[cfg(test)]
 mod test_files;
 #[cfg(test)]

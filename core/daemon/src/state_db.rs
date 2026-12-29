@@ -321,6 +321,8 @@ pub struct DurableStateDb {
     /// The same for the time of the last change of each file
     /// ([`Self::keep_the_change_times_of_files`]).
     keeps_change_times: bool,
+    /// What came into the queue since the open.
+    tally: crate::queue_tally::QueueTally,
     /// How often the rows of the look of an answer were looked for
     /// under a whole folder ([`Self::remove_rows_of_a_look`]).
     #[cfg(test)]
@@ -663,7 +665,10 @@ impl DurableStateDb {
 
     fn with_connection(path: PathBuf, mut connection: Connection) -> Result<Self, StateDbError> {
         let batch_guard = guard_the_batch(&mut connection)?;
-        Ok(Self::from_parts(path, connection, batch_guard, false))
+        let mut state_db = Self::from_parts(path, connection, batch_guard, false);
+        let files = state_db.queue_depth()? as u64 - state_db.queued_scans()?.0;
+        state_db.tally = crate::queue_tally::QueueTally::starting_with(files);
+        Ok(state_db)
     }
 
     fn from_parts(
@@ -684,6 +689,7 @@ impl DurableStateDb {
             scans_asked_again: std::collections::BTreeSet::new(),
             keeps_file_numbers: false,
             keeps_change_times: false,
+            tally: crate::queue_tally::QueueTally::default(),
             #[cfg(test)]
             searches_for_rows_of_a_look: 0,
         }
@@ -1507,6 +1513,9 @@ impl DurableStateDb {
             }
         }
         transaction.commit()?;
+        for intent in &leased_intents {
+            self.tally.runs(intent.id, intent.kind, &intent.path);
+        }
         Ok(leased_intents)
     }
 
@@ -1515,7 +1524,176 @@ impl DurableStateDb {
             .connection
             .prepare_cached("DELETE FROM queue_intents WHERE id = ? AND state = ?")?
             .execute(params![id, STATE_LEASED])?;
+        if changed > 0 {
+            self.tally.went(id);
+        }
         Ok(changed > 0)
+    }
+
+    /// Offers the sizes of files that the caller queues next, and queues
+    /// them in `queue`. A size that belongs to no new row counts nowhere.
+    pub(crate) fn with_sizes<T>(
+        &mut self,
+        sizes: impl IntoIterator<Item = (PathBuf, u64)>,
+        queue: impl FnOnce(&mut Self) -> Result<T, StateDbError>,
+    ) -> Result<T, StateDbError> {
+        self.tally.offer(sizes);
+        let result = queue(self);
+        self.tally.end_the_offer();
+        result
+    }
+
+    /// What came into the queue since the open, and what waits there now.
+    /// `depth` and `blocked` are those of all the rows, which the status has
+    /// already ([`Self::queue_depth`], [`Self::blocked_depth`]).
+    pub fn queue_count(
+        &mut self,
+        depth: u64,
+        blocked: u64,
+    ) -> Result<crate::queue_tally::QueueCount, StateDbError> {
+        let (scans, blocked_scans) = self.queued_scans()?;
+        let (running, more) = self.files_that_run()?;
+        self.tally.only_these_run(&running);
+        let waiting = depth.saturating_sub(scans + more);
+        if self.tally.has_strays(waiting) {
+            let rows = self
+                .connection
+                .prepare_cached("SELECT id FROM queue_intents")?
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            self.tally.keep_only(&rows);
+        }
+        Ok(crate::queue_tally::QueueCount {
+            files: self.tally.files(),
+            waiting,
+            blocked: blocked.saturating_sub(blocked_scans),
+            scans: scans.saturating_sub(blocked_scans),
+            bytes: self.tally.bytes(),
+        })
+    }
+
+    /// The size that is known of a queued file, 0 when none is.
+    pub fn queued_size(&self, id: i64) -> u64 {
+        self.tally.size_of(id)
+    }
+
+    /// The rows of the files that run, and how many rows more there are for
+    /// one of these files.
+    fn files_that_run(&self) -> Result<(std::collections::HashSet<i64>, u64), StateDbError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT runs.id, runs.path_text, (SELECT COUNT(*) FROM queue_intents AS waits
+                 WHERE waits.path_text = runs.path_text AND waits.state = ?1 AND waits.kind <> ?3)
+             FROM queue_intents AS runs WHERE runs.state = ?2 AND runs.kind <> ?3",
+        )?;
+        let mut rows = statement.query(params![
+            STATE_PENDING,
+            STATE_LEASED,
+            intent_kind_label(PendingIntentKind::ReconcileSubtree)
+        ])?;
+        let mut running = std::collections::HashSet::new();
+        let mut files = std::collections::HashSet::new();
+        let mut more = 0;
+        while let Some(row) = rows.next()? {
+            running.insert(row.get(0)?);
+            more += if files.insert(row.get::<_, String>(1)?) {
+                row.get::<_, i64>(2)?.unsigned_abs()
+            } else {
+                1
+            };
+        }
+        Ok((running, more))
+    }
+
+    /// The scans of folders in the queue, and how many of them are blocked.
+    /// They have a rank of their own.
+    fn queued_scans(&self) -> Result<(u64, u64), StateDbError> {
+        let (scans, blocked): (i64, i64) = self
+            .connection
+            .prepare_cached(&format!(
+                "SELECT COUNT(*), COUNT(CASE WHEN {} THEN 1 END) FROM queue_intents
+                 WHERE state IN (?1, ?2) AND priority_rank = ?3",
+                blocked_predicate()
+            ))?
+            .query_row(
+                params![
+                    STATE_PENDING,
+                    STATE_LEASED,
+                    i64::from(crate::safeguards::RECONCILE_INTENT_PRIORITY_RANK),
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+        Ok((scans.unsigned_abs(), blocked.unsigned_abs()))
+    }
+
+    /// How far the first sync is. A look at each queued file, so the caller
+    /// asks now and then, and not at each tick.
+    pub fn first_sync_count(&self) -> Result<crate::queue_tally::FirstSyncCount, StateDbError> {
+        let waiting: i64 = self
+            .connection
+            .prepare_cached(
+                "SELECT COUNT(DISTINCT path_text) FROM queue_intents
+                 WHERE kind <> ?1 AND NOT EXISTS (
+                     SELECT 1 FROM sync_index WHERE sync_index.path_text = queue_intents.path_text)",
+            )?
+            .query_row(
+                params![intent_kind_label(PendingIntentKind::ReconcileSubtree)],
+                |row| row.get(0),
+            )?;
+        Ok(crate::queue_tally::FirstSyncCount {
+            synced: self.sync_index_count()? as u64,
+            waiting: waiting.unsigned_abs(),
+        })
+    }
+
+    /// Whether the first sync of the profile goes on: from its first contact
+    /// until it came to rest one time. A database of a version that did not
+    /// store it says so by what it holds: rows of synced files, and no mark
+    /// of a first contact whose scan did not end.
+    pub fn first_sync_goes_on(&mut self, now: SystemTime) -> Result<bool, StateDbError> {
+        let key = constants::state::FIRST_SYNC_KEY;
+        if let Some(entry) = self.state(key)? {
+            return Ok(entry.value != constants::state::FIRST_SYNC_ENDED);
+        }
+        let is_over = self.sync_index_count()? > 0
+            && self
+                .state(constants::state::MERGE_WITHOUT_DELETIONS_KEY)?
+                .is_none();
+        let value = if is_over {
+            constants::state::FIRST_SYNC_ENDED
+        } else {
+            constants::state::FIRST_SYNC_OPEN
+        };
+        self.set_state(key, value, now)?;
+        Ok(!is_over)
+    }
+
+    /// A whole scan ended. The first sync has only the files left that wait.
+    pub fn a_whole_scan_ended(&mut self, now: SystemTime) -> Result<(), StateDbError> {
+        self.first_sync_goes_on(now)?;
+        self.first_sync_comes_to(
+            constants::state::FIRST_SYNC_OPEN,
+            constants::state::FIRST_SYNC_SCANNED,
+        )
+    }
+
+    /// Nothing waits that goes on by itself. That is the end of a first sync
+    /// whose whole scan ended.
+    pub fn nothing_goes_on(&mut self) -> Result<(), StateDbError> {
+        self.first_sync_comes_to(
+            constants::state::FIRST_SYNC_SCANNED,
+            constants::state::FIRST_SYNC_ENDED,
+        )
+    }
+
+    fn first_sync_comes_to(&mut self, before: &str, after: &str) -> Result<(), StateDbError> {
+        let key = constants::state::FIRST_SYNC_KEY;
+        if self.state(key)?.is_some_and(|entry| entry.value == before) {
+            self.connection.execute(
+                "UPDATE state_entries SET value = ? WHERE key = ?",
+                params![after, key],
+            )?;
+        }
+        Ok(())
     }
 
     /// Puts the uploads of `path` that wait off until `until`.
@@ -3255,6 +3433,7 @@ impl DurableStateDb {
             available_at,
             crate::safeguards::IntentSource::Fresh,
         )?;
+        self.tally.came(id, kind, path, true);
         self.intent_record(id)?
             .ok_or(StateDbError::MissingIntentRecord(id))
     }
@@ -3328,6 +3507,7 @@ impl DurableStateDb {
                 wake_waits_with_prefix(&transaction, &path_text, *observed_at, prefix)?;
             }
             if let Some((existing_id, existing_rank)) = existing_pending {
+                self.tally.came(existing_id, *kind, path, false);
                 if *kind == PendingIntentKind::ReconcileSubtree {
                     self.scans_asked_again.insert(path.clone());
                 }
@@ -3362,6 +3542,7 @@ impl DurableStateDb {
                 *observed_at,
                 source,
             )?;
+            self.tally.came(id, *kind, path, true);
             if approval != Approval::None {
                 transaction.execute(
                     "UPDATE queue_intents SET approved = ? WHERE id = ?",
@@ -6409,6 +6590,14 @@ impl DurableStateDb {
             "DELETE FROM state_entries WHERE key >= ?1 AND key < ?2",
             params![prefix, key_after_prefix(prefix)],
         )?;
+        // What follows is a first sync again.
+        transaction.execute(
+            "UPDATE state_entries SET value = ?1 WHERE key = ?2",
+            params![
+                constants::state::FIRST_SYNC_OPEN,
+                constants::state::FIRST_SYNC_KEY
+            ],
+        )?;
         transaction.commit()?;
         Ok(rows)
     }
@@ -7321,7 +7510,8 @@ fn waits_for_unknown_rules() -> String {
 /// Rows that are blocked, as SQL: pending, with a reason, and either in
 /// a folder whose ignore rules are not known, or failed at least
 /// `BLOCKED_AFTER_ATTEMPTS` times and not a row that waits
-/// (`is_wait_mark`).
+/// (`is_wait_mark`). Looks that only waited count too, once the next one
+/// is `BLOCKED_AFTER_WAIT_SECONDS` after the row came in.
 fn blocked_predicate() -> String {
     // A transfer that waits for its file to stay the same is not
     // blocked: nothing stops it but the program that writes the file.
@@ -7340,10 +7530,14 @@ fn blocked_predicate() -> String {
         .collect();
     format!(
         "state = '{STATE_PENDING}' AND last_error IS NOT NULL
-         AND ({} OR (attempt_count + wait_count >= {} AND {}))",
+         AND ({} OR (attempt_count + wait_count >= {tries}
+                     AND (attempt_count >= {tries}
+                          OR available_at_ms - enqueued_at_ms >= {})
+                     AND {}))",
         waits_for_unknown_rules(),
-        constants::state::BLOCKED_AFTER_ATTEMPTS,
+        constants::state::BLOCKED_AFTER_WAIT_SECONDS * 1_000,
         waits.join(" AND "),
+        tries = constants::state::BLOCKED_AFTER_ATTEMPTS,
     )
 }
 
@@ -8268,7 +8462,6 @@ impl DurableStateDb {
     }
 
     /// Number of paths the sync index knows.
-    #[cfg(test)]
     pub fn sync_index_count(&self) -> Result<usize, StateDbError> {
         let count = self
             .connection
@@ -8396,7 +8589,10 @@ impl DurableStateDb {
                 remote_path
             ],
         )?;
-        Ok(self.connection.last_insert_rowid())
+        let id = self.connection.last_insert_rowid();
+        self.tally
+            .came(id, PendingIntentKind::Download, local_path, true);
+        Ok(id)
     }
 
     /// Records that `remote_path` is materialized locally at `local_path`
@@ -10096,6 +10292,215 @@ mod tests {
                 .expect("complete leased")
         );
         assert_eq!(database.queue_depth().expect("queue depth"), 0);
+    }
+
+    fn index_a_file(db: &mut DurableStateDb, path: &str) {
+        db.record_synced_version(
+            Path::new(path),
+            "hash",
+            1,
+            None,
+            None,
+            "op",
+            timestamp_ms(1),
+        )
+        .expect("a row of the index");
+    }
+
+    #[test]
+    fn the_count_of_the_queue_grows_with_each_new_file_and_follows_every_way_out() {
+        use PendingIntentKind::{Download, ReconcileSubtree, Upload};
+        let temp = tempfile::TempDir::new().expect("temp");
+        let path = temp.path().join("vapor.sqlite");
+        let file = |name: &str| PathBuf::from("/v").join(name);
+        let fresh = crate::safeguards::IntentSource::Fresh;
+        let mut db = DurableStateDb::open(&path).expect("open");
+        let of = |db: &mut DurableStateDb| {
+            let depth = db.queue_depth().expect("depth") as u64;
+            let blocked = db.blocked_depth().expect("blocked") as u64;
+            db.queue_count(depth, blocked).expect("count")
+        };
+        let count = |db: &mut DurableStateDb| {
+            let count = of(db);
+            (count.files, count.waiting, count.bytes)
+        };
+        assert_eq!(count(&mut db), (0, 0, 0));
+
+        let batch = [
+            (file("a"), Upload, timestamp_ms(1)),
+            (file("b"), Upload, timestamp_ms(1)),
+            (file("folder"), ReconcileSubtree, timestamp_ms(1)),
+        ];
+        db.with_sizes([(file("a"), 10), (file("other"), 99)], |db| {
+            db.enqueue_intents_coalesced(&batch, fresh)
+        })
+        .expect("queue");
+        assert_eq!(count(&mut db), (2, 2, 10), "a scan is no file");
+        assert_eq!((of(&mut db).scans, of(&mut db).blocked), (1, 0));
+        db.connection
+            .execute(
+                "UPDATE queue_intents SET attempt_count = 5, last_error = 'no'
+                 WHERE kind = 'reconcile_subtree'",
+                [],
+            )
+            .expect("a folder that cannot be listed");
+        let now = of(&mut db);
+        assert_eq!(
+            (now.waiting, now.scans, now.blocked),
+            (2, 0, 0),
+            "a scan that is blocked finds no files, and it is no blocked file"
+        );
+
+        // Asked for again: no new file, and its size is the one of now.
+        db.with_sizes([(file("a"), 30), (file("b"), 5)], |db| {
+            db.enqueue_intents_coalesced(&batch, fresh)
+        })
+        .expect("queue");
+        assert_eq!(count(&mut db), (2, 2, 35));
+        db.with_sizes([(file("c"), 100)], |db| {
+            db.enqueue_download_from(&file("c"), "/c", timestamp_ms(2))
+        })
+        .expect("queue");
+        assert_eq!(count(&mut db), (3, 3, 135));
+
+        // One ends, and the others go many at a time.
+        let leased = db
+            .lease_ready_batch(timestamp_ms(3), 1, timestamp_ms(0))
+            .expect("lease");
+        assert_eq!(count(&mut db).1, 3, "a file that runs is not done");
+        // A scan meets the file while it runs.
+        let again = [(leased[0].path.clone(), leased[0].kind, timestamp_ms(3))];
+        db.with_sizes([(leased[0].path.clone(), 1_000)], |db| {
+            db.enqueue_intents_coalesced(&again, fresh)
+        })
+        .expect("queue");
+        assert_eq!(db.queue_depth().expect("depth"), 5, "with the scan");
+        assert_eq!(count(&mut db), (3, 3, 135), "it is still one file");
+        // The second row is tried, waits again, and a scan meets it again.
+        let tried = db
+            .lease_ready_batch(timestamp_ms(3), 5, timestamp_ms(0))
+            .expect("lease");
+        assert_eq!(count(&mut db), (3, 3, 135), "with both rows leased");
+        for row in &tried {
+            db.defer_leased(row.id, timestamp_ms(3), "the file runs")
+                .expect("wait");
+        }
+        assert_eq!(count(&mut db), (3, 3, 135));
+        db.with_sizes([(leased[0].path.clone(), 1_000)], |db| {
+            db.enqueue_intents_coalesced(&again, fresh)
+        })
+        .expect("queue");
+        assert_eq!(count(&mut db), (3, 3, 135), "its first row still runs");
+        let size = db.queued_size(leased[0].id);
+        assert!(db.complete_leased(leased[0].id).expect("complete"));
+        assert_eq!(count(&mut db), (3, 3, 135 - size), "it waits one more time");
+        let leased = db
+            .lease_ready_batch(timestamp_ms(3), 5, timestamp_ms(0))
+            .expect("lease");
+        let of_the_scan = leased.iter().find(|row| row.path == again[0].0);
+        let of_the_scan = of_the_scan.expect("the row of the scan").id;
+        assert!(db.complete_leased(of_the_scan).expect("complete"));
+        assert_eq!(count(&mut db), (3, 2, 135 - size));
+        db.connection
+            .execute("DELETE FROM queue_intents WHERE kind = 'download'", [])
+            .expect("a way out that names no row");
+        let left = count(&mut db);
+        assert_eq!((left.0, left.1), (3, 1));
+        assert!(
+            left.2 <= 30,
+            "the size of the row that went is gone: {left:?}"
+        );
+
+        // Another start counts from what waits.
+        drop(db);
+        let mut db = DurableStateDb::open(&path).expect("open");
+        assert_eq!(count(&mut db), (1, 1, 0));
+        db.enqueue_intents_coalesced(&[(file("d"), Download, timestamp_ms(4))], fresh)
+            .expect("queue");
+        assert_eq!(count(&mut db), (2, 2, 0));
+    }
+
+    #[test]
+    fn the_first_sync_goes_on_until_it_ended_and_begins_again_with_another_folder() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let path = temp.path().join("vapor.sqlite");
+        let open = || DurableStateDb::open(&path).expect("open");
+        let mut db = open();
+        assert!(db.first_sync_goes_on(timestamp_ms(1)).expect("read"));
+        index_a_file(&mut db, "/v/a");
+        drop(db);
+        // A restart in the middle, with files that synced.
+        let mut db = open();
+        assert!(db.first_sync_goes_on(timestamp_ms(2)).expect("read"));
+        db.enqueue_intent(
+            Path::new("/v/a"),
+            PendingIntentKind::Upload,
+            timestamp_ms(2),
+        )
+        .expect("queue");
+        db.enqueue_intent(
+            Path::new("/v/b"),
+            PendingIntentKind::Upload,
+            timestamp_ms(2),
+        )
+        .expect("queue");
+        let count = db.first_sync_count().expect("count");
+        assert_eq!((count.synced, count.waiting), (1, 1), "`a` is done");
+
+        db.nothing_goes_on().expect("rest");
+        assert!(
+            db.first_sync_goes_on(timestamp_ms(3)).expect("read"),
+            "nothing waits, and the scan can still find files"
+        );
+        db.a_whole_scan_ended(timestamp_ms(3)).expect("scan");
+        assert!(db.first_sync_goes_on(timestamp_ms(3)).expect("read"));
+        drop(db);
+        let mut db = open();
+        db.nothing_goes_on().expect("rest");
+        assert!(!db.first_sync_goes_on(timestamp_ms(4)).expect("read"));
+        // Another scan opens nothing.
+        db.a_whole_scan_ended(timestamp_ms(4)).expect("scan");
+        assert!(!db.first_sync_goes_on(timestamp_ms(4)).expect("read"));
+
+        db.forget_the_sync_index().expect("another folder");
+        assert!(db.first_sync_goes_on(timestamp_ms(5)).expect("read"));
+        db.nothing_goes_on().expect("rest");
+        assert!(
+            db.first_sync_goes_on(timestamp_ms(5)).expect("read"),
+            "the scan of the folder before does not count"
+        );
+    }
+
+    /// A version before stored nothing about the first sync.
+    #[test]
+    fn a_database_of_a_version_before_says_by_its_rows_whether_the_first_sync_is_over() {
+        for (rows, scan_ended, goes_on) in [
+            (true, true, false),
+            (true, false, true),
+            (false, true, true),
+        ] {
+            let mut db = DurableStateDb::open_in_memory().expect("open");
+            if rows {
+                index_a_file(&mut db, "/v/a");
+            }
+            if !scan_ended {
+                let key = constants::state::MERGE_WITHOUT_DELETIONS_KEY;
+                db.set_state(key, "1", timestamp_ms(1)).expect("mark");
+            }
+            let case = format!("rows {rows}, scan ended {scan_ended}");
+            assert_eq!(
+                db.first_sync_goes_on(timestamp_ms(2)).expect("read"),
+                goes_on,
+                "{case}"
+            );
+            // It is stored now, so more rows change nothing.
+            index_a_file(&mut db, "/v/b");
+            assert_eq!(
+                db.first_sync_goes_on(timestamp_ms(3)).expect("read"),
+                goes_on,
+                "{case}"
+            );
+        }
     }
 
     #[test]
@@ -14796,13 +15201,32 @@ mod tests {
         );
         assert_eq!(
             database.blocked_depth().expect("blocked"),
-            1,
-            "a wait that goes on is shown with its reason"
+            0,
+            "a wait of some looks is work that goes on"
         );
+        let long_after = 100 + constants::state::BLOCKED_AFTER_WAIT_SECONDS * 1_000;
+        for (next_look, blocked) in [(long_after - 1, 0), (long_after, 1)] {
+            let leased = database
+                .lease_next_ready(timestamp_ms(long_after))
+                .expect("lease")
+                .expect("due");
+            database
+                .defer_leased(
+                    leased.id,
+                    timestamp_ms(next_look),
+                    "waiting for the entries under a deleted folder to leave",
+                )
+                .expect("wait");
+            assert_eq!(
+                database.blocked_depth().expect("blocked"),
+                blocked,
+                "a wait that lasts is shown with its reason: {next_look}"
+            );
+        }
 
         // A failure after the waits is the first retry of the intent.
         database
-            .lease_next_ready(timestamp_ms(300))
+            .lease_next_ready(timestamp_ms(long_after))
             .expect("lease")
             .expect("due");
         database
@@ -14810,7 +15234,7 @@ mod tests {
                 queued.id,
                 RetryFailureKind::Transient,
                 "the cloud did not answer",
-                timestamp_ms(300),
+                timestamp_ms(long_after),
             )
             .expect("a retry is left")
             .expect("scheduled");
@@ -14818,7 +15242,7 @@ mod tests {
             .intent_record(queued.id)
             .expect("read")
             .expect("row");
-        assert_eq!((retried.attempt_count, retried.wait_count), (1, 6));
+        assert_eq!((retried.attempt_count, retried.wait_count), (1, 8));
         drop(database);
 
         // A wait of days: more looks than any count holds. The row

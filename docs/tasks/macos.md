@@ -65,9 +65,10 @@ is shown to the owner before its pull request merges.
       sync had stopped. The animation between the card of the local folder and the one of the cloud
       stops too (owner, 2026-12-28). The owner's idea: a carousel to swipe between the question and
       the sync. Design first with pictures. The words come from
-      `apps/macos/Sources/VaporShell/Headline.swift`, and the numbers from `core.md` P-340. Done
-      when both places show the question and the running sync at the same time or one swipe apart,
-      with files done, files in all, and time left, and the animation runs while files move.
+      `apps/macos/Sources/VaporShell/Headline.swift`, and the numbers from `round` in
+      `vapor status --json`. Done when both places show the question and the running sync at the
+      same time or one swipe apart, with files done, files in all, and time left, and the
+      animation runs while files move.
       2026-12-28.
 - [ ] M3-39 (gap) Open the cloud folder of a Google Drive profile in the browser. The card of a
       folder on a disk opens the Finder, and the one of Google Drive does nothing

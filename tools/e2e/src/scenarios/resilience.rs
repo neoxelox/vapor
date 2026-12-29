@@ -337,6 +337,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: uploads_go_on_behind_scans,
         },
         Scenario {
+            id: "S333",
+            name: "numbers-of-a-first-sync",
+            proves: "vapor status --json has the numbers of a first sync: the files that are done and all of them, which never go back, also not over a kill of the daemon in the middle, and the bytes that are left; they end when the profile rests, and a later change is no first sync",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: numbers_of_a_first_sync,
+        },
+        Scenario {
             id: "S35",
             name: "vapord-binary",
             proves: "the shipped vapord binary starts, syncs, and shuts down cleanly like vapor run",
@@ -3000,6 +3008,109 @@ fn uploads_go_on_behind_scans(ctx: &mut Ctx) -> Result<(), Failure> {
     write_throttle_inputs(&inputs_path, vapor_shared::ThrottleInputs::default())?;
     cli.reconcile()?;
     ctx.wait_until(CONVERGE_TIMEOUT, "each scan to end", || waiting() == 0)?;
+    ctx.settle(CONVERGE_TIMEOUT)
+}
+
+fn numbers_of_a_first_sync(ctx: &mut Ctx) -> Result<(), Failure> {
+    const SMALL: u64 = 30;
+    const LARGE: u64 = 8;
+    const LARGE_BYTES: usize = 1024 * 1024;
+    const ALL: u64 = SMALL + LARGE;
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    for number in 0..SMALL {
+        let name = format!("small-{number:02}.txt");
+        write_file(&home.local.join(name), format!("small file {number}\n"))?;
+    }
+    for number in 0..LARGE {
+        let name = format!("large-{number:02}.bin");
+        let payload = vec![number as u8 + 1; LARGE_BYTES];
+        write_file(&home.local.join(name), payload)?;
+    }
+    // Slow enough that the large files take some seconds.
+    throttle_bandwidth(ctx)?;
+    let first_daemon = ctx.start_daemon()?;
+
+    let cli = ctx.cli();
+    let round = || {
+        let status = cli.status()?;
+        status.profiles.first()?.round.clone()
+    };
+    let mut seen = (0, 0);
+    let mut went_back = None;
+    let mut look = || {
+        let round = round()?;
+        let now = (round.files, round.done);
+        if now.0 < seen.0 || now.1 < seen.1 || now.1 > now.0 || !round.first {
+            went_back.get_or_insert_with(|| format!("{round:?} after {seen:?}"));
+        }
+        seen = now;
+        Some(round)
+    };
+
+    let mut middle = None;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the middle of the first sync", || {
+        middle = look().filter(|round| {
+            !round.counting && round.done > 0 && round.done < ALL && round.bytes_left > 0
+        });
+        middle.is_some()
+    })?;
+    let before = middle.expect("the wait ended with it");
+    ensure!(
+        before.files == ALL,
+        "not all of the {ALL} files: {before:?}"
+    );
+    let most = LARGE * LARGE_BYTES as u64 + SMALL * 20;
+    ensure!(before.bytes_left <= most, "too many bytes: {before:?}");
+    ctx.kill_daemon(first_daemon)?;
+
+    ctx.start_daemon()?;
+    let mut after = None;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the numbers after the restart", || {
+        after = look();
+        after.is_some()
+    })?;
+    let after = after.expect("the wait ended with it");
+    ctx.note(format!("before the kill {before:?}, after it {after:?}"));
+    ensure!(
+        after.files == ALL && after.done >= before.done,
+        "the restart lost the numbers: {before:?}, then {after:?}"
+    );
+
+    ctx.cli()
+        .config_set("resourceLimits", r#"{"bandwidthPercent": 80}"#)?;
+    let mut last = None;
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the end of the first sync",
+        || match look() {
+            Some(round) => {
+                last = Some(round);
+                false
+            }
+            None => last.is_some(),
+        },
+    )?;
+    if let Some(wrong) = went_back {
+        return Err(Failure::new(format!("the numbers went back: {wrong}")));
+    }
+    let last = last.expect("the wait ended with it");
+    ensure!(
+        last.files == ALL && last.done == ALL && last.bytes_left == 0,
+        "the first sync ended with {last:?}"
+    );
+
+    write_file(&home.local.join("later.txt"), "a change after it\n")?;
+    let mut later = None;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the numbers of a later change", || {
+        later = round();
+        later.is_some()
+    })?;
+    let later = later.expect("the wait ended with it");
+    ensure!(
+        !later.first && later.files == 1,
+        "a later change is a round of its own: {later:?}"
+    );
     ctx.settle(CONVERGE_TIMEOUT)
 }
 
