@@ -168,7 +168,12 @@ green a few minutes later (owner, 2026-12-05).
 1. The commit passed its hook, and the tests and scenarios that the
    change adds or changes are green by name (`vapor-validate`). No full
    local run of `lint`, `test`, or `e2e` comes before a PR (owner,
-   2026-12-29). After a rebase, step 2 says what runs again. Stage each
+   2026-12-29). A change of code is also green in `./scripts/try.sh
+   --changed`, which runs its tests on Linux and Windows machines of
+   GitHub. Push the branch and start it as soon as the code compiles, and
+   write the documents and the text of the PR while it runs: a fault that
+   Windows alone shows costs a whole round after the opening.
+   After a rebase, step 2 says what runs again. Stage each
    fix by name and fold it into the single commit with `git commit
    --amend --no-edit`. Before the push, `git status --porcelain` shows
    no tracked change.
@@ -477,8 +482,20 @@ comment in its thread, and leave the thread for the human to resolve.
   cycle.
 - When a fix changes what a picture in the description shows, attach
   the new picture and remove the old reference from the body.
-- Run by name the tests and the scenarios that a fix touches, then
-  `git push origin HEAD:refs/heads/<branch>`.
+- **A fix waits for no place on your machine.** On 29 December a fix took 24
+  minutes from the answer of the review to its push, and 17 of them were
+  waits. When the fixes of a round compile and the hook passed:
+  1. Push the commit to a second branch, `<branch>-try`. A push to the
+     branch of the pull request would start the macOS jobs for a commit
+     that nobody tested.
+  2. Run `./scripts/try.sh --changed --scenarios <those of the fix>
+     <branch>-try`. The short review of the fix, when step 5 asks for one,
+     starts at the same moment.
+  3. When both are good, `git push origin HEAD:refs/heads/<branch>`, with
+     the same commit. Remove `<branch>-try` after the merge.
+
+  The run with the fix taken out (`vapor-validate`) goes the same way, on
+  that second branch. What only a Mac shows runs on your machine, by name.
 - After every push, repeat the CI and base checks of step 4. The
   review runs again only as step 5 says.
 - Stop and report to the owner when conflicts and CI have not settled

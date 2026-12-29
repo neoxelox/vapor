@@ -101,7 +101,11 @@ to another model does not change it, and the block wins over the
 general rule of `vapor-pr` step 5. When that family cannot run (no
 usage left, a provider error), the worker's own subagents review, as
 `vapor-pr` step 5 says, and the final report names the model that
-reviewed. In two cases the family that reviewed also wrote a part of
+reviewed. A family with no usage left often shows as a reviewer that never
+starts. When the first worker reports that, tell every worker at once which
+model reviews now, and again when the other one is back: on 29 December nine
+PRs waited 4 to 48 minutes, each one for itself. In two cases the family that
+reviewed also wrote a part of
 the change: the other family could not review, or you moved the worker
 to the family of its reviewer. The PR cell of the stage then says
 `review by the same family`, so that the owner knows it before a
@@ -483,7 +487,8 @@ Include:
    card, the owner's reply, word for word, and its date. Then: "Open
    the PR with `vapor-pr` as soon as the stage is complete, its commit
    passed the hook, and the tests and scenarios that it adds or changes
-   were green by name. Run no full `lint`, `test`, or `e2e` on the
+   were green by name, and `./scripts/try.sh --changed` was green. Run no
+   full `lint`, `test`, or `e2e` on the
    machine: GitHub does (owner, 2026-12-29). The long runs that the stage needs (Tier VM, a soak, `perf`,
    a check with the Google Drive test account) start after the PR
    opens, next to CI and the review. The request covers this one PR
