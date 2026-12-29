@@ -272,7 +272,8 @@ Fast facts for local dev:
   took.
 - **On CI** the script tests run in the `lint` jobs
   (`./scripts/test.sh --scripts`), and the rest of Tier 1 in the `test`
-  jobs (`--suites`). Here `./scripts/test.sh` runs all of it. No commit
+  jobs (`--suites`, or its halves `--daemon` and `--others` on macOS). Here
+  `./scripts/test.sh` runs all of it. No commit
   and no pull request asks for that run.
 - **Stack-specific:** `./scripts/rust/test.sh` or
   `./scripts/swift/test.sh` if you want to run just one side.

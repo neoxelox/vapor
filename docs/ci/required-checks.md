@@ -40,6 +40,12 @@ condition on the steps of a job. A workflow with a `paths` filter, or a
 matrix job that a condition leaves out, would leave a required check
 with no report, and that blocks every merge.
 
+`test (macos-latest)` adds up two jobs, `daemon (macos-latest)` and `others
+(macos-latest)`, which report under their own names too. They are not
+required checks: the sum is red when one of them is not green
+(`overview.md`, "Two jobs behind one check"). So another split of the work
+needs no change of the ruleset.
+
 Each of the three workflows also reports a check named `scope`: the job
 that decides what the others run. It is not a required check. When it
 fails, the others run in full.
@@ -183,6 +189,8 @@ to scripts.
 - Test workflow (`.github/workflows/test.yml`)
   - triggers: `pull_request`, `push` to `main`, `workflow_call`
   - `./scripts/test.sh --suites`, Tier 1 without the script tests
+    (on macOS as `--daemon` and `--others`, in a job each)
+  - `./scripts/e2e.sh`, on macOS with `--full` after `--others`
   - a push with the same code as a green run: on macOS only
     `./scripts/swift/test.sh build`, elsewhere nothing
 - Build workflow (`.github/workflows/build.yml`)

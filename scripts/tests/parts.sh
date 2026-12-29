@@ -365,6 +365,38 @@ case_a_test_runs_by_its_name() {
   [[ "$cargo_got" == *"'vapor-cli', '--']>"*"<--no-fail-fast>" ]] || fail "$cargo_got"
 }
 
+# The two halves of the tests, which two machines of CI run: what one takes
+# by name the other leaves out by name, so a new crate is in one of them.
+case_the_two_halves_are_the_whole() {
+  local mode half cargo_got want
+  prepare halves
+  for mode in --daemon --others; do
+    : >log
+    scripts/test.sh "$mode" >test.out 2>&1 || fail "$(cat test.out)"
+    want="rust/test build $mode,rust/test run $mode,"
+    [[ "$mode" == --daemon ]] || want+="swift/test build,swift/test run,"
+    [[ "$(LC_ALL=C sort log | tr '\n' ',')" == "$want" ]] || fail "test.sh $mode runs $(cat log)"
+    # Each half keeps the limit.
+    ! VAPOR_TEST_MAX_SECONDS=-1 scripts/test.sh "$mode" >test.out 2>&1 || fail "no budget for $mode"
+    : >log
+    scripts/test.sh "$mode" --no-run >test.out 2>&1 || fail "$(cat test.out)"
+    ! grep -q " run" log || fail "test.sh $mode --no-run runs $(cat log)"
+  done
+
+  # The real script, and what cargo gets from it.
+  cp "$ROOT_DIR/scripts/rust/test.sh" scripts/rust/test.sh
+  printf '#!/bin/sh\n' >scripts/version.sh
+  printf '#!/bin/sh\nprintf "<%%s>" "$@" >"%s/cargo.out"\n' "$here" >bin/cargo
+  chmod +x scripts/version.sh bin/cargo
+  for mode in build run; do
+    for half in "--daemon <--package><vapor-daemon>" "--others <--workspace><--exclude><vapor-daemon>"; do
+      bash scripts/rust/test.sh "$mode" "${half%% *}" >test.out 2>&1 || fail "$(cat test.out)"
+      cargo_got="$(cat cargo.out)"
+      [[ "$cargo_got" == *"Cargo.toml>${half#* }<--all-targets><--all-features>"* ]] || fail "$mode ${half%% *}: $cargo_got"
+    done
+  done
+}
+
 # The job of CI that runs them says at its end which one failed, and the
 # others run all the same.
 case_a_script_test_that_fails_names_itself() {
@@ -616,6 +648,7 @@ cases=(
   case_a_script_test_that_fails_names_itself
   case_the_runner_starts_the_programs_of_the_named_crates
   case_a_test_runs_by_its_name
+  case_the_two_halves_are_the_whole
   case_a_commit_compiles_and_runs_no_test
   case_a_commit_that_does_not_compile_is_refused
   case_a_commit_with_nothing_to_compile_takes_no_lane

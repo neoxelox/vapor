@@ -2,7 +2,10 @@
 # Sourced by scope.sh. What GitHub's own entry of a run says about the work
 # that the run did.
 #
-#   vapor_work_of <workflow> <macos | linux | windows>
+#   vapor_parts_of_job <workflow> <macos | linux | windows>
+#       The jobs that do the work of the check `<workflow> (<runner>)`, one
+#       on a line: the check itself, or the jobs that it adds up.
+#   vapor_work_of <job> <macos | linux | windows>
 #       The steps that do the work of the job, one on a line.
 #   vapor_job_did <run> <job> <step>...
 #       Whether the job of that run did all of these steps, and is green. It
@@ -14,6 +17,13 @@
 # any name. The colour of a job is not enough either. A job with nothing to
 # do is green after some seconds, with each step below left out.
 
+vapor_parts_of_job() {
+  case "$1:$2" in
+    test:macos) printf '%s\n' daemon others ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
 vapor_work_of() {
   case "$1:$2" in
     lint:macos | lint:linux | lint:windows) printf '%s\n' "Run lint checks" "Run the script tests" ;;
@@ -21,7 +31,11 @@ vapor_work_of() {
       printf '%s\n' "Compile the tests" "Run tests" "Install btrfs-progs (Linux)" "Run e2e verification" \
         "Run the service contract against systemd (Linux)"
       ;;
-    test:macos | test:windows) printf '%s\n' "Compile the tests" "Run tests" "Run e2e verification" ;;
+    test:windows) printf '%s\n' "Compile the tests" "Run tests" "Run e2e verification" ;;
+    # `test (macos-latest)` adds these two up.
+    daemon:macos) printf '%s\n' "Compile the tests" "Run tests" ;;
+    others:macos) printf '%s\n' "Compile the tests" "Run tests" "Run e2e verification" ;;
+    total:macos) printf '%s\n' "Add up the parts" ;;
     build:macos)
       printf '%s\n' "Run build" "Build the installer (macOS)" \
         "Install it and check the CLI on the PATH (macOS)"
