@@ -17,7 +17,9 @@ use crate::scenario::{
     STATUS_TIMEOUT, Scenario, SettingsPage, Start,
 };
 use crate::scenarios::activity::as_sentence;
+use crate::scenarios::app::CLOSE_BUTTON;
 use crate::scenarios::decisions::wait_count;
+use crate::scenarios::icon;
 use crate::scenarios::menu::{daemon_reason, expect_reason, expect_status, open_question};
 use crate::ui::Node;
 
@@ -40,7 +42,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V22",
             name: "state-syncing",
-            proves: "files that change in the local folder reach the cloud folder, and while the daemon works at the pace of an idle Mac Home says that it syncs, and nothing of its pace",
+            proves: "files that change in the local folder reach the cloud folder; while the daemon works at the pace of an idle Mac the menu bar item, with no window open, says Vapor, Syncing, and Home says that it syncs, and nothing of its pace; with the files there the item and Home say Up to date again",
             guest: GuestKind::Shared(Start::Profile),
             run: syncing,
         },
@@ -181,7 +183,7 @@ const LARGE_FILE_MEGABYTES: u32 = 3200;
 /// moves 25% of a link of 100 Mbit each second, which is 3.1 MB, on
 /// every host. So this file stays in the queue for about a minute:
 /// two reads of the app.
-pub(super) const STEADY_FILE_MEGABYTES: u32 = 200;
+const STEADY_FILE_MEGABYTES: u32 = 200;
 
 /// How often the scenario of a person at the Mac clicks. Well inside
 /// the time for which the daemon counts input, so the daemon sees a
@@ -224,7 +226,7 @@ impl Person {
 
 /// Puts a file of `megabytes` and a small one into the local folder,
 /// and waits until the daemon has them queued.
-pub(super) fn make_work(ctx: &Ctx, megabytes: u32) -> Result<(), Failure> {
+fn make_work(ctx: &Ctx, megabytes: u32) -> Result<(), Failure> {
     ctx.guest.sh_ok(&format!(
         "mkfile -n {megabytes}m ~/{LOCAL_ROOT}/large.bin && echo small > ~/{LOCAL_ROOT}/small.txt"
     ))?;
@@ -236,7 +238,7 @@ pub(super) fn make_work(ctx: &Ctx, megabytes: u32) -> Result<(), Failure> {
 
 /// A failure of a wait for a label of the work, with what the daemon
 /// said of its pace: the app shows the pace that the daemon reports.
-pub(super) fn with_pace(ctx: &Ctx, failure: Failure) -> Failure {
+fn with_pace(ctx: &Ctx, failure: Failure) -> Failure {
     Failure::new(match ctx.throttle() {
         Some((state, reason)) => {
             format!("{failure}; the daemon's throttle state was `{state}`: {reason}")
@@ -247,7 +249,7 @@ pub(super) fn with_pace(ctx: &Ctx, failure: Failure) -> Failure {
 
 /// Both files reach the cloud folder, byte for byte, and the queue of
 /// the daemon is empty.
-pub(super) fn wait_converged(ctx: &Ctx) -> Result<(), Failure> {
+fn wait_converged(ctx: &Ctx) -> Result<(), Failure> {
     wait_until(
         STATUS_TIMEOUT * 3,
         "the cloud folder to hold the same files as the local folder",
@@ -271,11 +273,19 @@ fn expect_converged(ctx: &mut Ctx) -> Result<(), Failure> {
 
 fn syncing(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_run_state(ctx, "running")?;
+    // A read of the app while the daemon starts again can write a WARNING
+    // line. So the log is read here, with the start of the app in it.
+    icon::expect_no_fault_in_app_log(ctx)?;
+    // On neutral inputs the daemon works at one pace on every host, so
+    // the state is Syncing and never Throttled.
     ctx.restart_daemon_on_neutral_inputs()?;
     wait_run_state(ctx, "running")?;
-    ctx.open_main_window()?;
     make_work(ctx, STEADY_FILE_MEGABYTES)?;
 
+    // First with no window: a window that opens makes the app read.
+    icon::expect_item(ctx, "sync_state_syncing_label", "syncing-item")
+        .map_err(|failure| with_pace(ctx, failure))?;
+    ctx.open_main_window()?;
     let seen = ctx
         .app()
         .wait(
@@ -289,7 +299,18 @@ fn syncing(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.note(format!("while the files synced Home said: {}", seen.text()));
     ctx.shot("syncing")?;
 
-    expect_converged(ctx)
+    // An open Home says the end of the work by itself.
+    wait_converged(ctx)?;
+    ctx.wait_text(
+        OVERVIEW_STATUS,
+        Some(MAIN_WINDOW),
+        "sync_state_idle_label",
+        STATUS_TIMEOUT,
+    )?;
+    ctx.app().click(CLOSE_BUTTON, Some(MAIN_WINDOW))?;
+    ctx.app().wait_gone(MAIN_WINDOW, None)?;
+    icon::expect_item(ctx, "sync_state_idle_label", "idle-again-item")?;
+    expect_state(ctx, "sync_state_idle_label", "idle-again")
 }
 
 fn throttled(ctx: &mut Ctx) -> Result<(), Failure> {

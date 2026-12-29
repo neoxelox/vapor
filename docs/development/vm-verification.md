@@ -70,10 +70,9 @@ those of any other text as its value: `ctx.app().says()` looks for both.
    `tart exec`. `AGENTS.md` §7.1 and §10.1 still forbid a start on the
    host.
 2. **A guest sees two host directories and nothing else.** The stage
-   directory (the installer, the driver, the e2e binaries, the contract
-   program) is shared
-   read-only. The directory of the run is shared read-write for the
-   evidence.
+   directory (the installer, the driver, the contract program, and for
+   `--e2e` the e2e binaries) is shared read-only. The directory of the
+   run is shared read-write for the evidence.
 3. **A guest has no window, no sound, and no shared clipboard.** The
    one exception is a manual guest that a person asked to see
    (`--guest --window`).
@@ -140,6 +139,9 @@ has nothing to do with Tart.
 - Before it reports as done a change under `apps/macos`, or a change
   to how the app is packaged or installed. This comes after the tests
   of the change, and after its Tier E2E scenarios when it has some.
+- With `--look` for a change of the look and of nothing else, such as a
+  colour, a distance, or an icon. A change of a text, of what a control
+  does, or of what the app reads is more than that.
 - As two legs of `./scripts/release.sh`, before a release: the suite,
   and `--drive`.
 
@@ -161,6 +163,7 @@ sees what changed.
 ```sh
 ./scripts/vm.sh                    # build the installer, run every scenario
 ./scripts/vm.sh --only V02,V11     # by id or name
+./scripts/vm.sh --look             # the few that show what the app looks like
 ./scripts/vm.sh --skip-build       # reuse dist/ and the debug binaries
 ./scripts/vm.sh --build-only       # build what a run needs, and start no guest
 ./scripts/vm.sh --keep             # leave the guest of a failed scenario running
@@ -168,13 +171,21 @@ sees what changed.
 ./scripts/vm.sh --wait 1800        # wait 30 minutes behind a manual guest, not 10
 ./scripts/vm.sh --previous <installer>  # the installer of an older build, for V143, V153, and V154
 ./scripts/vm.sh --drive            # the scenarios against Google Drive, and no other
-./scripts/vm.sh --e2e              # the scenarios of Tier E2E that attach a disk image
+./scripts/vm.sh --e2e              # the scenarios of Tier E2E that no contributor's Mac runs
 ./scripts/vm.sh --guest-stop       # delete every guest of this checkout
 ./scripts/vm.sh --list             # the catalog
 ./scripts/vm.sh --clean            # delete this checkout's guests, and the prepared guests
                                    # unless another checkout needs them
 ./scripts/vm.sh --help             # the usage text
 ```
+
+`--look` runs the scenarios of `LOOK` in
+`tools/vm/src/scenarios/mod.rs`: each page in both themes, the menu,
+the switcher with two profiles, the setup, the questions as cards and
+as sheets, the smallest window, and each mark of the menu bar item. A new
+page or a new sheet gets its scenario on that list. Without the four for the
+marks it took 379 seconds on 2026-12-29, without the build and the wait for
+the guests.
 
 The harness reads the options before the script builds the installer,
 so an option that it does not know ends the run at once and builds
@@ -200,7 +211,8 @@ manual guest, and delete it with `./scripts/vm.sh --guest-stop`. Do not
 start a guest of the tier with a plain `tart run`: that opens a window
 and gives the guest the Internet. A kept guest of a scenario of the
 install holds the place of the fresh guests, so the scenarios of the
-install that come after it are not run, and the report says so.
+install that come after it are not run, and the report says so. The
+scenarios of the installed app then stay in one guest.
 
 ### Evidence
 
@@ -209,7 +221,7 @@ Everything of a run is under `.vapor/vm/run-<id>/`, which
 
 | File | What it is |
 |---|---|
-| `report.json` | Each scenario with its verdict, its reasons, its notes, and the load of the Mac. |
+| `report.json` | Each scenario with its verdict, its reasons, its notes, the load of the Mac, its guest, and the time of its start. |
 | `<scenario>/NN-<step>.png` | A screenshot of the guest's screen at a named step. |
 | `<scenario>/scenario.mov` | With `--video` only: a video of the scenario. A scenario that restarts the guest has `scenario-2.mov` for the time after the restart. |
 | `<scenario>/scenario.mov.txt` | What the screen recorder of macOS printed, when it ended, and its exit status. |
@@ -250,9 +262,10 @@ A scenario of the menu bar mark also reads the log of the app. With no
 image of the mark the app shows its name, the item says the same
 text, and the app writes a line at the WARNING level. So the scenario
 fails when the log holds a line that is not at the DEBUG or the INFO
-level. It goes by the level of a line and never by the message. `V94`
-reads the log before it starts the daemon again, because a read of the
-app during that start can write a WARNING line.
+level. It goes by the level of a line and never by the message. `V22`,
+which has the mark of a sync that goes on, reads the log before it
+starts the daemon again, because a read of the app during that start
+can write a WARNING line.
 
 ## Guests
 
@@ -325,11 +338,17 @@ app during that start can write a WARNING line.
   opens it on the host. A run without `--previous` skips the scenarios
   of an update, and its last line names them. With `--only` that names
   one of them, a run without the file fails.
-- **The shared guest** has the build installed. The scenarios that
+- **A shared guest** has the build installed. The scenarios that
   test the screens and the states of the installed app run in it, one
   after the other. Before each of them the harness removes what the
   earlier one left (the service, `~/.vapor`, the sync folders) and
-  starts the app again, so their order does not matter. A scenario
+  starts the app again, so their order does not matter. A run has two
+  shared guests: the first one from its start, and the second one after
+  the last fresh guest. Both take the next scenario from one list, so
+  each scenario runs one time, and which guest has it differs from run
+  to run. To see what ran before a scenario in its guest, sort the
+  entries of `report.json` with the same `guest` by `started_at`. A
+  scenario
   names one of two start states. With a profile, the harness sets one
   with `vapor config set` before the app starts. With no profile, it is
   an install whose last profile went: the harness installs the service,
@@ -338,17 +357,26 @@ app during that start can write a WARNING line.
   install the harness answers Allow, one time, to the question of macOS
   about the notifications of Vapor. macOS keeps the answer, and the
   question would otherwise come in the middle of a scenario, over the
-  app. Its evidence is in `shared-notifications/`.
+  app. Its evidence is in `shared-notifications/`, and in
+  `shared2-notifications/` for the second guest.
 - **The guest of `--drive`** is a shared guest with no profile that has
   a route to the Internet and a client of Google Drive. The scenarios
   against Google Drive run in it one after the other, and before each
   of them the harness removes the sign-in of the earlier one too.
 - **Two guests at a time.** Apple permits two macOS guests on one
-  host. The shared guest and the fresh guests run side by side. Each
-  has a prepared guest of its own, because two clones of one saved
-  guest have one network address and one machine identifier. So a Mac
-  has two places for guests, the place of the shared guest and the
-  place of the fresh guests, whatever the number of checkouts. A guest
+  host. The shared guest and the fresh guests run side by side, and
+  after the last fresh guest the second shared guest takes that place.
+  Each place has a prepared guest of its own, because two clones of one
+  saved guest have one network address and one machine identifier. So a
+  Mac has two places for guests, the place of the shared guest and the
+  place of the fresh guests, whatever the number of checkouts. A second
+  shared guest does not start with fewer than four scenarios left, because
+  its start takes as long as a scenario, and not when the place of the
+  fresh guests is not free for it: `--keep` left a guest there, or the
+  scenarios of the install got no place. When one of the two shared guests
+  does not come up or stops answering, the other one runs what is left, and
+  the run prints a warning, which `report.json` has in `warnings`. A scenario
+  that no guest ran is red. A guest
   of another program or of another user counts for Apple's limit and is
   not in Tart's list. A start that meets the limit this way fails at
   once and says so.
@@ -369,8 +397,10 @@ for one. `tools/vm/src/places.rs` decides who gets a place:
   in the same queue as a run.
 - **A run keeps its place** from its first guest in it to its last
   scenario for it, also in the moment between two fresh guests, when
-  no guest of the run exists. It gives the place back when that group
-  of scenarios ended. A process that died holds nothing.
+  no guest of the run exists. It gives the place back when nothing is
+  left for it. The wait of the first shared guest for its place ends when
+  the other one took the last scenario, and the wait of the second one when
+  fewer than four are left. A process that died holds nothing.
 - **A manual guest and a kept guest hold their place for as long as
   they run**, also after the command that started them ended.
 - **Nobody waits with the lock.** A process that waits for a place
@@ -622,11 +652,14 @@ suite waits for that place.
 
 With `--second`, the guest takes the place of the fresh guests
 instead. Use it for a long session: the scenarios of the installed
-app, and a manual guest of another checkout, still have their place.
+app, in one guest then, and a manual guest of another checkout still
+have their place.
 A scenario of the install waits 10 minutes for the place and then
-fails, as a scenario of the app does behind a default manual guest
-(see "Places and the queue"; `--wait` on that run makes it wait
-longer). Stop a manual guest as soon as its work is done.
+fails (see "Places and the queue"; `--wait` on that run makes it wait
+longer). Behind a default manual guest the first shared guest of a run
+gives up in the same way. In a run with more than four scenarios of the app
+the second one then runs them all, and the run ends with a warning. Stop a
+manual guest as soon as its work is done.
 
 With `--internet`, the guest is on Tart's shared network and reaches
 the Internet through the host. It is for a test that needs the
@@ -712,7 +745,6 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V01 `install` | fresh | The installer puts Vapor.app in /Applications and `vapor` on the PATH at the version of the build, with the licence notices of the Phosphor icons, of each Rust crate, and of the Rust standard library in the app, and starts nothing. |
 | V02 `first-start` | fresh | The first start of an install with a profile from a terminal registers the daemon, its supervisor, and the login item, shows the menu bar item, and opens no window. |
 | V03 `start-at-login` | fresh | After a restart of the Mac the app, the daemon, and the supervisor run again, and no window opens. |
-| V04 `service-round-trip` | fresh | The launchd round trip of Tier E2E (`R01`) passes with the real launchd. |
 | V10 `menu` | shared | A press of the pointer on the menu bar item opens its small window, which stays after the release and has the state and every action, and a click on the item, Escape, and another app in front each close it. |
 | V11 `main-window` | shared | Open Vapor shows the main window, a second Open Vapor focuses the same window, closing it leaves the menu bar item and the daemon, and after a new start of the app it has the size that the user gave it. |
 | V58 `second-start` | shared | A first start of Vapor shows no window, and a start from Finder while it runs shows the main window in front of the other apps, also after the window was closed and with only the setup open. |
@@ -721,7 +753,7 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V13 `quit` | shared | Quit Vapor stops the daemon and ends the app, and nothing starts them again. |
 | V20 `state-unconfigured` | shared | With no sync profile Home and the menu say Welcome to Vapor, and Help has the daemon's reason in its tooltip. |
 | V21 `state-idle` | shared | With a profile and nothing to do the app says Up to date in the menu and on Home, and Help has the daemon's own words for it in its tooltip. |
-| V22 `state-syncing` | shared | Files that change in the local folder reach the cloud folder, and while the daemon works at the pace of an idle Mac Home says that it syncs, and nothing of its pace. |
+| V22 `state-syncing` | shared | Files that change in the local folder reach the cloud folder. While the daemon works at the pace of an idle Mac the menu bar item, with no window open, says Vapor, Syncing, and Home says that it syncs, and nothing of its pace. With the files there the item and Home say Up to date again. |
 | V23 `state-paused` | shared | After `vapor pause` the menu and Home say Paused. |
 | V24 `state-needs-answer` | shared | A one-way mode that the user did not confirm shows as Vapor needs you with what it is about, the menu has the whole question under the pointer, and the sidebar counts one question. |
 | V25 `state-restart-required` | shared | A setting that needs a restart of the daemon shows the restart notice. |
@@ -740,7 +772,6 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V56 `menu-two-profiles` | shared | With two profiles the menu shows both and says the state of one: of the one that needs the user when it opens, or of the one of the window. A click on the other one shows that one and leaves the window as it is, a click on the state opens the window on the profile of the menu, and Pause names that profile and holds it alone. |
 | V57 `menu-failed-click` | shared | A click on Pause Sync that the daemon does not answer shows why in the menu, whole and on the screen, and the button stays on for another try. |
 | V93 `icon-all-in-sync` | shared | With a profile and nothing to do the menu bar item says Vapor, Up to date to assistive tools. |
-| V94 `icon-sync-in-progress` | shared | While files go to the cloud folder the menu bar item says Vapor, Syncing, and Vapor, Up to date again when they are there. |
 | V95 `icon-sync-does-not-run` | shared | After a pause the menu bar item says Vapor, Paused, and after the resume it says Vapor, Up to date again. |
 | V96 `icon-needs-you` | shared | A one-way mode that the user did not confirm makes the menu bar item say Vapor, Needs you, and with the mode set back it says Vapor, Up to date again. |
 | V98 `menu-start-at-login-off` | shared | Start at login off ends the daemon, the menu and Home say that sync is off and why, a new start of the app starts no sync, Settings says under the switch what off does, and the one action of the menu turns the setting on and starts sync again. |

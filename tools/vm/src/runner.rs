@@ -1,15 +1,21 @@
 //! A run: check the host, stage the build, give every scenario the
 //! guest it needs, keep the evidence, and leave no VM behind.
 //!
-//! Scenarios of the installed app share one guest and run in turn;
+//! Scenarios of the installed app share a guest and run in turn;
 //! scenarios of the install each get a fresh clone. Two macOS guests
 //! may run at a time, so the two groups run side by side when both
-//! places are free. Who gets a place is in `places.rs`.
+//! places are free. After the last fresh clone, a second shared guest
+//! takes scenarios of the installed app from the same list as the
+//! first one. Who gets a place is in `places.rs`.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -67,7 +73,8 @@ pub struct Paths {
     /// `<repo>/.vapor/vm`, removed by `./scripts/clean.sh`.
     pub vm_root: PathBuf,
     /// The directory every guest sees read-only: the installer, the
-    /// driver, the e2e binaries, and the contract program.
+    /// driver, and the contract program, or for a run of Tier E2E its
+    /// binaries.
     pub stage: PathBuf,
 }
 
@@ -141,6 +148,11 @@ pub struct ScenarioResult {
     /// ended. A scenario that did not run has none.
     pub load_at_start: Option<Load>,
     pub load_at_end: Option<Load>,
+    /// The guest that the scenario ran in, and when it started, in
+    /// seconds since 1970. Both say what ran before it in a shared
+    /// guest. A scenario that did not run has neither.
+    pub guest: Option<String>,
+    pub started_at: Option<u64>,
     /// The scenario's directory of screenshots and logs.
     pub evidence: String,
     pub notes: Vec<String>,
@@ -182,6 +194,9 @@ pub struct Report {
     /// program had their disk image open, each with the line of the log
     /// of macOS that says so.
     pub second_tries: Vec<String>,
+    /// What went wrong with a shared guest while the other one ran the
+    /// scenarios, so that no scenario is red for it.
+    pub warnings: Vec<String>,
     pub load_at_start: Option<Load>,
     pub scenarios: Vec<ScenarioResult>,
 }
@@ -286,9 +301,8 @@ pub fn stage(paths: &Paths, previous: Option<&Path>) -> Result<(), Failure> {
     }
     stage_driver(paths)?;
 
-    // The e2e binaries and the contract program are staged when they
-    // exist; the scenario that needs one says so when it does not.
-    stage_e2e(paths)?;
+    // The scenario that needs the contract program says so when it does
+    // not exist.
     let contract = paths.target_debug().join(service_contract::PROGRAM);
     if contract.is_file() {
         fs::copy(&contract, paths.stage.join(service_contract::PROGRAM))?;
@@ -639,12 +653,17 @@ fn reset(ctx: &Ctx, start: Start) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Answers once, for the shared guest, the question in which macOS asks
+/// Answers once, for a shared guest, the question in which macOS asks
 /// whether Vapor may notify. macOS keeps the answer, and the question
 /// would otherwise come in the middle of a scenario, over the app. The
 /// app asks once it has a profile.
-fn allow_notifications(guest: &mut Guest, copy: &Copy, build: &Build) -> Result<(), Failure> {
-    let ctx = Ctx::new(guest, copy, build, "shared-notifications")?;
+fn allow_notifications(
+    guest: &mut Guest,
+    copy: &Copy,
+    build: &Build,
+    evidence: &str,
+) -> Result<(), Failure> {
+    let ctx = Ctx::new(guest, copy, build, evidence)?;
     ctx.set_profile()?;
     ctx.launch_app()?;
     ctx.wait_notifications_question()?;
@@ -690,6 +709,8 @@ fn not_run(
         seconds: 0.0,
         load_at_start: load,
         load_at_end: load,
+        guest: None,
+        started_at: None,
         evidence: results.join(scenario.slug()).display().to_string(),
         notes: Vec::new(),
     };
@@ -701,6 +722,23 @@ fn not_run(
 /// one and, on a failure, a screenshot and the list of controls. A video
 /// that is not whole is a failure too: a person asked for it.
 fn run_scenario(
+    scenario: &Scenario,
+    guest: &mut Guest,
+    copy: &Copy,
+    build: &Build,
+    video: bool,
+    account: Option<&TestAccount>,
+) -> ScenarioResult {
+    let evidence = guest.results().to_path_buf();
+    or_panicked(|| {
+        Ok(run_scenario_in(
+            scenario, guest, copy, build, video, account,
+        ))
+    })
+    .unwrap_or_else(|failure| failed(scenario, failure.message, &evidence))
+}
+
+fn run_scenario_in(
     scenario: &Scenario,
     guest: &mut Guest,
     copy: &Copy,
@@ -720,6 +758,8 @@ fn run_scenario(
         seconds: 0.0,
         load_at_start: Load::now(),
         load_at_end: None,
+        guest: Some(guest.name().to_string()),
+        started_at: Some(seconds_since_1970()),
         evidence,
         notes: Vec::new(),
     };
@@ -742,7 +782,7 @@ fn run_scenario(
     }
     .and_then(|()| {
         ctx.start_video();
-        (scenario.run)(&mut ctx)
+        or_panicked(|| (scenario.run)(&mut ctx))
     });
     // Before the evidence is collected, which takes a while.
     result.load_at_end = Load::now();
@@ -765,6 +805,128 @@ fn run_scenario(
     result.seconds = started.elapsed().as_secs_f64();
     println!("[vm] {}", result.line());
     result
+}
+
+/// What `run` gives. A panic in it is a failure like any other, so the run
+/// goes on and keeps the results that it has.
+fn or_panicked<T>(run: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failure> {
+    panic::catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|payload| {
+        let said = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("with no text");
+        Err(Failure::new(format!("{PANICKED}: {said}")))
+    })
+}
+
+const PANICKED: &str = "the harness panicked";
+
+/// Whether the harness panicked in a scenario. What the scenario had to put
+/// back in its guest, such as a process that it stopped, is not put back then.
+fn is_of_a_panic(result: &ScenarioResult) -> bool {
+    result
+        .reasons
+        .iter()
+        .any(|reason| reason.starts_with(PANICKED))
+}
+
+// -- The scenarios of the installed app --------------------------------
+
+/// How many scenarios must be left for a second shared guest. Its start
+/// and the install take as long as one scenario.
+const LEAST_FOR_A_SECOND_GUEST: usize = 4;
+
+/// The name of the first shared guest of a run after the name of the
+/// run, and of the second one. [`Place::of`] reads the place from it.
+const FIRST_SHARED: &str = "shared";
+const SECOND_SHARED: &str = "shared2";
+
+/// The scenarios of the installed app that no guest took yet. Each
+/// shared guest takes its next one here, so a scenario runs one time,
+/// in the guest that is free first.
+struct Left(Mutex<VecDeque<Scenario>>);
+
+impl Left {
+    fn new(scenarios: &[Scenario]) -> Self {
+        Self(Mutex::new(scenarios.iter().copied().collect()))
+    }
+
+    /// A guest that panicked with the lock took a whole scenario or none.
+    fn list(&self) -> MutexGuard<'_, VecDeque<Scenario>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn take(&self) -> Option<Scenario> {
+        self.list().pop_front()
+    }
+
+    fn count(&self) -> usize {
+        self.list().len()
+    }
+
+    /// Runs `run` for one scenario after the other until none is left. After
+    /// a red one it asks whether the guest `can_go_on`: one that is gone, or in
+    /// a state that nobody knows, would fail each scenario, and so take them
+    /// all from the other guest.
+    fn each(
+        &self,
+        mut run: impl FnMut(&Scenario) -> ScenarioResult,
+        can_go_on: impl Fn(&ScenarioResult) -> bool,
+    ) -> OfAGuest {
+        let mut of = OfAGuest::default();
+        while let Some(scenario) = self.take() {
+            let result = run(&scenario);
+            let ends = result.verdict.is_red() && !can_go_on(&result);
+            of.results.push(result);
+            if ends {
+                of.ended_after = Some(scenario.id);
+                break;
+            }
+        }
+        of
+    }
+}
+
+/// What one shared guest did.
+#[derive(Debug, Default)]
+struct OfAGuest {
+    results: Vec<ScenarioResult>,
+    /// The scenario after which the guest took no other one: it gave no
+    /// answer, or the harness panicked in it.
+    ended_after: Option<&'static str>,
+}
+
+/// How long a guest has to answer the smallest command, and how long it can
+/// be away: one that starts again needs about half a minute.
+const ANSWER_LIMIT: Duration = Duration::from_secs(20);
+const AWAY_LIMIT: Duration = Duration::from_secs(60);
+
+fn is_alive(guest: &Guest) -> bool {
+    let answers = || {
+        guest
+            .sh_within("true", ANSWER_LIMIT)
+            .is_ok_and(|output| output.status.success())
+    };
+    wait_until(AWAY_LIMIT, "the guest to answer", answers).is_ok()
+}
+
+/// Whether a run uses the place of the fresh guests: for these, or for a
+/// second shared guest. The scenarios against Google Drive share one
+/// sign-in and one folder in the account, so they stay in one guest.
+fn asks_for_the_second_place(shared: &[Scenario], fresh: &[Scenario], drive: bool) -> bool {
+    !fresh.is_empty() || (!drive && shared.len() > LEAST_FOR_A_SECOND_GUEST)
+}
+
+/// The scenarios of `asked` that have no result: no guest came up for
+/// them, or the harness panicked while one ran.
+fn without_result(asked: &[Scenario], results: &[ScenarioResult]) -> Vec<Scenario> {
+    let done: BTreeSet<&str> = results.iter().map(|result| result.id.as_str()).collect();
+    asked
+        .iter()
+        .filter(|scenario| !done.contains(scenario.id))
+        .copied()
+        .collect()
 }
 
 struct Run<'a> {
@@ -795,7 +957,7 @@ impl Run<'_> {
     /// Internet) and says how to look at it and how to delete it.
     /// Returns whether the guest was kept.
     fn finish(&self, guest: Guest, any_failed: bool) -> bool {
-        if self.keep && any_failed {
+        if self.keep && any_failed && is_alive(&guest) {
             println!(
                 "[vm] kept the guest `{name}`, which still runs. A command in it: `tart exec {name} /usr/local/bin/vapor status`. It holds its place until `./scripts/vm.sh --guest-stop` deletes it",
                 name = guest.name()
@@ -809,79 +971,80 @@ impl Run<'_> {
         false
     }
 
-    /// The scenarios of the installed app, in one guest, in turn. In a
-    /// run with `--drive` that guest has a route to the Internet.
-    fn shared(&self, scenarios: &[Scenario], claim: GroupClaim<'_>) -> Vec<ScenarioResult> {
-        let Some(claim) = claim else {
-            return Vec::new();
-        };
-        let name = self.guest_name("shared");
+    /// Scenarios of the installed app, in one guest, in turn, as long as
+    /// some are left. In a run with `--drive` that guest has a route to
+    /// the Internet. A guest that does not come up took no scenario.
+    fn shared(&self, left: &Left, claim: TartClaim<'_>, suffix: &str) -> Result<OfAGuest, Failure> {
         let session = match self.account {
             Some(_) => Session::RunWithInternet,
             None => Session::Run,
         };
+        let name = self.guest_name(suffix);
         let started = ensure_prepared(&claim, self.paths)
-            .and_then(|()| start_guest(&claim, &name, self.paths, self.dir, session))
-            .and_then(|mut guest| {
-                let installed = guest
-                    .sh_ok(&format!(
-                        "sudo installer -pkg '{}/{INSTALLER}' -target / && test -d '{APP_PATH}'",
-                        guest_stage()
-                    ))
-                    // Before the first start of the app, which takes the
-                    // client from its environment.
-                    .and_then(|_| self.account.map_or(Ok(()), |it| it.give_client(&guest)))
-                    .and_then(|()| allow_notifications(&mut guest, self.copy, self.build));
-                match installed {
-                    Ok(_) => Ok(guest),
-                    Err(failure) => {
-                        // Under the lock, like every stop of a guest.
-                        let _ = self.places.locked(|| guest.destroy());
-                        Err(failure)
-                    }
-                }
-            });
+            .and_then(|()| start_guest(&claim, &name, self.paths, self.dir, session));
         let mut guest = match started {
             Ok(guest) => guest,
-            Err(failure) => {
-                let reason = format!("the shared guest did not come up: {failure}");
-                let reason = self.account.map_or(reason.clone(), |it| it.scrub(&reason));
-                return scenarios
-                    .iter()
-                    .map(|scenario| failed(scenario, reason.clone(), self.dir))
-                    .collect();
+            // The other guest left nothing to wait for.
+            Err(failure) if places::is_no_place(&failure) && !claim.is_wanted() => {
+                return Ok(OfAGuest::default());
             }
+            Err(failure) => return Err(failure),
         };
-        let results: Vec<ScenarioResult> = scenarios
-            .iter()
-            .map(|scenario| {
+        let installed = guest
+            .sh_ok(&format!(
+                "sudo installer -pkg '{}/{INSTALLER}' -target / && test -d '{APP_PATH}'",
+                guest_stage()
+            ))
+            // Before the first start of the app, which takes the client
+            // from its environment.
+            .and_then(|_| self.account.map_or(Ok(()), |it| it.give_client(&guest)))
+            .and_then(|()| {
+                allow_notifications(
+                    &mut guest,
+                    self.copy,
+                    self.build,
+                    &format!("{suffix}-notifications"),
+                )
+            });
+        if let Err(failure) = installed {
+            // Under the lock, like every stop of a guest.
+            let _ = self.places.locked(|| guest.destroy());
+            return Err(failure);
+        }
+        let guest = RefCell::new(guest);
+        let of = left.each(
+            |scenario| {
                 if stop_requested() {
                     return failed(scenario, "not run: the run was stopped".into(), self.dir);
                 }
                 run_scenario(
                     scenario,
-                    &mut guest,
+                    &mut guest.borrow_mut(),
                     self.copy,
                     self.build,
                     self.video,
                     self.account,
                 )
-            })
-            .collect();
-        let any_failed = results.iter().any(|result| result.verdict.is_red());
+            },
+            |result| stop_requested() || (!is_of_a_panic(result) && is_alive(&guest.borrow())),
+        );
+        let guest = guest.into_inner();
+        let any_failed = of.results.iter().any(|result| result.verdict.is_red());
         if self.finish(guest, any_failed) {
             claim.leave_guest();
         }
-        results
+        Ok(of)
     }
 
     /// The scenarios of the install, each in a fresh clone. The run
     /// has the place of the fresh guests from the first clone to the
-    /// last, so no other process takes it between two scenarios.
-    fn fresh(&self, scenarios: &[Scenario], claim: GroupClaim<'_>) -> Vec<ScenarioResult> {
-        let Some(claim) = claim else {
-            return Vec::new();
-        };
+    /// last, so no other process takes it between two scenarios. Gives
+    /// the claim back when another guest can start in the place.
+    fn fresh<'c>(
+        &self,
+        scenarios: &[Scenario],
+        claim: TartClaim<'c>,
+    ) -> (Vec<ScenarioResult>, GroupClaim<'c>) {
         // A guest that `--keep` left runs in the place, so no later
         // scenario can have it.
         let mut kept: Option<String> = None;
@@ -889,8 +1052,10 @@ impl Run<'_> {
         // scenario that comes after: the run waited as long as it was
         // told to.
         let mut no_place: Option<String> = None;
-        if let Err(failure) = ensure_prepared(&claim, self.paths) {
-            return scenarios
+        if !scenarios.is_empty()
+            && let Err(failure) = ensure_prepared(&claim, self.paths)
+        {
+            let results = scenarios
                 .iter()
                 .map(|scenario| {
                     failed(
@@ -900,6 +1065,7 @@ impl Run<'_> {
                     )
                 })
                 .collect();
+            return (results, None);
         }
         let results = scenarios
             .iter()
@@ -951,9 +1117,113 @@ impl Run<'_> {
             .collect();
         if kept.is_some() {
             claim.leave_guest();
+            return (results, None);
         }
-        results
+        (results, no_place.is_none().then_some(claim))
     }
+
+    /// Runs both groups side by side. Each waits for its own place, and
+    /// gives it back when nothing is left for it. The scenarios of the
+    /// installed app start in the place of the shared guest, and a
+    /// second guest helps with them in the other place once the fresh
+    /// guests are done. Returns the results, and what went wrong with a
+    /// shared guest that no scenario is red for.
+    fn both_groups(
+        &self,
+        shared: &[Scenario],
+        fresh: &[Scenario],
+        left: &Left,
+        shared_claim: GroupClaim<'_>,
+        fresh_claim: GroupClaim<'_>,
+    ) -> (Vec<ScenarioResult>, Vec<String>) {
+        // With no first guest any more, one scenario is reason enough.
+        let first_ended = AtomicBool::new(shared_claim.is_none());
+        let first_is_wanted = || left.count() > 0;
+        let second_is_wanted = || match first_ended.load(Ordering::Relaxed) {
+            true => left.count() > 0,
+            false => left.count() >= LEAST_FOR_A_SECOND_GUEST,
+        };
+        let mut results = Vec::new();
+        let mut faults = Vec::new();
+        let mut take = |guest: &str, of: Result<OfAGuest, Failure>| {
+            let fault = match of {
+                Ok(of) => {
+                    results.extend(of.results);
+                    of.ended_after.map(|last| {
+                        format!(
+                            "the guest `{guest}` took no scenario after {last}: it gave no answer any more, or the harness panicked"
+                        )
+                    })
+                }
+                Err(failure) => Some(format!("the guest `{guest}` did not come up: {failure}")),
+            };
+            faults.extend(fault.map(|it| self.account.map_or(it.clone(), |a| a.scrub(&it))));
+        };
+        thread::scope(|scope| {
+            let first = shared_claim.map(|claim| {
+                let claim = claim.while_wanted(&first_is_wanted);
+                let first_ended = &first_ended;
+                scope.spawn(move || {
+                    let of = or_panicked(|| self.shared(left, claim, FIRST_SHARED));
+                    first_ended.store(true, Ordering::Relaxed);
+                    of
+                })
+            });
+            if let Some(claim) = fresh_claim {
+                let (of_the_install, claim) = self.fresh(fresh, claim);
+                take(
+                    SECOND_SHARED,
+                    Ok(OfAGuest {
+                        results: of_the_install,
+                        ended_after: None,
+                    }),
+                );
+                // The first guest can still end with work left for it. So the
+                // place stays with the run until the list is empty.
+                while !second_is_wanted() && left.count() > 0 && !stop_requested() {
+                    thread::sleep(Duration::from_secs(1));
+                }
+                if let Some(claim) = claim.filter(|_| second_is_wanted()) {
+                    let claim = claim.while_wanted(&second_is_wanted);
+                    take(
+                        SECOND_SHARED,
+                        or_panicked(|| self.shared(left, claim, SECOND_SHARED)),
+                    );
+                }
+            }
+            if let Some(first) = first {
+                take(
+                    FIRST_SHARED,
+                    first
+                        .join()
+                        .unwrap_or_else(|_| Err(Failure::new("the harness panicked"))),
+                );
+            }
+        });
+        end_of(shared, results, faults, self.dir)
+    }
+}
+
+/// The results of a run whose guests are done, and what went wrong with one
+/// that no scenario is red for. Each scenario of `shared` that no guest ran is
+/// red here, with `faults` as the reason.
+fn end_of(
+    shared: &[Scenario],
+    mut results: Vec<ScenarioResult>,
+    faults: Vec<String>,
+    dir: &Path,
+) -> (Vec<ScenarioResult>, Vec<String>) {
+    let missing = without_result(shared, &results);
+    if missing.is_empty() {
+        return (results, faults);
+    }
+    let reason = faults.join("; ");
+    results.extend(
+        missing
+            .iter()
+            .map(|scenario| failed(scenario, reason.clone(), dir)),
+    );
+    (results, Vec::new())
 }
 
 /// The scenarios of a run. The ones against Google Drive use an account
@@ -1031,6 +1301,8 @@ fn fault_of_the_run(name: &str, proves: &str, reasons: Vec<String>, dir: &Path) 
         seconds: 0.0,
         load_at_start: load,
         load_at_end: load,
+        guest: None,
+        started_at: None,
         evidence: dir.display().to_string(),
         notes: Vec::new(),
     };
@@ -1038,12 +1310,15 @@ fn fault_of_the_run(name: &str, proves: &str, reasons: Vec<String>, dir: &Path) 
     result
 }
 
-pub(crate) fn run_id() -> String {
-    let seconds = SystemTime::now()
+fn seconds_since_1970() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
-        .unwrap_or_default();
-    format!("{seconds}-{}", std::process::id())
+        .unwrap_or_default()
+}
+
+pub(crate) fn run_id() -> String {
+    format!("{}-{}", seconds_since_1970(), std::process::id())
 }
 
 /// Runs the selected scenarios. `Ok(true)` is a green run.
@@ -1072,12 +1347,14 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
     // The run asks for its places before anything else in the store:
     // from here it has its turn, and a clean of another checkout
     // leaves the prepared guests for it.
+    let left = Left::new(&shared);
     let places = tart_places(&paths, options.wait)?;
-    let ask = |place: Place, group: &[Scenario]| {
-        (!group.is_empty()).then(|| places.ask(place)).transpose()
-    };
-    let shared_claim = ask(Place::Shared, &shared)?;
-    let fresh_claim = ask(Place::Fresh, &fresh)?;
+    let ask = |place: Place, wanted: bool| wanted.then(|| places.ask(place)).transpose();
+    let shared_claim = ask(Place::Shared, !shared.is_empty())?;
+    let fresh_claim = ask(
+        Place::Fresh,
+        asks_for_the_second_place(&shared, &fresh, options.drive),
+    )?;
     remove_ended_guests(&paths, &places)?;
 
     let dir = paths.vm_root.join(format!("run-{id}"));
@@ -1110,19 +1387,11 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
         places: &places,
         account: account.as_ref(),
     };
-    // The two groups run side by side; each waits for its own place,
-    // and gives it back when its last scenario ended.
-    let mut results = thread::scope(|scope| {
-        let shared_results = scope.spawn(|| run.shared(&shared, shared_claim));
-        let mut results = run.fresh(&fresh, fresh_claim);
-        results.extend(shared_results.join().unwrap_or_else(|_| {
-            shared
-                .iter()
-                .map(|scenario| failed(scenario, "the harness panicked".to_string(), &dir))
-                .collect()
-        }));
-        results
-    });
+    let (mut results, warnings) =
+        run.both_groups(&shared, &fresh, &left, shared_claim, fresh_claim);
+    for warning in &warnings {
+        println!("[vm] WARNING: {warning}. Each scenario has a result all the same");
+    }
     results.extend(not_run);
     results.sort_by(|a, b| a.id.cmp(&b.id));
 
@@ -1169,6 +1438,7 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
             .count(),
         seconds: started.elapsed().as_secs_f64(),
         second_tries: places.store().second_tries(),
+        warnings,
         load_at_start,
         scenarios: results,
     };
@@ -1415,6 +1685,152 @@ mod tests {
         assert!(select(&["V0".to_string()], false).is_err());
     }
 
+    fn of_the_installed_app() -> Vec<Scenario> {
+        select(&[], false)
+            .expect("a selection")
+            .into_iter()
+            .filter(|scenario| matches!(scenario.guest, GuestKind::Shared(_)))
+            .collect()
+    }
+
+    fn ids(scenarios: &[Scenario]) -> Vec<&str> {
+        scenarios.iter().map(|scenario| scenario.id).collect()
+    }
+
+    /// The result of a scenario that passed.
+    fn passes(scenario: &Scenario) -> ScenarioResult {
+        ScenarioResult {
+            id: scenario.id.to_string(),
+            name: scenario.name.to_string(),
+            proves: String::new(),
+            verdict: Verdict::Pass,
+            reasons: Vec::new(),
+            seconds: 0.0,
+            load_at_start: None,
+            load_at_end: None,
+            guest: None,
+            started_at: None,
+            evidence: String::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn two_shared_guests_run_each_scenario_one_time() {
+        let shared = of_the_installed_app();
+        let left = Left::new(&shared);
+        // Neither guest takes everything before the other one starts. The
+        // wait has an end, so a guest with no scenario is a red test.
+        let running = Mutex::new(0);
+        let changed = std::sync::Condvar::new();
+        let guest = || {
+            let mut is_first = true;
+            let of = left.each(
+                |scenario| {
+                    if std::mem::take(&mut is_first) {
+                        let mut count = running.lock().expect("the count");
+                        *count += 1;
+                        changed.notify_all();
+                        let (_count, waited) = changed
+                            .wait_timeout_while(count, Duration::from_secs(20), |it| *it < 2)
+                            .expect("the count");
+                        assert!(!waited.timed_out(), "the other guest got no scenario");
+                    }
+                    passes(scenario)
+                },
+                |_| true,
+            );
+            of.results
+        };
+        let (one, two) = thread::scope(|scope| {
+            let one = scope.spawn(guest);
+            (guest(), one.join().expect("the guest ends"))
+        });
+        let mut ran: Vec<&str> = one.iter().chain(&two).map(|it| it.id.as_str()).collect();
+        let mut asked = ids(&shared);
+        ran.sort_unstable();
+        asked.sort_unstable();
+        assert_eq!(ran, asked);
+        assert_eq!(left.count(), 0);
+    }
+
+    /// A guest that is gone fails each scenario at once. The other guest gets
+    /// what is left, and a red scenario of a guest that lives ends nothing.
+    #[test]
+    fn a_guest_that_died_takes_no_more_scenarios() {
+        let shared = &of_the_installed_app()[..4];
+        let left = Left::new(shared);
+        let is_red = |id: &'static str| {
+            move |scenario: &Scenario| match scenario.id == id {
+                true => failed(scenario, "red".to_string(), Path::new("")),
+                false => passes(scenario),
+            }
+        };
+        let died = left.each(is_red(shared[1].id), |_| false);
+        assert_eq!(died.ended_after, Some(shared[1].id));
+        assert_eq!(died.results.len(), 2);
+
+        let other = left.each(is_red(shared[2].id), |_| true);
+        assert_eq!(other.ended_after, None);
+        let ran: Vec<&str> = other.results.iter().map(|it| it.id.as_str()).collect();
+        assert_eq!(ran, [shared[2].id, shared[3].id]);
+    }
+
+    #[test]
+    fn a_panic_is_the_failure_of_its_scenario() {
+        let text = |of: Result<(), Failure>| of.expect_err("a failure").message;
+        let index = 7;
+        assert!(text(or_panicked(|| panic!("at {index}"))).ends_with("panicked: at 7"));
+        assert!(text(or_panicked(|| panic!("a word"))).ends_with("panicked: a word"));
+        assert_eq!(text(or_panicked(|| Err(Failure::new("plain")))), "plain");
+    }
+
+    /// The end of a run: a scenario that no guest ran is red, with the reason,
+    /// and a guest that went wrong is a warning when nothing is missing.
+    #[test]
+    fn a_run_with_no_guest_is_red_for_each_scenario() {
+        let shared = &of_the_installed_app()[..3];
+        let faults = vec!["no guest".to_string(), "none either".to_string()];
+        let (results, warnings) = end_of(shared, Vec::new(), faults.clone(), Path::new(""));
+        assert!(warnings.is_empty());
+        let named: Vec<&str> = results.iter().map(|it| it.id.as_str()).collect();
+        assert_eq!(named, ids(shared));
+        for result in &results {
+            assert!(result.verdict.is_red());
+            assert_eq!(result.reasons, ["no guest; none either"]);
+        }
+
+        let all = shared.iter().map(passes).collect();
+        let (results, warnings) = end_of(shared, all, faults.clone(), Path::new(""));
+        assert_eq!((results.len(), warnings), (3, faults));
+        assert!(!results.iter().any(|it| it.verdict.is_red()));
+    }
+
+    #[test]
+    fn a_scenario_with_no_result_is_named() {
+        let shared = &of_the_installed_app()[..3];
+        let results = [passes(&shared[0]), passes(&shared[2])];
+        assert_eq!(ids(&without_result(shared, &results)), [shared[1].id]);
+        assert_eq!(ids(&without_result(shared, &[])), ids(shared));
+    }
+
+    #[test]
+    fn a_second_shared_guest_starts_in_the_place_of_the_fresh_ones() {
+        let name = |suffix| format!("{VM_PREFIX}00000001-run-1-1-{suffix}");
+        assert_eq!(Place::of(&name(FIRST_SHARED)), Some(Place::Shared));
+        assert_eq!(Place::of(&name(SECOND_SHARED)), Some(Place::Fresh));
+    }
+
+    #[test]
+    fn a_run_asks_for_the_second_place_when_it_has_work_for_it() {
+        let shared = of_the_installed_app();
+        let few = &shared[..LEAST_FOR_A_SECOND_GUEST];
+        assert!(asks_for_the_second_place(&shared, &[], false));
+        assert!(!asks_for_the_second_place(few, &[], false));
+        assert!(asks_for_the_second_place(&[], few, false));
+        assert!(!asks_for_the_second_place(&shared, &[], true));
+    }
+
     #[test]
     fn the_line_of_a_failure_names_the_load_of_the_host() {
         let mut result = ScenarioResult {
@@ -1429,6 +1845,8 @@ mod tests {
                 one_minute: 61.2,
                 cores: 12,
             }),
+            guest: None,
+            started_at: None,
             evidence: String::new(),
             notes: Vec::new(),
         };
@@ -1823,12 +2241,20 @@ mod tests_on_a_stand_in {
     /// The result of a scenario that does nothing, in a run with
     /// `--video` or with no video.
     fn run_nothing(desk: &Desk, video: bool) -> ScenarioResult {
+        run_one(desk, video, |_| Ok(()))
+    }
+
+    fn run_one(
+        desk: &Desk,
+        video: bool,
+        run: fn(&mut Ctx) -> Result<(), Failure>,
+    ) -> ScenarioResult {
         let scenario = Scenario {
             id: "V00",
             name: "nothing",
             proves: "nothing",
             guest: GuestKind::Fresh,
-            run: |_| Ok(()),
+            run,
         };
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let copy = Copy::load(&repo_root).expect("the catalog loads");
@@ -1838,6 +2264,28 @@ mod tests_on_a_stand_in {
         let mut guest = start_guest(&claim, GUEST, &desk.paths(1), desk.results(), Session::Run)
             .expect("the guest starts");
         run_scenario(&scenario, &mut guest, &copy, &build, video, None)
+    }
+
+    /// The run goes on with its report, and the guest takes no other scenario.
+    #[test]
+    fn a_scenario_that_panics_is_red_and_says_so() {
+        let desk = Desk::with_prepared_guests();
+        let result = run_one(&desk, false, |_| panic!("in a scenario"));
+        assert_eq!(result.verdict, Verdict::Fail);
+        assert_eq!(result.reasons, ["the harness panicked: in a scenario"]);
+        assert!(is_of_a_panic(&result));
+        assert!(result.guest.is_some(), "its evidence was not collected");
+        let result = run_one(&desk, false, |_| Err(Failure::new("plain")));
+        assert!(!is_of_a_panic(&result));
+    }
+
+    #[test]
+    fn a_panic_after_the_scenario_is_its_failure_too() {
+        let desk = Desk::with_prepared_guests();
+        desk.mac.panic_at("pkill -INT -x screencapture");
+        let result = run_nothing(&desk, true);
+        assert_eq!(result.verdict, Verdict::Fail);
+        assert_eq!(result.reasons, ["the harness panicked: at a call"]);
     }
 
     #[test]

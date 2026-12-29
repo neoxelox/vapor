@@ -10,10 +10,11 @@
 #
 # Usage:
 #   ./scripts/vm.sh [run options]   run the scenario suite
-#   ./scripts/vm.sh --e2e           run each scenario of Tier E2E that
-#                                   attaches a disk image, in a guest;
-#                                   --only S95,S96 names others. It
-#                                   builds no installer
+#   ./scripts/vm.sh --e2e           run each scenario of Tier E2E that no
+#                                   contributor's Mac runs, in a guest: it
+#                                   attaches a disk image or installs a
+#                                   real job. --only S95,R01 names some.
+#                                   It builds no installer
 #   ./scripts/vm.sh --drive         run the scenarios against Google
 #                                   Drive, in a guest with a route to the
 #                                   Internet and the dedicated test
@@ -40,9 +41,13 @@
 #
 #   ./scripts/vm.sh --help          print this text
 #
-# Run options (see `vapor-vm run --help`): --only V01,V10  --keep
+# Run options (see `vapor-vm run --help`): --only V01,V10  --look  --keep
 # --video  --skip-build  --json <path>  --wait <seconds>
 # --previous <installer>
+#
+# `--look` runs the few scenarios that show each page, the menu, the setup,
+# and the questions. It is for a change of the look and of nothing else:
+# the whole suite runs before a release.
 #
 # `--previous` gives the installer of an older build, for the scenarios
 # of an update and its rollback. Without it those scenarios are a skip.
@@ -186,8 +191,6 @@ case "$subcommand" in
         echo "[vm] the installer did not build; full log: $VM_ROOT/build.log"
         exit 2
       }
-      # For the scenario of the service round trip.
-      build_e2e
     fi
     build_driver
     ;;

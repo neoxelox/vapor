@@ -1071,8 +1071,8 @@ invariants:
   the prepared guests that every run clones (removed by
   `./scripts/vm.sh --clean` and `tart delete`).
 - The tier also runs what no contributor's Mac runs: the scenarios of
-  Tier E2E that attach a disk image (`./scripts/vm.sh --e2e`), the
-  tests named `in_a_guest`, and the contracts of `ServiceInstaller`
+  Tier E2E that attach a disk image or install a real job
+  (`./scripts/vm.sh --e2e`), the tests named `in_a_guest`, and the contracts of `ServiceInstaller`
   and `AppInstall` (owner, 2026-12-23). A test that changes the
   machine outside its sandbox goes to a guest.
 - A run never downloads. `./scripts/vm.sh --setup` is the one command
@@ -1086,7 +1086,11 @@ invariants:
   do not depend on their order.
 - Required before an agent reports as done a change under `apps/macos`
   or a change to how the app is packaged or installed, and as a leg of
-  `./scripts/release.sh` (owner, 2026-11-21).
+  `./scripts/release.sh` (owner, 2026-11-21). For a change of the look
+  and of nothing else, `./scripts/vm.sh --look` is enough: it runs the
+  few scenarios that show each page, the menu with the marks of its item,
+  the setup, and the questions. The whole suite then runs one time, before the release
+  (owner, 2026-12-26).
 - When a change adds behaviour that a user sees in the app or in the
   install, add a scenario under `tools/vm/src/scenarios/` in the same
   change set: it must fail for the fault before the change (§9.8) and

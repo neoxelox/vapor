@@ -207,6 +207,8 @@ mod tests {
             seconds: 0.0,
             load_at_start: None,
             load_at_end: None,
+            guest: None,
+            started_at: None,
             evidence: dir.display().to_string(),
             notes: Vec::new(),
         }

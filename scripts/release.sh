@@ -9,8 +9,8 @@
 # a macOS guest, one soak cell of 30 minutes, and 15 minutes of what a
 # person does with files. Then the legs that need none: format, lint,
 # the Tier 1 suite, the e2e suite with a cloud folder on the disk, the
-# e2e scenarios that attach a disk image in a macOS guest, and the Tier
-# VM suite, which installs the release's installer in a macOS guest. The
+# e2e scenarios that no contributor's Mac runs in a macOS guest, and the
+# Tier VM suite, which installs the release's installer in a macOS guest. The
 # gate can stop between the two parts and go on at another place
 # (--resume). The Google Drive legs need the
 # dedicated test account: its sign-in (VAPOR_E2E_GDRIVE_TOKEN) and the
@@ -291,8 +291,9 @@ for provider in $providers; do
 done
 
 # The e2e legs skip these by name: no Mac of a contributor attaches a
-# disk image for a test. A skip in the guest fails the gate.
-leg "e2e in a guest (each scenario that attaches a disk image)" "$ROOT_DIR/scripts/vm.sh" --e2e
+# disk image or installs a real job for a test. A skip in the guest fails
+# the gate.
+leg "e2e in a guest (each scenario that no contributor's Mac runs)" "$ROOT_DIR/scripts/vm.sh" --e2e
 
 # Another installer under the same path is another test.
 if [[ ${#previous[@]} -gt 0 ]]; then

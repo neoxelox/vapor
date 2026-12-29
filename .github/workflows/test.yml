@@ -502,9 +502,9 @@ jobs:
           VAPOR_TEST_MAX_SECONDS: "300"
         run: ./scripts/test.sh --others
 
-      # These come before the end-to-end tests, in this job. Of 23 runs with
-      # them here none was red by load, and of six without them four were: the
-      # disk images of the scenarios took up to twice as long. Why is not known.
+      # These come before the end-to-end tests, in this job, and this job makes
+      # no volume in memory. Of six runs with another order four were red by
+      # load, and none of 23 with this one (docs/ci/overview.md).
       - name: Run the tests of the app
         if: ${{ !cancelled() && steps.scope.outputs.mode == 'full' }}
         shell: bash

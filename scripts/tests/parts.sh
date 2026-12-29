@@ -321,7 +321,7 @@ case_with_no_option_everything_runs() {
   [[ "$(sort log | tr '\n' ',')" == "rust/format check,rust/lint clippy,rust/lint deny,rust/test build,rust/test run,swift/lint,swift/test build,swift/test run,tests/heavy,tests/notes,tests/package,tests/parts," ]] ||
     fail "$(cat log)"
   grep -qE '^\[test\] Tier 1 ran in [0-9]+s' test.out || fail "$(cat test.out)"
-  # The two halves that CI runs in two jobs.
+  # The suites, and the script tests, which CI runs in other jobs.
   : >log
   scripts/test.sh --suites >test.out 2>&1
   [[ "$(sort log | tr '\n' ',')" == "rust/test build,rust/test run,swift/test build,swift/test run," ]] || fail "$(cat log)"

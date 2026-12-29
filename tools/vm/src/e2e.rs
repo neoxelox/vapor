@@ -3,13 +3,15 @@
 //! A scenario that attaches a disk image changes the machine that it
 //! runs on, so on the Mac of a contributor the e2e harness skips it.
 //! Here the same harness runs in a guest that is deleted after it, with
-//! the binaries that the host built.
+//! the binaries that the host built. The round trip of the service (`R01`)
+//! runs here too: it installs a real job.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::time::Duration;
 
+use vapor_e2e::host::Need;
 use vapor_e2e::report::{RunReport, Verdict};
 use vapor_e2e::scenario::Scenario;
 use vapor_e2e::{Failure, ensure};
@@ -26,7 +28,7 @@ pub const BINARIES: [&str; 3] = ["vapor-e2e", "vapor", "vapord"];
 /// published versions left.
 pub const RECORDED: &str = "published";
 
-/// The names of the evidence in the directory of a run or a scenario.
+/// The names of the evidence in the directory of a run.
 const REPORT: &str = "e2e-report.json";
 const OUTPUT: &str = "e2e-output.txt";
 const SANDBOXES: &str = "e2e-sandboxes.tgz";
@@ -39,8 +41,8 @@ const SCENARIO_LIMIT: Duration = Duration::from_secs(240);
 
 pub struct E2eOptions {
     pub repo_root: PathBuf,
-    /// Scenario ids or names of Tier E2E; empty means each one that
-    /// attaches a disk image.
+    /// Scenario ids or names of Tier E2E; empty means each one that no Mac
+    /// of a contributor runs.
     pub only: Vec<String>,
     /// How long the guest waits for its place behind a guest that no
     /// run owns.
@@ -48,17 +50,37 @@ pub struct E2eOptions {
 }
 
 /// The scenarios of a run: the named ones, or each one that no Mac of a
-/// contributor runs. They are chosen by their need, so a new scenario
-/// with that need is one of them.
+/// contributor runs: a disk or a share is mounted, or a real job is
+/// installed. They are chosen by their need, so a new scenario with that
+/// need is one of them.
 fn select(all: &[Scenario], only: &[String]) -> Result<Vec<Scenario>, Failure> {
     if only.is_empty() {
         return Ok(all
             .iter()
-            .filter(|scenario| scenario.needs.iter().any(|need| need.runs_in_a_guest()))
+            .filter(|scenario| {
+                scenario
+                    .needs
+                    .iter()
+                    .any(|need| need.runs_in_a_guest() || *need == Need::Full)
+            })
             .copied()
             .collect());
     }
     vapor_e2e::runner::select(all, only)
+}
+
+/// The arguments of the e2e harness for `selected`. A scenario that
+/// installs a real job needs `--full`, which a guest takes.
+fn arguments(selected: &[Scenario]) -> String {
+    let ids: Vec<&str> = selected.iter().map(|scenario| scenario.id).collect();
+    let is_full = selected
+        .iter()
+        .any(|scenario| scenario.needs.contains(&Need::Full));
+    format!(
+        "--only {}{}",
+        ids.join(","),
+        if is_full { " --full" } else { "" }
+    )
 }
 
 /// Runs the scenarios in a fresh guest and brings their report back.
@@ -96,13 +118,7 @@ pub fn run(options: &E2eOptions) -> Result<bool, Failure> {
     runner::ensure_prepared(&claim, &paths)?;
     let guest = runner::start_guest(&claim, &name, &paths, &dir, Session::Run)?;
     let limit = START_LIMIT + SCENARIO_LIMIT * u32::try_from(ids.len()).unwrap_or(u32::MAX);
-    let outcome = in_guest(
-        &guest,
-        &guest_results(),
-        &dir,
-        &format!("--only {}", ids.join(",")),
-        limit,
-    );
+    let outcome = in_guest(&guest, &guest_results(), &dir, &arguments(&selected), limit);
     if let Err(failure) = places.locked(|| guest.destroy()) {
         println!("[vm] {failure}");
     }
@@ -164,7 +180,7 @@ fn problems(status: ExitStatus, report: &RunReport, wanted: &[&str]) -> Vec<Stri
 /// which a directory of the host has not. The report, the output, and
 /// the sandboxes of the scenarios that failed come back to
 /// `evidence_on_host`, which the guest knows as `evidence`.
-pub fn in_guest(
+fn in_guest(
     guest: &Guest,
     evidence: &str,
     evidence_on_host: &Path,
@@ -209,7 +225,6 @@ pub fn in_guest(
 mod tests {
     use std::os::unix::process::ExitStatusExt;
 
-    use vapor_e2e::host::Need;
     use vapor_e2e::report::{HostSummary, ScenarioResult, Summary};
 
     use super::*;
@@ -219,17 +234,16 @@ mod tests {
     }
 
     #[test]
-    fn with_no_name_each_scenario_with_a_disk_image_runs_and_no_other() {
+    fn with_no_name_each_scenario_runs_that_no_mac_of_a_person_runs_and_no_other() {
         let all = vapor_e2e::scenarios::all();
         let selected = select(&all, &[]).expect("a selection");
         assert!(!selected.is_empty());
         for scenario in &all {
             assert_eq!(
                 ids(&selected).contains(&scenario.id),
-                scenario
-                    .needs
-                    .iter()
-                    .any(|need| [Need::DiskImage, Need::Disk, Need::Share].contains(need)),
+                scenario.needs.iter().any(|need| {
+                    [Need::DiskImage, Need::Disk, Need::Share, Need::Full].contains(need)
+                }),
                 "{}",
                 scenario.id
             );
@@ -238,6 +252,20 @@ mod tests {
         let named = select(&all, &["S01".to_string()]).expect("a selection");
         assert_eq!(ids(&named), ["S01"]);
         assert!(select(&all, &["S0".to_string()]).is_err());
+    }
+
+    #[test]
+    fn only_the_round_trip_of_the_service_asks_for_a_full_run() {
+        let all = vapor_e2e::scenarios::all();
+        let named = |ids: &[&str]| {
+            let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+            arguments(&select(&all, &ids).expect("a selection"))
+        };
+        assert_eq!(named(&["S01"]), "--only S01");
+        assert!(named(&["S01", "R01"]).ends_with(" --full"));
+        assert!(!named(&["S01", "S137"]).contains("--full"));
+        let whole = arguments(&select(&all, &[]).expect("a selection"));
+        assert!(whole.contains("R01") && whole.ends_with(" --full"));
     }
 
     fn report(results: &[(&str, Verdict)]) -> RunReport {

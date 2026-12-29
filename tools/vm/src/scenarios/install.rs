@@ -6,13 +6,11 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use vapor_e2e::report::Verdict;
 use vapor_e2e::wait::{hold_for, wait_until};
 use vapor_e2e::{Failure, ensure};
 use vapor_platform::service::contract::{LABEL_PREFIX, POINTS};
 use vapor_shared::constants::service::{DAEMON_LABEL, SUPERVISOR_LABEL};
 
-use crate::e2e;
 use crate::guest::{guest_results, guest_stage};
 use crate::scenario::{
     APP_MENU_SETTINGS, APP_PATH, CLI_PATH, Ctx, GuestKind, MAIN_WINDOW, NOTICE_ACTION_FAILURE,
@@ -21,10 +19,6 @@ use crate::scenario::{
 };
 use crate::service_contract::{PROGRAM, PointResult, Report};
 use crate::ui::{self, Node};
-
-/// The round trip waits through a crash-loop backoff and takes about
-/// 85 s on an idle guest.
-const ROUND_TRIP_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The contract takes about two minutes on an idle guest. A point that
 /// waits in vain waits a minute and a half, so a native installer that
@@ -53,13 +47,6 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "after a restart of the Mac the app, the daemon, and the supervisor run again without the user, and no window opens",
             guest: GuestKind::Fresh,
             run: start_at_login,
-        },
-        Scenario {
-            id: "V04",
-            name: "service-round-trip",
-            proves: "the launchd round trip of Tier E2E (R01) passes on a Mac with the real launchd and no Vapor installed",
-            guest: GuestKind::Fresh,
-            run: service_round_trip,
         },
         Scenario {
             id: "V28",
@@ -386,35 +373,6 @@ fn start_at_login(ctx: &mut Ctx) -> Result<(), Failure> {
         || ctx.no_window_open(),
     )?;
     ctx.shot("after-restart")
-}
-
-/// Runs scenario R01 of the Tier E2E harness inside the guest. On a
-/// contributor's Mac that scenario is refused, because it installs a
-/// real LaunchAgent; a fresh guest is the disposable machine it needs.
-fn service_round_trip(ctx: &mut Ctx) -> Result<(), Failure> {
-    ensure!(
-        ctx.guest
-            .succeeds(&format!("test -x '{}/e2e/vapor-e2e'", guest_stage())),
-        "the stage has no e2e harness; run the tier through ./scripts/vm.sh, which builds it"
-    );
-    let (status, report) = e2e::in_guest(
-        ctx.guest,
-        &format!("{}/{}", guest_results(), ctx.slug),
-        ctx.dir(),
-        "--only R01 --full",
-        ROUND_TRIP_TIMEOUT,
-    )?;
-    let verdict = report
-        .scenarios
-        .iter()
-        .find(|scenario| scenario.id == "R01")
-        .map(|scenario| scenario.verdict);
-    ensure!(
-        status.success() && verdict == Some(Verdict::Pass),
-        "R01 did not pass in the guest ({status}, verdict {verdict:?}); see e2e-output.txt"
-    );
-    ctx.note("R01 of Tier E2E passed inside the guest");
-    Ok(())
 }
 
 /// Runs the contract of `ServiceInstaller` against the native

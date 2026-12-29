@@ -268,8 +268,9 @@ is not counted as open work (`README.md`).
       default manual guest for the place of the shared guest, the
       scenarios of the install and `--guest --second` for the other
       (`docs/development/vm-verification.md`, "Places and the queue").
-      So a run of app scenarios waits behind a default manual guest
-      while the other place is free. The two prepared guests are the
+      So a run of four or fewer app scenarios waits behind a default manual
+      guest while the other place is free. A run with more takes the other
+      place too. The two prepared guests are the
       same, and a guest could take the place that is free. That
       changes what `--second` means, so the owner decides.
 - [ ] M5-6 A job that opens the app one time when macOS lost the login

@@ -31,6 +31,34 @@ pub mod uninstall;
 pub mod update;
 pub mod window;
 
+/// The scenarios that show what the app looks like, for a change of the
+/// look only (`--look`): each page in both themes, the menu, the switcher
+/// with two profiles, the setup, the questions as cards and as sheets, the
+/// smallest window, and each mark of the menu bar item. Their pictures are
+/// what the owner judges.
+pub const LOOK: [&str; 20] = [
+    "main-window",
+    "menu",
+    "settings-pages",
+    "menu-two-profiles",
+    "every-place",
+    "appearance",
+    "conflict-answer",
+    "type-mismatch-answers",
+    "answers-in-the-smallest-window",
+    "profile-mode-cancel",
+    "cloud-folder-change",
+    "trash-empty",
+    "add-profile-cancel",
+    "uninstall-in-settings-changes-nothing-until-allowed",
+    "setup-opens-at-first-start",
+    "setup-filesystem",
+    "icon-all-in-sync",
+    "icon-sync-does-not-run",
+    "icon-needs-you",
+    "state-syncing",
+];
+
 pub fn all() -> Vec<Scenario> {
     let mut list = Vec::new();
     list.extend(install::scenarios());
@@ -67,6 +95,15 @@ pub fn all() -> Vec<Scenario> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_scenario_of_the_look_exists_and_is_named_one_time() {
+        let names: std::collections::BTreeSet<&str> =
+            all().iter().map(|scenario| scenario.name).collect();
+        let look = std::collections::BTreeSet::from(LOOK);
+        assert_eq!(look.len(), LOOK.len());
+        assert!(look.is_subset(&names), "{:?}", look.difference(&names));
+    }
 
     #[test]
     fn scenario_ids_and_names_are_unique() {

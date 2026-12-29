@@ -275,7 +275,7 @@ The host:
 |---|---|
 | D11 | Tart and the image of D5 are installed again on the design machine, and they stay there between runs. A removal after each run costs a pull of 19 minutes (owner, 2026-11-21). |
 | D12 | The contributor installs Tart by hand. The script of the tier checks for Tart, prints the commands when it is missing, and pulls the image itself. No script of the repository runs Homebrew (owner, 2026-11-21). |
-| D13 | A scenario states which guest it needs, and the need follows from what it tests. A scenario that tests the install, the first start, the start at login, or a removal gets a fresh clone. Scenarios that test screens and states of the installed app share one guest. The owner: "having a fresh clone or not depends on the tests" (2026-11-21). |
+| D13 | A scenario states which guest it needs, and the need follows from what it tests. A scenario that tests the install, the first start, the start at login, or a removal gets a fresh clone. Scenarios that test screens and states of the installed app share one guest. The owner: "having a fresh clone or not depends on the tests" (2026-11-21). The one guest is replaced by D25. |
 | D14 | Screenshots and video go under the repo-local `.vapor/vm/`, one directory for each scenario: a PNG at each named step and one video. `./scripts/clean.sh` removes them, and nothing is committed. `.gitignore` already covers `.vapor/` (owner, 2026-11-21). The video part is replaced by D19. |
 | D15 | The tier runs on request. An agent runs it before it reports a change under `apps/macos` or to the packaging as done. It is a leg of `./scripts/release.sh`. It is not a gate of a pull request, because a GitHub-hosted runner cannot run it. The manual handoff checklist of `AGENTS.md` §9.8 becomes the screenshots of the run and a list of what the owner judges (owner, 2026-11-21). |
 | D16 | The tier is Tier VM: the test tier that runs the product in a virtual machine. Its entry point is `./scripts/vm.sh`, its harness is `tools/vm`, its skill is `vapor-vm`, and its document is `docs/development/vm-verification.md` (owner, 2026-11-21). |
@@ -319,6 +319,17 @@ proved.
 | # | Decision |
 |---|---|
 | D24 | On a contributor's Mac, Tier E2E runs only the easy scenarios: the daemon and the CLI in their sandbox. A scenario that attaches a disk image or changes a volume runs in a macOS guest. The owner: "lets just use local e2e in my own laptop for easy e2e tests; for more complex tests use the macos VMs we have" (2026-12-23). The coordinator of the project approved the shape: the harnesses ask the kernel whether the Mac is a virtual one, with no option or variable that changes the answer; such a scenario skips by name on a contributor's Mac; `./scripts/vm.sh --e2e` runs all of them in one fresh guest, chosen by their need and not by a list; the release gate has that command as a leg; and `--full` is refused by the same check. A soak cell with a disk image runs on a GitHub-hosted runner only. The harness reads the files of Tart's store and no longer calls `tart list`, which attached the disk image of each stored guest on the host. |
+
+### Round 9, 2026-12-27: two shared guests
+
+A full run took 72 minutes. The fresh guests were done after 22, and
+their place stood empty for the other 50, while one guest ran 109
+scenarios of the installed app.
+
+| # | Decision |
+|---|---|
+| D25 | Where D13 says that the scenarios of the installed app share one guest, a run has two such guests: the first one from its start, and the second one in the place of the fresh guests after the last of these. Both take their next scenario from one list, in the order of the catalog. The longest scenarios do not go first: with the measured times that saves 12 seconds, and it needs a list that somebody keeps. The rest of D13 stays: what a scenario tests decides whether it needs a fresh guest (coordinator, 2026-12-27). |
+| D26 | Two scenarios go, because another one proves the same. `service-round-trip` ran `R01` of Tier E2E in a guest, and `R01` belongs to the guest run of Tier E2E now (`./scripts/vm.sh --e2e`), which a release runs, so its checks stay on the macOS of the guest. The macOS job of `test.yml` runs it too, on the macOS of the runner. The checks of `icon-sync-in-progress` are in `state-syncing`, which makes the same work of a minute. The other scenarios of the menu bar item stay: they are short, and they need that no window is open (coordinator, 2026-12-27). |
 
 ## Design
 

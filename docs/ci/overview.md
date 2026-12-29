@@ -221,8 +221,8 @@ hooks").
 
 The tests of the daemon take most of the time of Tier 1, and on macOS they
 came near its limit of 300 s. The end-to-end tests are the longest part of a
-pull request there, and they need nothing of the other tests. So macOS has two
-jobs that run at the same time:
+pull request there, and they need nothing of the tests of the daemon. So macOS
+has two jobs that run at the same time:
 
 | Job | Its steps, one after the other |
 |---|---|
@@ -241,12 +241,14 @@ and 328 s in another one. So a step that takes 180 s in most runs is too long
 for a slow runner, and one run says little. The line `Tier 1 ran in` of a run
 has the time. To shorten a step, move a name.
 
-The tests of the app stay before the end-to-end tests, in the same job. On
-2026-12-29 six runs had them in the other job, so that the two took about the
-same time. Four of the six were red: some calls of macOS for a disk image took
-20 s to 2 minutes, and scenarios missed their limits. None of the 23 other runs
-of the day with as many scenarios at a time was red for that. Why the tests of
-the app help is not known.
+The tests of the app stay before the end-to-end tests, in the same job, and
+that job makes no volume in memory. On 2026-12-29 six runs had the tests of the
+app in the other job, so that the two took about the same time, and five of the
+six also had such a volume, which went away before the scenarios. Four of the
+six were red: some calls of macOS for a disk image took 20 s to 2 minutes, and
+scenarios missed their limits. None of the 23 other runs of the day with as
+many scenarios at a time was red for that. Which of the two is the cause is
+not known.
 
 The ruleset of `main` requires `test (macos-latest)`, which is a third job
 on Ubuntu that takes some seconds. It is green only when both parts are
@@ -312,7 +314,7 @@ a link.
 | Job on a push with the same code | Runs | Time |
 |---|---|---|
 | `lint`, each system | every step, as for any change of code: clippy compiles every target of the rebased tree, tests included | 0.5 to 5 min |
-| `daemon (macos-latest)`, a part of `test (macos-latest)` | compiles the Swift tests and the Tier VM driver, and runs none: no other job compiles them | 1.5 min |
+| `others (macos-latest)`, a part of `test (macos-latest)` | compiles the Swift tests and the Tier VM driver, and runs none: no other job compiles them | 1.5 min |
 | `test` on Linux and Windows | nothing, on Ubuntu | 6 to 20 s |
 | `build`, each system | nothing, on Ubuntu | 6 to 20 s |
 
@@ -458,8 +460,9 @@ where the answer was right, a change sets it to `true`.
   `VAPOR_LOG_LEVEL=warning`, unless the variable is set. The tests of one
   run share one log file, and thousands of them waited for it.
 - Time limits: the `test` job has 45 minutes, and so has each of the two
-  macOS parts. The tests compile in a
-  step of their own, and the step that runs Tier 1 has 10 minutes. The
+  macOS parts. The Rust tests compile in a step of their own, and each
+  step that runs Tier 1 has 10 minutes; the one of the Mac app compiles in
+  that time too. The
   budget of 300 s is checked when the tests end, so it cannot stop a
   test that never ends; the limit of the step does.
 
@@ -474,10 +477,9 @@ and the repository enforces `sha_pinning_required`:
 - `actions/cache` v5.1.0 for Rust (`cargo`) and SwiftPM caches. Each
   of `lint.yml`, `test.yml`, and `build.yml` has its own word in the
   Rust key (`cargo-lint-`, and the same for `test` and `build`), the job
-  `daemon (macos-latest)` has `cargo-daemon-`, `others (macos-latest)` has
-  `cargo-others-`, and the
-  last two have one in the SwiftPM key (`spm-test-`, `spm-build-`), so
-  they do not overwrite each other inside one release run. `lint` builds
+  `daemon (macos-latest)` has `cargo-daemon-`, and the last two workflows
+  have one in the SwiftPM key (`spm-test-`, `spm-build-`), so they do not
+  overwrite each other inside one release run. `lint` builds
   no Swift. The lint key also carries the cargo-deny version,
   because the cache holds that binary. The Rust keys follow
   `Cargo.lock`, and in `lint.yml`, `test.yml`, `soak.yml`, and
