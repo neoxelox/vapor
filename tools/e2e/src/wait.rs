@@ -47,7 +47,7 @@ fn stopped(description: &str) -> Failure {
     ))
 }
 
-fn scaled(timeout: Duration) -> Duration {
+pub fn scaled(timeout: Duration) -> Duration {
     timeout.mul_f64(f64::from(deadline_scale_percent()) / 100.0)
 }
 

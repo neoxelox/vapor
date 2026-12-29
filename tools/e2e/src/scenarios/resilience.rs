@@ -14,6 +14,7 @@ use crate::diskimage::{DiskImage, ImageFs};
 use crate::host::Need;
 use crate::logs;
 use crate::oracle::sha256_of;
+use crate::process::InTurn;
 use crate::scenario::{
     CONVERGE_TIMEOUT, Ctx, Expect, SETTLE_QUIET, Scenario, conflict_copy_exists, read_string,
     write_file,
@@ -399,7 +400,7 @@ fn throttle_bandwidth(ctx: &Ctx) -> Result<(), Failure> {
 fn cpu_seconds(pid: u32) -> Result<f64, Failure> {
     let output = std::process::Command::new("ps")
         .args(["-o", "cputime=", "-p", &pid.to_string()])
-        .output()?;
+        .output_in_turn()?;
     let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let (days, clock) = match text.split_once('-') {
         Some((days, clock)) => (days.parse::<f64>().unwrap_or(0.0), clock),

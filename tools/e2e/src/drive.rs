@@ -33,6 +33,7 @@ use vapor_shared::ProviderErrorKind;
 
 use crate::Failure;
 use crate::cloud::{BUSY_PAUSE, BUSY_TRIES, CloudSide, GiveUps};
+use crate::process::InTurn;
 use crate::secrets::SecretGuard;
 
 /// The variable that holds the sign-in of the test account: the JSON
@@ -2268,7 +2269,7 @@ fn browser_sign_in(cli_bin: &Path, root: &Path) -> Result<SignIn, Failure> {
         vapor_shared::constants::provider::BROWSER_SIGN_IN_TIMEOUT_SECONDS + 120,
     );
     let mut child = command
-        .spawn()
+        .spawn_in_turn()
         .map_err(|error| Failure::new(format!("could not run vapor auth login: {error}")))?;
     let deadline = std::time::Instant::now() + limit;
     let status = loop {
@@ -2418,7 +2419,7 @@ fn harness_is_alive(pid: u32) -> bool {
     {
         match std::process::Command::new("ps")
             .args(["-p", &pid.to_string(), "-o", "comm="])
-            .output()
+            .output_in_turn()
         {
             Ok(output) => {
                 let name = String::from_utf8_lossy(&output.stdout);

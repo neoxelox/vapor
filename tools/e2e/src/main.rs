@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use vapor_e2e::daemon::{Daemon, DaemonKind};
 use vapor_e2e::host::{Host, Provider};
 use vapor_e2e::oracle::{OracleOptions, verify_trees};
+use vapor_e2e::process::InTurn;
 use vapor_e2e::runner::{self, RunOptions};
 use vapor_e2e::sandbox::Sandbox;
 use vapor_e2e::scenario::{Ctx, RunPaths};
@@ -432,7 +433,7 @@ fn is_repository_daemon(pid: u32, repo_root: &Path) -> bool {
     {
         let Ok(output) = std::process::Command::new("ps")
             .args(["-p", &pid.to_string(), "-o", "args="])
-            .output()
+            .output_in_turn()
         else {
             return false;
         };
@@ -459,7 +460,7 @@ fn is_repository_daemon(pid: u32, repo_root: &Path) -> bool {
         let _ = repo_root;
         let Ok(output) = std::process::Command::new("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .output()
+            .output_in_turn()
         else {
             return false;
         };

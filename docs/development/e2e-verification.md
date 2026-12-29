@@ -225,6 +225,19 @@ daemon's stdout/stderr tail, then keeps the sandbox. Use the
 `vapor-debug` skill on the preserved directory; on CI the preserved
 sandboxes' logs ride along in the `e2e-report-<os>` artifact.
 
+A `vapor` command that does not end within 90 seconds, times the factor
+of the run, is stopped and fails its scenario, which names the command.
+Before that the harness looks at what the threads of the command and of
+the daemon do (`sample` on macOS, `/proc` on Linux). It prints both under
+`[e2e] HANG`, and keeps them in `logs/hang-<pid>.txt` of the home.
+
+The harness and its scenarios start a process whose output they read, or
+that lives long, with `spawn_in_turn` or `output_in_turn`
+(`tools/e2e/src/process.rs`). On macOS two starts at the same moment can
+give the pipe of one command to the daemon of another scenario, and the
+reader then waits until that daemon ends. A test of the harness refuses
+a plain `spawn` or `output`.
+
 The JSON report (`e2e-result.json`, schema version 1) carries the host
 facts, every scenario's verdict, reasons, seconds, notes, and preserved
 sandbox path, and a summary. The run's exit code is 0 only when no

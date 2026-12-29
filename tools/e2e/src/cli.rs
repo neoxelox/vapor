@@ -10,8 +10,13 @@ use serde_json::Value;
 use vapor_ipc::StatusResponse;
 
 use crate::Failure;
+use crate::process::{daemon_of, stacks_of};
 use crate::sandbox::Home;
 use crate::wait;
+
+/// How long a plain command may take, before the factor of a run with several
+/// scenarios at one time. Each one of the suite ends within seconds.
+const PLAIN_LIMIT: Duration = Duration::from_secs(90);
 
 /// How long a command may take that gets its values on standard input.
 /// The product ends a look into a cloud after one minute on its own.
@@ -49,19 +54,46 @@ impl Cli {
     }
 
     /// Runs `vapor <args>` and captures everything. Never fails on a
-    /// non-zero exit; callers decide what an exit code means.
+    /// non-zero exit; callers decide what an exit code means. A command that
+    /// does not end is a failure of the scenario, which names it.
     pub fn run(&self, args: &[&str]) -> Result<CliOutput, Failure> {
+        self.run_within(args, wait::scaled(PLAIN_LIMIT))
+    }
+
+    fn run_within(&self, args: &[&str], limit: Duration) -> Result<CliOutput, Failure> {
         let mut command = Command::new(&self.bin);
         command.args(args);
         self.home.apply_env(&mut command);
-        let output = command.output().map_err(|error| {
-            Failure::new(format!("could not run vapor {}: {error}", args.join(" ")))
-        })?;
+        let what = format!("vapor {}", args.join(" "));
+        let look = |pid| self.look_at_a_hang(&what, pid);
+        let finished = crate::process::run_with_a_look(command, None, limit, &what, &look)?;
         Ok(CliOutput {
-            code: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            code: finished.status.code(),
+            stdout: finished.stdout,
+            stderr: finished.stderr,
         })
+    }
+
+    /// Writes down what the command and the daemon of its home do now, next to
+    /// the logs of the daemon and into the output of the run: a machine that
+    /// is taken away keeps no file. Gives where it is.
+    fn look_at_a_hang(&self, what: &str, pid: u32) -> String {
+        let mut seen = format!("== {what} (process {pid})\n{}", stacks_of(pid));
+        match daemon_of(&self.home.dir) {
+            Some(daemon) => seen.push_str(&format!(
+                "\n== the daemon (process {daemon})\n{}",
+                stacks_of(daemon)
+            )),
+            None => seen.push_str("\n== no daemon was started for this home\n"),
+        }
+        println!("[e2e] HANG in {}\n{seen}", self.home.dir.display());
+        let file = self.home.logs_dir().join(format!("hang-{pid}.txt"));
+        let written = std::fs::create_dir_all(self.home.logs_dir())
+            .and_then(|()| std::fs::write(&file, seen));
+        match written {
+            Ok(()) => format!("; what it waited for: {}", file.display()),
+            Err(error) => format!("; what it waited for is in the output only: {error}"),
+        }
     }
 
     /// Runs `vapor <args>` with `values` as one JSON object on its
@@ -178,5 +210,59 @@ impl Cli {
 
     pub fn resume(&self) -> Result<(), Failure> {
         self.ok(&["resume"]).map(|_| ())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::process::{InTurn, note_daemon};
+
+    #[test]
+    fn a_command_that_never_returns_names_itself_and_what_it_and_the_daemon_wait_for() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let at = |name: &str| temp.path().join(name);
+        let home = Home {
+            label: "primary".to_string(),
+            dir: at("home"),
+            local: at("local"),
+            cloud: at("cloud"),
+            user_home: Some(at("user")),
+            extra_env: BTreeMap::new(),
+            removed_env: Vec::new(),
+        };
+        let mut daemon =
+            (Command::new("sleep").arg("60").spawn_in_turn()).expect("a stand-in for the daemon");
+        note_daemon(&home.dir, daemon.id());
+
+        let error = Cli::new(Path::new("/bin/sh"), &home)
+            .run_within(&["-c", "exec sleep 60"], Duration::from_millis(300))
+            .expect_err("the command never returns");
+        let running = daemon.try_wait().expect("a look").is_none();
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+
+        let said = &error.message;
+        assert!(
+            said.contains("vapor -c exec sleep 60 did not end within"),
+            "{said}"
+        );
+        assert!(running, "the look ends the command and not the daemon");
+        let file = std::fs::read_dir(home.logs_dir())
+            .expect("the logs")
+            .map(|entry| entry.expect("an entry").path())
+            .find(|path| said.contains(&*path.to_string_lossy()))
+            .expect("the failure names the file");
+        let seen = std::fs::read_to_string(file).expect("the look");
+        let (command, of_the_daemon) = seen
+            .split_once(&format!("== the daemon (process {})", daemon.id()))
+            .expect("a part for each");
+        // Without the line that names the command.
+        let command = command.split_once('\n').expect("more than one line").1;
+        for part in [command, of_the_daemon] {
+            assert!(part.contains("sleep"), "the look says nothing: {seen}");
+        }
     }
 }

@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use crate::cli::Cli;
 use crate::host::{Need, launch_agent_plist_path, launchd_domain_target, supervisor_plist_path};
+use crate::process::InTurn;
 use crate::scenario::{CONVERGE_TIMEOUT, Ctx, Expect, OracleMode, Scenario, write_file};
 use crate::wait;
 use crate::{Failure, ensure};
@@ -77,13 +78,16 @@ fn set_supervisor_aside() {
 /// parent tells them apart: `vapor run` is a `vapord` of the same build
 /// too, and the daemon of another scenario is the child of the harness.
 fn kill_stragglers(vapord_bin: &std::path::Path) {
-    let Ok(output) = Command::new("pgrep").args(["-x", "vapord"]).output() else {
+    let Ok(output) = Command::new("pgrep")
+        .args(["-x", "vapord"])
+        .output_in_turn()
+    else {
         return;
     };
     for pid in String::from_utf8_lossy(&output.stdout).split_whitespace() {
         let Ok(process) = Command::new("ps")
             .args(["-p", pid, "-o", "ppid=,comm="])
-            .output()
+            .output_in_turn()
         else {
             continue;
         };
@@ -107,7 +111,7 @@ fn daemon_pid_from_launchd() -> Option<String> {
                 vapor_shared::constants::service::DAEMON_LABEL
             ),
         ])
-        .output()
+        .output_in_turn()
         .ok()?;
     String::from_utf8_lossy(&output.stdout)
         .lines()

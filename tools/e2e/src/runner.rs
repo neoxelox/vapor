@@ -15,6 +15,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::daemon::DaemonKind;
 use crate::drive::DriveRun;
 use crate::host::{Host, Need, Provider};
+use crate::process::InTurn;
 use crate::report::{HostSummary, RunReport, ScenarioResult, Summary, Verdict, console_line};
 use crate::sandbox::{self, Sandbox};
 pub use crate::scenario::RunPaths;
@@ -162,7 +163,7 @@ pub fn refuse_built_in_oauth_client(cli_bin: &Path, scratch: &Path) -> Result<()
         crate::secret_agent::NO_STORE,
     );
     let output = command
-        .output()
+        .output_in_turn()
         .map_err(|error| Failure::new(format!("cannot run vapor doctor: {error}")))?;
     let report: serde_json::Value = serde_json::from_slice(&output.stdout)
         .map_err(|error| Failure::new(format!("vapor doctor --json is not JSON: {error}")))?;

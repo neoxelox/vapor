@@ -11,6 +11,7 @@ use vapor_shared::constants;
 use crate::cli::Cli;
 use crate::diskimage::{DiskImage, ImageFs};
 use crate::host::Need;
+use crate::process::InTurn;
 use crate::scenario::{
     CONVERGE_TIMEOUT, Ctx, Expect, OracleMode, Scenario, conflict_copies, read_string, write_file,
 };
@@ -456,7 +457,7 @@ fn has_its_attribute_and_nothing_is_next_to_it(folder: &Path, name: &str) -> Res
     let read = std::process::Command::new("xattr")
         .args(["-p", ATTRIBUTE])
         .arg(folder.join(name))
-        .output()?;
+        .output_in_turn()?;
     ensure!(
         stored == [format!("._{name}"), name.to_string()]
             && String::from_utf8_lossy(&read.stdout).trim_end() == "a note",
@@ -473,7 +474,7 @@ fn give_an_attribute(path: &Path) -> Result<(), Failure> {
     let done = std::process::Command::new("xattr")
         .args(["-w", ATTRIBUTE, "a note"])
         .arg(path)
-        .output()?;
+        .output_in_turn()?;
     ensure!(
         done.status.success(),
         "xattr failed: {}",
@@ -679,7 +680,7 @@ fn sync_folder_copied_to_a_disk_that_joins_capitals(ctx: &mut Ctx) -> Result<(),
             .arg("-Rp")
             .arg(format!("{}/", before.mount_point.display()))
             .arg(&joined.mount_point)
-            .output()?;
+            .output_in_turn()?;
         joined.disconnect();
         before.disconnect();
         joined.mount_point = before.mount_point.clone();
@@ -1633,7 +1634,7 @@ fn mirror_keeps_a_subvolume(ctx: &mut Ctx) -> Result<(), Failure> {
     let made = std::process::Command::new("btrfs")
         .args(["subvolume", "create"])
         .arg(&subvolume)
-        .output()?;
+        .output_in_turn()?;
     ensure!(
         made.status.success(),
         "btrfs subvolume create failed: {}",

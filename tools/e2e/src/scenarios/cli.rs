@@ -12,6 +12,7 @@ use crate::daemon::DaemonKind;
 use crate::diskimage::{DiskImage, ImageFs};
 use crate::host::Need;
 use crate::logs;
+use crate::process::InTurn;
 use crate::scenario::{
     CONVERGE_TIMEOUT, Ctx, Expect, OracleMode, Scenario, conflict_copies, conflict_copy_exists,
     read_string, write_file,
@@ -822,7 +823,7 @@ fn sigpipe(ctx: &mut Ctx) -> Result<(), Failure> {
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn_in_turn()?;
     {
         let stdout = child.stdout.as_mut().expect("piped stdout");
         let mut one = [0u8; 1];
