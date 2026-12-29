@@ -861,9 +861,9 @@ pub mod files_aside {
     /// The least time between two questions. Each one looks at every process
     /// of the user, which takes about 0.1 s of CPU.
     pub const PASS_INTERVAL_SECONDS: u64 = 3;
-    /// A host with many processes takes longer for a question. The next one
-    /// then waits this many times as long as the last one took, so that the
-    /// questions stay below 2% of one core.
+    /// A host with many processes needs more processor time for a question. The
+    /// next one then waits this many times as long, so that the questions stay
+    /// below 2% of one core.
     pub const PASS_INTERVAL_OF_ITS_TIME: u32 = 50;
     /// How many files of a folder go into one question, so that a folder of
     /// any size takes little memory.

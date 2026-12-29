@@ -30,6 +30,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use vapor_platform::fs_ops;
+use vapor_platform::metrics::processor_time_of_this_thread;
 use vapor_platform::open_files::{Hold, OpenFiles};
 use vapor_providers::tags::OpIdTagStore;
 use vapor_shared::constants;
@@ -345,7 +346,7 @@ impl Drop for WaitingFiles {
     }
 }
 
-/// What a pass gave back: how long the question took, and each file with
+/// What a pass gave back: the processor time of the question, and each file with
 /// its end.
 type Answered = (Duration, Vec<(FileAside, End)>);
 
@@ -365,9 +366,13 @@ fn ask_and_end(
     let mut ends = Vec::new();
     for files in files.chunks(constants::files_aside::MOST_FILES_OF_A_PASS) {
         let paths: Vec<&Path> = files.iter().map(|file| file.aside.as_path()).collect();
-        let asked = Instant::now();
+        let (asked, before) = (Instant::now(), processor_time_of_this_thread());
         let holds = programs.holds(&paths);
-        took += asked.elapsed();
+        // On a busy device a question can take many seconds on the clock, and
+        // the files would wait minutes for the next one.
+        took += before
+            .zip(processor_time_of_this_thread())
+            .map_or_else(|| asked.elapsed(), |(from, to)| to.saturating_sub(from));
         for (file, hold) in files.iter().zip(holds) {
             let may_go_on = || {
                 root.0.is_none_or(AdoptedLocalRoot::is_there)
@@ -448,7 +453,7 @@ pub(crate) struct Passes {
     recorded: BTreeSet<PathBuf>,
     running: Option<ProviderCall<Answered>>,
     last: Option<Instant>,
-    /// How long the last question took.
+    /// The processor time of the last question.
     took: Duration,
     /// The passes in a row that ended no file.
     in_vain: u32,
@@ -724,13 +729,11 @@ impl Passes {
         if self.files.is_empty() {
             return false;
         }
-        let shortest =
-            Duration::from_secs(PASS_INTERVAL_SECONDS).max(self.took * PASS_INTERVAL_OF_ITS_TIME);
         // A file that no pass can end (its folder takes no change) costs a
-        // question each few minutes.
-        let longest = shortest.max(Duration::from_secs(
-            constants::engine::PLANNER_WAIT_MAX_SECONDS,
-        ));
+        // question each few minutes. No file waits longer for one.
+        let longest = Duration::from_secs(constants::engine::PLANNER_WAIT_MAX_SECONDS);
+        let shortest = (self.took * PASS_INTERVAL_OF_ITS_TIME)
+            .clamp(Duration::from_secs(PASS_INTERVAL_SECONDS), longest);
         let distance = longest.min(shortest.saturating_mul(1 << self.in_vain.min(16)));
         self.last
             .is_none_or(|last| now.saturating_duration_since(last) >= distance)
@@ -1231,6 +1234,34 @@ mod tests {
         fixture.pass();
         assert_eq!(fixture.others(), Vec::<String>::new());
         assert_eq!(fixture.records(), 0);
+    }
+
+    /// The answer waits for something else than the processor, as on a device that is
+    /// busy with other programs.
+    #[cfg(unix)]
+    #[test]
+    fn a_question_that_waits_for_the_processor_does_not_put_the_next_one_off() {
+        let mut fixture = Fixture::new();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        fixture.programs({
+            let asked = asked.clone();
+            move |_| {
+                asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (nobody_sends, waits) = std::sync::mpsc::channel::<()>();
+                let _ = waits.recv_timeout(Duration::from_millis(200));
+                drop(nobody_sends);
+                Hold::Nobody
+            }
+        });
+        fixture.an_old_file("first.txt", 1);
+        fixture.pass();
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        // Fifty times the 200 ms would be ten seconds.
+        fixture.an_old_file("second.txt", 1);
+        fixture.clock += Duration::from_secs(constants::files_aside::PASS_INTERVAL_SECONDS);
+        fixture.pass_in(true);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
     /// The old folder is on a share. What the user gets is a copy next to

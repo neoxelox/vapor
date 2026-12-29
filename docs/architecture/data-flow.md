@@ -3651,7 +3651,10 @@ come in this order (`core/daemon/src/files_aside.rs`):
    opens it by its old path after that.
 2. Vapor asks the system which program can still write into it: one that
    has it open to write, or that has it mapped so that a write reaches the
-   file (`OpenFiles` in `platform-abstractions.md`).
+   file (`OpenFiles` in `platform-abstractions.md`). One question is for all files
+   that wait. The next one comes after 3 seconds, or after 50 times the
+   processor time of the last one, so the questions stay below 2 % of one
+   core. It comes after 5 minutes at the latest.
 3. Vapor reads the size and the times of the file one more time. A program
    that closed the file before the question shows here. A write through a
    mapping sets no modification time, but on APFS the end of the mapping
