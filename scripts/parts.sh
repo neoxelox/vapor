@@ -130,7 +130,8 @@ vapor_parts_of() {
     scripts/tests/*.sh) name="${file##*/}"; echo "script ${name%.sh}"; known=true ;;
     scripts/release.sh) echo "script release"; known=true ;;
     scripts/rollback.sh) echo "script release"; echo "script rollback"; known=true ;;
-    scripts/heavy.sh | scripts/dotenv.sh | scripts/notes.sh | scripts/scope.sh | scripts/titles.sh)
+    scripts/heavy.sh | scripts/dotenv.sh | scripts/notes.sh | scripts/scope.sh | scripts/titles.sh | \
+      scripts/words.sh)
       name="${file##*/}"; echo "script ${name%.sh}"; known=true
       ;;
     scripts/ran.sh) echo "script scope"; known=true ;;

@@ -50,7 +50,10 @@ license: GPL-3.0-only
   intended paths by name. Never commit `.env`, build output, or editor
   state.
 - The repository is public. Read the diff, the message, and the branch
-  name for personal information (`AGENTS.md` §6.1).
+  name for personal information (`AGENTS.md` §6.1). The pre-push hook
+  refuses a push with a word of the private list of the machine. It looks
+  at each commit, so take the word out of the commit that holds it, and
+  not in a later one. Never push with `--no-verify`.
 - Never commit a secret; push protection blocks it, and
   `CONTRIBUTING.md` says what to do when it does.
 - Keep any trailer the harness requires.

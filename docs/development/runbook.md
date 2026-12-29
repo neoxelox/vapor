@@ -24,7 +24,8 @@
 - Format check both stacks: `./scripts/format.sh check`
 - Test both stacks: `./scripts/test.sh` (`--changed` for what the next commit changes only, `--no-run` to compile the tests and run none)
 - Sync `assets/` (locale catalogs, brand images) into every app surface: `./scripts/resources.sh`
-- Install git pre-commit hook: `./scripts/hooks.sh` (uninstall: `./scripts/hooks.sh uninstall`)
+- Install the git hooks for a commit and for a push: `./scripts/hooks.sh` (uninstall: `./scripts/hooks.sh uninstall`)
+- Look for private words in a text before it goes to GitHub, such as the description of a pull request: `./scripts/words.sh file <file>...` ("Private words", below)
 - Version helper: `./scripts/version.sh`
 - Release gate (the immutable releases setting of the repository, the last release with an installer, the latency cases against Google Drive, which need a link of 60 Mbit/s in each direction, format check, lint, Tier 1, the e2e suite once per provider, the app against Google Drive in a macOS guest, the e2e scenarios with a disk image in a macOS guest, a soak cell of 30 minutes against Google Drive, 15 minutes of what a person does with files there, and the Tier VM suite; the setting needs the `gh` sign-in of an admin of the repository, the Google Drive legs need the sign-in of the test account, which `./scripts/e2e.sh --drive-sign-in` renews, and the three legs in a guest need Tart and the guest image): `./scripts/release.sh`; with the installer of the last release, which the gate needs when a published release holds one: `./scripts/release.sh --previous <installer>`; to go on where a gate stopped: `./scripts/release.sh --resume`
 - Release body for a version (the changelog section, cut at GitHub's limit): `./scripts/notes.sh <version>`
@@ -139,11 +140,12 @@ leave the client out on purpose; see
 `docs/operations/provider-auth-operations.md` for the client, the
 consent screen, and what happens when a sign-in expires.
 
-## Pre-commit hook (optional but recommended for agentic workflows)
+## Git hooks (optional but recommended for agentic workflows)
 
-`./scripts/hooks.sh` installs a git `pre-commit` hook into the local
-clone (worktrees included: the hooks directory is resolved through
-git, so `.git`-as-a-file layouts work). The hook runs
+`./scripts/hooks.sh` installs a `pre-commit` and a `pre-push` hook into
+the local clone (worktrees included: the hooks directory is resolved through
+git, so `.git`-as-a-file layouts work). The `pre-push` hook looks for
+private words (below). The `pre-commit` hook runs
 `./scripts/lint.sh --changed` and `./scripts/test.sh --changed --no-run`
 before a commit lands. It checks and compiles what the commit changes, and
 it runs no test: GitHub runs them for the pull request. The last column is
@@ -214,13 +216,14 @@ Operational notes:
 - `git commit --amend` with a new staged fix checks that fix only, and CI
   runs the rest. After a rebase, amend with nothing staged to check the
   whole branch on this device.
-- The hook lives at `.git/hooks/pre-commit` and is per-clone (git does
+- The hooks live at `.git/hooks/` and are per-clone (git does
   not track hooks). Re-run `./scripts/hooks.sh` after a fresh clone or
   after switching machines.
-- If a non-vapor `pre-commit` hook already exists, the installer
-  preserves it as `.git/hooks/pre-commit.bak` and refuses to overwrite
-  if a backup is already there: resolve the conflict manually.
-- Remove the hook with `./scripts/hooks.sh uninstall`; it only deletes
+- If a non-vapor hook of one of the two names already exists, the
+  installer preserves it as `.git/hooks/<name>.bak`. It refuses, and
+  changes nothing, if a backup is already there: resolve the conflict
+  manually.
+- Remove the hooks with `./scripts/hooks.sh uninstall`; it only deletes
   hooks that carry the `vapor-managed-hook` marker, so unrelated hooks
   are left alone.
 - The hook never runs `clean.sh`: that removes `.vapor`, and with it
@@ -233,6 +236,43 @@ Operational notes:
   `scripts/hooks.sh` changes. A hook from before the rule for heavy jobs
   takes no lock for itself: lint and Tier 1 take it one after the other.
   One from before `--no-run` runs tests at each commit.
+
+### Private words
+
+The repository is public, and what is pushed stays public. A contributor
+can keep a list of words that must never get there: a private address, or
+the name of a folder. The list is a text file outside
+the repository, one word or phrase on a line, and a line that starts with
+`#` is a comment. The default place is `~/.config/vapor/private-words.txt`,
+and `VAPOR_PRIVATE_WORDS` names another one.
+
+Before each push the hook runs `./scripts/words.sh push`. It looks at every
+commit that is not on GitHub yet: the lines that it adds, the names of its
+files, its message, and its author. It also looks at the name of the branch
+or the tag. A word that a later commit takes out again is found too, because
+the older commit goes public with it. One hit refuses the push:
+
+```
+[words] a private word is in docs/example.md, line 12, in commit 0123456789ab (line 3 of the list)
+[words] Take each one out, of an older commit too, before it becomes public.
+```
+
+The output names the place and the line of the list, and never the word. A
+file whose name holds one has no name in the output.
+
+- Case does not matter. A letter next to the word does: `idem` is not in
+  `idempotent`, and it is in `idem-2`. Put each other form of a word on a
+  line of its own.
+- Text in a picture is not read. Only the bytes of the file are, such as
+  a path in its metadata.
+- The text of a pull request and a comment are no part of a push. Check
+  them with `./scripts/words.sh file <file>...` before `gh` sends them (`-`
+  reads stdin).
+- With no list the script says so in one line, and the push goes on. A list
+  that is empty or that it cannot read stops the push.
+- A workflow can use it too: write the list from a secret into a file, and
+  set `VAPOR_PRIVATE_WORDS` to that file. The output is safe for a public
+  log.
 
 ## Notes
 

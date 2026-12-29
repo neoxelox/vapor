@@ -173,7 +173,11 @@ green a few minutes later (owner, 2026-12-05).
    --amend --no-edit`. Before the push, `git status --porcelain` shows
    no tracked change.
 2. Confirm the `vapor-docs` duties. Read the diff, the message, and
-   the branch name for personal information (`AGENTS.md` §6.1).
+   the branch name for personal information (`AGENTS.md` §6.1). The push
+   runs the check for private words. The text of the PR is no part of a
+   push, so check it by hand, and stop when the check finds a word:
+   `./scripts/words.sh file .context/pr-body.md && gh pr create ...`.
+   The same before each `gh pr edit` and each comment.
 3. Push, then open the PR ready for review, labelled with its dominant
    commit type:
 
@@ -182,7 +186,7 @@ git push origin HEAD:refs/heads/<branch>       # first push
 git push --force-with-lease=<branch>:<old sha> --force-if-includes \
   origin HEAD:refs/heads/<branch>              # after a rewrite of a pushed branch
 git ls-remote origin refs/heads/main           # main did not move
-gh pr create --base main --head <branch> --title "<commit subject>" \
+./scripts/words.sh file .context/pr-body.md && gh pr create --base main --head <branch> --title "<commit subject>" \
   --label <type> --body-file .context/pr-body.md
 ```
 
