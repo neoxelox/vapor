@@ -5351,6 +5351,14 @@ impl DurableStateDb {
         Ok(gone)
     }
 
+    /// Forgets the record of the folder `path` and nothing else, as a first sync can leave it.
+    #[cfg(test)]
+    pub(crate) fn forget_the_record_of(&mut self, path: &Path) {
+        let path = path_to_text(path).expect("a path");
+        let forget = "DELETE FROM sync_folders WHERE path_text = ?";
+        (self.connection.execute(forget, params![path])).expect("no record");
+    }
+
     /// What the index holds to tell the folder at `path` from another one.
     pub(crate) fn folder_mark(&self, path: &Path) -> Result<Option<String>, StateDbError> {
         let known: Option<Option<String>> = self

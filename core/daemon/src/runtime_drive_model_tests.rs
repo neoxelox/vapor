@@ -20,6 +20,9 @@ use std::thread::ThreadId;
 use vapor_providers::GoogleDriveProvider;
 use vapor_providers::http::{HttpRequest, HttpResponse, HttpTransport, HttpTransportError};
 
+#[path = "runtime_own_folder_removal_tests.rs"]
+mod own_folder_removals;
+
 const FOLDER: &str = "application/vnd.google-apps.folder";
 const MY_DRIVE: &str = "my-drive";
 const ROOT: &str = "id-vapor";

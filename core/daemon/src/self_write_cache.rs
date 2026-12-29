@@ -65,6 +65,20 @@ struct OwnRename {
     ends_at: SystemTime,
 }
 
+/// A folder that the daemon removed on this device. No clock ends the record,
+/// because a device that is busy or asleep reports the removal late: it ends one
+/// debounce window after the watcher reported the path, or when something is at
+/// the path again.
+#[derive(Clone, Debug)]
+struct OwnFolderRemoval {
+    path: PathBuf,
+    ends_at: Option<SystemTime>,
+}
+
+/// The most folders that the daemon removed and the watcher did not report yet. A
+/// folder that leaves the list counts as removed by the user when its report comes.
+const OWN_FOLDER_REMOVALS_MAX: usize = 1_000;
+
 /// The most renames of the daemon that are remembered at one time. A
 /// rename is one record however many files the folder holds.
 const OWN_RENAMES_MAX: usize = 256;
@@ -77,6 +91,8 @@ pub struct SelfWriteCache {
     /// watcher reports a rename of a folder as the folder that left
     /// and the folder that came, and some report each file in it.
     renames: VecDeque<OwnRename>,
+    /// The folders that the daemon removed, oldest first.
+    folder_removals: VecDeque<OwnFolderRemoval>,
     ttl: Duration,
     max_entries: usize,
     recorded_count: u64,
@@ -95,6 +111,7 @@ impl SelfWriteCache {
             entries: BTreeMap::new(),
             insertion_order: VecDeque::new(),
             renames: VecDeque::new(),
+            folder_removals: VecDeque::new(),
             ttl: Duration::from_millis(constants::self_write_cache::DEFAULT_TTL_MILLIS),
             max_entries: constants::self_write_cache::MAX_ENTRIES,
             recorded_count: 0,
@@ -169,6 +186,34 @@ impl SelfWriteCache {
                 expires_at: now + self.ttl,
             },
         );
+    }
+
+    /// Records that the daemon removed the folder `path` on this device.
+    pub fn record_folder_removal(&mut self, path: &Path, now: SystemTime) {
+        self.record_delete(path.to_string_lossy(), now);
+        self.folder_removals.retain(|removal| removal.path != path);
+        if self.folder_removals.len() >= OWN_FOLDER_REMOVALS_MAX {
+            self.folder_removals.pop_front();
+        }
+        self.folder_removals.push_back(OwnFolderRemoval {
+            path: path.to_path_buf(),
+            ends_at: None,
+        });
+    }
+
+    /// Whether the report that nothing is at `path` can be the one of a folder that
+    /// the daemon removed, however late it comes. The caller knows whether something
+    /// synced there since: then the report is about that.
+    pub fn removed_the_folder(&mut self, path: &Path, now: SystemTime) -> bool {
+        let window = Duration::from_millis(constants::engine::MAX_DEBOUNCE_WINDOW_MILLIS);
+        self.folder_removals
+            .retain(|removal| removal.ends_at.is_none_or(|end| end > now));
+        let mut removals = self.folder_removals.iter_mut();
+        let Some(removal) = removals.find(|removal| removal.path == path) else {
+            return false;
+        };
+        removal.ends_at.get_or_insert(now + window);
+        true
     }
 
     /// Whether an observed write-shaped change at `key` is an echo of a
@@ -329,6 +374,8 @@ impl SelfWriteCache {
     /// that stayed would match that removal for the rest of its life.
     pub fn forget_delete(&mut self, key: &str) {
         self.forget(key, SelfWriteKind::Delete);
+        self.folder_removals
+            .retain(|removal| removal.path != Path::new(key));
     }
 
     /// The daemon put a file or a folder at `path`, so each folder above it is there too.
@@ -346,11 +393,14 @@ impl SelfWriteCache {
     /// stay: the report of such a removal can still come.
     fn note_put_with_all_in_it(&mut self, path: &Path) {
         self.note_put(path);
+        let is_there = |path: &Path| {
+            std::fs::symlink_metadata(path).is_ok() && crate::name_collision::exactly_present(path)
+        };
         self.forget_all_under(&path.to_string_lossy(), |key, kind| {
-            kind == SelfWriteKind::Delete
-                && std::fs::symlink_metadata(key).is_ok()
-                && crate::name_collision::exactly_present(Path::new(key))
+            kind == SelfWriteKind::Delete && is_there(Path::new(key))
         });
+        self.folder_removals
+            .retain(|removal| !(removal.path.starts_with(path) && is_there(&removal.path)));
     }
 
     /// Drops each record under the folder `key` that `is_over`.
@@ -550,6 +600,68 @@ mod tests {
 
     fn ts(ms: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_millis(1_750_000_000_000 + ms)
+    }
+
+    /// The clock ends no record of a folder that the daemon removed: a device that slept
+    /// reports it late. The report does, and so does anything that is there again.
+    #[test]
+    fn the_removal_of_a_folder_is_known_until_it_is_reported() {
+        let folder = Path::new("/home/sam/Sync/odd");
+        let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        let mut cache = SelfWriteCache::new();
+        cache.record_folder_removal(folder, at(0));
+        cache.purge_expired(at(40_000));
+        assert!(!cache.removed_the_folder(Path::new("/home/sam/Sync/other"), at(40_000)));
+        assert!(
+            cache.removed_the_folder(folder, at(40_000)),
+            "a late report"
+        );
+        assert!(
+            cache.removed_the_folder(folder, at(40_001)),
+            "the same burst"
+        );
+        assert!(
+            !cache.removed_the_folder(folder, at(40_100)),
+            "a later removal"
+        );
+
+        for there_again in [folder.to_path_buf(), folder.join("sub/new.txt")] {
+            cache.record_folder_removal(folder, at(50_000));
+            cache.note_put(&there_again);
+            assert!(
+                !cache.removed_the_folder(folder, at(50_001)),
+                "{there_again:?} was there"
+            );
+        }
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let [taken, gone] = ["pack/sub", "pack/old"].map(|name| temp.path().join(name));
+        std::fs::create_dir_all(&taken).expect("folders");
+        for removed in [&taken, &gone] {
+            cache.record_folder_removal(removed, at(50_000));
+        }
+        cache.record_rename(
+            &temp.path().join("later"),
+            &temp.path().join("pack"),
+            at(50_001),
+        );
+        assert!(
+            !cache.removed_the_folder(&taken, at(50_002)),
+            "a renamed folder brought it"
+        );
+        assert!(
+            cache.removed_the_folder(&gone, at(50_002)),
+            "its report can still come"
+        );
+
+        for count in 0..=OWN_FOLDER_REMOVALS_MAX {
+            cache.record_folder_removal(&folder.join(count.to_string()), at(60_000));
+        }
+        assert!(
+            !cache.removed_the_folder(&folder.join("0"), at(60_000)),
+            "the oldest"
+        );
+        assert!(cache.removed_the_folder(&folder.join("1"), at(60_000)));
     }
 
     #[test]

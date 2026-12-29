@@ -13827,6 +13827,15 @@ fn blocked_intent_requeue_delay() -> Duration {
     Duration::from_millis(constants::engine::BLOCKED_INTENT_REQUEUE_DELAY_MILLIS)
 }
 
+/// Whether the index has nothing at `path` or under it, neither a file nor a folder. An
+/// index that cannot be read says nothing.
+fn never_synced_at_or_under(state_db: &DurableStateDb, path: &Path) -> bool {
+    matches!(state_db.sync_index(path), Ok(None))
+        && matches!(state_db.sync_index_has_rows_under(path), Ok(false))
+        && matches!(state_db.synced_folder_id(path), Ok(None))
+        && matches!(state_db.folder_mark(path), Ok(None))
+}
+
 /// Loop prevention on the local ingest path: decides whether a
 /// stabilized local event is an echo of a write/delete the daemon itself
 /// performed while applying remote changes.
@@ -13852,7 +13861,16 @@ fn is_local_self_write_echo(
         .flatten();
     let Some(metadata) = here else {
         local_echoes.note_left(&event.path);
-        return local_echoes.matches_delete(&key, now);
+        // The report ends the note about the folder, whatever it is the echo of.
+        let own_folder = local_echoes.removed_the_folder(&event.path, now)
+            && never_synced_at_or_under(state_db, &event.path);
+        if local_echoes.matches_delete(&key, now) {
+            return true;
+        }
+        if own_folder {
+            local_echoes.note_suppressed();
+        }
+        return own_folder;
     };
 
     // The path is here, and so is each folder above it. A delete the daemon
