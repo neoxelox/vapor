@@ -1011,11 +1011,16 @@ impl Keeper {
     /// Runs the binary with this keeper. Nothing that waits can hold
     /// the suite: the command has a time limit.
     fn run(&self, args: &[&str], input: Option<&str>) -> Output {
+        self.run_in(self.home.path(), self.home.path(), args, input)
+    }
+
+    /// The same with this `HOME` and this runtime directory.
+    fn run_in(&self, home: &Path, directory: &Path, args: &[&str], input: Option<&str>) -> Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_vapor"))
             .args(args)
-            .env("VAPOR_DIR", self.home.path())
+            .env("VAPOR_DIR", directory)
             .env("VAPOR_ENV", "dev")
-            .env("HOME", self.home.path())
+            .env("HOME", home)
             .env("VAPOR_SECRETS_COMMAND", &self.command)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1052,6 +1057,46 @@ impl Keeper {
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect()
     }
+}
+
+/// A test or a tool with a `HOME` of its own, and the usual directory in it,
+/// can share the store of the account. The plain names in it are the ones of
+/// the real install.
+#[cfg(unix)]
+#[test]
+fn a_home_of_its_own_never_reads_or_removes_the_sign_in_of_the_account() {
+    let keeper = Keeper::new();
+    let kept = keeper.home.path().join("kept");
+    std::fs::create_dir(&kept).expect("the store");
+    let of_the_account = format!("auth.{FIRST}.gdrive.token");
+    std::fs::write(kept.join(&of_the_account), "of the real install").expect("seed");
+
+    // `VAPOR_DIR` counts with its links followed, and `HOME` as it is.
+    let home = vapor_shared::paths::canonicalize(keeper.home.path()).expect("home");
+    let run = |args: &[&str], input| keeper.run_in(&home, &home.join(".vapor"), args, input);
+    let waiting = || json(&run(&["auth", "status", "--json"], None))["pending"].clone();
+
+    assert_eq!(
+        waiting(),
+        serde_json::json!([]),
+        "it reads the real sign-in"
+    );
+    let login = ["auth", "login", "--provider", "gdrive", "--token", "-"];
+    let login = run(&login, Some(TOKEN));
+    assert!(login.status.success(), "{}", stderr(&login));
+    assert_eq!(
+        waiting(),
+        serde_json::json!([{ "profileId": FIRST, "provider": "gdrive" }])
+    );
+    assert_eq!(keeper.kept_files().len(), 2, "{:?}", keeper.kept_files());
+    let logout = run(&["auth", "logout"], None);
+    assert!(logout.status.success(), "{}", stderr(&logout));
+
+    assert_eq!(keeper.kept_files(), std::slice::from_ref(&of_the_account));
+    assert_eq!(
+        std::fs::read_to_string(kept.join(of_the_account)).expect("still there"),
+        "of the real install"
+    );
 }
 
 /// Answers one connection as a daemon of an earlier build does, which
