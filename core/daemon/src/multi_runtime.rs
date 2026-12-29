@@ -4249,15 +4249,7 @@ mod tests {
             // instead the fixture drives remote changes through real
             // files + the per-profile provider's native feed being off;
             // remote propagation tests use the feed handles below.
-            for (id, mode, _) in specs {
-                // A one-way profile is confirmed the way the user
-                // confirms it, so it runs.
-                if *mode != SyncMode::TwoWay {
-                    multi
-                        .runtime_for(id)
-                        .expect("runtime")
-                        .acknowledge_one_way_mode(timestamp_ms(0));
-                }
+            for (id, _, _) in specs {
                 let cloud = cloud_roots.get(*id).expect("cloud root").clone();
                 let caps: Arc<dyn vapor_platform::fs_caps::FilesystemCapabilities> = Arc::new(
                     vapor_platform::fs_caps::NativeFilesystemCapabilities::for_current_host(),
@@ -6055,10 +6047,8 @@ mod tests {
             ("normal", SyncMode::TwoWay, false),
             ("mirror", SyncMode::PullOnly, false),
         ]);
-        // A mirror with nothing to copy asks before it runs.
         std::fs::write(fixture.cloud_roots["mirror"].join("cloud.txt"), b"cloud").expect("seed");
-        fixture.tick(6_000); // baseline
-        // The yes of the fixture came before the folder held a file.
+        fixture.tick(6_000); // baseline, with the first look of the mirror
         let now = timestamp_ms(fixture.now_ms);
         fixture
             .multi
@@ -10223,6 +10213,61 @@ mod tests {
                 profile.open_questions()
             );
             assert!(profile.open_questions().is_empty(), "{mode}");
+        }
+    }
+
+    /// The daemon composes a new mirror before anybody looked into the
+    /// folder that it copies from, as after an edit of `vapor.json`. The
+    /// question says what is in the folder, so it comes after the look.
+    #[test]
+    fn a_new_mirror_asks_one_question_and_not_before_it_looked_into_its_source() {
+        for (mode, source, target) in [
+            ("push-only", "home", "cloud"),
+            ("pull-only", "cloud", "home"),
+        ] {
+            for (is_empty, reason) in [(true, Some("nothing-syncs")), (false, None)] {
+                let row = format!("{mode}, {reason:?}");
+                let temp = TempDir::new().expect("temp dir");
+                for folder in [source, target] {
+                    std::fs::create_dir_all(temp.path().join(folder)).expect("folder");
+                }
+                std::fs::write(temp.path().join(target).join("kept.txt"), b"kept").expect("file");
+                if !is_empty {
+                    std::fs::write(temp.path().join(source).join("new.txt"), b"new").expect("file");
+                }
+                let config = ChangingProfile::config(temp.path(), "home", "cloud", mode);
+                let mut profile = ChangingProfile::composed(temp, &config, false);
+                assert_eq!(
+                    profile.open_questions(),
+                    Vec::<String>::new(),
+                    "{row}: it asked before the first look"
+                );
+
+                assert!(
+                    profile.tick_until(|profile| profile.asks(ASKS_FOR_THE_MIRROR)),
+                    "{row}: {:?}",
+                    profile.open_questions()
+                );
+                for _ in 0..10 {
+                    profile.tick();
+                }
+                let asked = profile.database().decisions(false).expect("decisions");
+                // A question that went before keeps its number.
+                assert_eq!(asked[0].id, 1, "{row}: another question came first");
+                assert_eq!(asked[0].evidence["asksAgain"].as_str(), reason, "{row}");
+                assert!(profile.path(target).join("kept.txt").is_file(), "{row}");
+
+                profile.answer(crate::one_way::DECISION_KIND, crate::one_way::OPTION_ENABLE);
+                assert!(
+                    profile.tick_until(|profile| {
+                        !profile.path(target).join("kept.txt").exists()
+                            && profile.path(target).join("new.txt").exists() != is_empty
+                    }),
+                    "{row}: the mirror runs: {}",
+                    profile.reason()
+                );
+                assert!(profile.open_questions().is_empty(), "{row}");
+            }
         }
     }
 

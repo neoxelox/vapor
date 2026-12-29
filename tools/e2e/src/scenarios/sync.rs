@@ -636,6 +636,15 @@ fn large_sync_keeps_the_events(ctx: &mut Ctx) -> Result<(), Failure> {
             .collect()
     };
     let answer = || ctx.cli().json(&["timeline", "--json"]).unwrap_or_default();
+    // The rows alone do not say it: the conflict has rows of its own, and a
+    // photo in its quiet time is in no queue.
+    ctx.wait_until(CONVERGE_TIMEOUT, "every photo in the cloud folder", || {
+        (0..FILES).all(|index| {
+            busy_cloud
+                .join(format!("photos/photo-{index:03}.txt"))
+                .is_file()
+        })
+    })?;
     ctx.wait_until(
         CONVERGE_TIMEOUT,
         "the timeline to count every synced file",

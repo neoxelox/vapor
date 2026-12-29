@@ -225,7 +225,16 @@ and does not empty the trash of a cloud folder. The rules:
   with `--json`) looks first into the folder that the mirror copies from,
   as a yes does. When nothing in it syncs, or the look could not read all
   of it, the question says so, and its evidence has the reason
-  (`asksAgain`, `null` for the plain question). The
+  (`asksAgain`, `null` for the plain question). The daemon opens
+  no question of its own before its first look too. Until that look has
+  its answer, the profile holds, and the status names what it waits for:
+  the folder, a cloud that cannot be reached, or a sign-in. A question that
+  a surface opened before the daemon saw the profile stands, and the status
+  names it. One limit: when the profile adopted the folder already, in another mode or by the
+  answer `reattach`, or holds because nothing tells the folder from another
+  one, the daemon asks the plain question at once, also when nothing in the
+  folder syncs, and the yes, which looks, then opens the question that says
+  so. The
   acknowledgement is recorded in the profile's state DB
   (`one_way.acknowledged`) for that profile, that mode, and that pair of
   roots; a change of any of the three asks again. A return to a mirror
