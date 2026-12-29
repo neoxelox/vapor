@@ -192,6 +192,7 @@ struct DayStrip: View {
           .frame(maxWidth: .infinity)
           .accessibilityElement()
           .accessibilityLabel(text(step))
+          .accessibilityIdentifier(AccessibilityID.Analytics.day)
       }
     }
     .frame(height: Self.height, alignment: .bottom)
@@ -293,50 +294,5 @@ extension View {
     chartXAxis(.hidden)
       .chartYAxis(.hidden)
       .chartLegend(.hidden)
-  }
-
-  /// Says the value of the step under the pointer, over the chart.
-  fileprivate func pointerValue(
-    steps: Int, text: @escaping (Int) -> String?
-  ) -> some View {
-    modifier(PointerValue(steps: steps, text: text))
-  }
-}
-
-private struct PointerValue: ViewModifier {
-  let steps: Int
-  let text: (Int) -> String?
-  @State private var place: Int?
-
-  func body(content: Content) -> some View {
-    content.overlay {
-      GeometryReader { proxy in
-        Color.clear
-          .contentShape(Rectangle())
-          .onContinuousHover { phase in
-            switch phase {
-            case .active(let point) where steps > 0 && proxy.size.width > 0:
-              place = min(max(Int(point.x / proxy.size.width * CGFloat(steps)), 0), steps - 1)
-            default:
-              place = nil
-            }
-          }
-        if let place, place < steps, let text = text(place) {
-          Text(text)
-            .font(.system(size: 12, weight: .medium))
-            .monospacedDigit()
-            .foregroundStyle(Color.vaporPanel)
-            .padding(.horizontal, Design.Space.small)
-            .padding(.vertical, 3)
-            .background(Color.vaporText, in: squircle(Design.Radius.small))
-            .fixedSize()
-            .position(
-              x: proxy.size.width * (CGFloat(place) + 0.5) / CGFloat(steps), y: -Design.Space.medium
-            )
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-        }
-      }
-    }
   }
 }

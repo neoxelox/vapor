@@ -14,10 +14,15 @@ struct SidebarItem: Identifiable {
   /// How many things in the pane wait for the user. None shows nothing.
   let count: (AppShellViewModel) -> Int
   let pane: (AppShellViewModel) -> AnyView
+  /// The page has its title at its head. Home has none.
+  let hasTitle: Bool
+  let hasCharts: Bool
 
   init(
     _ id: String, _ titleKey: String, _ icon: Pictogram, waitsForUser: Bool = false,
     count: @escaping (AppShellViewModel) -> Int = { _ in 0 },
+    hasTitle: Bool = true,
+    hasCharts: Bool = false,
     pane: @escaping (AppShellViewModel) -> some View
   ) {
     self.id = id
@@ -26,11 +31,22 @@ struct SidebarItem: Identifiable {
     self.waitsForUser = waitsForUser
     self.count = count
     self.pane = { AnyView(pane($0)) }
+    self.hasTitle = hasTitle
+    self.hasCharts = hasCharts
+  }
+
+  /// The title at the head of the page that opens. A button of the app can
+  /// open one of the pages of Settings, which has another one.
+  func pageTitle(in viewModel: AppShellViewModel) -> String? {
+    let opensAPageOfIt = id == AccessibilityID.Sidebar.settings && !viewModel.settingsPath.isEmpty
+    return hasTitle && !opensAPageOfIt ? viewModel.localized(titleKey) : nil
   }
 
   /// The order is fixed.
   static let all = [
-    SidebarItem(AccessibilityID.Sidebar.overview, "nav_home", .home) {
+    SidebarItem(
+      AccessibilityID.Sidebar.overview, "nav_home", .home, hasTitle: false, hasCharts: true
+    ) {
       HomeView(viewModel: $0)
     },
     SidebarItem(
@@ -40,7 +56,9 @@ struct SidebarItem: Identifiable {
     SidebarItem(AccessibilityID.Sidebar.activity, "nav_activity", .activity) {
       ActivityView(viewModel: $0)
     },
-    SidebarItem(AccessibilityID.Sidebar.analytics, "nav_analytics", .analytics) {
+    SidebarItem(
+      AccessibilityID.Sidebar.analytics, "nav_analytics", .analytics, hasCharts: true
+    ) {
       AnalyticsView(viewModel: $0)
     },
     SidebarItem(AccessibilityID.Sidebar.trash, "nav_trash", .deleted) {

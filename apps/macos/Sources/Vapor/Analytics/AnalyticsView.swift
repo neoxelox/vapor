@@ -184,13 +184,11 @@ struct AnalyticsView: View {
   }
 }
 
-/// The place of an answer that nobody read yet. A read is short, so the sign
-/// that it runs shows only when it takes longer than that.
+/// The place of an answer that nobody read yet.
 private struct WaitingTile: View {
   var title: String?
   /// One tile of the page has the sign, and not each of them.
   var hasSign = true
-  @State private var takesLong = false
 
   var body: some View {
     ZStack {
@@ -200,19 +198,14 @@ private struct WaitingTile: View {
           .foregroundStyle(Color.vaporSecondary)
           .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
       }
-      if hasSign, takesLong {
-        ProgressView()
-          .controlSize(.small)
+      if hasSign {
+        AfterAMoment { ProgressView().controlSize(.small) }
       }
     }
     .padding(.top, 14)
     .padding([.horizontal, .bottom], Design.Space.large)
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .tile()
-    .task {
-      try? await Task.sleep(for: .milliseconds(400))
-      takesLong = !Task.isCancelled
-    }
   }
 }
 

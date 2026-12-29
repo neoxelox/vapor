@@ -33,9 +33,7 @@ struct ReviewView: View {
   private var content: some View {
     switch viewModel.decisionsContent {
     case .reading:
-      ProgressView()
-        .controlSize(.small)
-        .accessibilityLabel(viewModel.localized("decisions_reading"))
+      WaitingQuestion(label: viewModel.localized("decisions_reading"))
     case .noProfile:
       message(
         .folder, viewModel.localized("no_profile_title"),

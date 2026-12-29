@@ -464,6 +464,14 @@ pub fn visible_screen(guest: &Guest) -> Result<[i64; 4], Failure> {
     Ok(serde_json::from_str(&text)?)
 }
 
+/// Moves the pointer to a point of the screen, as a hand does: from a place
+/// next to it, so the view there hears that it came.
+pub fn point_at(guest: &Guest, [x, y]: [i64; 2]) -> Result<(), Failure> {
+    guest
+        .sh_ok(&format!("'{}/{DRIVER}' point {x} {y}", guest_stage()))
+        .map(drop)
+}
+
 /// Types `text`, lowercase letters, into the control that has the focus.
 pub fn type_text(guest: &Guest, text: &str) -> Result<(), Failure> {
     guest

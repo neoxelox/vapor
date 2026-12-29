@@ -13,6 +13,7 @@ in its pull request and in the documents under `docs/`.
 
 - The Mac app shows a change within about a second: a file that synced, a new state, a question. It could take half a minute.
 - `vapor status` says how far a sync is: the files that are done, all of them, and the bytes and the time that are left. The numbers of a first sync go on after a restart. When nothing moves for 3 minutes, it says why. A change that waits some seconds for another one is no longer called stuck.
+- Each place in the Mac app opens at the click, also in a large sync, and the value over a bar of a chart is never cut.
 - An edit in a folder whose name you just changed from `docs` to `Docs` keeps its place. It could become a conflict copy next to the old text, and a file that you removed there could come back.
 - Files that you save in a renamed folder, while a large file in it still goes up, no longer hold a first sync back. The other files stood still until the large one was done.
 - Files keep going up while Vapor scans folders. In a large first sync with somebody at the device, nothing moved for many minutes while the scans of many folders waited for each other. A scan that waits says so, and no longer shows as "Retrying".

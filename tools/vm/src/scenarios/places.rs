@@ -108,27 +108,31 @@ const FIRST_POINT: &str = "import struct; d = open('/tmp/ground.bmp', 'rb').read
 pub(super) fn wait_theme(ctx: &Ctx, is_dark: bool) -> Result<(), Failure> {
     ctx.open_main_window()?;
     let [x, y, _, height] = ctx.app().wait_for(MAIN_WINDOW, None)?.area()?;
-    let point = format!("{},{},1,1", x + 90, y + height - 100);
+    let point = [x + 90, y + height - 100];
     wait_until(
         READ_TIMEOUT,
         &format!(
             "the window to be {}",
             if is_dark { "dark" } else { "light" }
         ),
-        || {
-            ctx.guest
-                .sh_ok(&format!(
-                    "screencapture -x -R{point} -t bmp /tmp/ground.bmp && python3 -c \"{FIRST_POINT}\""
-                ))
-                .is_ok_and(|bytes| {
-                    let parts: Vec<u8> = bytes
-                        .split_whitespace()
-                        .filter_map(|byte| byte.parse().ok())
-                        .collect();
-                    parts.len() == 3 && parts.iter().all(|part| (*part < 128) == is_dark)
-                })
-        },
+        || is_dark_at(ctx, point) == Some(is_dark),
     )
+}
+
+/// Whether the screen is dark at a point: each of its colours is, or none.
+pub(super) fn is_dark_at(ctx: &Ctx, [x, y]: [i64; 2]) -> Option<bool> {
+    let bytes = ctx
+        .guest
+        .sh_ok(&format!(
+            "screencapture -x -R{x},{y},1,1 -t bmp /tmp/ground.bmp && python3 -c \"{FIRST_POINT}\""
+        ))
+        .ok()?;
+    let parts: Vec<u8> = bytes
+        .split_whitespace()
+        .filter_map(|byte| byte.parse().ok())
+        .collect();
+    let is_dark = *parts.first()? < 128;
+    (parts.len() == 3 && parts.iter().all(|part| (*part < 128) == is_dark)).then_some(is_dark)
 }
 
 fn look_around(ctx: &mut Ctx, theme: &str) -> Result<(), Failure> {

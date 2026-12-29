@@ -49,17 +49,6 @@ is shown to the owner before its pull request merges.
       sign-in that came too late, in the style of Vapor, light and dark (owner, 2026-12-28). The
       page loads nothing from the Internet, and holds no detail of the account. Done when the
       owner saw all three. 2026-12-28.
-- [ ] M3-35 (improvement) Open each tab at once, and show a skeleton until its content is there.
-      Activity took a moment to open in the first sync, and other tabs a little too: the app seems
-      to change the tab only when the content is ready (owner, 2026-12-28). Measure first what
-      holds the change. Done when each tab shows in the next frame, also with 100 000 files in the
-      queue and 180 questions, and no skeleton flashes when the content is there already.
-      2026-12-28.
-- [ ] M3-36 (fault) Keep the card that a chart shows under the pointer inside the window and above
-      everything. In Analytics it can be cut by the next card, by the sidebar, or by the edge of
-      the window (`apps/macos/Sources/Vapor/Analytics/Charts.swift`) (owner, 2026-12-28). Done
-      when it shows in full at the first and the last bar of each chart, in the smallest window.
-      2026-12-28.
 - [ ] M3-37 (improvement) Show how the sync goes on while Vapor has a question. "Vapor needs you"
       takes the place of the number of files, on Home and in the menu bar, so it reads as if the
       sync had stopped. The animation between the card of the local folder and the one of the cloud

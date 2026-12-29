@@ -202,6 +202,23 @@ to Notification Center.
   nothing, and writes no `app.json`, also for a read that came before
   the removal. A click on a notification opens nothing then.
 
+## How a place opens
+
+To lay out and draw a page holds the app for some frames. So a click on a
+place in the sidebar gives the new title and an empty page in the next
+frame, and the content in the one after it. In a guest, in a first sync of
+100 000 files with 180 open questions, the first frame of Activity came
+after 84 to 146 ms before, and after 8 to 47 ms now. A window that opens
+shows its page with the first frame.
+
+A page whose content nobody read yet shows the shape of it, and only when
+the read takes longer than 400 ms. Content that is there already comes with
+no shape before it.
+
+The value of a chart under the pointer is a card that the window draws, over
+the pages and the sidebar. It stands over its step, moves aside at an edge
+of the window, and goes under the step where there is no room over it.
+
 ## When the app reads the daemon
 
 One read is `vapor service status --json` and, when the daemon runs,
