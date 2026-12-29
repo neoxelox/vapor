@@ -15606,7 +15606,7 @@ mod tests {
             .runtime_for("home")
             .expect("runtime")
             .state_db_mut();
-        let name = crate::unsyncable::UnsyncableName::backslash(&file);
+        let name = crate::unsyncable::UnsyncableName::taken_by_a_hidden_folder(&file);
         let question = state_db
             .create_decision(
                 crate::unsyncable::DECISION_KIND,

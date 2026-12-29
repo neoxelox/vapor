@@ -9,6 +9,8 @@ use std::time::Duration;
 use vapor_shared::constants::engine::IGNORE_RULES_RETRY_SECONDS;
 use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 
+use vapor_shared::constants;
+
 use crate::cli::Cli;
 use crate::daemon::Signal;
 use crate::diskimage::{DiskImage, ImageFs};
@@ -17,6 +19,7 @@ use crate::scenario::{
     CONVERGE_TIMEOUT, Ctx, Expect, OracleMode, Scenario, conflict_copy_exists, read_string,
     tree_contains_content, write_file,
 };
+use crate::scenarios::cli::answer_with_its_mark;
 use crate::scenarios::resilience::{large_payload, staged_bytes};
 use crate::scenarios::structure::inode_of;
 use crate::scenarios::sync::{set_mode, start_primary};
@@ -289,8 +292,8 @@ pub fn scenarios() -> Vec<Scenario> {
         },
         Scenario {
             id: "S50",
-            name: "unsyncable-name-decision",
-            proves: "a local file whose name is not valid UTF-8 opens an unsyncable-name decision, never reaches the cloud, and the question is withdrawn once the file is renamed; skip stops the asking",
+            name: "names-that-are-no-text",
+            proves: "local files whose names are not valid UTF-8 are one question for each folder and never reach the cloud; rename gives each one a name that both sides hold, and skip leaves the other ones here with no question after a restart",
             needs: &[
                 Need::NativeWatcher,
                 Need::Filesystem,
@@ -302,11 +305,11 @@ pub fn scenarios() -> Vec<Scenario> {
         },
         Scenario {
             id: "S83",
-            name: "unsyncable-cloud-name-decision",
-            proves: "a file in the cloud folder whose name has a backslash opens an unsyncable-name decision that says where the file is, never reaches this device, and the question is withdrawn once the file is renamed in the cloud",
+            name: "names-of-a-folder-get-one-answer",
+            proves: "names with a backslash, here and in the cloud folder, are one question for each folder that shows each old and new name; one answer renames all of them on their own side, one that is taken gets a number and replaces nothing, both sides are equal after it, and no question is left; a file that gets a good name by hand ends its question",
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
             expect: Expect::Pass,
-            run: unsyncable_cloud_name_decision,
+            run: names_of_a_folder_get_one_answer,
         },
         Scenario {
             id: "S266",
@@ -3511,105 +3514,70 @@ fn removed_profile_comes_back_as_a_new_one(ctx: &mut Ctx) -> Result<(), Failure>
 fn unsyncable_name_decision(ctx: &mut Ctx) -> Result<(), Failure> {
     use std::os::unix::ffi::OsStrExt;
     let home = ctx.primary.clone();
-    ctx.allow_warning("cannot be synced");
-    fs::create_dir_all(&home.local)?;
-    let bad = home
-        .local
-        .join(std::ffi::OsStr::from_bytes(b"report-\xe9.txt"));
-    fs::write(&bad, b"latin-1 name")?;
-    let skipped = home
-        .local
-        .join(std::ffi::OsStr::from_bytes(b"keep-\xff.bin"));
-    fs::write(&skipped, b"stays here")?;
+    let kind = constants::decision::KIND_FOLDER_NAMES;
+    ctx.allow_warning("has names that one side cannot hold");
+    let old = home.local.join("old");
+    for (folder, name) in [
+        (&home.local, &b"report-\xe9.txt"[..]),
+        (&home.local, b"keep-\xff.bin"),
+        (&old, b"skipped-\xff.txt"),
+    ] {
+        fs::create_dir_all(folder)?;
+        fs::write(folder.join(std::ffi::OsStr::from_bytes(name)), name)?;
+    }
     write_file(&home.local.join("fine.txt"), "fine\n")?;
     ctx.configure_scope(&home)?;
     let first = ctx.start_daemon()?;
     ctx.wait_exists(&home.cloud.join("fine.txt"), CONVERGE_TIMEOUT)?;
     let cli = ctx.cli();
-    let mut open = Vec::new();
+    let of_the_names = || -> Result<Vec<serde_json::Value>, Failure> {
+        let mut open = open_decisions(&cli)?;
+        open.retain(|decision| decision["kind"] == kind);
+        Ok(open)
+    };
     wait::wait_until(
-        Duration::from_secs(60),
-        "two unsyncable-name decisions",
-        || {
-            let Ok(report) = cli.json(&["decisions", "list", "--json"]) else {
-                return false;
-            };
-            open = report["decisions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|decision| {
-                    decision["kind"] == "unsyncable-name" && decision["choice"].is_null()
-                })
-                .cloned()
-                .collect();
-            open.len() == 2
-        },
+        CONVERGE_TIMEOUT,
+        "a question for each of the two folders",
+        || of_the_names().is_ok_and(|open| open.len() == 2),
     )?;
-    ensure!(
-        open.iter().all(|decision| decision["question"]
-            .as_str()
-            .is_some_and(|question| question.contains("not valid UTF-8"))),
-        "the question names the reason: {open:?}"
-    );
     ctx.settle(CONVERGE_TIMEOUT)?;
-    let cloud_names: Vec<String> = fs::read_dir(&home.cloud)?
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
     ensure!(
-        !cloud_names
-            .iter()
-            .any(|name| name.starts_with("report-") || name.starts_with("keep-")),
-        "a name the model cannot carry never reaches the cloud: {cloud_names:?}"
+        crate::scenarios::structure::stored_names(&home.cloud) == ["fine.txt"],
+        "a name that is no text never reaches the cloud"
     );
+    for question in of_the_names()? {
+        let listed = listed_names(&question);
+        let choice = match listed.len() {
+            2 => constants::decision::OPTION_RENAME,
+            _ => constants::decision::OPTION_SKIP,
+        };
+        answer_with_its_mark(&cli, &question, choice)?;
+    }
+    for name in ["report--.txt", "keep--.bin"] {
+        ctx.wait_same_content(
+            &home.local.join(name),
+            &home.cloud.join(name),
+            CONVERGE_TIMEOUT,
+        )?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
 
-    // Skip one, rename the other; a whole-scope reconcile (a restart
-    // runs one) withdraws the renamed one's question.
-    let to_skip = open
-        .iter()
-        .find(|decision| {
-            decision["path"]
-                .as_str()
-                .is_some_and(|path| path.contains("keep-"))
-        })
-        .ok_or_else(|| Failure::new("no decision for keep-"))?;
-    let id = to_skip["id"].as_i64().unwrap_or_default().to_string();
-    cli.ok(&["decisions", "resolve", &id, "--choose", "skip"])?;
-    fs::rename(&bad, home.local.join("report.txt"))?;
-    ctx.wait_exists(&home.cloud.join("report.txt"), CONVERGE_TIMEOUT)?;
+    // The scan of a new start asks nothing again.
     ctx.stop_daemon(first)?;
     ctx.start_daemon()?;
-    wait::wait_until(
-        Duration::from_secs(60),
-        "no open unsyncable-name decision",
-        || {
-            cli.json(&["decisions", "list", "--json"])
-                .ok()
-                .and_then(|report| report["decisions"].as_array().cloned())
-                .is_some_and(|decisions| {
-                    decisions.iter().all(|decision| {
-                        decision["kind"] != "unsyncable-name" || !decision["choice"].is_null()
-                    })
-                })
-        },
-    )?;
-    let history = cli.json(&["decisions", "list", "--all", "--json"])?;
-    let choices: Vec<String> = history["decisions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|decision| decision["kind"] == "unsyncable-name")
-        .map(|decision| decision["choice"].as_str().unwrap_or_default().to_string())
-        .collect();
-    ensure!(
-        choices.len() == 2
-            && choices.contains(&"skip".to_string())
-            && choices.contains(&"withdrawn".to_string()),
-        "one skipped, one withdrawn, none re-asked: {choices:?}"
-    );
-    ensure!(skipped.is_file(), "the skipped file stays on this device");
     ctx.settle(CONVERGE_TIMEOUT)?;
+    cli.reconcile()?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let open = of_the_names()?;
+    ensure!(
+        open.is_empty(),
+        "a name that was skipped is asked about: {open:?}"
+    );
+    let left: Vec<_> = fs::read_dir(&old)?.flatten().collect();
+    ensure!(
+        left.len() == 1 && !home.cloud.join("old").exists(),
+        "the skipped file stays on this device, and only there"
+    );
     Ok(())
 }
 
@@ -3651,11 +3619,11 @@ pub(crate) fn wait_for_a_taken_name(
             ),
         "the question names the two: {question}"
     );
+    let answers = question["options"].as_array().cloned().unwrap_or_default();
+    let answers: Vec<_> = answers.iter().map(|answer| &answer["key"]).collect();
     ensure!(
-        question["options"]
-            .as_array()
-            .is_some_and(|options| options.len() == 1 && options[0]["key"] == "skip"),
-        "the one answer is skip: {question}"
+        answers == ["rename", "skip"],
+        "the answers are rename and skip: {question}"
     );
     Ok(question)
 }
@@ -3721,67 +3689,92 @@ fn name_taken_by_a_hidden_cloud_folder(ctx: &mut Ctx) -> Result<(), Failure> {
     Ok(())
 }
 
-fn unsyncable_cloud_name_decision(ctx: &mut Ctx) -> Result<(), Failure> {
+/// The names that a question about a folder lists, each with its new name.
+pub(crate) fn listed_names(question: &serde_json::Value) -> Vec<(String, String)> {
+    let text = |value: &serde_json::Value| value.as_str().unwrap_or("?").to_string();
+    let names = question["evidence"]["names"]
+        .as_array()
+        .into_iter()
+        .flatten();
+    names
+        .map(|name| (text(&name["name"]), text(&name["newName"])))
+        .collect()
+}
+
+fn names_of_a_folder_get_one_answer(ctx: &mut Ctx) -> Result<(), Failure> {
+    let kind = constants::decision::KIND_FOLDER_NAMES;
     let home = ctx.primary.clone();
-    ctx.allow_warning("cannot be synced");
-    fs::create_dir_all(&home.cloud)?;
-    let bad = home.cloud.join("back\\slash.txt");
-    fs::write(&bad, b"stays in the cloud")?;
-    write_file(&home.cloud.join("fine.txt"), "fine\n")?;
+    ctx.allow_warning("has names that one side cannot hold");
+    ctx.allow_warning("has a name that cannot be synced");
+    let (here, there) = (home.local.join("Plans"), home.cloud.join("Plans"));
+    for (file, text) in [
+        (there.join("a\\b.txt"), "from the cloud"),
+        (there.join("a-b.txt"), "it has the name already"),
+        (here.join("c\\d.txt"), "from here"),
+        (here.join("fine.txt"), "fine"),
+    ] {
+        write_file(&file, text)?;
+    }
+    write_file(&home.cloud.join("Notes/e\\f.txt"), "by hand")?;
     ctx.configure_scope(&home)?;
     ctx.start_daemon()?;
-    ctx.wait_exists(&home.local.join("fine.txt"), CONVERGE_TIMEOUT)?;
     let cli = ctx.cli();
-    // `None` when the command failed: a list that did not come is not
-    // an empty list.
-    let open_questions = || -> Option<Vec<serde_json::Value>> {
-        let report = cli.json(&["decisions", "list", "--json"]).ok()?;
-        Some(
-            report["decisions"]
-                .as_array()?
-                .iter()
-                .filter(|decision| {
-                    decision["kind"] == "unsyncable-name" && decision["choice"].is_null()
-                })
-                .cloned()
-                .collect(),
-        )
+    let of_the_names = || -> Result<Vec<serde_json::Value>, Failure> {
+        let mut open = open_decisions(&cli)?;
+        open.retain(|decision| decision["kind"] == kind);
+        Ok(open)
     };
     wait::wait_until(
-        Duration::from_secs(60),
-        "an unsyncable-name decision for the cloud file",
-        || open_questions().is_some_and(|open| open.len() == 1),
+        CONVERGE_TIMEOUT,
+        "a question for each of the two folders",
+        || of_the_names().is_ok_and(|open| open.len() == 2),
     )?;
-    let question = open_questions()
-        .and_then(|open| {
-            open.first()
-                .and_then(|decision| decision["question"].as_str().map(str::to_string))
-        })
-        .unwrap_or_default();
-    ensure!(
-        question.starts_with("back\\slash.txt in the cloud cannot be synced")
-            && question.contains("backslash"),
-        "the question says where the file is and why: {question}"
-    );
     ctx.settle(CONVERGE_TIMEOUT)?;
+    let open = of_the_names()?;
+    let about = |folder: &str| {
+        let path = |decision: &&serde_json::Value| {
+            decision["path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with(folder))
+        };
+        let found = open.iter().find(path).cloned();
+        found.ok_or_else(|| Failure::new(format!("no question about {folder}: {open:?}")))
+    };
+    let plans = about("Plans")?;
+    let pair = |old: &str, new: &str| (old.to_string(), new.to_string());
     ensure!(
-        !home.local.join("back\\slash.txt").exists(),
-        "a name the model cannot carry never reaches this device"
+        listed_names(&plans) == [pair("a\\b.txt", "a-b (2).txt"), pair("c\\d.txt", "c-d.txt")],
+        "the question shows each old and new name: {plans}"
     );
-    ensure!(bad.is_file(), "the file stays in the cloud");
 
-    // Renamed in the cloud: the file syncs, and the next comparison of
-    // both folders finds the name gone and withdraws the question.
-    fs::rename(&bad, home.cloud.join("slash.txt"))?;
-    ctx.wait_exists(&home.local.join("slash.txt"), CONVERGE_TIMEOUT)?;
-    cli.ok(&["reconcile"])?;
-    wait::wait_until(
-        Duration::from_secs(60),
-        "no open unsyncable-name decision",
-        || open_questions().is_some_and(|open| open.is_empty()),
+    answer_with_its_mark(&cli, &plans, constants::decision::OPTION_RENAME)?;
+    for (name, text) in [
+        ("a-b.txt", "it has the name already"),
+        ("a-b (2).txt", "from the cloud"),
+        ("c-d.txt", "from here"),
+        ("fine.txt", "fine"),
+    ] {
+        for side in [&here, &there] {
+            ctx.wait_until(CONVERGE_TIMEOUT, "each file on both sides", || {
+                read_string(&side.join(name)).is_ok_and(|found| found == text)
+            })?;
+        }
+    }
+    ensure!(
+        !there.join("a\\b.txt").exists() && !here.join("c\\d.txt").exists(),
+        "a file has its old name still"
+    );
+
+    fs::rename(
+        home.cloud.join("Notes/e\\f.txt"),
+        home.cloud.join("Notes/ef.txt"),
     )?;
-    ctx.settle(CONVERGE_TIMEOUT)?;
-    Ok(())
+    ctx.wait_exists(&home.local.join("Notes/ef.txt"), CONVERGE_TIMEOUT)?;
+    cli.reconcile()?;
+    wait::wait_until(CONVERGE_TIMEOUT, "no question about a name", || {
+        of_the_names().is_ok_and(|open| open.is_empty())
+    })?;
+    ctx.settle(CONVERGE_TIMEOUT)
 }
 
 fn file_with_the_name_of_a_hidden_cloud_folder(ctx: &mut Ctx) -> Result<(), Failure> {

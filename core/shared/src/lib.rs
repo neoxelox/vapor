@@ -7,6 +7,7 @@ pub mod conflict;
 pub mod constants;
 pub mod device_id;
 pub mod logging;
+pub mod new_name;
 pub mod paths;
 pub mod runtime_paths;
 pub mod statistics;

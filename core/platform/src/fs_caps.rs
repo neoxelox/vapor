@@ -8,7 +8,11 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
+
+use vapor_shared::new_name;
+
+use crate::fs_ops::{VolumeId, volume_of};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CaseSensitivity {
@@ -44,6 +48,15 @@ pub trait FilesystemCapabilities: Send + Sync {
     /// OS does not format by default: the disk says it for each name.
     fn folds_unicode_forms_at(&self, path: &Path) -> bool;
 
+    /// Whether the volume of the folder `folder`, which must exist, refuses
+    /// `name` for a file or a folder: the name is too long, or it has a
+    /// letter that the system does not know yet. The length costs one look.
+    /// A letter is tried with an empty file in a folder of Vapor's own, only
+    /// one that can be unknown ([`new_name::can_be_unknown`]), and one time.
+    /// `false` when the volume gives another answer: the caller then tries the
+    /// file itself.
+    fn refuses_name(&self, folder: &Path, name: &str) -> bool;
+
     /// Reads a metadata tag from `path`. `Ok(None)` when the tag is
     /// absent; `Err` when the filesystem cannot answer (unsupported,
     /// permission, missing file).
@@ -74,6 +87,7 @@ pub struct InMemoryFilesystemCapabilities {
 struct InMemoryFilesystemCapabilitiesInner {
     supports_xattr: bool,
     case_sensitivity: CaseSensitivity,
+    unknown_letters: Vec<char>,
     tags: BTreeMap<(PathBuf, String), String>,
 }
 
@@ -89,6 +103,7 @@ impl InMemoryFilesystemCapabilities {
             inner: Mutex::new(InMemoryFilesystemCapabilitiesInner {
                 supports_xattr,
                 case_sensitivity,
+                unknown_letters: Vec::new(),
                 tags: BTreeMap::new(),
             }),
         }
@@ -100,6 +115,11 @@ impl InMemoryFilesystemCapabilities {
 
     pub fn set_case_sensitivity(&self, case_sensitivity: CaseSensitivity) {
         self.lock().case_sensitivity = case_sensitivity;
+    }
+
+    /// The letters that the volume refuses in a name.
+    pub fn set_unknown_letters(&self, letters: impl IntoIterator<Item = char>) {
+        self.lock().unknown_letters = letters.into_iter().collect();
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, InMemoryFilesystemCapabilitiesInner> {
@@ -120,6 +140,12 @@ impl FilesystemCapabilities for InMemoryFilesystemCapabilities {
 
     fn folds_unicode_forms_at(&self, _path: &Path) -> bool {
         false
+    }
+
+    fn refuses_name(&self, _folder: &Path, name: &str) -> bool {
+        let unknown = &self.lock().unknown_letters;
+        name.encode_utf16().count() > new_name::LONGEST_ON_A_DISK
+            || name.chars().any(|letter| unknown.contains(&letter))
     }
 
     fn read_tag(&self, path: &Path, name: &str) -> io::Result<Option<String>> {
@@ -243,6 +269,23 @@ impl FilesystemCapabilities for NativeFilesystemCapabilities {
         cfg!(target_os = "macos")
     }
 
+    fn refuses_name(&self, folder: &Path, name: &str) -> bool {
+        static LETTERS: Letters = Letters(Mutex::new(BTreeMap::new()));
+        match std::fs::symlink_metadata(folder.join(name)) {
+            Ok(_) => false,
+            Err(error) if is_about_the_name(&error) => true,
+            Err(_) => (name.chars())
+                .filter(|letter| new_name::can_be_unknown(*letter))
+                .any(|letter| {
+                    volume_of(folder).is_ok_and(|volume| {
+                        LETTERS.refuse(letter, folder, volume, || {
+                            refuses_a_new_file(folder, &letter.to_string())
+                        })
+                    })
+                }),
+        }
+    }
+
     #[cfg(unix)]
     fn read_tag(&self, path: &Path, name: &str) -> io::Result<Option<String>> {
         match xattr::get(path, native_tag_name(name).as_ref()) {
@@ -286,6 +329,78 @@ impl FilesystemCapabilities for NativeFilesystemCapabilities {
     #[cfg(not(unix))]
     fn remove_tag(&self, _path: &Path, _name: &str) -> io::Result<()> {
         Err(unsupported_tag_error())
+    }
+}
+
+/// Whether a call failed because no entry can have the name that it was asked
+/// for.
+fn is_about_the_name(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    let is_no_text_for_it = error.raw_os_error() == Some(libc::EILSEQ);
+    #[cfg(not(unix))]
+    let is_no_text_for_it = false;
+    is_no_text_for_it
+        || matches!(
+            error.kind(),
+            io::ErrorKind::InvalidFilename | io::ErrorKind::InvalidInput
+        )
+}
+
+/// What the volume of a folder says of each letter that was tried there. No letter
+/// is tried a second time, so a folder of names with one emoji costs one file and
+/// not thousands.
+struct Letters(Mutex<BTreeMap<(char, PathBuf), (VolumeId, bool)>>);
+
+impl Letters {
+    /// Whether `volume`, the one of `folder`, refuses `letter`, which `tries` finds
+    /// out. An error is no answer, and the letter is tried again.
+    fn refuse(
+        &self,
+        letter: char,
+        folder: &Path,
+        volume: VolumeId,
+        tries: impl FnOnce() -> io::Result<bool>,
+    ) -> bool {
+        let known = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = (letter, folder.to_path_buf());
+        if let Some((of, refused)) = known().get(&key)
+            && *of == volume
+        {
+            return *refused;
+        }
+        let answer = tries();
+        if let Ok(refused) = answer {
+            known().insert(key, (volume, refused));
+        }
+        answer.unwrap_or(false)
+    }
+}
+
+/// Tries an empty file named `name` in a folder of Vapor's own inside `folder`,
+/// which goes again. APFS refuses a letter that it does not know only for a new
+/// entry, and a look at the name says that nothing is there.
+fn refuses_a_new_file(folder: &Path, name: &str) -> io::Result<bool> {
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let own = folder.join(format!(
+        "{}name-{}-{}",
+        vapor_shared::constants::provider::TEMP_FILE_PREFIX,
+        std::process::id(),
+        COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&own)?;
+    let tried = own.join(name);
+    let answer = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tried);
+    if answer.is_ok() {
+        let _ = std::fs::remove_file(&tried);
+    }
+    let _ = crate::fs_ops::remove_empty_folder(&own);
+    match answer {
+        Ok(_) => Ok(false),
+        Err(error) if is_about_the_name(&error) => Ok(true),
+        Err(error) => Err(error),
     }
 }
 
@@ -372,6 +487,59 @@ mod tests {
             NativeFilesystemCapabilities::for_current_host().folds_unicode_forms_at(temp.path()),
             temp.path().join("cafe\u{301}").exists()
         );
+    }
+
+    /// What each implementation holds to for a name that the volume refuses, and
+    /// that nothing of the question stays in the folder.
+    fn exercise_name_contract(caps: &dyn FilesystemCapabilities, folder: &Path, unknown: bool) {
+        let refused = |name: &str| caps.refuses_name(folder, name);
+        for name in [
+            "a.txt",
+            "caf\u{e9}.txt",
+            "cafe\u{301}.txt",
+            "\u{1f600}.txt",
+            " ",
+            "a:b?",
+        ] {
+            assert!(cfg!(windows) || !refused(name), "{name:?}");
+        }
+        assert!(!refused(&"a".repeat(255)));
+        assert!(refused(&"a".repeat(256)));
+        assert_eq!(refused("a\u{378}.txt"), unknown);
+        let left = std::fs::read_dir(folder).expect("the folder").count();
+        assert_eq!(left, 0, "the question leaves nothing");
+    }
+
+    #[test]
+    fn the_volume_says_which_names_it_refuses() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let caps = InMemoryFilesystemCapabilities::default();
+        exercise_name_contract(&caps, temp.path(), false);
+        caps.set_unknown_letters(['\u{378}']);
+        exercise_name_contract(&caps, temp.path(), true);
+        // The disk is asked for the letter: APFS does not know it, and other
+        // disks do not look.
+        let takes_it = std::fs::write(temp.path().join("a\u{378}.txt"), b"").is_ok();
+        let _ = std::fs::remove_file(temp.path().join("a\u{378}.txt"));
+        let native = NativeFilesystemCapabilities::for_current_host();
+        exercise_name_contract(&native, temp.path(), !takes_it);
+    }
+
+    #[test]
+    fn a_letter_is_tried_one_time_for_each_folder() {
+        let letters = Letters(Mutex::default());
+        let ask = |letter: char, folder: &str, tries: fn() -> io::Result<bool>| {
+            let volume = volume_of(Path::new(".")).expect("the volume");
+            letters.refuse(letter, Path::new(folder), volume, tries)
+        };
+        assert!(!ask('a', "x", || Err(
+            io::ErrorKind::PermissionDenied.into()
+        )));
+        assert!(ask('a', "x", || Ok(true)), "an error was no answer");
+        assert!(!ask('b', "x", || Ok(false)));
+        assert!(ask('a', "x", || panic!("the volume refused it")));
+        assert!(!ask('b', "x", || panic!("the volume took it")));
+        assert!(ask('b', "y", || Ok(true)), "another disk can be there");
     }
 
     #[test]

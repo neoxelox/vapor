@@ -13,24 +13,30 @@ fn folders_in_the_cloud(device: &Device) -> Vec<String> {
     folders_under(&device.cloud.root)
 }
 
-/// Google Drive has a folder whose name is too long for a disk, in a folder that this device
-/// does not have. Each try of the download makes that folder here and takes it back. Then
-/// somebody removes the long folder.
+/// Google Drive is busy each time that this device starts to fetch a file. Each try makes the
+/// folders of the file here and takes them back. Then somebody removes the inner folder.
 #[test]
 fn a_folder_that_a_failed_download_took_back_stays_in_the_cloud() {
     let mut run = Run::in_sync();
-    let (above, long) = {
+    let (above, inner, file) = {
         let mut book = run.drive.book();
         let above = book.make(ROOT, "odd", true, Vec::new(), BTreeMap::new());
-        let long = book.make(&above, &"d".repeat(256), true, Vec::new(), BTreeMap::new());
-        let file = book.make(&long, "in.txt", false, b"own a".to_vec(), BTreeMap::new());
+        let inner = book.make(&above, "deep", true, Vec::new(), BTreeMap::new());
+        let file = book.make(&inner, "in.txt", false, b"own a".to_vec(), BTreeMap::new());
         book.other_makes(&file);
-        (above, long)
+        (above, inner, file)
     };
+    let asks = format!("GET files/{file}");
     let minutes = |run: &mut Run, count: usize| {
         for _ in 0..count {
             run.tick(LATE_MS);
-            while run.grant(false) {}
+            while run.let_others_go(None, Some(&asks)) {
+                let stages = run.device.runtime().staged_executor.active_stages();
+                let starts = |stage: &str| stage.starts_with("Download");
+                let fetches = stages.iter().any(|one| starts(&format!("{:?}", one.3)));
+                let fault = if fetches { Fault::Busy } else { Fault::None };
+                run.let_go(run.waiting(&asks), fault);
+            }
             let queue = run.device.runtime().state_db().list_queue_intents(50);
             let queue = queue.expect("the queue").into_iter();
             let removals = queue.filter(|one| one.kind == PendingIntentKind::Delete);
@@ -41,7 +47,8 @@ fn a_folder_that_a_failed_download_took_back_stays_in_the_cloud() {
     let before = echoes(&mut run);
     minutes(&mut run, 90);
     assert!(echoes(&mut run) > before, "a report of the folder came");
-    somebody_removes(&mut run, &long);
+    assert!(!run.device.local("odd").exists(), "the folder goes again");
+    somebody_removes(&mut run, &inner);
     minutes(&mut run, 60);
     assert!(!run.drive.book().is_in_the_trash(&above));
 }

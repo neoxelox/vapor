@@ -1539,7 +1539,7 @@ impl GoogleDriveProvider {
 
     /// The path of `name` in the folder `parent_id`, when this
     /// provider knows the folder.
-    fn path_in(&self, parent_id: &str, name: &str) -> Option<String> {
+    pub(super) fn path_in(&self, parent_id: &str, name: &str) -> Option<String> {
         if self.require_root_id().ok().as_deref() == Some(parent_id) {
             return Some(name.to_string());
         }

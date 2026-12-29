@@ -1130,6 +1130,14 @@ impl Provider for IdProvider {
     ) -> Result<vapor_providers::UnlistedRemoval, ProviderError> {
         self.inner.remove_unlisted(folder, objects, go_on)
     }
+    fn rename_objects(
+        &self,
+        folder: &RemotePath,
+        names: &[vapor_providers::NewName],
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<Vec<vapor_providers::Renamed>, ProviderError> {
+        self.inner.rename_objects(folder, names, go_on)
+    }
     fn move_object(
         &self,
         from: &RemotePath,

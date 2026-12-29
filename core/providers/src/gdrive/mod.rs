@@ -34,6 +34,7 @@ mod deletions;
 mod folders;
 mod landing;
 mod moves;
+mod new_names;
 pub mod oauth;
 mod twins;
 
@@ -4547,7 +4548,9 @@ impl GoogleDriveProvider {
                         );
                     }
                     unsyncable.push(crate::UnsyncableRemoteName {
+                        id: file.id.clone(),
                         name: file.name.clone(),
+                        folder: file.mime_type == FOLDER_MIME,
                         reason: "its name cannot be a path on a device (a `/` or a `\\` in it, \
                              or a name that is `.` or `..`)"
                             .to_string(),
@@ -4585,7 +4588,9 @@ impl GoogleDriveProvider {
                                 .any(|name: &crate::UnsyncableRemoteName| name.name == kept.name)
                         {
                             unsyncable.push(crate::UnsyncableRemoteName {
+                                id: kept.id.clone(),
                                 name: kept.name.clone(),
+                                folder: kept.mime_type == FOLDER_MIME,
                                 reason: format!(
                                     "a second {} there has this name, and Vapor syncs the one that \
                                      Google Drive made first",
@@ -6625,6 +6630,15 @@ impl Provider for GoogleDriveProvider {
         Ok(outcome)
     }
 
+    fn rename_objects(
+        &self,
+        folder: &RemotePath,
+        names: &[crate::NewName],
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<Vec<crate::Renamed>, ProviderError> {
+        self.give_new_names(folder, names, go_on)
+    }
+
     fn remove_unlisted(
         &self,
         folder: &RemotePath,
@@ -7131,7 +7145,7 @@ impl Provider for GoogleDriveProvider {
         // move the folder, so each path is made after the last one.
         let mut names_that_end: BTreeSet<SharedName> = BTreeSet::new();
         let mut root_changed = root_in_question;
-        let mut changes = Vec::new();
+        let mut changes: Vec<RemoteChange> = Vec::new();
         for change in &list.changes {
             // The entry tells where the object was before that, and the feed has a newer
             // one.
@@ -7153,6 +7167,18 @@ impl Provider for GoogleDriveProvider {
                 continue;
             }
             names_that_end.extend(self.shared_name_that_ends(change));
+            // No path stands for a name such as `plan 3/4.pdf`. A listing of the folder
+            // tells the user of it, and that it is gone, and one answers for all of them.
+            if let Some(file) = &change.file
+                && !is_a_path_segment(&file.name)
+                && !is_google_native_non_folder(&file.mime_type)
+                && let Some(folder) = file.parents.first()
+                && let Some(path) = self.path_in(folder, vapor_shared::new_name::NAME_OF_NOTHING)
+                && let Ok(path) = RemotePath::new(path)
+                && !changes.iter().any(|change| change.path == path)
+            {
+                changes.push(bare_change(path, RemoteChangeKind::FolderMoved, now, ""));
+            }
             let removed = change.removed
                 || change
                     .file

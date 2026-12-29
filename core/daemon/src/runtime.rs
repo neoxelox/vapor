@@ -959,6 +959,13 @@ struct RemovalWorker {
     stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// The worker of a `rename` answer, which gives what it did, or why it did not reach the
+/// last name. `stop` ends the work before the next name.
+struct NameWorker {
+    call: crate::provider_jobs::ProviderCall<Result<crate::folder_names::Done, String>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
 /// Forgets each stopped worker of a `remove` answer that ended. The
 /// worker logged what it moved; an error returns before that line, so
 /// it is logged here.
@@ -1404,6 +1411,10 @@ pub struct DaemonRuntime {
     /// The names that cannot be synced which the whole-scope walk
     /// under way has met so far, over all of its slices.
     unsyncable_seen_by_walk: Vec<crate::unsyncable::UnsyncableName>,
+    /// The folders whose names the whole-scope walk under way told of.
+    folder_names_seen_by_walk: std::collections::HashSet<PathBuf>,
+    /// The workers of the `rename` answers, by the id of the question.
+    name_workers: std::collections::HashMap<i64, NameWorker>,
     /// What told the folder at the local root from another one when a
     /// slice of the walk in memory ended in a root that nothing vouched
     /// for (`None` inside: nothing did). What the slice found stays with
@@ -2545,6 +2556,7 @@ impl DaemonRuntime {
                         let links_in_the_way = walker.take_links_in_the_way();
                         let questions_gone = walker.take_questions_gone();
                         let unsyncable = walker.take_unsyncable_names();
+                        let folder_names = walker.take_folder_names();
                         let name_verdicts = walker.take_name_verdicts();
                         self.stale_temp_folders
                             .extend(walker.take_stale_temp_folders());
@@ -2683,6 +2695,7 @@ impl DaemonRuntime {
                         // part of the tree, and a name it did not see
                         // is not a name that is gone.
                         self.reconcile_unsyncable_names(&unsyncable, false, now)?;
+                        self.ask_about_folder_names(folder_names, whole_scope, now)?;
                         if whole_scope {
                             self.unsyncable_seen_by_walk.extend(unsyncable);
                         }
@@ -2779,6 +2792,7 @@ impl DaemonRuntime {
                             }
                             if self.sync_scope.local_root.as_ref() == Some(&completed_root) {
                                 self.reconcile_unsyncable_names(&seen, true, now)?;
+                                self.end_questions_about_folders_that_left(now)?;
                                 // What the scan compared and no upload
                                 // met again is settled.
                                 self.names_taken.retain(|_, here| !here.compared);
@@ -3219,7 +3233,6 @@ impl DaemonRuntime {
         // ends the wait for room in the cloud the same way.
         self.end_device_full_wait_if_over(now)?;
         self.clear_cloud_full_if_over(now)?;
-        self.reconcile_unsyncable_names(&executor_report.unsyncable_names, false, now)?;
         self.walk_names_taken(executor_report.names_taken, now)?;
         self.tell_about_kept_cloud_folders(&executor_report.kept_cloud_folders, now);
         self.decision_changes += executor_report.questions_withdrawn as u64;
@@ -4671,6 +4684,8 @@ impl DaemonRuntime {
             first_sync_counted: None,
             old_work_seen: None,
             unsyncable_seen_by_walk: Vec::new(),
+            folder_names_seen_by_walk: std::collections::HashSet::new(),
+            name_workers: std::collections::HashMap::new(),
             walk_in_doubt: None,
             names_taken: std::collections::BTreeMap::new(),
             dirs_not_compared_by_walk: Vec::new(),
@@ -9925,6 +9940,9 @@ impl DaemonRuntime {
         for worker in &removals {
             worker.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         }
+        for worker in self.name_workers.values() {
+            worker.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         WorkersOfAnEnd {
             work,
             removals,
@@ -10104,7 +10122,8 @@ impl DaemonRuntime {
         whole_scope: bool,
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
-        use crate::unsyncable::{DECISION_KIND, OPTION_SKIP, options, question};
+        use crate::unsyncable::{DECISION_KIND, OPTION_SKIP, asked};
+        let sync_mode = self.sync_scope.sync_mode;
         for name in found {
             if let Some(open) = self
                 .state_db
@@ -10112,15 +10131,10 @@ impl DaemonRuntime {
             {
                 // The entry in the place of the name can get another
                 // spelling: the question names the one of now.
-                let question = question(name);
+                let (question, options, evidence) = asked(name, sync_mode);
                 if open.question != question {
-                    self.state_db.update_open_decision(
-                        open.id,
-                        &question,
-                        &options(),
-                        &name.evidence(),
-                        now,
-                    )?;
+                    self.state_db
+                        .update_open_decision(open.id, &question, &options, &evidence, now)?;
                     self.decision_changes += 1;
                 }
                 continue;
@@ -10131,13 +10145,14 @@ impl DaemonRuntime {
             {
                 continue;
             }
+            let (question, options, evidence) = asked(name, sync_mode);
             let id = self.state_db.create_decision(
                 DECISION_KIND,
                 crate::state_db::DecisionScope::Path,
                 Some(&name.shown_path),
-                &question(name),
-                &options(),
-                &name.evidence(),
+                &question,
+                &options,
+                &evidence,
                 now,
             )?;
             logging::warning(
@@ -10187,6 +10202,217 @@ impl DaemonRuntime {
             }
         }
         Ok(())
+    }
+
+    /// Asks one time for each folder about its names that one of the two sides cannot
+    /// hold, and closes the question of a folder with none left. An answer that still has
+    /// to act keeps its question as it is.
+    fn ask_about_folder_names(
+        &mut self,
+        found: Vec<crate::folder_names::NamesOfAFolder>,
+        whole_scope: bool,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        use crate::folder_names::{DECISION_KIND, evidence, options, question};
+        for crate::folder_names::NamesOfAFolder { folder, names } in found {
+            // Until 1.0.0-alpha.2 each of these files had a question of its own.
+            for bad in &names {
+                let of_one_file = crate::unsyncable::shown_in(&folder, &bad.name);
+                let kind = crate::unsyncable::DECISION_KIND;
+                if let Some(old) = self.state_db.open_decision(kind, Some(&of_one_file))? {
+                    self.withdraw_decision(old.id, now)?;
+                }
+            }
+            let names = crate::folder_names::without_the_skipped(&self.state_db, &folder, names)?;
+            let known = self
+                .state_db
+                .open_decision_question(DECISION_KIND, &folder)?;
+            if whole_scope {
+                self.folder_names_seen_by_walk.insert(folder.clone());
+            }
+            match known {
+                Some(known) if known.answered => {}
+                Some(known) if names.is_empty() => {
+                    self.withdraw_decision(known.id, now)?;
+                    logging::info(
+                        "Closed a question about the names in a folder: both sides can hold them now",
+                        &[("folder", folder.display().to_string())],
+                    );
+                }
+                Some(known) => {
+                    let (text, lists) = (question(&folder, &names), evidence(&names));
+                    let is_the_same = (self.state_db.decision(known.id)?)
+                        .is_some_and(|asked| asked.question == text && asked.evidence == lists);
+                    if !is_the_same {
+                        self.state_db.update_open_decision(
+                            known.id,
+                            &text,
+                            &options(&names),
+                            &lists,
+                            now,
+                        )?;
+                        self.decision_changes += 1;
+                    }
+                }
+                None if names.is_empty() => {}
+                None => {
+                    let id = self.state_db.create_decision(
+                        DECISION_KIND,
+                        crate::state_db::DecisionScope::Path,
+                        Some(&folder),
+                        &question(&folder, &names),
+                        &options(&names),
+                        &evidence(&names),
+                        now,
+                    )?;
+                    logging::warning(
+                        "A folder has names that one side cannot hold; asking once",
+                        &[
+                            ("folder", folder.display().to_string()),
+                            ("names", names.len().to_string()),
+                            ("decision_id", id.to_string()),
+                        ],
+                    );
+                    self.announce_decisions(&[id], now);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The whole-scope walk ended. A folder that it did not meet is gone, and so is the
+    /// question about its names, unless the walk left the folder out or the question is
+    /// younger than the walk.
+    fn end_questions_about_folders_that_left(
+        &mut self,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        let seen = std::mem::take(&mut self.folder_names_seen_by_walk);
+        let Some(began) = self.whole_scan_began else {
+            return Ok(());
+        };
+        for decision in self.state_db.decisions(false)? {
+            let is_gone = decision.kind == crate::folder_names::DECISION_KIND
+                && decision.created_at < began
+                && decision.path.as_ref().is_some_and(|folder| {
+                    !seen.contains(folder)
+                        && !(self.dirs_not_compared_by_walk.iter())
+                            .any(|left_out| folder.starts_with(left_out))
+                });
+            if is_gone {
+                self.withdraw_decision(decision.id, now)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The names that a `rename` answer is about: those of a folder, or the one here that is
+    /// taken in the cloud.
+    fn names_of_the_answer(
+        decision: &crate::state_db::DecisionRecord,
+    ) -> Result<(PathBuf, Vec<crate::folder_names::BadName>), String> {
+        use crate::folder_names::{BadName, DECISION_KIND, Why, from_evidence};
+        let path = decision.path.as_deref();
+        if decision.kind == DECISION_KIND {
+            let folder = path.ok_or_else(|| "the question names no folder".to_string())?;
+            return Ok((folder.to_path_buf(), from_evidence(&decision.evidence)));
+        }
+        let place = path.and_then(|path| path.parent().zip(path.file_name()));
+        let (Some((folder, name)), Some(new_name)) = (
+            place,
+            decision.evidence[crate::unsyncable::NEW_NAME].as_str(),
+        ) else {
+            return Err("the question names no new name".to_string());
+        };
+        let mut taken = BadName::here(name, false, Why::Sign);
+        taken.new_name = Some(new_name.to_string());
+        Ok((folder.to_path_buf(), vec![taken]))
+    }
+
+    /// Carries out a `rename` answer on a worker: first the names on this device, and then
+    /// those of the cloud. `None` while the answer waits or the worker runs. The folder is
+    /// walked after it, which syncs what has a good name now and asks about what is left.
+    ///
+    /// The mode of this moment decides, and not the one of the question: a mirror removes a
+    /// file that gets a good name on the side that it does not copy from.
+    fn give_new_names(
+        &mut self,
+        decision: &crate::state_db::DecisionRecord,
+        now: SystemTime,
+    ) -> Result<Option<String>, String> {
+        use crate::folder_names::{Side, may_rename, rename_here};
+        let mut worker = match self.name_workers.remove(&decision.id) {
+            Some(worker) => worker,
+            None if self.admits_no_work()
+                || self.app.snapshot().throttle_state == vapor_shared::ThrottleState::Suspended =>
+            {
+                return Ok(None);
+            }
+            None => {
+                let Some(root) = self.sync_scope.local_root.clone() else {
+                    return Err("the profile has no local folder".to_string());
+                };
+                let (folder, names) = Self::names_of_the_answer(decision)?;
+                let sync_mode = self.sync_scope.sync_mode;
+                let names: Vec<_> = (names.into_iter())
+                    .filter(|bad| may_rename(sync_mode, bad.side))
+                    .collect();
+                let there: Vec<_> = (names.iter())
+                    .filter(|bad| bad.side == Side::Cloud)
+                    .filter_map(|bad| {
+                        Some(vapor_providers::NewName {
+                            id: bad.id.clone(),
+                            name: bad.name.clone(),
+                            new_name: bad.new_name.clone()?,
+                        })
+                    })
+                    .collect();
+                let remote = match folder == root {
+                    true => vapor_providers::RemotePath::root(),
+                    false => vapor_providers::RemotePath::from_local(&root, &folder)
+                        .ok_or_else(|| "the folder has no path in the cloud".to_string())?,
+                };
+                let provider = self.app.provider_handle();
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let stopped = stop.clone();
+                let call = crate::provider_jobs::ProviderCall::start(
+                    &self.provider_call_mode,
+                    "rename-names",
+                    move || {
+                        let go_on = || !stopped.load(std::sync::atomic::Ordering::SeqCst);
+                        let has_stopped = || "the renames stopped before the last one".to_string();
+                        let mut done =
+                            rename_here(&root, &folder, &names, &go_on).ok_or_else(has_stopped)?;
+                        if there.is_empty() {
+                            return Ok(done);
+                        }
+                        let renamed = provider.rename_objects(&remote, &there, &go_on);
+                        let renamed = renamed.map_err(|error| {
+                            format!("cannot rename in the cloud folder: {}", error.message)
+                        })?;
+                        for outcome in &renamed {
+                            if *outcome == vapor_providers::Renamed::NotReached {
+                                return Err(has_stopped());
+                            }
+                            done.count(outcome);
+                        }
+                        Ok(done)
+                    },
+                );
+                NameWorker { call, stop }
+            }
+        };
+        let Some(done) = worker.call.take() else {
+            self.name_workers.insert(decision.id, worker);
+            return Ok(None);
+        };
+        let done = done??;
+        let (folder, _) = Self::names_of_the_answer(decision)?;
+        let walk = [(folder, PendingIntentKind::ReconcileSubtree, now)];
+        self.state_db
+            .enqueue_intents_coalesced(&walk, crate::safeguards::IntentSource::Fresh)
+            .map_err(|error| error.to_string())?;
+        Ok(Some(done.summary()))
     }
 
     /// Tells of each question that a deletion from this device opened,
@@ -10635,6 +10861,13 @@ impl DaemonRuntime {
             }
         }
         forget_ended_removals(&mut self.stopped_removals);
+        self.name_workers.retain(|id, worker| {
+            let goes_on = keep(*id);
+            if !goes_on {
+                worker.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            goes_on
+        });
     }
 
     /// Acts on decisions the user answered through the CLI since the
@@ -10687,7 +10920,10 @@ impl DaemonRuntime {
             // One that only leaves things as they are asks nothing of the
             // cloud, and does not wait for one that is offline.
             let waits = match (decision.kind.as_str(), decision.choice.as_deref()) {
-                (crate::unsyncable::DECISION_KIND, Some(crate::unsyncable::OPTION_SKIP))
+                (
+                    crate::unsyncable::DECISION_KIND | crate::folder_names::DECISION_KIND,
+                    Some(crate::unsyncable::OPTION_SKIP),
+                )
                 | (
                     crate::cloud_only_files::DECISION_KIND,
                     Some(crate::cloud_only_files::OPTION_KEEP),
@@ -10811,6 +11047,23 @@ impl DaemonRuntime {
                 }
                 (crate::unsyncable::DECISION_KIND, crate::unsyncable::OPTION_SKIP) => {
                     "skipped: Vapor asks no more about this name".to_string()
+                }
+                (crate::folder_names::DECISION_KIND, crate::folder_names::OPTION_SKIP) => {
+                    "skipped: Vapor asks no more about these names".to_string()
+                }
+                (
+                    crate::folder_names::DECISION_KIND | crate::unsyncable::DECISION_KIND,
+                    crate::folder_names::OPTION_RENAME,
+                ) => {
+                    match self.give_new_names(&decision, now) {
+                        Ok(Some(summary)) => summary,
+                        // A worker renames: a later tick takes its answer.
+                        Ok(None) => continue,
+                        Err(message) => {
+                            self.retry_decision_later(&decision, message, now);
+                            continue;
+                        }
+                    }
                 }
                 (crate::cloud_only_files::DECISION_KIND, crate::cloud_only_files::OPTION_KEEP) => {
                     match self.keep_cloud_only_files(&decision, now) {
@@ -13084,6 +13337,7 @@ impl DaemonRuntime {
             self.scan_that_stopped = None;
             self.walk_in_doubt = None;
             self.unsyncable_seen_by_walk.clear();
+            self.folder_names_seen_by_walk.clear();
             self.other_volume_seen_by_walk.clear();
             self.dirs_not_compared_by_walk.clear();
             if running_root == scope_root {
@@ -13170,11 +13424,15 @@ impl DaemonRuntime {
         } else {
             listings_in_flight(self.app.snapshot().throttle_state)
         };
+        let asked_about = self
+            .state_db
+            .paths_not_applied(crate::folder_names::DECISION_KIND)?;
         let walker = self
             .reconcile_walker
             .as_mut()
             .expect("walker was just ensured");
         walker.set_listings_in_flight(listings);
+        walker.note_folders_asked_about(asked_about);
         walker.set_waiting_renames(self.folder_waits.places());
         walker.keep_the_rows_of(self.staged_executor.names_with_a_move_that_is_out());
         let done = walker.process(
@@ -26080,7 +26338,7 @@ mod tests {
             });
             assert_eq!(
                 path_questions(&fixture)[0].kind,
-                crate::unsyncable::DECISION_KIND
+                crate::folder_names::DECISION_KIND
             );
         }
     }
@@ -26275,7 +26533,9 @@ mod tests {
 
     /// The question about a name that cannot sync.
     fn ask_about_a_name(fixture: &mut BidirectionalFixture) -> i64 {
-        let name = crate::unsyncable::UnsyncableName::backslash(&fixture.watch_root.join("a name"));
+        let name = crate::unsyncable::UnsyncableName::taken_by_a_hidden_folder(
+            &fixture.watch_root.join("a name"),
+        );
         fixture
             .runtime
             .state_db_mut()
@@ -28406,14 +28666,11 @@ mod tests {
             .decisions(false)
             .expect("decisions")
             .into_iter()
-            .filter(|decision| decision.kind == crate::unsyncable::DECISION_KIND)
+            .filter(|decision| decision.kind == crate::folder_names::DECISION_KIND)
             .collect();
         assert_eq!(open.len(), 1, "asked once: {open:?}");
-        assert!(
-            open[0].question.contains("not valid UTF-8"),
-            "{}",
-            open[0].question
-        );
+        let names = crate::folder_names::from_evidence(&open[0].evidence);
+        assert_eq!(names[0].new_name.as_deref(), Some("caf-.txt"));
         assert!(fixture.cloud_root.join("fine.txt").is_file());
         assert_eq!(
             std::fs::read_dir(&fixture.cloud_root)
@@ -28434,7 +28691,7 @@ mod tests {
                 .decisions(true)
                 .expect("history")
                 .iter()
-                .filter(|decision| decision.kind == crate::unsyncable::DECISION_KIND)
+                .filter(|decision| decision.kind == crate::folder_names::DECISION_KIND)
                 .count(),
             1
         );
@@ -28449,7 +28706,7 @@ mod tests {
             .decisions(true)
             .expect("history")
             .into_iter()
-            .filter(|decision| decision.kind == crate::unsyncable::DECISION_KIND)
+            .filter(|decision| decision.kind == crate::folder_names::DECISION_KIND)
             .collect();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].choice.as_deref(), Some("withdrawn"));
@@ -28474,7 +28731,7 @@ mod tests {
                 .decisions(closed_too)
                 .expect("decisions")
                 .into_iter()
-                .filter(|decision| decision.kind == crate::unsyncable::DECISION_KIND)
+                .filter(|decision| decision.kind == crate::folder_names::DECISION_KIND)
                 .count()
         };
 
@@ -28487,6 +28744,63 @@ mod tests {
         let runtime = fixture.run(&[]);
         assert_eq!(questions(&runtime, false), 1);
         assert_eq!(questions(&runtime, true), 1);
+    }
+
+    /// The user answers `rename`, and the profile is a mirror before the answer runs. A file
+    /// that gets a good name on the side that the mirror does not copy from would go.
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_that_was_answered_before_a_mirror_renames_nothing_that_the_mirror_removes() {
+        use vapor_shared::SyncMode;
+        for sync_mode in [SyncMode::TwoWay, SyncMode::PushOnly, SyncMode::PullOnly] {
+            let fixture = OfflineFixture::new();
+            std::fs::write(fixture.watch_root.join("here\\1.txt"), b"here").expect("here");
+            std::fs::write(fixture.cloud_root.join("there\\2.txt"), b"there").expect("there");
+            let runtime = fixture.run(&[]);
+            let mut asked = runtime.state_db().decisions(false).expect("decisions");
+            asked.retain(|asked| asked.kind == crate::folder_names::DECISION_KIND);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            drop(runtime);
+            DurableStateDb::open(&fixture.database_path)
+                .expect("open")
+                .resolve_decision(asked[0].id, "rename", timestamp_ms(1))
+                .expect("the answer");
+            let runtime = match sync_mode {
+                SyncMode::TwoWay => fixture.run(&[]),
+                mirror => fixture.run_in_mode(mirror),
+            };
+            let answer = runtime.state_db().decision(asked[0].id).expect("read");
+            let answer = answer.expect("the question");
+            assert!(answer.applied_at.is_some(), "{sync_mode:?}: the answer ran");
+            assert_eq!(answer.choice.as_deref(), Some("rename"), "{sync_mode:?}");
+            drop(runtime);
+            let names = |root: &Path| {
+                let entries = std::fs::read_dir(root).expect("the folder").flatten();
+                let names = entries.map(|entry| entry.file_name().into_string().expect("text"));
+                let mut names: Vec<_> = names.filter(|name| !name.starts_with('.')).collect();
+                names.sort();
+                names
+            };
+            let (here, there) = (names(&fixture.watch_root), names(&fixture.cloud_root));
+            let (here, there): (Vec<_>, Vec<_>) = (
+                here.iter().map(String::as_str).collect(),
+                there.iter().map(String::as_str).collect(),
+            );
+            match sync_mode {
+                SyncMode::TwoWay => {
+                    assert_eq!(here, ["here-1.txt", "there-2.txt"]);
+                    assert_eq!(there, here);
+                }
+                SyncMode::PushOnly => {
+                    assert_eq!(here, ["here-1.txt"]);
+                    assert_eq!(there, ["here-1.txt", "there\\2.txt"]);
+                }
+                SyncMode::PullOnly => {
+                    assert_eq!(here, ["here\\1.txt"]);
+                    assert_eq!(there, ["there\\2.txt"]);
+                }
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -28505,21 +28819,16 @@ mod tests {
                 .decisions(closed_too)
                 .expect("decisions")
                 .into_iter()
-                .filter(|decision| decision.kind == crate::unsyncable::DECISION_KIND)
+                .filter(|decision| decision.kind == crate::folder_names::DECISION_KIND)
                 .collect()
         };
 
         let runtime = fixture.run(&[]);
         let open = questions(&runtime, false);
         assert_eq!(open.len(), 1, "asked once: {open:?}");
-        assert!(
-            open[0]
-                .question
-                .starts_with("back\\slash.txt in the cloud cannot be synced"),
-            "{}",
-            open[0].question
-        );
-        assert_eq!(open[0].evidence["side"], "cloud");
+        let names = &open[0].evidence["names"];
+        assert_eq!(names[0]["name"], "back\\slash.txt");
+        assert_eq!(names[0]["side"], "cloud");
         assert!(fixture.watch_root.join("fine.txt").is_file());
         assert!(
             !fixture.watch_root.join("back\\slash.txt").exists(),
@@ -28562,7 +28871,7 @@ mod tests {
             .decisions(false)
             .expect("decisions")
             .into_iter()
-            .find(|decision| decision.kind == crate::unsyncable::DECISION_KIND)
+            .find(|decision| decision.kind == crate::folder_names::DECISION_KIND)
             .expect("asked");
         drop(runtime);
         {
@@ -28576,7 +28885,7 @@ mod tests {
             .decisions(true)
             .expect("history")
             .into_iter()
-            .filter(|decision| decision.kind == crate::unsyncable::DECISION_KIND)
+            .filter(|decision| decision.kind == crate::folder_names::DECISION_KIND)
             .collect();
         assert_eq!(all.len(), 1, "skip is honoured on the next walk: {all:?}");
         assert!(all[0].applied_at.is_some(), "the skip answer is applied");
@@ -30230,7 +30539,7 @@ mod tests {
             fixture
                 .runtime
                 .state_db()
-                .open_decision(crate::unsyncable::DECISION_KIND, Some(&odd))
+                .open_decision(crate::folder_names::DECISION_KIND, Some(&folder))
                 .expect("decision")
                 .is_some()
         };
@@ -30271,7 +30580,7 @@ mod tests {
             fixture
                 .runtime
                 .state_db()
-                .open_decision(crate::unsyncable::DECISION_KIND, Some(&odd))
+                .open_decision(crate::folder_names::DECISION_KIND, Some(&folder))
                 .expect("decision")
                 .is_some()
         };
@@ -31856,7 +32165,7 @@ mod tests {
             fixture
                 .runtime
                 .state_db()
-                .open_decision(crate::unsyncable::DECISION_KIND, Some(&odd))
+                .open_decision(crate::folder_names::DECISION_KIND, Some(&folder))
                 .expect("decision")
                 .is_some()
         };
@@ -37863,21 +38172,27 @@ mod tests {
             0,
             "a name that cannot sync is not a failed intent"
         );
-        let mut asked: Vec<PathBuf> = fixture
-            .runtime
-            .state_db()
-            .decisions(true)
-            .expect("decisions")
-            .into_iter()
-            .filter(|decision| decision.kind == crate::unsyncable::DECISION_KIND)
-            .filter_map(|decision| decision.path)
-            .collect();
-        asked.sort();
-        let mut expected = vec![file.clone(), folder.clone()];
-        expected.sort();
-        assert_eq!(asked, expected, "the file and the folder, each one time");
+        let asked = |fixture: &BidirectionalFixture, closed_too: bool| -> Vec<Vec<String>> {
+            let decisions = fixture.runtime.state_db().decisions(closed_too);
+            let of_the_names = decisions
+                .expect("decisions")
+                .into_iter()
+                .filter(|decision| decision.kind == crate::folder_names::DECISION_KIND);
+            of_the_names
+                .map(|decision| {
+                    assert_eq!(decision.path.as_deref(), Some(fixture.watch_root.as_path()));
+                    let names = crate::folder_names::from_evidence(&decision.evidence);
+                    names.into_iter().map(|bad| bad.name).collect()
+                })
+                .collect()
+        };
+        assert_eq!(
+            asked(&fixture, true),
+            [["old\\archive", "report\\2025.txt"]],
+            "one question for the folder, one time"
+        );
 
-        // Renamed: the next scan withdraws the question and the file syncs.
+        // Renamed: the next scan rewrites the question, and the file syncs.
         std::fs::rename(&file, fixture.watch_root.join("report-2025.txt")).expect("rename");
         fixture
             .runtime
@@ -37885,16 +38200,7 @@ mod tests {
             .expect("queue a whole-scope scan");
         fixture.converge(24);
         assert!(fixture.cloud_root.join("report-2025.txt").is_file());
-        let open: Vec<PathBuf> = fixture
-            .runtime
-            .state_db()
-            .decisions(false)
-            .expect("decisions")
-            .into_iter()
-            .filter(|decision| decision.kind == crate::unsyncable::DECISION_KIND)
-            .filter_map(|decision| decision.path)
-            .collect();
-        assert_eq!(open, vec![folder]);
+        assert_eq!(asked(&fixture, false), [["old\\archive"]]);
     }
 
     #[test]

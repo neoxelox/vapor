@@ -4203,7 +4203,8 @@ say which reading is right. The rules:
   |---|---|---|
   | `root-missing` | `recreate` | `none` |
   | `root-replaced` | `reattach` | `none` |
-  | `unsyncable-name` | `skip` | `none` |
+  | `folder-names` | `rename`, `skip` | `none` |
+  | `unsyncable-name` | `rename`, `skip` | `none` |
   | `type-mismatch` | `keep-both` | `none` |
   | `type-mismatch` | `prefer-local` | `trash`; `permanent` for a cloud folder on a disk with the trash off |
   | `type-mismatch` | `prefer-cloud` | `trash`; `permanent` with the trash off |
@@ -4346,28 +4347,70 @@ say which reading is right. The rules:
   warning of a `pull-only` or `push-only` profile, which holds the
   profile until it is answered. Its evidence says as `asksAgain` why the
   question gives a reason (`sync-modes.md` §Safety).
-  `unsyncable-name` (path scope, option `skip`) for a
-  file whose name the sync path model cannot carry: a name
-  that is not valid UTF-8 (possible on Linux; macOS refuses to create
-  one), or a name with a backslash, which is a separator on Windows.
-  The same holds for a name in the cloud folder, which the provider's
-  listing reports (`enumerate_with_unsyncable`): those two in a cloud
-  folder on a drive, and a `/` in a Google Drive name. A name here that
+  `folder-names` (path scope, the folder, options `rename` and `skip`)
+  for the names in one folder that one of the two sides cannot hold,
+  one question for all of them. A name is no sync path when it has a `/`
+  or a `\` in it (a separator on Windows), when it is `.` or `..`, or
+  when it is no valid UTF-8 (possible on Linux; macOS refuses to create
+  one). The provider's listing reports such a name of the cloud
+  (`enumerate_with_unsyncable`), and the walk finds one here. The disk of
+  this device can refuse a name too: it is too long, or it has a letter
+  that the system does not know yet
+  (`FilesystemCapabilities::refuses_name`). The walk asks the disk about
+  each name that only the cloud has, before anything is downloaded. The
+  evidence lists each name with its side, its key at the provider or its
+  bytes here, and the new name (`core/shared/src/new_name.rs`): a `-` for
+  each sign that cannot be saved, a cut between whole letters for a name
+  that is too long, and a number before the ending for a name that the
+  folder has on either side. The question shows ten of them, and `vapor
+  decisions show` all. `rename` does exactly that list. In the cloud each
+  object is renamed by its key, on a worker (`Provider::rename_objects`),
+  so it keeps its versions, its shares, and its link. Here it is a rename
+  that replaces nothing. A new name that something took since gets the
+  next number. What has another name, another place, or is gone since the
+  question is not touched. A walk of the folder follows: it syncs what has
+  a good name, and what is left or came new is asked about again. An
+  answer that a hold or a stop ended goes on from the start: what was
+  renamed has another name by then. A name that the disk or the backend
+  keeps as it is stops no other one, and is asked about again. The mode of
+  that moment decides what the answer may do: a profile that became a
+  mirror after the click renames nothing that the mirror would remove.
+  `skip` ends the asking about the
+  names of the list, and about no other one. A `pull-only` profile
+  changes nothing on either side, so it offers only `skip`, and so does
+  `push-only` for a name in the cloud, because the mirror would remove the
+  renamed file. Nothing waits for the answer: each file stays on its side.
+  A walk that compared the folder and finds none of these names withdraws
+  the question. A change in a folder with an open question reads the names
+  of that folder again, with one listing for each poll, and walks nothing
+  under it. When somebody gives an object of Google Drive such a name, the
+  feed has no path for it, so the provider reports a name that nothing has
+  in its folder (`NAME_OF_NOTHING`): the same listing opens the question at
+  once, and ends it when the object goes to the trash. One that moves to
+  another folder stays in the question of the old one until the next scan of
+  everything, because the feed names the new folder only. A cloud folder on a disk shows such a name with the next scan of
+  everything. `1.0.0-alpha.2` asked about each file with
+  `unsyncable-name`: such a question goes away when the one of its folder
+  is there, and a `skip` of then counts on. `unsyncable-name` (path scope,
+  options `rename` and `skip`) for a name that is taken, one question for
+  each, because the walk follows that one name. A name here that
   the cloud folder holds under other capitals, and cannot hold twice, is
-  the third case: the question names both, and is one question for a
+  the first case: the question names both, and is one question for a
   folder with all that it holds (§Directory and symlink semantics). It
-  closes at the walk of the name, with no wait for a whole scan. The fourth
+  closes at the walk of the name, with no wait for a whole scan. The second
   case is a file here whose name a cloud folder has that an ignore rule
   hides (`build/` and a file `build`). The upload cannot take the name,
   and no answer may touch a folder that the user hid. The scan queues no
   upload for such a file, and a save of it asks the cloud one time and
   walks nothing. A removal of the file here leaves the folder alone, in
   `push-only` too. A `type-mismatch` question that was open when the rule
-  came ends at that scan, and an answer to it moves and removes nothing. The
-  question
+  came ends at that scan, and an answer to it moves and removes nothing.
+  In both cases `rename` gives the entry here the same name with a
+  number. The third case is two objects of one name in Google Drive, with
+  `skip` alone. The question
   says on which side the file is. Nothing waits for the answer: the
   file stays on its side only and the
-  question is the user's notice. A rename fixes it (or, for a hidden
+  question is the user's notice. A rename by hand fixes it too (or, for a hidden
   folder, another rule), after which the
   next whole-scope walk finds the name gone and withdraws the
   question (a walk decides that when it has seen the whole scope, not

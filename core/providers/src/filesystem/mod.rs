@@ -43,6 +43,7 @@ mod deletions;
 mod feed;
 mod folder_ids;
 mod looks;
+mod new_names;
 mod taken_root;
 mod trash_room;
 
@@ -1528,7 +1529,9 @@ impl FilesystemProvider {
                     );
                 }
                 unsyncable.push(crate::UnsyncableRemoteName {
+                    id: hex_of(dir_entry.file_name().as_encoded_bytes()),
                     name: dir_entry.file_name().to_string_lossy().into_owned(),
+                    folder: dir_entry.file_type().is_ok_and(|kind| kind.is_dir()),
                     reason: "its name is not valid UTF-8, which the sync path model cannot carry"
                         .to_string(),
                     shared_by: None,
@@ -1568,7 +1571,9 @@ impl FilesystemProvider {
                     );
                 }
                 unsyncable.push(crate::UnsyncableRemoteName {
+                    id: hex_of(name.as_bytes()),
                     name: name.to_string(),
+                    folder: dir_entry.file_type().is_ok_and(|kind| kind.is_dir()),
                     reason:
                         "its name has a backslash in it, which the sync path model cannot carry"
                             .to_string(),
@@ -2901,6 +2906,18 @@ impl Provider for FilesystemProvider {
             self.looks.note_own(path, None);
         }
         Ok(outcome)
+    }
+
+    fn rename_objects(
+        &self,
+        folder: &RemotePath,
+        names: &[crate::NewName],
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<Vec<crate::Renamed>, ProviderError> {
+        self.of_the_taken_root(
+            |taken| self.give_new_names(taken, folder, names, go_on),
+            |_| true,
+        )
     }
 
     fn remove_unlisted(
