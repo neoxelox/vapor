@@ -801,7 +801,8 @@ case_records_of_lint_and_a_push() {
   # Lint never takes a pass: its clippy compiles the tree that a rebase
   # made. It does not ask for a record.
   out="$(with_runs lint "$pass")"
-  [[ "$out" == $'mode=full\nrecord=' && ! -s "$FAKE_GH_LOG" ]] || fail "lint took a pass: $out"
+  [[ "$out" == $'mode=full\nrecord=' ]] || fail "lint took a pass: $out"
+  if grep -q artifacts "$FAKE_GH_LOG"; then fail "lint asked for a record"; fi
 
   # A record counts for a pull request only. A push to main asks for the
   # runs of the pull requests, and a tag asks for nothing.
@@ -811,6 +812,127 @@ case_records_of_lint_and_a_push() {
   if grep -q artifacts "$FAKE_GH_LOG"; then fail "a push to main asked for a record"; fi
   out="$(with_runs test "$pass" GITHUB_EVENT_NAME=push GITHUB_REF=refs/tags/v1.0.0 VAPOR_SCOPE_BEFORE="$before")"
   [[ "$out" == $'mode=full\nrecord=' && ! -s "$FAKE_GH_LOG" ]] || fail "a tag took a pass: $out"
+}
+
+# A draft waits with macOS and with nothing else. `later` is for the word `true`
+# only: with any other answer the Mac works.
+case_a_draft_waits_with_macos() {
+  local workflow out word
+  records_repo draft
+  export SYSTEMS="macos-latest ubuntu-latest windows-latest"
+  for workflow in lint test build; do
+    out="$(with_runs "$workflow" "" VAPOR_SCOPE_DRAFT=true)"
+    expect_runners "$workflow of a draft" "$out" later:ubuntu-latest full:ubuntu-latest full:windows-latest
+    for word in false "" True 1; do
+      expect_runners "$workflow with the word [$word]" "$(with_runs "$workflow" "" VAPOR_SCOPE_DRAFT="$word")" \
+        full:macos-latest full:ubuntu-latest full:windows-latest
+    done
+  done
+  [[ "$(output_of macos-latest-daemon-runner "$(with_runs test "" VAPOR_SCOPE_DRAFT=true)")" == ubuntu-latest ]] ||
+    fail "the tests of the daemon take a Mac for a draft"
+  # The next push of a draft: the Swift tests wait too, and the record of a
+  # pass that a Mac made before stays for later.
+  expect_runners "test of a draft with code that passed" "$(with_runs test "$pass" VAPOR_SCOPE_DRAFT=true)" \
+    later:ubuntu-latest passed:ubuntu-latest passed:ubuntu-latest
+  # A record of the same code says nothing about another `main`, so it does not
+  # count at "ready", and a green run writes it again.
+  out="$(with_runs test "$pass" VAPOR_SCOPE_DRAFT=false VAPOR_SCOPE_ACTION=ready_for_review)"
+  expect_runners "test at ready with a record alone" "$out" full:macos-latest full:ubuntu-latest full:windows-latest
+  [[ "$(output_of ubuntu-latest-record "$out")" == vapor-test-passed-linux-* ]] || fail "want a record to write, got $out"
+  # A job with nothing to do on a Mac does not wait for one.
+  expect_runners "lint of a draft of documents" \
+    "$(VAPOR_SCOPE_DRAFT=true GITHUB_EVENT_NAME=pull_request bash -c 'VAPOR_SCOPE_FILES=README.md bash "$0" lint macos-latest ubuntu-latest windows-latest' "$SCOPE")" \
+    skip:ubuntu-latest docs:ubuntu-latest skip:ubuntu-latest
+  # A push to `main` is no draft, whatever the variable says.
+  out="$(with_runs test "" VAPOR_SCOPE_DRAFT=true GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main)"
+  expect_runners "a push to main" "$out" full:macos-latest full:ubuntu-latest full:windows-latest
+}
+
+# "Ready for review" starts each workflow again, on the same head. On a tree that
+# did not move, the run of the draft did the work of Linux and Windows. The tree is
+# the one of the merge, so another `main` is another tree.
+case_ready_repeats_nothing_on_the_same_tree() {
+  local out what variable value workflow base
+  main_repo ready
+  git_in "$repo" checkout --quiet -b change
+  base="$(git_in "$repo" rev-parse HEAD^)"
+  at_ready() {
+    : >"$FAKE_GH_LOG"
+    run_in "$repo" "$WORKFLOW" "macos-latest ubuntu-latest windows-latest" GITHUB_EVENT_NAME=pull_request \
+      GITHUB_REPOSITORY=example/vapor VAPOR_SCOPE_HEAD_REF=change VAPOR_SCOPE_DRAFT=false \
+      VAPOR_SCOPE_ACTION=ready_for_review VAPOR_SCOPE_GH="$fake_gh" \
+      MAIN_CACHES="" WORKFLOW="$WORKFLOW" PR_HEAD="$(git_in "$repo" rev-parse change)" "$@"
+  }
+  # The Mac did nothing in the draft.
+  no_mac='del(.jobs[] | select(.name | contains("macos")))'
+  for workflow in lint test build; do
+    merge_into "$repo" "$base"
+    a_tested_main "$workflow"
+    out="$(at_ready JOBS="$no_mac")"
+    expect_runners "$workflow at ready" "$out" full:macos-latest tested:ubuntu-latest tested:ubuntu-latest
+    if grep -q artifacts "$FAKE_GH_LOG"; then fail "$workflow at ready asked for a record of the code"; fi
+    # Undone and ready again: the Macs did their work on this tree too.
+    expect_runners "$workflow at the second ready" "$(at_ready)" \
+      tested:ubuntu-latest tested:ubuntu-latest tested:ubuntu-latest
+
+    # The same head, and `main` moved in another file.
+    git_in "$repo" checkout --quiet --detach "$base"
+    echo "fn other() {}" >"$repo/core/other.rs"
+    git_in "$repo" add -A
+    git_in "$repo" commit --quiet -m "main moves"
+    merge_into "$repo" "$(git_in "$repo" rev-parse HEAD)"
+    expect_runners "$workflow at ready with another main" "$(at_ready)" \
+      full:macos-latest full:ubuntu-latest full:windows-latest
+  done
+
+  # Another event of the pull request asks for no run of the head.
+  merge_into "$repo" "$base"
+  a_tested_main lint
+  expect_runners "lint after a push" "$(at_ready VAPOR_SCOPE_ACTION=synchronize)" \
+    full:macos-latest full:ubuntu-latest full:windows-latest
+  if grep -q head_sha "$FAKE_GH_LOG"; then fail "a push asked for the runs of the head"; fi
+
+  while IFS='|' read -r what variable value; do
+    # A filter that jq does not take would give the same answer.
+    [[ "$variable" != RUNS && "$variable" != JOBS ]] || jq "$value" "$ANSWERS/$(tr A-Z a-z <<<"$variable").json" >/dev/null ||
+      fail "$what: jq does not take $value"
+    out="$(at_ready "$variable=$value")"
+    expect_runners "$what" "$out" full:macos-latest full:ubuntu-latest full:windows-latest
+  done <<'CHANGES'
+no run of this head|RUNS|.workflow_runs = []
+a run of a fork|RUNS|.workflow_runs[].head_repository.id = 9
+a run with no repository|RUNS|.workflow_runs[] |= (.repository = null | .head_repository = null)
+a run of another branch|RUNS|.workflow_runs[].head_branch = "another"
+red jobs|JOBS|.jobs[].conclusion = "failure"
+a run that left its work out|JOBS|.jobs[].steps[].conclusion = "skipped"
+no answer about the runs|FAIL_AT|runs
+no answer about the jobs|FAIL_AT|jobs
+a run again|GITHUB_RUN_ATTEMPT|2
+no name of the branch|VAPOR_SCOPE_HEAD_REF|
+CHANGES
+}
+
+# The name of a job is what `main` requires, so the job of a Mac that waits has
+# another one. GitHub makes the name from this text.
+case_a_mac_that_waits_has_another_name() {
+  local workflow file name
+  for workflow in lint build; do
+    file="$ROOT_DIR/.github/workflows/$workflow.yml"
+    name="    name: \${{ needs.scope.outputs[format('{0}-mode', matrix.os)] == 'later' && '$workflow (macOS waits for \"ready\")' || format('$workflow ({0})', matrix.os) }}"
+    grep -Fxq -- "$name" "$file" || fail "$workflow.yml names its jobs in another way"
+  done
+  name="    name: \${{ needs.scope.outputs.macos-latest-mode == 'later' && 'test (macOS waits for \"ready\")' || 'test (macos-latest)' }}"
+  grep -Fxq -- "$name" "$ROOT_DIR/.github/workflows/test.yml" || fail "test.yml names the sum in another way"
+  for workflow in lint test build; do
+    file="$ROOT_DIR/.github/workflows/$workflow.yml"
+    grep -Fxq '    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]' "$file" ||
+      fail "$workflow.yml does not start at ready"
+    grep -Fxq '          VAPOR_SCOPE_DRAFT: ${{ github.event.pull_request.draft }}' "$file" || fail "$workflow.yml does not say what a draft is"
+    grep -Fxq '          VAPOR_SCOPE_ACTION: ${{ github.event.action }}' "$file" || fail "$workflow.yml does not say what happened"
+    grep -Fxq '          VAPOR_SCOPE_HEAD_REF: ${{ github.head_ref }}' "$file" || fail "$workflow.yml does not name the branch"
+    # No step works for a mode that this test does not know.
+    if grep -n "mode == 'later'" "$file" | grep -v '    name: '; then fail "a step of $workflow.yml works in a draft"; fi
+  done
 }
 
 # A push to `main` whose tree a pull request tested. The repository holds
@@ -836,6 +958,9 @@ case "$2" in
     json="{\"total_count\": $(awk -v key="$key" 'index($0, key) == 1' <<<"$MAIN_CACHES" | wc -l)}"
     ;;
   "$at/workflows/$WORKFLOW.yml/runs?event=pull_request&status=success&per_page=100")
+    question=runs json="$(jq "${RUNS:-.}" "$ANSWERS/runs.json")"
+    ;;
+  "$at/workflows/$WORKFLOW.yml/runs?event=pull_request&status=success&head_sha=${PR_HEAD:-none}&per_page=100")
     question=runs json="$(jq "${RUNS:-.}" "$ANSWERS/runs.json")"
     ;;
   "$at/runs/201/jobs?per_page=100") question=jobs json="$(jq "${JOBS:-.}" "$ANSWERS/jobs.json")" ;;
@@ -880,7 +1005,8 @@ a_tested_main() {
   began="$(jq -nr 'now - 3600 | todate')"
   jq -n --arg tree "$tree" --arg path ".github/workflows/$WORKFLOW.yml" '{workflow_runs: [
     {id: 202, head_commit: {tree_id: "another"}, repository: {id: 7}, head_repository: {id: 7}, event: "pull_request", path: $path},
-    {id: 201, head_commit: {tree_id: $tree}, repository: {id: 7}, head_repository: {id: 7}, event: "pull_request", path: $path}
+    {id: 201, head_commit: {tree_id: $tree}, repository: {id: 7}, head_repository: {id: 7}, event: "pull_request", path: $path,
+      head_branch: "change"}
   ]}' >"$ANSWERS/runs.json"
   # shellcheck source=scripts/ran.sh
   source "$ROOT_DIR/scripts/ran.sh"
@@ -1012,7 +1138,6 @@ case_the_check_of_macos_adds_its_parts_up() {
   parts="$(awk '/^  [a-z0-9]+:$/ { job = $1; sub(/:/, "", job) } /^    name: .*\(macos-latest\)$/ { print job }' "$file" |
     grep -vx total | tr '\n' ' ')"
   [[ "$parts" == "daemon others " ]] || fail "the jobs of macOS are: $parts"
-  grep -Fxq "    name: test (macos-latest)" <<<"$total" || fail "the check has another name: $total"
   grep -Fxq "    needs: [scope, daemon, others]" <<<"$total" || fail "the check does not wait for each part: $total"
   # A check that a condition leaves out counts as green.
   grep -Fxq '    if: ${{ always() }}' <<<"$total" || fail "the check can be left out: $total"
@@ -1294,6 +1419,9 @@ CASES=(
   case_records_that_cannot_be_read
   case_a_shell_that_ends_early
   case_the_runner_of_each_job
+  case_a_draft_waits_with_macos
+  case_ready_repeats_nothing_on_the_same_tree
+  case_a_mac_that_waits_has_another_name
   case_main_with_a_job_that_did_not_do_its_work
   case_main_with_a_part_that_did_not_do_its_work
   case_main_that_has_to_run

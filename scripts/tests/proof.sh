@@ -89,12 +89,21 @@ def steps(block, system):
     return out
 
 
+def name_of(text):
+    """The name of a job in a release. That is no draft, so no Mac waits."""
+    other = re.fullmatch(r"\$\{\{ needs\.scope\.outputs.* == 'later' && '[^']*' \|\| (.+) \}\}", text)
+    if not other:
+        return text
+    made = re.fullmatch(r"format\('([^']*)\{0\}([^']*)', matrix\.os\)", other[1])
+    return f"{made[1]}${{{{ matrix.os }}}}{made[2]}" if made else other[1].strip("'")
+
+
 began = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3500))
 jobs = []
 for call, block in blocks(read("prove.yml")).items():
     workflow = re.search(r"^    uses: \./\.github/workflows/([\w-]+)\.yml$", block, re.M)[1]
     for body in blocks(read(f"{workflow}.yml")).values():
-        name = re.search(r"^    name: (.+)$", body, re.M)[1]
+        name = name_of(re.search(r"^    name: (.+)$", body, re.M)[1])
         legs = [{"os": system} for system in re.findall(r"^          - os: (\S+)$", body, re.M)] or [{}]
         if workflow == "soak":
             system = {"macos": "macos-latest", "linux": "ubuntu-latest"}[re.search(r"systems: (\w+)", block)[1]]

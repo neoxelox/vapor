@@ -6,10 +6,11 @@ license: GPL-3.0-only
 
 # Pull request
 
-One branch, one PR. At open: one commit on the latest `origin/main`,
-docs in step, the checks of the commit green, and the tests and
-scenarios of the change green by name (step 3). GitHub runs everything
-else, so open the PR as soon as the change is complete. Ready to merge: no
+One branch, one PR, in two states (owner, 2026-12-29). It opens as a
+**draft** the moment the change compiles: one commit on the latest
+`origin/main`, with its tests and its documents. The review, Linux, and
+Windows look at the draft at the same time, and no Mac works for it. When
+they are content, `gh pr ready` starts the Mac jobs. Ready to merge: no
 conflict, nine green checks, a green local run on the newest `main`
 when `main` moved after those checks (step 7), every long run that
 the change needs green, and every finding of the adversarial review
@@ -162,12 +163,14 @@ Then:
 CI gives `test` and `build` the mode `passed`, so the nine checks are
 green a few minutes later (owner, 2026-12-05).
 
-## 3. Validate, push, open
+## 3. Push, and open a draft
 
-1. The commit passed its hook, and the tests and scenarios that the
-   change adds or changes are green by name (`vapor-validate`). No full
-   local run of `lint`, `test`, or `e2e` comes before a PR (owner,
-   2026-12-29). After a rebase, step 2 says what runs again. Stage each
+1. The commit passed its hook, so the change and each crate that uses it
+   compile. Open the draft then, and do not run its tests here first:
+   GitHub runs all of them for the draft, on Linux and Windows, which wait
+   for nobody (owner, 2026-12-29). Your machine runs, by name, only what a
+   Mac alone shows: the watcher, volumes, the app, and a scenario that
+   Linux skips. After a rebase, step 2 says what runs again. Stage each
    fix by name and fold it into the single commit with `git commit
    --amend --no-edit`. Before the push, `git status --porcelain` shows
    no tracked change.
@@ -177,21 +180,21 @@ green a few minutes later (owner, 2026-12-05).
    push, so check it by hand, and stop when the check finds a word:
    `./scripts/words.sh file .context/pr-body.md && gh pr create ...`.
    The same before each `gh pr edit` and each comment.
-3. Push, then open the PR ready for review, labelled with its dominant
-   commit type:
+3. Push, then open the PR as a draft, labelled with its dominant commit
+   type:
 
 ```sh
 git push origin HEAD:refs/heads/<branch>       # first push
 git push --force-with-lease=<branch>:<old sha> --force-if-includes \
   origin HEAD:refs/heads/<branch>              # after a rewrite of a pushed branch
 git ls-remote origin refs/heads/main           # main did not move
-./scripts/words.sh file .context/pr-body.md && gh pr create --base main --head <branch> --title "<commit subject>" \
+./scripts/words.sh file .context/pr-body.md && gh pr create --draft --base main --head <branch> --title "<commit subject>" \
   --label <type> --body-file .context/pr-body.md
 ```
 
 **Long runs.** The long runs that `vapor-validate` asks for the change
 (Tier VM, a soak, `perf`, a check with the Google Drive test account)
-start after the PR opens, and run next to CI and the review (step 4).
+start when the draft is open, and run next to CI and the review (step 4).
 Put each result into the description when the run ends, and attach the
 pictures of a UI change then (`gh pr edit`, below). A red long run is
 a finding, like a red check.
@@ -260,11 +263,29 @@ The text is public, and so is each version of it before an edit
 the model that reviewed. It never names a usage limit, an account, a
 plan, or how the project is coordinated.
 
-## 4. Review and CI, at the same time
+## 4. The draft: review, Linux, and Windows at the same time
 
 Start the adversarial review (step 5) in the background the moment the
-PR exists. Watch CI and the base while the reviewers work. The review
+draft exists. Watch CI and the base while the reviewers work. The review
 must not add time to the CI wait (owner, 2026-11-14).
+
+The proof that a new test is red without the change comes before the draft:
+push the branch with the test alone, run it there with `./scripts/try.sh --tests
+<name>` (`vapor-validate`), and add the change after that.
+
+**From the draft to ready.** Run `gh pr ready "$PR"` when all of these
+hold:
+
+- each finding of the review is fixed or declined, and the short review of
+  a fix, when step 5 asks for one, is done;
+- every check of Linux and Windows is green on the head;
+- the branch stands on the newest `main`, so that the Macs test what `main`
+  gets. When that needs a rebase, push it to the draft first.
+
+It starts the three workflows again. The Mac jobs run in full. Linux and
+Windows repeat nothing when the draft was tested on exactly the tree that the
+newest `main` gives, and are green in seconds. With another `main` they run in
+full, next to the Macs.
 
 The reviewers read this worktree. Leave it alone until they return: no
 rebase, no fix, no format. Note what CI and the base check show, and
@@ -278,7 +299,9 @@ git fetch origin main && git merge-base --is-ancestor origin/main HEAD; echo "up
 ```
 
 **CI.** Nine checks must pass: `lint`, `test`, and `build`, each on
-macOS, Ubuntu, and Windows. Count them. `test (macos-latest)` adds up the
+macOS, Ubuntu, and Windows. Count them. In a draft the three of macOS are
+missing, and three green ones say `macOS waits for "ready"` in their place.
+They are no pass. `test (macos-latest)` adds up the
 two macOS test jobs, and GitHub shows it only when both have ended. Until
 then the list holds eight green checks and looks complete, also in a
 message such as "all required checks passed". A job runs only what the change touches, so
@@ -327,8 +350,8 @@ through the admin bypass (`docs/ci/required-checks.md`).
 ## 5. Adversarial review
 
 One full review per PR, by reviewers that you start and brief, read
-only. It starts when the PR opens, never before, and it runs while CI
-runs.
+only. It starts when the draft opens, never before, and it runs while
+Linux and Windows test it.
 
 **Model.** A reviewer comes from the model family that did not write
 the change, so that the review is not biased towards its implementer
@@ -476,8 +499,15 @@ comment in its thread, and leave the thread for the human to resolve.
   cycle.
 - When a fix changes what a picture in the description shows, attach
   the new picture and remove the old reference from the body.
-- Run by name the tests and the scenarios that a fix touches, then
-  `git push origin HEAD:refs/heads/<branch>`.
+- **A fix waits for no place on your machine.** On 29 December a fix took 24
+  minutes from the answer of the review to its push, and 17 of them were
+  waits. When the fixes of a round compile and the hook passed, `git push
+  origin HEAD:refs/heads/<branch>`. A push to a draft starts Linux and
+  Windows, and no Mac. The short review of the fix, when step 5 asks for
+  one, starts at the same moment.
+- A fix after "ready", for a red Mac check or a late finding: `gh pr ready
+  --undo "$PR"`, push, and `gh pr ready "$PR"` when Linux and Windows are
+  green. A fix that only a Mac can test needs no way back: push it.
 - After every push, repeat the CI and base checks of step 4. The
   review runs again only as step 5 says.
 - Stop and report to the owner when conflicts and CI have not settled

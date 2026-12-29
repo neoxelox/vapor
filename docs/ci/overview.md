@@ -150,6 +150,8 @@ The classes of the files are in `scripts/parts.sh`. The check of a commit
 uses it too, in finer parts (`docs/development/runbook.md`, "Git
 hooks").
 
+- `later` is for a job of macOS in a draft ("A draft waits with macOS",
+  below).
 - `full` runs every step. `docs` runs the text checks of lint
   (`./scripts/lint.sh docs`: the locale catalogs parse, the titles of
   the Mac app are in title case, no tracked file holds an em dash, and a change
@@ -279,6 +281,43 @@ green. A part that is red, cancelled, or left out makes it red.
   way to run the tests of macOS once more.
 - A new job of macOS in `test.yml` is one more part. The test of `scope.sh`
   is red until the check waits for it.
+
+## A draft waits with macOS
+
+A pull request opens as a draft as soon as the change compiles, and its review
+starts at that moment (owner, 2026-12-29). `lint`, `test`, and `build` run on
+Linux and Windows, and no Mac works. On 29 December 2026 the review or one of
+these two systems sent most changes back one time, and 38 percent of the Mac
+minutes of that day went into heads that never merged. The account has five
+Macs.
+
+`gh pr ready <number>` starts the three workflows again, on the same head:
+
+| | In a draft | At "ready for review" |
+|---|---|---|
+| macOS, every workflow | the mode `later`: some seconds on Ubuntu | `full` |
+| Linux and Windows, every workflow | `full` | `tested`, when a green run of this head did all of its work on exactly this tree, and `full` otherwise |
+
+- **The tree is the merge into the newest `main`.** With the same head and
+  another `main` it is another tree, and Linux and Windows run in full. The record
+  of the same code (below) does not count at "ready", because it says nothing about
+  what `main` changed. That costs no time: they run next to the Macs.
+- **A Mac that waits is no pass.** Its job has another name, such as `test
+  (macOS waits for "ready")`, which is green. The check `test (macos-latest)`,
+  which the ruleset of `main` requires, is not there, and a check that is not
+  there blocks a merge. A merge with the rights of an admin passes over that, so
+  whoever merges counts the nine names. GitHub merges no draft at all.
+- The jobs `daemon (macos-latest)` and `others (macos-latest)` keep their names
+  and do nothing. They are not required. For a merge into `main`,
+  `scripts/scope.sh` looks at the steps of their work, and not at their colour.
+- A change with nothing to do on macOS does not wait: its three checks are green
+  in the draft, as for each pull request.
+- Only the word `true` of GitHub makes a Mac wait. With any other answer it runs.
+- `gh pr ready --undo <number>` makes a draft again, and ends the Mac jobs that
+  run.
+- After a merge, `main` finds the run of the draft for Linux and Windows and the
+  one of "ready" for macOS, each on its tree ("A merge of a tree that was
+  tested", below).
 
 ## A push with the same code
 

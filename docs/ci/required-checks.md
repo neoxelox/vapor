@@ -40,6 +40,11 @@ condition on the steps of a job. A workflow with a `paths` filter, or a
 matrix job that a condition leaves out, would leave a required check
 with no report, and that blocks every merge.
 
+In a draft the three checks of macOS are missing, and jobs named `macOS waits
+for "ready"` stand in their place. They are green and are no pass. The checks
+come when the pull request is ready for review (`overview.md`, "A draft waits
+with macOS").
+
 `test (macos-latest)` adds up two jobs, `daemon (macos-latest)` and `others
 (macos-latest)`, which report under their own names too. They are not
 required checks: the sum is red when one of them is not green

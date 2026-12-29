@@ -7,7 +7,9 @@ on:
         description: "Read and write no cache"
         type: boolean
         default: false
+  # A draft runs on Linux and Windows. "Ready for review" adds macOS.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   push:
     branches:
       - main
@@ -72,6 +74,8 @@ jobs:
             Linux-cargo-test-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
             Windows-cargo-test-
           VAPOR_SCOPE_HEAD_REF: ${{ github.head_ref }}
+          VAPOR_SCOPE_DRAFT: ${{ github.event.pull_request.draft }}
+          VAPOR_SCOPE_ACTION: ${{ github.event.action }}
           GH_TOKEN: ${{ github.token }}
         run: ./scripts/scope.sh test macos-latest ubuntu-latest windows-latest >> "$GITHUB_OUTPUT"
 
@@ -553,7 +557,8 @@ jobs:
   # check that is left out counts as green, also when somebody cancels the
   # run. So it always starts, and it is green only when each part said so.
   total:
-    name: test (macos-latest)
+    # In a draft it waits under another name, as in lint.yml.
+    name: ${{ needs.scope.outputs.macos-latest-mode == 'later' && 'test (macOS waits for "ready")' || 'test (macos-latest)' }}
     needs: [scope, daemon, others]
     if: ${{ always() }}
     runs-on: ubuntu-latest

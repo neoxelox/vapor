@@ -515,9 +515,12 @@ compile of their tests or of the Mac app. `scripts/parts.sh` says what a
 file belongs to, and a file that it cannot place checks everything.
 
 GitHub runs the tests. No full local run of `lint`, `test`, or `e2e` comes
-before a pull request (owner, 2026-12-29). Before it opens, a contributor
-runs only the tests that the change adds or changes, and the Tier E2E
-scenarios that it adds or changes, by name. CI runs every check and every
+before a pull request (owner, 2026-12-29). A pull request opens as a draft
+as soon as the change compiles, and Linux and Windows run all its tests
+there while the review reads it. The Macs run theirs when it is "ready for
+review", and nothing merges without all three (owner, 2026-12-29). A
+contributor's machine runs, by name, the tests and the Tier E2E scenarios of
+the change that only a Mac shows. CI runs every check and every
 test before a merge. A test that starts to read a file outside its own
 crate gets a rule in `scripts/parts.sh` in the same change.
 
@@ -886,7 +889,8 @@ If a test's failure mode is "I typo'd a default value", skip it.
 
 - **Tier 1**: `./scripts/test.sh` via `test.yml` (and `workflow_call`
   in a release). Runs on every PR that changes what it covers;
-  required check on `main` (`docs/ci/required-checks.md`). Budget:
+  required check on `main` (`docs/ci/required-checks.md`). A draft
+  runs it on Linux and Windows only (owner, 2026-12-29). Budget:
   under 5 minutes per OS on CI. Its script tests run in the jobs of
   `lint.yml` there. No commit runs it, and no pull request waits for
   a local run of it (§8.4; owner, 2026-12-29).
@@ -1135,6 +1139,11 @@ The invariants behind them:
   2026-11-14). A branch that was rewritten on purpose is pushed with
   `--force-with-lease --force-if-includes`, never a bare `--force`
   (the exact command is in the `vapor-pr` skill).
+- A PR has two states (owner, 2026-12-29). It opens as a draft as soon
+  as the change compiles, and the review, Linux, and Windows start at
+  once. When every finding is closed and both systems are green, it goes
+  to "ready for review", which starts the Macs. A Mac job that waits has
+  another name and is no pass, so nothing merges without the nine checks.
 - A branch is one commit when its PR opens, and the PR title is that
   commit's subject. A PR merges as a squash, the only method the
   repository allows, so that subject is the commit on `main`. The
@@ -1153,8 +1162,9 @@ The invariants behind them:
   only, never a contributor's machine (owner, 2026-11-21).
 - Every PR gets one full adversarial review by reviewers that the
   agent starts and briefs (owner, 2026-11-14). It starts the moment
-  the PR opens, not before, and runs while CI runs, so it adds no time
-  to the wait. The agent verifies the fixes itself. For now the
+  the draft opens, not before, and runs while Linux and Windows test
+  it, so it adds no time to the wait. The agent verifies the fixes
+  itself. For now the
   reviewers run on the latest Gemini Neon model, so that a review is
   not always biased towards Claude, which implements (owner,
   2026-11-26). The other cases are in §8.12.
