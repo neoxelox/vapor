@@ -158,6 +158,8 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
   /// On `queue` only, as is everything below.
   private let readProfiles: () -> [SyncProfile]?
   private var timer: DispatchSourceTimer?
+  /// The number of the last `readNow` that was served.
+  private var servedRequest = 0
   /// The requests that wait. While there is one, a follow-up is
   /// scheduled.
   private var open: [Request] = []
@@ -239,7 +241,10 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
       let source = DispatchSource.makeTimerSource(queue: queue)
       source.schedule(deadline: .now() + interval, repeating: interval)
       source.setEventHandler { [weak self] in
-        self?.read()
+        guard let self, !self.aRequestComes else {
+          return
+        }
+        self.read()
       }
       source.resume()
       self.timer = source
@@ -301,7 +306,11 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
   ) {
     requests.withLock { $0 += 1 }
     queue.async { [weak self] in
-      self?.serve(isSettled)
+      guard let self else {
+        return
+      }
+      self.servedRequest += 1
+      self.serve(isSettled)
     }
   }
 
@@ -384,8 +393,13 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
     }
   }
 
+  /// A request was made, and its read is the next one on the queue. A read
+  /// before that one would not know what the request waits for, and would
+  /// show the state from before its effect as the last word.
+  private var aRequestComes: Bool { servedRequest != lastRequest }
+
   private func readAfterMessage() {
-    guard !isStopped, !isPaused else {
+    guard !isStopped, !isPaused, !aRequestComes else {
       return
     }
     let lastRequest = self.lastRequest
@@ -397,7 +411,11 @@ public final class DaemonHealthMonitor: @unchecked Sendable {
       serve { reading, _ in reading.isSettled }
       return
     }
-    take(service.status, .success(status), since: start, lastRequest: lastRequest)
+    // The setting can have changed since, and the app reads it from the
+    // file itself.
+    var known = service.status
+    known.autoLaunchEnabled = nil
+    take(known, .success(status), since: start, lastRequest: lastRequest)
     restartTimer()
   }
 

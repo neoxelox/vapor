@@ -845,7 +845,7 @@ mod tests {
             Arc::new(RuntimeControl::new()),
             timeline.clone(),
         );
-        let at = SystemTime::UNIX_EPOCH;
+        let at = epoch();
         let push = |profile: &str, files: usize, events: usize| {
             let file = SyncedFile::removed(std::path::Path::new("a"), FileDirection::Up, "gone");
             timeline.push_files(profile, None, &vec![file; files], at);
@@ -876,35 +876,41 @@ mod tests {
             if next.continues {
                 continued += 1;
                 assert_eq!(next.entries.len(), files + events, "{case}");
-                held.entries.extend(next.entries);
-                // The reader knows how many entries each list has now.
-                for (older, is_file) in [(&next.older_events, false), (&next.older_files, true)] {
-                    for id in ["home", "work"] {
-                        let of_the_list = |entry: &TimelineEntry| {
-                            entry.profile_id == id && (entry.kind == "file") == is_file
-                        };
-                        let of_the_whole = whole.entries.iter().filter(|e| of_the_list(e)).count();
-                        let mut excess =
-                            held.entries.iter().filter(|e| of_the_list(e)).count() - of_the_whole;
-                        held.entries.retain(|entry| {
-                            let goes = excess > 0 && of_the_list(entry);
-                            excess -= usize::from(goes);
-                            !goes
-                        });
-                        let older_of_the_whole = if is_file {
-                            &whole.older_files
-                        } else {
-                            &whole.older_events
-                        };
-                        assert_eq!(older.get(id), older_of_the_whole.get(id), "{case}");
-                    }
+                // The reader has counted every entry of a list, and the daemon
+                // says how many of them it holds no more.
+                let older = |answer: &TimelineResponse, id: &str, is_file| {
+                    let older = if is_file {
+                        &answer.older_files
+                    } else {
+                        &answer.older_events
+                    };
+                    older.get(id).copied().unwrap_or(0)
+                };
+                let mut entries = [held.entries.clone(), next.entries.clone()].concat();
+                for (id, is_file) in [
+                    ("home", false),
+                    ("home", true),
+                    ("work", false),
+                    ("work", true),
+                ] {
+                    let of_the_list = |entry: &TimelineEntry| {
+                        entry.profile_id == id && (entry.kind == "file") == is_file
+                    };
+                    let count = entries.iter().filter(|entry| of_the_list(entry)).count() as u64;
+                    let ever = older(&held, id, is_file) + count;
+                    let mut excess = count - (ever - older(&next, id, is_file));
+                    entries.retain(|entry| {
+                        let goes = excess > 0 && of_the_list(entry);
+                        excess -= u64::from(goes);
+                        !goes
+                    });
                 }
-                held.cursor = next.cursor;
+                held = TimelineResponse { entries, ..next };
             } else {
                 held = next;
             }
-            assert_eq!(held.entries, whole.entries, "{case}");
-            assert_eq!(held.cursor, whole.cursor, "{case}");
+            held.continues = false;
+            assert_eq!(held, whole, "{case}");
         }
         assert!(continued >= 5, "{continued}");
 
@@ -924,6 +930,31 @@ mod tests {
         // A profile that went took its rows with it.
         timeline.keep_files_of(|id| id == "work");
         assert!(!service.timeline(Some(&held.cursor)).continues);
+    }
+
+    /// The new entries alone are larger than a frame, so some between them
+    /// and those of the reader are left out.
+    #[test]
+    fn a_timeline_that_does_not_fit_goes_on_from_nothing() {
+        let timeline = TimelineBuffer::new(10_000);
+        let service = DaemonIpcService::with_timeline(
+            snapshot("running", ThrottleState::Idle, "idle"),
+            Arc::new(RuntimeControl::new()),
+            timeline.clone(),
+        );
+        let path = std::path::PathBuf::from("a".repeat(1_000));
+        let file = SyncedFile::removed(&path, FileDirection::Up, "gone");
+        let push = |files| timeline.push_files("home", None, &vec![file.clone(); files], epoch());
+        push(5);
+        let cursor = service.timeline(None).cursor;
+        push(5_000);
+        let answer = service.timeline(Some(&cursor));
+        assert!(answer.truncated && !answer.continues);
+        assert_eq!(answer, service.timeline(None));
+    }
+
+    fn epoch() -> SystemTime {
+        SystemTime::UNIX_EPOCH
     }
 
     #[test]

@@ -292,6 +292,9 @@ pub struct MultiProfileRuntime {
     /// publish is not skipped as "nothing observable changed".
     config_generation: u64,
     last_published_config_generation: u64,
+    /// The last entry of the timeline at the last status publish. An entry
+    /// can say what no fingerprint has, such as an answer that was applied.
+    last_published_entry: u64,
     /// What profiles are composed from, for composing a parked profile
     /// again once its local root is back.
     composer: SlotComposer,
@@ -704,6 +707,7 @@ impl MultiProfileRuntime {
             restart_required: Vec::new(),
             config_generation: 0,
             last_published_config_generation: 0,
+            last_published_entry: 0,
             composer,
             watchers_enabled: start_watchers,
             last_missing_root_check_inst: None,
@@ -2483,7 +2487,9 @@ impl MultiProfileRuntime {
                 })
                 .unwrap_or(true);
             let work_ended = self.last_any_pending_work && !report.any_pending_work;
-            let stale = (report.any_pending_work && busy_due)
+            let entry = self.timeline.last_sequence();
+            let moves = report.any_pending_work || entry != self.last_published_entry;
+            let stale = (moves && busy_due)
                 || work_ended
                 || control_forwarded
                 || heartbeat_due
@@ -2498,6 +2504,7 @@ impl MultiProfileRuntime {
                 self.last_status_publish_inst = Some(now_inst);
                 self.last_published_slot_states = slot_states;
                 self.last_published_config_generation = self.config_generation;
+                self.last_published_entry = entry;
             }
         }
         if let Some(messages) = &mut self.change_messages {
@@ -15164,6 +15171,45 @@ mod tests {
             .find(|(topic, _)| *topic == Topic::State)
             .expect("a pause is told");
         assert_eq!(status.profiles[0].run.state, "paused");
+        fixture.multi.slots[0].control.request_resume();
+        for _ in 0..5 {
+            fixture.tick(6_000);
+        }
+
+        // A terminal answers a question, with nothing else to do.
+        let state_db = fixture
+            .multi
+            .runtime_for("home")
+            .expect("runtime")
+            .state_db_mut();
+        let name = crate::unsyncable::UnsyncableName::backslash(&file);
+        let question = state_db
+            .create_decision(
+                crate::unsyncable::DECISION_KIND,
+                crate::state_db::DecisionScope::Path,
+                Some(&name.shown_path),
+                &crate::unsyncable::question(&name),
+                &crate::unsyncable::options(),
+                &serde_json::json!({}),
+                timestamp_ms(0),
+            )
+            .expect("question");
+        fixture.tick(constants::engine::STATUS_REPUBLISH_HEARTBEAT_SECONDS * 1_000);
+        assert_eq!(read().last().expect("told").1.profiles[0].decisions, 1);
+        fixture
+            .multi
+            .runtime_for("home")
+            .expect("runtime")
+            .state_db_mut()
+            .resolve_decision(question, crate::unsyncable::OPTION_SKIP, timestamp_ms(1))
+            .expect("answer");
+        fixture.tick(2_000);
+        let told = read();
+        let (_, status) = told
+            .iter()
+            .find(|(topic, _)| *topic == Topic::State)
+            .expect("the answer is told at once");
+        assert_eq!(status.profiles[0].decisions, 0);
     }
 
     #[test]

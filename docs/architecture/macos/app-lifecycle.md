@@ -260,7 +260,9 @@ answers with the daemon stopped too, and `MessageListener` listens.
 
 The daemon decides in one place (`core/daemon/src/change_messages.rs`),
 from the status that it publishes. A figure that moves all the time, such
-as the load or the rate, sends nothing. Each of the two goes out at once,
+as the load or the rate, sends nothing. Nor does a figure inside a text,
+such as the time until the next try: two texts that differ only in their
+figures count as one. Each of the two messages goes out at once,
 then at most one time in 1.5 seconds (`APP_MESSAGE_GAP_MILLIS`), and the
 last change always goes out. One more goes out with the first answer of a
 daemon, and one at the end of an orderly stop.

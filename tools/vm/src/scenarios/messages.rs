@@ -113,24 +113,25 @@ fn a_synced_file_shows_at_once(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.open_main_window()?;
 
     // Where the user looks, what the app reads for it, and where the name
-    // of the file has to be. Analytics gives a number and no name.
+    // of the file has to be. Activity comes first, while its file is alone:
+    // several files are one row with their count. Analytics gives a number
+    // and no name.
+    let window = Some(MAIN_WINDOW);
     let places = [
-        ("home", Some(SIDEBAR_OVERVIEW), TIMELINE, Some(MAIN_WINDOW)),
-        (
-            "activity",
-            Some(SIDEBAR_ACTIVITY),
-            TIMELINE,
-            Some(MAIN_WINDOW),
-        ),
+        ("activity", Some(SIDEBAR_ACTIVITY), TIMELINE, window),
+        ("home", Some(SIDEBAR_OVERVIEW), TIMELINE, window),
         ("analytics", Some(SIDEBAR_ANALYTICS), STATS, None),
         ("menu", None, TIMELINE, Some(MENU)),
     ];
     for (place, item, command, shows_in) in places {
         match item {
-            Some(item) => {
-                ctx.app().click(item, Some(MAIN_WINDOW))?;
+            Some(item) => drop(ctx.app().click(item, window)?),
+            // The menu alone, with no window that shows a file too.
+            None => {
+                ctx.app().click(CLOSE_BUTTON, window)?;
+                ctx.app().wait_gone(MAIN_WINDOW, None)?;
+                ctx.open_menu()?;
             }
-            None => ctx.open_menu()?,
         }
         // The read for the place that came on the screen is over.
         hold_for(Duration::from_secs(2), "the app stays", || {
@@ -166,11 +167,10 @@ fn the_menu_bar_item_with_no_window(ctx: &mut Ctx) -> Result<(), Failure> {
         ("pause", "sync_state_paused_label"),
         ("resume", "sync_state_idle_label"),
     ] {
+        // From before the command: the app can read before it ended.
+        let asked_at = now(ctx)?;
         ctx.vapor_ok(command)?;
-        let done_at = now(ctx)?;
-        // The daemon answers the command first and changes its state at its
-        // next tick, a second later at most.
-        read_at_once(ctx, STATUS, done_at, &format!("`vapor {command}`"))?;
+        read_at_once(ctx, STATUS, asked_at, &format!("`vapor {command}`"))?;
         let said = ctx.copy.get(label)?.to_string();
         ctx.app().wait(
             MENU_BAR_ITEM,
@@ -213,11 +213,11 @@ fn a_killed_daemon_shows_by_the_timer(ctx: &mut Ctx) -> Result<(), Failure> {
     )?;
 
     // The supervisor starts a daemon again within a second.
+    let killed_at = now(ctx)?;
     ctx.guest.sh_ok(&format!(
         "launchctl kill SIGSTOP gui/$(id -u)/{SUPERVISOR_LABEL} && pkill -9 -x vapord"
     ))?;
     let killed = Instant::now();
-    let killed_at = now(ctx)?;
     let result = wait_until(STATUS_TIMEOUT, "Home to say another state", || {
         ctx.app()
             .find(OVERVIEW_STATUS, Some(MAIN_WINDOW))
@@ -226,15 +226,16 @@ fn a_killed_daemon_shows_by_the_timer(ctx: &mut Ctx) -> Result<(), Failure> {
             .is_some_and(|node| !node.text().contains(&rest))
     });
     let shown_after = killed.elapsed().as_secs_f64();
-    let reads = commands(ctx, SERVICE, killed_at);
+    let first_read = commands(ctx, SERVICE, killed_at)
+        .map(|reads| reads.first().map(|at| at.saturating_sub(killed_at)));
     let shot = ctx.shot("killed");
-    let started_at = now(ctx)?;
+    let resumed_at = now(ctx)?;
     ctx.guest.sh_ok(&format!(
         "launchctl kill SIGCONT gui/$(id -u)/{SUPERVISOR_LABEL}"
     ))?;
     result?;
     shot?;
-    let first = reads?.first().map_or(0, |at| at - killed_at);
+    let first = first_read?.ok_or("Home changed with no read of the service")?;
     ensure!(
         first <= HEALTH_TICK_INTERVAL_SECONDS * 1_000 + AT_ONCE_MS,
         "the first read came {first} ms after the end of the daemon"
@@ -255,7 +256,12 @@ fn a_killed_daemon_shows_by_the_timer(ctx: &mut Ctx) -> Result<(), Failure> {
         "sync_state_idle_label",
         READ_TIMEOUT,
     )?;
-    let back = now(ctx)?.saturating_sub(started_at);
+    // The timer read right before, so its next read is most of a tick away.
+    let back = now(ctx)?.saturating_sub(resumed_at);
+    ensure!(
+        back < HEALTH_TICK_INTERVAL_SECONDS * 1_000 / 2,
+        "the next daemon was on Home after {back} ms, so the timer can have shown it"
+    );
     ctx.note(format!("the next daemon was on Home after {back} ms"));
     ctx.shot("back")?;
     ctx.app().click(CLOSE_BUTTON, Some(MAIN_WINDOW)).map(drop)

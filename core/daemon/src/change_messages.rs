@@ -6,8 +6,9 @@
 //! (`vapor_platform::app_messages`). An idle daemon sends nothing.
 //!
 //! A figure that moves all the time counts for nothing: the load, the
-//! rate, the requests. [`Seen::of`] names every field of the status, so a
-//! new field does not compile until somebody says what it is.
+//! rate, the requests, the seconds until a try. [`Seen::of`] names every
+//! field of the status, so a new field does not compile until somebody
+//! says what it is.
 
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -15,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use vapor_platform::{AppMessages, Topic};
-use vapor_shared::{ThrottleState, constants};
+use vapor_shared::{RunState, ThrottleState, constants};
 
 use crate::ipc_service::DaemonStatusSnapshot;
 use crate::logging;
@@ -23,6 +24,20 @@ use crate::logging;
 const GAP: Duration = Duration::from_millis(constants::engine::APP_MESSAGE_GAP_MILLIS);
 const WORK_SHOWS_AFTER: Duration =
     Duration::from_millis(constants::engine::WORK_SHOWS_AFTER_MILLIS);
+
+/// What a text of the daemon says, without its figures and the unit after
+/// each: "goes on in 2 min" and "goes on in 59 s" say the same.
+fn words(text: &str) -> Vec<&str> {
+    let mut follows_a_figure = false;
+    text.split_whitespace()
+        .filter(|word| {
+            let has_a_figure = word.contains(|letter: char| letter.is_ascii_digit());
+            let counts = !has_a_figure && !follows_a_figure;
+            follows_a_figure = has_a_figure;
+            counts
+        })
+        .collect()
+}
 
 /// What a status shows, as one number for each topic.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,7 +78,7 @@ impl Seen {
         (
             settings,
             run_state,
-            run_reason,
+            words(run_reason),
             // Any other pace shows only next to work (`send_due`).
             *throttle_state == ThrottleState::Suspended,
             provider,
@@ -72,7 +87,8 @@ impl Seen {
             .hash(&mut state);
         throttle_state.wire_name().hash(&mut progress);
         for file in blocked_files {
-            (&file.profile_id, &file.path, &file.reason, file.attempts).hash(&mut progress);
+            (&file.profile_id, &file.path, words(&file.reason)).hash(&mut progress);
+            file.attempts.hash(&mut progress);
         }
         for profile in profiles {
             let vapor_ipc::ProfileStatus {
@@ -102,7 +118,8 @@ impl Seen {
                 requests: _,
                 small_lanes: _,
             } = profile;
-            (id, name, provider, sync_mode, &run.state, &run.reason).hash(&mut state);
+            (id, name, provider, sync_mode).hash(&mut state);
+            (&run.state, words(&run.reason)).hash(&mut state);
             (failed, blocked, decisions, decisions_revision).hash(&mut state);
             (suspended, sign_in_required, local_root_unknown).hash(&mut state);
             (local_root_full, unread_rules, cloud_unreachable).hash(&mut state);
@@ -111,7 +128,7 @@ impl Seen {
                 .as_ref()
                 .map(|pace| &pace.state)
                 .hash(&mut progress);
-            (id, queued, &reconcile.state, &reconcile.detail).hash(&mut progress);
+            (id, queued, &reconcile.state, words(&reconcile.detail)).hash(&mut progress);
             (mirror.reverts, mirror.deletes, ignored_paths).hash(&mut progress);
             (other_volume_folder_count, other_volume_folders).hash(&mut progress);
             (waiting_for_writer.local, waiting_for_writer.cloud).hash(&mut progress);
@@ -180,8 +197,11 @@ impl ChangeMessages {
         self.progress.waits |= before.map(|before| before.progress) != Some(seen.progress);
 
         self.pace = status.throttle_state;
+        // A profile that is paused or held shows that, whatever waits in it.
         let works = |profile: &&vapor_ipc::ProfileStatus| {
-            profile.queued > 0 || profile.reconcile.state != constants::reconcile_state::IDLE
+            profile.run.state == RunState::Running.wire_name()
+                && (profile.queued > 0
+                    || profile.reconcile.state != constants::reconcile_state::IDLE)
         };
         self.works_since = status
             .profiles
@@ -265,6 +285,10 @@ mod tests {
             run_state: "running".to_string(),
             profiles: vec![ProfileStatus {
                 id: "home".to_string(),
+                run: StateReason {
+                    state: "running".to_string(),
+                    reason: String::new(),
+                },
                 reconcile: vapor_ipc::ReconcileStatus {
                     state: constants::reconcile_state::IDLE.to_string(),
                     detail: String::new(),
@@ -473,6 +497,74 @@ mod tests {
             0,
             "the pace of no work shows nowhere"
         );
+    }
+
+    #[test]
+    fn work_that_a_pause_holds_shows_no_pace() {
+        let mut fixture = Fixture::at_rest();
+        let mut paused = status();
+        paused.profiles[0].queued = 1;
+        paused.profiles[0].run.state = "paused".to_string();
+        assert_eq!(fixture.show(&paused).0, 1, "the pause");
+        fixture.pass(60_000);
+        for pace in [ThrottleState::Idle, ThrottleState::Throttled] {
+            paused.throttle_state = pace;
+            assert_eq!(fixture.show(&paused).0, 0);
+            assert_eq!(fixture.pass(60_000).0, 0);
+        }
+    }
+
+    /// Ten minutes of each text that has a figure in it, as the daemon
+    /// writes it.
+    #[test]
+    fn a_figure_that_counts_in_a_text_sends_nothing_and_another_cause_does() {
+        let left = |second: u64| vapor_shared::duration_text(Duration::from_secs(600 - second));
+        let free = |second: u64| vapor_shared::size_text(900_000_000 + second * 7_000_000);
+        type Texts<'a> = &'a dyn Fn(u64, &mut DaemonStatusSnapshot);
+        let texts: [(&str, Texts); 4] = [
+            ("a scan that stopped", &|second, status| {
+                status.profiles[0].reconcile.detail = format!(
+                    "waiting: Drive rate limit exceeded (429); goes on in {}",
+                    left(second)
+                );
+            }),
+            ("a scan that the load holds", &|second, status| {
+                status.profiles[0].reconcile.detail = format!(
+                    "waiting: the CPU load outside Vapor was {}%, at or above 60%",
+                    60 + second % 40
+                );
+            }),
+            ("downloads that wait for room", &|second, status| {
+                let reason = format!(
+                    "downloads wait: a.mov needs 3.0 GiB; {} is free, and 1.0 GiB stays free",
+                    free(second)
+                );
+                status.profiles[0].run.reason.clone_from(&reason);
+                status.run_reason = reason;
+            }),
+            ("a file that is tried again", &|second, status| {
+                status.blocked_files = vec![vapor_ipc::BlockedFile {
+                    reason: format!("the cloud gave no answer; next try in {}", left(second)),
+                    ..Default::default()
+                }];
+            }),
+        ];
+        for (what, text) in texts {
+            let mut fixture = Fixture::at_rest();
+            let mut status = status();
+            text(0, &mut status);
+            let first = fixture.show(&status);
+            assert_eq!(first.0 + first.1, 1, "{what}: the text comes");
+            fixture.pass(60_000);
+            for second in 1..600 {
+                fixture.now += Duration::from_secs(1);
+                text(second, &mut status);
+                assert_eq!(fixture.show(&status), (0, 0), "{what}, second {second}");
+            }
+            fixture.pass(60_000);
+            status.profiles[0].reconcile.detail = "waiting: another cause".to_string();
+            assert_eq!(fixture.show(&status), (0, 1), "{what}: another cause");
+        }
     }
 
     #[test]

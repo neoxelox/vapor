@@ -67,8 +67,6 @@ impl AppMessages for NativeAppMessages {
 #[cfg(test)]
 #[allow(unsafe_code)]
 pub(super) fn listen(name: &str) -> super::contract::Listener {
-    use std::os::fd::{FromRawFd, OwnedFd};
-
     unsafe extern "C" {
         fn notify_register_file_descriptor(
             name: *const c_char,
@@ -76,24 +74,46 @@ pub(super) fn listen(name: &str) -> super::contract::Listener {
             flags: i32,
             out_token: *mut i32,
         ) -> u32;
+        fn notify_cancel(token: i32) -> u32;
+    }
+
+    /// The system closes the descriptor with the registration.
+    struct Registration {
+        descriptor: i32,
+        token: i32,
+    }
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            // SAFETY: the token is of a registration that this value owns.
+            unsafe { notify_cancel(self.token) };
+        }
     }
 
     let name = CString::new(name).expect("a name");
-    let (mut descriptor, mut token) = (-1, -1);
+    let mut registration = Registration {
+        descriptor: -1,
+        token: -1,
+    };
     // SAFETY: `name` is a NUL-terminated C string, and the two pointers are
     // to integers of this frame, which the call fills.
-    let status =
-        unsafe { notify_register_file_descriptor(name.as_ptr(), &mut descriptor, 0, &mut token) };
+    let status = unsafe {
+        notify_register_file_descriptor(
+            name.as_ptr(),
+            &mut registration.descriptor,
+            0,
+            &mut registration.token,
+        )
+    };
     assert_eq!(status, NOTIFY_STATUS_OK, "the registration");
-    // SAFETY: the call made this descriptor for the caller, and nothing
-    // else closes it before the end of the process.
-    let mut messages = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(descriptor) });
     Box::new(move |wait| {
+        // The closure takes the whole registration, which ends with it, and
+        // not a copy of its descriptor.
+        let registration = &registration;
         let mut heard = false;
         let mut wait = i32::try_from(wait.as_millis()).unwrap_or(i32::MAX);
         loop {
             let mut poll = libc::pollfd {
-                fd: descriptor,
+                fd: registration.descriptor,
                 events: libc::POLLIN,
                 revents: 0,
             };
@@ -102,7 +122,16 @@ pub(super) fn listen(name: &str) -> super::contract::Listener {
                 return heard;
             }
             let mut number = [0u8; 4];
-            std::io::Read::read_exact(&mut messages, &mut number).expect("a message");
+            // SAFETY: `number` has room for the four bytes, and the
+            // descriptor is open for as long as the registration lives.
+            let read = unsafe {
+                libc::read(
+                    registration.descriptor,
+                    number.as_mut_ptr().cast(),
+                    number.len(),
+                )
+            };
+            assert_eq!(read, 4, "a message");
             heard = true;
             wait = 0;
         }

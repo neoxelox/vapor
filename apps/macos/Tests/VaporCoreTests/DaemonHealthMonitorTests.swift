@@ -367,7 +367,33 @@ func aMessageReadsTheStatusAlone() {
   reads.drain()
 
   #expect(reads.controller.operations == ["status"], "one process")
-  #expect(reads.readings.last == reading(.running, .sample(runState: "paused")))
+  // The setting that the last whole read found can be another one by now.
+  var expected = reading(.running, .sample(runState: "paused"))
+  expected.service.autoLaunchEnabled = nil
+  #expect(reads.readings.last == expected)
+}
+
+/// The action that somebody waits for gives a message too, and the read of
+/// that message is on the queue first.
+@Test
+func aMessageDoesNotTakeThePlaceOfARequestThatComes() {
+  let reads = MonitorFixture()
+  reads.monitor.readNow()
+  reads.drain()
+  reads.controller.operations = []
+  let count = reads.readings.count
+
+  let isBusy = DispatchSemaphore(value: 0)
+  reads.queue.async { isBusy.wait() }
+  reads.send("state")
+  reads.monitor.readNow(until: { _, waited in waited >= 1 })
+  isBusy.signal()
+  reads.drain()
+
+  #expect(
+    reads.readings.dropFirst(count).map(\.isFollowedUp) == [true, false],
+    "no read says that it is the last one before the effect shows")
+  #expect(reads.controller.operations.first == "service-status")
 }
 
 @Test
@@ -407,7 +433,8 @@ func aMessageOfADaemonThatStartsOrEndsIsFollowedUntilItHasArrived() {
   reads.controller.statuses = [.sample(runState: "starting"), .sample()]
   reads.send("state")
   reads.drain()
-  #expect(reads.readings.last == reading(.running, .sample()))
+  #expect(reads.readings.last?.status == .sample())
+  #expect(reads.readings.last?.isFollowedUp == false)
 }
 
 @Test

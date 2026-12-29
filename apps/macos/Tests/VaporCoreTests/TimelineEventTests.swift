@@ -336,3 +336,14 @@ func theEntriesThatNeverCameCountAsOlder() {
   #expect(list.events.map(\.message) == ["synced y", "synced x"])
   #expect(list.olderFiles == ["home": 9])
 }
+
+/// The files of a busy profile left no room for the one of another one.
+@Test
+func aListWithOnlyOlderEntriesKeepsItsCount() {
+  let first = TimelineEventList(
+    oldestFirst: [file("x")], olderEvents: ["daemon": 1], olderFiles: ["work": 3], cursor: "10")
+  let next = TimelineEventList(oldestFirst: [file("y")], cursor: "11", continues: true)
+  let list = first.followed(by: next)
+  #expect(list.olderEvents == ["daemon": 1])
+  #expect(list.olderFiles == ["work": 3])
+}

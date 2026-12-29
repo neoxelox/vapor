@@ -315,9 +315,15 @@ public struct TimelineEventList: Equatable, Sendable {
       var profileId: String
       var isOfFiles: Bool
 
+      init(profileId: String, isOfFiles: Bool) {
+        self.profileId = profileId
+        self.isOfFiles = isOfFiles
+      }
+
       init(_ event: TimelineEvent) {
-        profileId = event.profileId
-        isOfFiles = event.kind == VaporConstants.TimelineKind.file.rawValue
+        self.init(
+          profileId: event.profileId,
+          isOfFiles: event.kind == VaporConstants.TimelineKind.file.rawValue)
       }
     }
     func older(_ list: List, in answer: TimelineEventList) -> UInt64 {
@@ -326,7 +332,14 @@ public struct TimelineEventList: Equatable, Sendable {
     let all = next.events + events
     // Every entry of a list since the daemon started, less those that it
     // no longer holds.
-    let taken = Dictionary(all.map { (List($0), UInt64(1)) }, uniquingKeysWith: +)
+    var taken = Dictionary(all.map { (List($0), UInt64(1)) }, uniquingKeysWith: +)
+    // A list can have older entries only.
+    for profile in olderEvents.keys {
+      taken[List(profileId: profile, isOfFiles: false), default: 0] += 0
+    }
+    for profile in olderFiles.keys {
+      taken[List(profileId: profile, isOfFiles: true), default: 0] += 0
+    }
     var room: [List: UInt64] = [:]
     for (list, count) in taken {
       let ever = older(list, in: self) + count

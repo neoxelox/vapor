@@ -318,6 +318,7 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
     ));
     runtime.attach_change_messages(app_messages.clone());
 
+    let messages_at_the_limit = app_messages.clone();
     let result = runtime.run_forever();
 
     // The loop flushed what the watcher reported, and the queue is
@@ -337,6 +338,7 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
                     "A worker did not end within the shutdown limit; exiting without it",
                     &[("limit_seconds", wait.as_secs().to_string())],
                 );
+                let _ = messages_at_the_limit.send(Topic::State);
                 std::process::exit(0);
             }
         });

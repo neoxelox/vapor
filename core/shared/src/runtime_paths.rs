@@ -281,17 +281,19 @@ pub fn secrets_scope() -> Option<String> {
 /// A short tag of this runtime directory, for a name that every install
 /// on the device shares a space with. No path is in it.
 pub fn install_tag() -> String {
-    let directory = vapor_directory();
-    let directory = std::path::absolute(&directory).unwrap_or(directory);
-    install_tag_of(&directory, default_vapor_directory().as_deref())
+    install_tag_of(&vapor_directory(), default_vapor_directory().as_deref())
 }
 
-/// The tag of `directory`, on a device with this default directory.
-pub fn install_tag_of(
-    directory: &std::path::Path,
-    default_directory: Option<&std::path::Path>,
-) -> String {
-    secrets_scope_for(directory, default_directory).unwrap_or_else(|| "default".to_string())
+/// The tag of `directory`, on a device with this default directory. A
+/// service gets the directory in its canonical spelling and a shell in
+/// the one of `HOME`, so both are compared in the canonical one.
+pub fn install_tag_of(directory: &Path, default_directory: Option<&Path>) -> String {
+    let default_directory = default_directory.map(paths::canonicalize_ahead);
+    secrets_scope_for(
+        &paths::canonicalize_ahead(directory),
+        default_directory.as_deref(),
+    )
+    .unwrap_or_else(|| "default".to_string())
 }
 
 fn secrets_scope_for(
@@ -660,6 +662,32 @@ mod tests {
     }
 
     use tempfile::TempDir;
+
+    /// The home folder can be a link, and the daemon gets the directory
+    /// with the links followed.
+    #[cfg(unix)]
+    #[test]
+    fn every_spelling_of_a_runtime_directory_has_one_tag() {
+        let temp = TempDir::new().expect("temp dir");
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(home.join(".vapor")).expect("home");
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&home, &link).expect("link");
+        let (canonical, linked) = (
+            paths::canonicalize(&home.join(".vapor")).expect("canonical"),
+            link.join(".vapor"),
+        );
+        for directory in [&canonical, &linked] {
+            for default in [&canonical, &linked] {
+                assert_eq!(install_tag_of(directory, Some(default)), "default");
+            }
+        }
+        // A directory that is not there yet has the tag that it will have.
+        let later = [home.join("other"), link.join("other")]
+            .map(|directory| install_tag_of(&directory, Some(&linked)));
+        assert_eq!(later[0], later[1]);
+        assert_ne!(later[0], "default");
+    }
 
     #[test]
     fn each_device_id_has_a_volume_trash_scope_that_is_never_a_path() {

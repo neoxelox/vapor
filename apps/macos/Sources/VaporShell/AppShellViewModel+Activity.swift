@@ -239,11 +239,14 @@ extension AppShellViewModel {
   /// still lists until that profile shows again, and one with none goes.
   /// The sequences of another daemon name other entries, so none is open.
   private func keepOpenRuns(in answer: TimelineEventList) {
+    guard !activity.openRuns.isEmpty else {
+      return
+    }
     if let before = activity.answer, answer.isOfAnotherDaemon(than: before) {
       activity.openRuns = []
       return
     }
-    guard let profile = selectedProfile, !activity.openRuns.isEmpty else {
+    guard let profile = selectedProfile else {
       return
     }
     let runs = answer.days(of: profile.id).flatMap(\.items).compactMap { item in
