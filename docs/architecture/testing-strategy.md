@@ -684,8 +684,7 @@ the fake list of mounts.
 
 The ones whose name ends in `on_a_card` attach an exFAT and a FAT32
 image, and what a card does there differs between versions of macOS. So
-`./scripts/e2e.sh --full` runs them too, before the scenarios, in the
-macOS job of CI.
+`./scripts/cards.sh` runs them too, in a macOS job of CI.
 
 ### Soak tests (Tier S; release gate and on demand)
 
@@ -885,8 +884,9 @@ its log before you change the test. These differences come back:
   platform-trait contract + property + shape-lock tests and the script
   tests under `scripts/tests/`. On CI the script tests run in the `lint`
   jobs (`./scripts/test.sh --scripts`) and the rest in the `test` jobs
-  (`--suites`). macOS runs that rest in two jobs, the tests of the daemon
-  (`--daemon`) and all others (`--others`). Runs on every PR that changes what it
+  (`--suites`). macOS runs that rest in two jobs and three parts: most tests
+  of the daemon (`--daemon`), those of the other crates with the rest of the
+  daemon's (`--others`), and those of the Mac app (`--app`). Runs on every PR that changes what it
   covers (`docs/ci/overview.md`). Required check on
   `main`. Budget: under **5 minutes** per OS in the matrix for the run
   itself. The script builds the tests first and times only the run, so

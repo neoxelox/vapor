@@ -16,7 +16,8 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   Mac runs. With `--full` the harness ends with an error on a Mac that it
   does not know as a virtual one, so a runner that changes makes the job
   red. Each run of the harness uploads its JSON report as the
-  `e2e-report-<os>` artifact. Scenarios whose needs the host cannot
+  `e2e-report-<os>` artifact. A report that does not reach GitHub leaves a
+  warning in the log and makes no green test red. Scenarios whose needs the host cannot
   meet skip by name: the Linux job runs the daemon scenarios, and of
   the ones with a disk those that need a plain one or btrfs (not the
   launchd round-trip or what only `hdiutil` makes), the Windows job runs
@@ -217,14 +218,27 @@ came near its limit of 300 s. The end-to-end tests are the longest part of a
 pull request there, and they need nothing of the other tests. So macOS has two
 jobs that run at the same time:
 
-| Job | Tests |
+| Job | Its steps, one after the other |
 |---|---|
-| `daemon (macos-latest)` | the tests of `vapor-daemon`, alone (`./scripts/test.sh --daemon`) |
-| `others (macos-latest)` | every other crate and the Mac app (`./scripts/test.sh --others`), then Tier E2E |
+| `daemon (macos-latest)` | most tests of `vapor-daemon` (`./scripts/test.sh --daemon`), and those of the Mac app and the Tier VM driver (`--app`) |
+| `others (macos-latest)` | the tests of every other crate and a part of those of `vapor-daemon` (`./scripts/test.sh --others`), those with real exFAT and FAT32 cards (`./scripts/cards.sh`), then Tier E2E |
 
-Cargo compiles only the half of the job. What `--daemon` takes by name,
-`--others` leaves out by name, so a new crate is in one of the two. Each half
-has the limit of 300 s for itself.
+Which tests of the daemon move is a list of names in `scripts/rust/test.sh`
+(`DAEMON_TESTS_OF_THE_OTHERS`). `--others` runs what the list names, and
+`--daemon` leaves out the same names, so each test is in one of the two,
+whatever the list holds, and a new crate is in `--others`. A script test
+checks it. Each call of `test.sh` has the limit of 300 s for itself.
+
+GitHub's Mac runners differ a lot with the same tests. All the tests of the
+daemon took 129 to 211 s in eight runs of 2026-12-29, most of them about 205 s,
+and 328 s in another one. So a half that takes 180 s in most runs is too long
+for a slow runner, and one run says little. The line `Tier 1 ran in` of a run
+has the time. To shorten a half, move a name.
+
+The price is a second compile of the test program of the daemon, about 55 s on
+a fast runner. The first job could hand its program over, but then the second
+one has to wait for a machine that may start minutes later: the five Macs of
+the account are often taken.
 
 The ruleset of `main` requires `test (macos-latest)`, which is a third job
 on Ubuntu that takes some seconds. It is green only when both parts are
@@ -269,7 +283,8 @@ record matches.
 
 **The record of a pass.** A `test` or `build` job that ran in full and
 is green uploads an artifact as its last step:
-`vapor-<job>-passed-<system>-<code>`. A later run of the same pull
+`vapor-<job>-passed-<system>-<code>`. When it does not reach GitHub, the job
+stays green and has no record. A later run of the same pull
 request lists the artifacts of that name (`gh api`, which needs
 `actions: read`). It counts a record only when it has not expired, and
 its run is a `pull_request` run of the workflow of the job, of this
@@ -289,7 +304,7 @@ a link.
 | Job on a push with the same code | Runs | Time |
 |---|---|---|
 | `lint`, each system | every step, as for any change of code: clippy compiles every target of the rebased tree, tests included | 0.5 to 5 min |
-| `others (macos-latest)`, a part of `test (macos-latest)` | compiles the Swift tests and the Tier VM driver, and runs none: no other job compiles them | 1.5 min |
+| `daemon (macos-latest)`, a part of `test (macos-latest)` | compiles the Swift tests and the Tier VM driver, and runs none: no other job compiles them | 1.5 min |
 | `test` on Linux and Windows | nothing, on Ubuntu | 6 to 20 s |
 | `build`, each system | nothing, on Ubuntu | 6 to 20 s |
 
@@ -385,12 +400,13 @@ check cannot be left out with no notice.
   the drive of the workspace. A test that opens a state database in a
   temporary folder costs 0.25 to 0.5 s on the system drive of the
   runner, against about 0.01 s on Ubuntu, and Tier 1 has a budget of
-  300 s. On macOS the tests of the daemon get a volume in memory (`TMPDIR`), because
-  most of the time of the daemon tests was the disk of the runner: the
-  writes of the state databases, and the flushes. When the runner makes
-  no such volume, the job says so and uses its disk. Ubuntu and a
-  contributor's machine keep the default, so the tests also meet a real
-  disk. Only the workflow makes this volume, and no script does.
+  300 s. On macOS both jobs give the Rust tests of Tier 1 a volume in
+  memory (`TMPDIR`), because most of the time of the daemon tests was the
+  disk of the runner: the writes of the state databases, and the flushes.
+  When the runner makes no such volume, the job says so and uses its disk.
+  Ubuntu and a contributor's machine keep the default, so the tests also
+  meet a real disk. Each job takes the volume away after these tests, because it holds up to
+  2 GiB of memory. Only the workflow makes this volume, and no script does.
 - Flushes of the state database: the unit tests of the daemon make none
   (`synchronous = OFF` under `cfg(test)`). They live through no loss of
   power, and a process that ends loses nothing that it wrote. The tests
@@ -415,7 +431,8 @@ and the repository enforces `sha_pinning_required`:
 - `actions/cache` v5.1.0 for Rust (`cargo`) and SwiftPM caches. Each
   of `lint.yml`, `test.yml`, and `build.yml` has its own word in the
   Rust key (`cargo-lint-`, and the same for `test` and `build`), the job
-  `daemon (macos-latest)` has `cargo-daemon-`, and the
+  `daemon (macos-latest)` has `cargo-daemon-app-`, `others (macos-latest)` has
+  `cargo-others-`, and the
   last two have one in the SwiftPM key (`spm-test-`, `spm-build-`), so
   they do not overwrite each other inside one release run. `lint` builds
   no Swift. The lint key also carries the cargo-deny version,
