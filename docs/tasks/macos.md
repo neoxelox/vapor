@@ -115,6 +115,15 @@ is shown to the owner before its pull request merges.
       needs both this switch and Pause. If both stay, the name says "profile" and not "folder",
       and one line under it says what stops and what stays, also while it is on. Done when the
       owner agreed on the words, or when the switch is gone. 2026-12-29.
+- [ ] M3-45 (improvement) Open a file from the page Trash, to look at it before it is restored
+      (owner, 2026-12-29). A click opens a preview, and the menu of the row has "Open" and "Show
+      in Finder". A folder opens in the Finder. The preview never changes the file in the trash:
+      an app that saves into it would change what a restore brings back, so "Open" gives the app
+      a copy to read or says that a save goes nowhere. Design that first. The rows are in
+      `apps/macos/Sources/Vapor/Trash/TrashRow.swift`, and the core gives the place of each item.
+      The question with two versions of a file can use the same preview. Done when a person can
+      look at a file, an image, and a folder in the trash, and a restore afterwards brings back
+      the same bytes. 2026-12-29.
 
 ## Diagnostics UX (IPC consumer)
 
