@@ -115,6 +115,19 @@ pub fn conflict_copy_path(
     }
 }
 
+/// Whether `copy`, a name for a conflict copy, is taken: something has it on
+/// the disk, or the queue holds work about a file with that name, such as a
+/// copy that still has to come down. The time in the name does not keep two of
+/// them apart: one step of a walk gives all its rows the same time. With
+/// `A.txt` in the cloud and `a.txt` here, a disk that joins capitals takes both
+/// names for one.
+///
+/// A queue that cannot be read is no reason for another name: the rename to
+/// the name replaces nothing.
+pub(crate) fn is_taken(copy: &Path, queue: &crate::state_db::DurableStateDb) -> bool {
+    fs::symlink_metadata(copy).is_ok() || queue.has_work_at_a_copy_name(copy).unwrap_or(false)
+}
+
 /// Whether an item that had the name of `original` waits in its folder
 /// under the name that [`aside_path`] gave it. One whose name was too long
 /// for the temp name can be it. An old file that nobody needs is none
@@ -149,7 +162,7 @@ pub fn give_its_name_back(
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
-    let copy = rename_to_a_copy(aside, original, device_id, now)?;
+    let copy = rename_to_a_copy(aside, original, device_id, now, None)?;
     crate::logging::warning(
         "Kept both versions of a file that a program saved, or has open, while Vapor removed one",
         &[
@@ -163,12 +176,14 @@ pub fn give_its_name_back(
 /// Gives the item at `from`, a file or a folder, the first name of a copy
 /// of `original` that is free, and returns that name. No rename replaces:
 /// a file that takes the name in the meantime keeps it, and the item gets
-/// the next one.
-pub fn rename_to_a_copy(
+/// the next one. With a `queue`, a name that waits there is not free either
+/// ([`is_taken`]).
+pub(crate) fn rename_to_a_copy(
     from: &Path,
     original: &Path,
     device_id: &str,
     at: SystemTime,
+    queue: Option<&crate::state_db::DurableStateDb>,
 ) -> io::Result<PathBuf> {
     let timestamp_ms = at
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -176,7 +191,11 @@ pub fn rename_to_a_copy(
     let mut taken = Vec::new();
     loop {
         let name = conflict_copy_path(original, device_id, timestamp_ms, |name| {
-            fs::symlink_metadata(name).is_ok() || taken.iter().any(|taken| taken == name)
+            taken.iter().any(|taken| taken == name)
+                || match queue {
+                    Some(queue) => is_taken(name, queue),
+                    None => fs::symlink_metadata(name).is_ok(),
+                }
         });
         #[cfg(test)]
         BEFORE_THE_RENAME_TO_A_COPY.with(|hook| hook.borrow_mut().take().map(|hook| hook(&name)));

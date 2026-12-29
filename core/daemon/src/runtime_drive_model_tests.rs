@@ -5899,6 +5899,95 @@ fn a_save_over_an_equal_copy_that_gets_another_name_is_no_lost_file() {
     assert_eq!(run.judge(), Vec::<String>::new());
 }
 
+/// A scan asks for a file while a try of it runs, and that try fails: the file cannot be
+/// read. The queue holds one row for it, so the user sees one file that cannot sync.
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_read_stands_in_the_queue_one_time() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut run = Run::in_sync();
+    let file = run.device.local("lib/closed.txt");
+    let mode = |mode: u32| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&file, mode).expect("the permissions");
+    };
+    let rows = |run: &Run| {
+        let queue = run.device.runtime().state_db().list_queue_intents(100);
+        let queue = queue.expect("the queue").into_iter();
+        queue.filter(|row| row.path == file).collect::<Vec<_>>()
+    };
+    run.step(Who::Here, &write("lib/closed.txt", "own h00001"));
+    mode(0o000);
+    if std::fs::read(&file).is_ok() {
+        // Permissions do not stop this user.
+        return;
+    }
+    let look = "and name = 'closed.txt'";
+    run.reaches(look, None, 250);
+    let held = run.waiting(look);
+    run.asks_for_a_scan();
+    for _ in 0..240 {
+        if rows(&run).len() == 2 {
+            break;
+        }
+        run.let_others_go(Some(held), None);
+        if !run.waits_for_a_worker(Some(held)) {
+            run.tick(250);
+        }
+    }
+    let asked = rows(&run);
+    assert_eq!(asked.len(), 2, "a scan asks during the try: {asked:?}");
+    run.let_go(held, Fault::None);
+    for _ in 0..20 {
+        run.run_for(5_000);
+        let left = rows(&run);
+        assert_eq!(left.len(), 1, "{left:?}");
+    }
+    let cannot_sync = (run.device.runtime().state_db()).files_that_cannot_sync(8);
+    let cannot_sync = cannot_sync.expect("the list");
+    assert_eq!((cannot_sync.blocked, cannot_sync.files.len()), (1, 1));
+
+    mode(0o644);
+    assert_eq!(run.judge(), Vec::<String>::new());
+    assert!(run.cloud_has("lib/closed.txt", "own h00001"));
+    assert_eq!(rows(&run), Vec::new());
+}
+
+/// The user saves a file again while its upload runs, and the upload fails. The queue has
+/// one row for the file, and that one sends the new text.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_save_during_a_try_that_fails_goes_up_from_one_row() {
+    let mut run = Run::in_sync();
+    let file = run.device.local("lib/x.txt");
+    let rows = |run: &Run| {
+        let queue = run.device.runtime().state_db().list_queue_intents(100);
+        let queue = queue.expect("the queue").into_iter();
+        queue.filter(|row| row.path == file).count()
+    };
+    run.step(Who::Here, &write("lib/x.txt", "own h00001"));
+    let makes = "POST files name x.txt";
+    run.reaches(makes, None, 250);
+    let held = run.waiting(makes);
+    run.step(Who::Here, &write("lib/x.txt", "own h00002"));
+    for _ in 0..240 {
+        if rows(&run) == 2 {
+            break;
+        }
+        run.let_others_go(Some(held), None);
+        if !run.waits_for_a_worker(Some(held)) {
+            run.tick(250);
+        }
+    }
+    assert_eq!(rows(&run), 2, "the save waits for the end of the try");
+    run.let_go(held, Fault::NotMade);
+    run.tick(250);
+    assert_eq!(rows(&run), 1);
+    assert_eq!(run.judge(), Vec::<String>::new());
+    assert!(run.cloud_has("lib/x.txt", "own h00002"));
+    assert_eq!(run.copies_of("lib/x.txt"), [""; 0]);
+}
+
 /// The write of a new file lands late, and Vapor sent it again: Google Drive has two
 /// objects of one name then. Vapor knows the one of its second try. When only that one
 /// goes, Vapor takes the late one for a new file and brings it down, and nothing is lost.
@@ -9571,7 +9660,10 @@ impl Run {
 fn a_removal_before_its_folder_moves(order: u64) -> Option<(Run, String, String)> {
     let path = |name: &str| name.to_string();
     let mut run = Run::in_sync_after(order);
+    // With two more files, the work of the files fills the first batch of the queue. The
+    // removal of the folder, which moves it in the cloud, has its turn in the next one.
     run.step(Who::Here, &write("draft/b.txt", "own h00002"));
+    run.step(Who::Here, &write("draft/c.txt", "own h00003"));
     run.rest("the folder");
     run.step(Who::Here, &write("draft/a.txt", "own h00001"));
     let upload = "POST files name a.txt";
@@ -9663,7 +9755,11 @@ fn a_late_removal_takes_no_file_whose_folder_got_another_name() {
                 book.comes_back.push((now, id.clone()));
             }
             let mut lines = run.judge();
-            let files = [(FILE, "own h00001"), ("final/b.txt", "own h00002")];
+            let files = [
+                (FILE, "own h00001"),
+                ("final/b.txt", "own h00002"),
+                ("final/c.txt", "own h00003"),
+            ];
             lines.push(not_on_both_sides(&run, &files));
             for line in lines.iter().filter(|line| !line.is_empty()) {
                 wrong += &format!("\n{lands:?}, {look:?}, back {comes_back_after_ms:?}: {line}");

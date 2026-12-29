@@ -11241,7 +11241,13 @@ impl DaemonRuntime {
         }
         let summary = match choice {
             OPTION_KEEP_BOTH => {
-                match crate::conflict::rename_to_a_copy(&path, &path, &self.device_id, now) {
+                match crate::conflict::rename_to_a_copy(
+                    &path,
+                    &path,
+                    &self.device_id,
+                    now,
+                    Some(&self.state_db),
+                ) {
                     Ok(copy) => {
                         self.local_echoes
                             .record_delete(crate::executor::path_key(&path), now);
@@ -39128,6 +39134,55 @@ mod tests {
             .expect("read")
             .expect("the question");
         assert!(decision.applied_at.is_none(), "the answer waits");
+    }
+
+    /// The user keeps both, a folder here and a file of the cloud. A download waits under
+    /// the name of the copy, but for the capitals. A disk can take the two for one, so the
+    /// copy of the folder gets another one.
+    #[test]
+    fn the_copy_of_an_answer_gets_no_name_that_waits_for_a_download() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.converge(8);
+        let path = fixture.watch_root.join("Notes");
+        std::fs::create_dir(&path).expect("a folder here");
+        std::fs::write(path.join("a.txt"), b"mine").expect("a file in it");
+        std::fs::write(fixture.cloud_root.join("Notes"), b"a file there").expect("cloud");
+        let now = timestamp_ms(fixture.now_ms);
+        let millis = fixture.now_ms;
+        let device = fixture.runtime.device_id.clone();
+        let waits = crate::conflict::conflict_copy_path(
+            &fixture.watch_root.join("notes"),
+            &device,
+            millis,
+            |_| false,
+        );
+        let state_db = fixture.runtime.state_db_mut();
+        (state_db.enqueue_download_from(&waits, "notes", now)).expect("a download");
+        let id = state_db
+            .create_decision(
+                crate::type_mismatch::DECISION_KIND,
+                crate::state_db::DecisionScope::Path,
+                Some(&path),
+                &crate::type_mismatch::question(&path, true, &[]),
+                &crate::type_mismatch::options(true),
+                &serde_json::json!({ "local": "directory", "cloud": "file" }),
+                now,
+            )
+            .expect("ask");
+        state_db
+            .resolve_decision(id, crate::type_mismatch::OPTION_KEEP_BOTH, now)
+            .expect("answer");
+        // The first round looks at the cloud, and a later one does what the answer says.
+        for _ in 0..4 {
+            (fixture.runtime.apply_resolved_decisions(now)).expect("apply");
+        }
+
+        let names = std::fs::read_dir(&fixture.watch_root)
+            .expect("the root")
+            .flatten();
+        let names = names.map(|entry| entry.file_name().to_string_lossy().into_owned());
+        let copies: Vec<_> = names.filter(|name| name.contains("~conflict-")).collect();
+        assert_eq!(copies, [format!("Notes~conflict-{device}-{millis}-2")]);
     }
 
     /// The tree under `root` as sync sees it: a folder as `name/`, a

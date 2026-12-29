@@ -6692,8 +6692,9 @@ fn work_under_a_folder_whose_capitals_wait((old, new): (&str, &str), looks_queue
         (Path::new(old).join("c.txt"), PendingIntentKind::Delete),
     ];
     if looks_queued {
-        expected.extend(looks);
-        expected.sort_by_key(|(path, kind)| (path.clone(), format!("{kind:?}")));
+        // The save of a file whose look waits joins that look.
+        expected[0].1 = PendingIntentKind::Upload;
+        expected.push(looks[1].clone());
     }
     tick_with_workers_until(&mut device, &waker, |device| {
         held(device).len() == expected.len()

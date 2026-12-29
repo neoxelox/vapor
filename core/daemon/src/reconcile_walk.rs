@@ -583,8 +583,8 @@ impl ReconcileWalker {
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let copy = crate::conflict::conflict_copy_path(wanted, &self.device_id, millis, |path| {
-            path.exists() || crate::name_collision::colliding_local_path(path).is_some()
+        let copy = crate::conflict::conflict_copy_path(wanted, &self.device_id, millis, |copy| {
+            crate::conflict::is_taken(copy, state_db)
         });
         // The local file that holds the name was seen in this slice. In a
         // root that is another folder now, it is no file of the profile. A
@@ -903,7 +903,13 @@ impl ReconcileWalker {
                 }
             }
         }
-        let copy = match crate::conflict::rename_to_a_copy(aside, &original, &self.device_id, now) {
+        let copy = match crate::conflict::rename_to_a_copy(
+            aside,
+            &original,
+            &self.device_id,
+            now,
+            Some(&*state_db),
+        ) {
             Ok(copy) => copy,
             Err(error) => {
                 crate::logging::warning(
@@ -5340,6 +5346,44 @@ mod tests {
         );
     }
 
+    /// A download waits under the name that the copy of the file set aside would get, but
+    /// for the capitals. A disk can take the two for one, so the copy gets another one.
+    #[test]
+    fn a_file_set_aside_gets_no_copy_name_that_waits_for_a_download() {
+        let mut fixture = Fixture::new();
+        let original = fixture.local_root.join("plan.md");
+        std::fs::write(&original, b"what the download put here").expect("seed");
+        let aside = crate::conflict::aside_path(&original, "dev-1-1");
+        std::fs::write(&aside, b"an edit").expect("seed");
+        let mut walker = ReconcileWalker::new(&fixture.local_root, &fixture.local_root, None)
+            .with_device_id("dev");
+        let wanted = fixture.local_root.join("Plan.md");
+        let comes_down =
+            crate::conflict::conflict_copy_path(&wanted, "dev", 1_750_000_000_000, |_| false);
+        fixture
+            .state_db
+            .enqueue_download_from(&comes_down, "Plan.md", ts(0))
+            .expect("the walk queued it");
+        let is_done = (0..64).any(|_| {
+            let step = walker.process(
+                fixture.provider.clone(),
+                &ProviderCallMode::Inline,
+                SyncMode::TwoWay,
+                &mut fixture.state_db,
+                8,
+                ts(0),
+                &|| true,
+            );
+            step.expect("walk step")
+        });
+        assert!(is_done);
+        let is_a_copy = |name: &String| name.contains("~conflict-");
+        let copies: Vec<_> = (names_in(&fixture.local_root).into_iter())
+            .filter(is_a_copy)
+            .collect();
+        assert_eq!(copies, ["plan~conflict-dev-1750000000000-2.md"]);
+    }
+
     /// Adopts the local root, then puts another, empty folder where it
     /// is: the disk of the root left, and another one came at its path.
     fn swap_the_adopted_local_root(fixture: &mut Fixture) {
@@ -7385,6 +7429,49 @@ mod tests {
             }],
             "the second look pairs the cloud folder with the folder of this device"
         );
+    }
+
+    /// The other order: the local file is about to get the name of a conflict copy, and its
+    /// upload waits under that name. The colliding cloud file of the same millisecond comes
+    /// down under another one.
+    #[test]
+    fn a_colliding_cloud_file_gets_no_name_that_a_local_file_is_about_to_get() {
+        let mut fixture = Fixture::new();
+        let here = fixture.local_root.join("Readme.md");
+        std::fs::write(&here, b"upper").expect("seed");
+        if std::fs::symlink_metadata(fixture.local_root.join("readme.md")).is_err() {
+            // This disk holds both names, so nothing collides.
+            return;
+        }
+        let about_to_get =
+            crate::conflict::conflict_copy_path(&here, "dev", 1_750_000_000_000, |_| false);
+        fixture
+            .state_db
+            .enqueue_intent(&about_to_get, PendingIntentKind::Upload, ts(0))
+            .expect("the upload of the copy");
+        let provider: Arc<dyn Provider> = Arc::new(ListingProvider {
+            entries: vec![remote_file("Readme.md", 5), remote_file("readme.md", 5)],
+        });
+        let mut walker = ReconcileWalker::new(&fixture.local_root, &fixture.local_root, None)
+            .with_device_id("dev");
+        let is_done = (0..64).any(|_| {
+            let step = walker.process(
+                provider.clone(),
+                &ProviderCallMode::Inline,
+                SyncMode::TwoWay,
+                &mut fixture.state_db,
+                8,
+                ts(0),
+                &|| true,
+            );
+            step.expect("walk step")
+        });
+        assert!(is_done);
+        let (copy, _) = (fixture.state_db.name_alias("readme.md"))
+            .expect("query")
+            .expect("the alias is recorded");
+        let key = |path: &Path| crate::name_collision::widest_fold(&path.to_string_lossy());
+        assert_ne!(key(&copy), key(&about_to_get));
     }
 
     #[test]

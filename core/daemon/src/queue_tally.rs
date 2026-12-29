@@ -102,6 +102,12 @@ impl QueueTally {
         self.drop_size(id);
     }
 
+    pub fn all_went(&mut self, ids: impl IntoIterator<Item = i64>) {
+        for id in ids {
+            self.went(id);
+        }
+    }
+
     /// The try of a row failed, and it waits for the next one.
     pub fn failed(&mut self, id: i64) {
         self.failed.insert(id);
