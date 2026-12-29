@@ -268,12 +268,17 @@ jobs:
       # launchd: it installs a real LaunchAgent, so that phase is meant
       # for disposable runners like this one; contributors run plain
       # ./scripts/e2e.sh locally. See docs/development/e2e-verification.md.
+      # A scenario mostly waits. With 32 at a time the four cores of the
+      # Linux runner were idle for two thirds of the run, and it took 137
+      # seconds and not 877 with one for each core. No scenario got slower.
       - name: Run e2e verification
         if: steps.scope.outputs.mode == 'full'
         shell: bash
         run: |
           if [[ "${{ matrix.scope }}" == "full" ]]; then
             ./scripts/e2e.sh --full
+          elif [[ "$RUNNER_OS" == "Linux" ]]; then
+            ./scripts/e2e.sh --jobs 32
           else
             ./scripts/e2e.sh
           fi

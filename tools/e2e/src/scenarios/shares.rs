@@ -18,7 +18,7 @@ use crate::scenario::{
     write_file,
 };
 use crate::scenarios::disks::trash_entry_of;
-use crate::share::{Protocol, Share, Turn};
+use crate::share::{Protocol, Share};
 use crate::wait;
 use crate::{Failure, ensure};
 
@@ -109,11 +109,11 @@ fn save_in_place(mut file: &fs::File, text: &[u8]) -> Result<(), Failure> {
 
 /// Two devices with one cloud folder on each share, a mount for each of them,
 /// and a profile for each share. No daemon runs yet.
-fn two_devices(ctx: &Ctx, turn: &Turn, other: &Home) -> Result<Vec<Pair>, Failure> {
+fn two_devices(ctx: &Ctx, other: &Home) -> Result<Vec<Pair>, Failure> {
     let mut pairs = Vec::new();
     let (mut firsts, mut seconds) = (Vec::new(), Vec::new());
     for (id, protocol) in [("smb", Protocol::Smb), ("nfs", Protocol::Nfs)] {
-        let mut share = Share::create(turn, &ctx.sandbox.root, protocol)?;
+        let mut share = Share::create(&ctx.sandbox.root, protocol)?;
         let of_the_second = share.for_a_second_device()?;
         let pair = Pair {
             id: id.to_string(),
@@ -141,10 +141,8 @@ fn two_devices(ctx: &Ctx, turn: &Turn, other: &Home) -> Result<Vec<Pair>, Failur
 }
 
 fn share_two_devices(ctx: &mut Ctx) -> Result<(), Failure> {
-    // Dropped after the shares, also when a step fails.
-    let turn = Turn::take();
     let other = ctx.new_home("second")?;
-    let pairs = two_devices(ctx, &turn, &other)?;
+    let pairs = two_devices(ctx, &other)?;
     ctx.start_daemon()?;
     const FILES: [&str; 8] = [
         "held.txt",
@@ -332,7 +330,6 @@ fn share_two_devices(ctx: &mut Ctx) -> Result<(), Failure> {
     for pair in pairs {
         ctx.keep_alive(Box::new(pair.share));
     }
-    ctx.keep_alive(Box::new(turn));
     Ok(())
 }
 
@@ -342,10 +339,8 @@ fn share_two_devices(ctx: &mut Ctx) -> Result<(), Failure> {
 /// the daemons check their roots.
 fn share_with_many_files(ctx: &mut Ctx) -> Result<(), Failure> {
     const FILES: usize = 100;
-    // Dropped after the shares, also when a step fails.
-    let turn = Turn::take();
     let other = ctx.new_home("second")?;
-    let pairs = two_devices(ctx, &turn, &other)?;
+    let pairs = two_devices(ctx, &other)?;
     let name = |n: usize| format!("file-{n:03}.txt");
     ctx.start_daemon()?;
     for pair in &pairs {
@@ -422,7 +417,6 @@ fn share_with_many_files(ctx: &mut Ctx) -> Result<(), Failure> {
     for pair in pairs {
         ctx.keep_alive(Box::new(pair.share));
     }
-    ctx.keep_alive(Box::new(turn));
     Ok(())
 }
 
@@ -551,14 +545,12 @@ fn two_versions_meet_at(ctx: &mut Ctx, file: &Path) {
 }
 
 fn share_claims(ctx: &mut Ctx) -> Result<(), Failure> {
-    // Dropped after the shares, also when a step fails.
-    let turn = Turn::take();
     let mut profiles = Vec::new();
     for (id, protocol) in [("smb", Protocol::Smb), ("nfs", Protocol::Nfs)] {
         profiles.push(OnAShare {
             id: id.to_string(),
             local: ctx.sandbox.root.join(format!("local-{id}")),
-            share: Share::create(&turn, &ctx.sandbox.root, protocol)?,
+            share: Share::create(&ctx.sandbox.root, protocol)?,
         });
     }
     for p in &profiles {
@@ -909,7 +901,6 @@ fn share_claims(ctx: &mut Ctx) -> Result<(), Failure> {
     for p in profiles {
         ctx.keep_alive(Box::new(p.share));
     }
-    ctx.keep_alive(Box::new(turn));
     Ok(())
 }
 

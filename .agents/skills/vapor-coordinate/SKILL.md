@@ -510,7 +510,8 @@ are shared, and the brief says so:
   guest run needs its lane and the Mac has the memory, and a script that
   takes both lanes (`e2e`, `soak`, `perf`, `release`) runs alone
   (`AGENTS.md` §8.4; owner, 2026-12-24). A run of `e2e` against Google
-  Drive is a build job (coordinator, 2026-12-25). So the workers need no
+  Drive is a build job (coordinator, 2026-12-25), and so is one of ten
+  scenarios at most by name (coordinator, 2026-12-29). So the workers need no
   queue script. A job
   that waits names the one it waits for. That is "queued", not "blocked".
   A commit checks and compiles only what it changes and runs no test, and

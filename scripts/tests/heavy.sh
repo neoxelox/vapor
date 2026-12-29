@@ -1065,7 +1065,16 @@ STAND_IN
   entry scripts/perf.sh --rounds 2 --only changes; is_a_job "guest build" "<--rounds><2><--only><changes>"
   entry scripts/release.sh --previous "$here/the last.pkg"
   is_a_job "guest build" "<--previous><$here/the last.pkg>"
-  entry scripts/e2e.sh --only S01 --keep; is_a_job "guest build" "<--only><S01><--keep>"
+  # The whole suite runs alone, and up to ten scenarios by name do not.
+  entry scripts/e2e.sh; is_a_job "guest build" ""
+  entry scripts/e2e.sh --only S01 --keep; is_a_job build "<--only><S01><--keep>"
+  entry scripts/e2e.sh --keep --only=S1,S2,S3,S4,S5,S6,S7,S8,S9,S10
+  is_a_job build "<--keep><--only=S1,S2,S3,S4,S5,S6,S7,S8,S9,S10>"
+  entry scripts/e2e.sh --only S1,S2,S3,S4,S5,S6,S7,S8,S9,S10,S11
+  is_a_job "guest build" "<--only><S1,S2,S3,S4,S5,S6,S7,S8,S9,S10,S11>"
+  entry scripts/e2e.sh --only S1,S2,S3,S4,S5 --only=S6,S7,S8,S9,S10,S11
+  is_a_job "guest build" "<--only><S1,S2,S3,S4,S5><--only=S6,S7,S8,S9,S10,S11>"
+  entry scripts/e2e.sh --only S01 --full; is_a_job "guest build" "<--only><S01><--full>"
   entry scripts/e2e.sh --sandbox; is_a_job "guest build" "<--sandbox>"
   entry scripts/e2e.sh -- run; is_a_job "guest build" "<--><run>"
   # Only the plain run against Google Drive waits for the network.

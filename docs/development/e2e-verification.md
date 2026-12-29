@@ -170,7 +170,7 @@ Two obligations when Tier E2E applies:
 ./scripts/e2e.sh --full                # add the launchd round-trip (disposable runners only)
 ./scripts/e2e.sh --sandbox             # manual sandbox: provision + leave a daemon running
 ./scripts/e2e.sh --sandbox-stop        # stop and remove every manual sandbox
-./scripts/e2e.sh --jobs 1              # one scenario at a time (default: one per core, three per core on a virtual Mac, three for Google Drive)
+./scripts/e2e.sh --jobs 1              # one scenario at a time (default: one per core, six per core on a virtual Mac, three for Google Drive)
 ```
 
 Scenarios run several at a time. Each has its own sandbox, runtime
@@ -188,16 +188,20 @@ queue starts with the launchd round-trip when `--full` asks for it
 own), then the scenarios the previous run found longest, read from the
 last report, so the tail is the slowest scenario and not the sum. A run
 with no earlier report, as on a CI runner, starts with the longest ones
-by a list in `tools/e2e/src/runner.rs`.
+by a list in `tools/e2e/src/runner.rs`. A long scenario that is missing in
+that list starts late and keeps the run open alone, so the run names it at
+its end: add it to the list. The Linux job of CI runs 32 at a time, because
+no person works on that machine: measured on 2026-12-27, all 204 scenarios
+took 137 seconds there, and 877 with one for each core.
 The default suite takes about as long as its slowest scenario, a
 little over a minute on a twelve-core laptop and under two in a
 container, against nine and a half in sequence; the summary line
 reports wall time. A scenario is mostly a daemon waiting on its own
 timers, so one per core leaves the host far from saturated. On a
 virtual Mac, a guest or a GitHub-hosted runner, no person works, so the
-harness starts three per core there. In a guest with four cores 194
-scenarios took 322 s that way, with 26% of the CPU used on average and
-82% at most.
+harness starts six per core there. In a guest with four cores and three
+per core, 194 scenarios took 322 s, with 26% of the CPU used on average
+and 82% at most.
 
 A scenario has one line when it starts and one with its verdict when it
 ends; one that is skipped has only the second. In a run that hangs, the
@@ -260,8 +264,9 @@ scenario with the need `disk-image` or `disk` never runs on a
 contributor's Mac. The need `share` is the same: the machine serves a
 folder to itself over SMB and NFS, with an account of its own, and mounts
 it (`tools/e2e/src/share.rs`). The servers are the ones of the whole
-machine too, so one scenario at a time has shares, and another one waits
-for its turn.
+machine too. Scenarios with shares run side by side, so none of them stops
+a server that runs: that would take the shares of the others away. Only
+the change of a server's settings takes turns.
 It runs on a virtual one: a guest of Tier VM or a GitHub-hosted runner.
 From a Mac:
 
@@ -1034,7 +1039,7 @@ Discipline rules:
 | Tier | Entry point | Gate | Proves |
 |---|---|---|---|
 | Tier 1 | `./scripts/test.sh` | every PR | module + composed correctness, in-process |
-| Tier E2E | `./scripts/e2e.sh` | every PR (all three OS jobs; `--full` on macOS) + locally for runtime-affecting changes | the shipped binaries work black-box, end to end |
+| Tier E2E | `./scripts/e2e.sh` | every PR (all three OS jobs; `--full` on macOS) + locally the scenarios of a runtime-affecting change, by name | the shipped binaries work black-box, end to end |
 | Tier 2 | `./scripts/perf.sh` | release pipeline + on demand | the property tests at 4 000 cases each, one soak cell with the SLO checks asserted on its report, and what a user waits for, each figure against a measured budget |
 | Tier S | `./scripts/soak.sh` | release pipeline + on demand | six cells: five of churn with faults, and the rounds of a person; nothing lost, both trees converged (`soak-testing.md`) |
 
