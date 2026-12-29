@@ -78,6 +78,7 @@ pub mod self_write_cache;
 pub mod singleton;
 pub mod spelling_waits;
 pub mod state_db;
+mod state_migrations;
 pub mod statistics;
 pub mod storm;
 pub mod sync_directories;

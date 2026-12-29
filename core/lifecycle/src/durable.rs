@@ -28,9 +28,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::auto_launch::JsonFileError;
 
-/// Bump on any incompatible shape change. Pre-GA, a file with a newer
-/// version than this build understands is a hard error rather than a
-/// silent reset: resetting could un-pause a crash-looping daemon.
+/// Bump on any incompatible shape change, together with the way from each
+/// published version (`tests/published.rs`). A file with a newer version than
+/// this build understands is a hard error rather than a silent reset:
+/// resetting could un-pause a crash-looping daemon.
 pub const LIFECYCLE_STATE_SCHEMA_VERSION: u32 = 1;
 
 /// The durable lifecycle document. The keys are camelCase, like every

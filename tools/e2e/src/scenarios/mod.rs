@@ -19,6 +19,7 @@ pub mod shares;
 pub mod structure;
 pub mod sync;
 pub mod uninstall;
+pub mod updates;
 
 pub fn all() -> Vec<Scenario> {
     let mut list = Vec::new();
@@ -37,6 +38,7 @@ pub fn all() -> Vec<Scenario> {
     list.extend(shares::scenarios());
     list.extend(local_shares::scenarios());
     list.extend(uninstall::scenarios());
+    list.extend(updates::scenarios());
     // Stable run order: S scenarios by their number, then the R phase.
     list.sort_by_key(|scenario| {
         (

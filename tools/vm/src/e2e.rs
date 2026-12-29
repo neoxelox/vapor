@@ -22,6 +22,10 @@ use crate::runner::{self, Paths};
 /// them and the stage has them for the guests.
 pub const BINARIES: [&str; 3] = ["vapor-e2e", "vapor", "vapord"];
 
+/// The folder of the stage, next to the binaries, with the states that the
+/// published versions left.
+pub const RECORDED: &str = "published";
+
 /// The names of the evidence in the directory of a run or a scenario.
 const REPORT: &str = "e2e-report.json";
 const OUTPUT: &str = "e2e-output.txt";
@@ -172,8 +176,11 @@ pub fn in_guest(
     let binaries = BINARIES
         .map(|name| format!("'{stage}/e2e/{name}'"))
         .join(" ");
+    let recorded = vapor_e2e::scenarios::updates::RECORDED;
     guest.sh_ok(&format!(
-        "mkdir -p \"{root}/target/debug\" && cp {binaries} \"{root}/target/debug/\""
+        "mkdir -p \"{root}/target/debug\" \"{root}/{recorded}\" && \
+         cp {binaries} \"{root}/target/debug/\" && \
+         cp -R '{stage}/e2e/{RECORDED}/.' \"{root}/{recorded}/\""
     ))?;
     let output = guest.sh_within(
         &format!(

@@ -631,6 +631,18 @@ impl Ctx {
         settle_queue(&db, &format!("profile '{id}'"), SETTLE_QUIET, timeout)
     }
 
+    /// The same for a profile of another home.
+    pub fn settle_home_profile(
+        &self,
+        home: &Home,
+        id: &str,
+        timeout: Duration,
+    ) -> Result<(), Failure> {
+        let db = StateDb::at(&home.profile_state_db(id));
+        let whose = format!("profile '{id}' of home '{}'", home.label);
+        settle_queue(&db, &whose, SETTLE_QUIET, timeout)
+    }
+
     /// Waits until the file exists (any kind).
     pub fn wait_exists(&self, path: &Path, timeout: Duration) -> Result<(), Failure> {
         wait::wait_until(timeout, &format!("{} to exist", path.display()), || {

@@ -25,7 +25,7 @@ Compatibility rules for app, daemon, shared contracts, and persisted schema acro
 | N | N-1 | N-1 compatible | migrated by the daemon of N at its first start |
 | N-1 | N | N-1 compatible | migrated already |
 
-`N` denotes latest stable release line. The `|N - M| <= 1` rule for the app-vs-daemon skew is enforced at the IPC handshake layer; concrete handshake mechanics (fail-closed `IncompatibleVersion`, default-on-unknown-field, payload bounds) live in `docs/architecture/ipc-contracts.md`. The state database of each published version since `1.0.0-alpha.2` is carried over (`docs/architecture/state-schema-migrations.md`). Until now each one has the same schema, 18, so there is no migration in the code yet. The first change of the schema brings it.
+`N` denotes latest stable release line. The `|N - M| <= 1` rule for the app-vs-daemon skew is enforced at the IPC handshake layer; concrete handshake mechanics (fail-closed `IncompatibleVersion`, default-on-unknown-field, payload bounds) live in `docs/architecture/ipc-contracts.md`. The state database of each published version since `1.0.0-alpha.2` is carried over (`docs/architecture/state-schema-migrations.md`). Each one has the schema 18 until now, so the list of migrations is empty.
 
 ## Upgrade flow expectations
 

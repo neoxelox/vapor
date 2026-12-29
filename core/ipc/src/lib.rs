@@ -7,7 +7,7 @@
 //! requests, `{outcome, value}` responses; not JSON-RPC) framed with a
 //! `u32` little-endian length prefix. The same handshake / skew
 //! discipline applies on every transport (UDS on Unix, named pipe on
-//! Windows once it ships). Pre-GA the schema-skew tolerance is
+//! Windows once it ships). The schema-skew tolerance is
 //! `|app - daemon| <= 1`.
 //!
 //! This crate ships:

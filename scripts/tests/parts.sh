@@ -45,6 +45,8 @@ case_each_file_has_its_parts() {
   expect_parts D core/shared/src/paths.rs "crate vapor-shared" "script parts"
   expect_parts M core/shared/src/constants.rs "crate vapor-shared" "reader vapor-daemon" "script parts"
   expect_parts M tools/fuzz/corpus/frame/a.bin "crate vapor-fuzz"
+  expect_parts A core/daemon/tests/published/1.0.0-alpha.2/vapor-dir/vapor.json \
+    "crate vapor-daemon" "reader vapor-lifecycle" app
   expect_parts M core/cli/Cargo.toml "crate vapor-cli" deny "reader vapor-notices"
   expect_parts M deny.toml deny "reader vapor-notices"
   expect_parts M docs/architecture/data-flow.md docs
@@ -102,6 +104,7 @@ for source in sys.stdin.read().split("\0")[:-1]:
 # Each source file that builds such a path when it runs is in this list,
 # with one path that it reads.
 readers='core/daemon/build.rs VERSION
+core/lifecycle/tests/published.rs core/daemon/tests/published/1.0.0-alpha.2/vapor-dir/state/lifecycle.json
 tools/e2e/src/drive.rs .github/workflows/test.yml
 tools/fuzz/tests/replay.rs scripts/fuzz.sh
 tools/notices/src/lib.rs deny.toml

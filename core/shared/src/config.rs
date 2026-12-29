@@ -46,7 +46,7 @@ pub struct VaporConfig {
     pub post_ignore_rules: Vec<String>,
     pub language: String,
     pub timeline_limit: i64,
-    /// Provider selection: `filesystem` (default pre-GA) or
+    /// Provider selection: `filesystem` (the default) or
     /// `gdrive`. When `filesystem` is selected,
     /// `cloud_root` is reinterpreted as an absolute local
     /// directory that plays the cloud role.

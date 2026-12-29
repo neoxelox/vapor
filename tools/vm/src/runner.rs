@@ -305,6 +305,29 @@ pub(crate) fn stage_e2e(paths: &Paths) -> Result<(), Failure> {
             fs::copy(&binary, e2e.join(name))?;
         }
     }
+    let recorded = e2e.join(e2e::RECORDED);
+    if recorded.exists() {
+        fs::remove_dir_all(&recorded)?;
+    }
+    copy_folder(
+        &paths
+            .repo_root
+            .join(vapor_e2e::scenarios::updates::RECORDED),
+        &recorded,
+    )
+}
+
+fn copy_folder(from: &Path, to: &Path) -> Result<(), Failure> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_folder(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
     Ok(())
 }
 

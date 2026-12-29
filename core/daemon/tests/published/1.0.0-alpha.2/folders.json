@@ -1,0 +1,377 @@
+{
+ "away": {
+  "cloud": {
+   "files": {
+    ".vapor-root": {
+     "modifiedAtMs": 1798537899595,
+     "text": "{\n  \"rootId\": \"a1f8dc03e7ab7d2001eca4dab3a05e96\",\n  \"createdAtMs\": 1798537899595,\n  \"createdBy\": \"manageds-virtual-machine-5a0k\"\n}"
+    },
+    "letter.txt": {
+     "modifiedAtMs": 1798537902376,
+     "tag": "manageds-virtual-machine-5a0k-p378ce56a-op3-a0-t1798537902374",
+     "text": "a letter\n"
+    }
+   },
+   "folder": "CloudDrive/Away"
+  },
+  "local": {
+   "files": {},
+   "folder": "Away"
+  }
+ },
+ "camera": {
+  "cloud": {
+   "files": {
+    ".vapor-root": {
+     "modifiedAtMs": 1798537899558,
+     "text": "{\n  \"rootId\": \"8f8bde20a7b182485232774715ee070e\",\n  \"createdAtMs\": 1798537899557,\n  \"createdBy\": \"manageds-virtual-machine-5a0k\"\n}"
+    },
+    "picture-00.txt": {
+     "modifiedAtMs": 1798537900377,
+     "tag": "manageds-virtual-machine-5a0k-p89e8b951-op2-a0-t1798537900372",
+     "text": "picture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\n"
+    },
+    "picture-01.txt": {
+     "modifiedAtMs": 1798537900377,
+     "tag": "manageds-virtual-machine-5a0k-p89e8b951-op3-a0-t1798537900372",
+     "text": "picture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\n"
+    },
+    "picture-02.txt": {
+     "modifiedAtMs": 1798537900377,
+     "tag": "manageds-virtual-machine-5a0k-p89e8b951-op4-a0-t1798537900372",
+     "text": "picture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\n"
+    }
+   },
+   "folder": "CloudDrive/Camera"
+  },
+  "local": {
+   "files": {
+    ".vapor-root": {
+     "modifiedAtMs": 1798537899558,
+     "text": "{\n  \"rootId\": \"2088d63a32567a3d2f9fe9ba25f515aa\",\n  \"createdAtMs\": 1798537899557,\n  \"createdBy\": \"manageds-virtual-machine-5a0k\"\n}"
+    },
+    "picture-00.txt": {
+     "modifiedAtMs": 1798537899907,
+     "text": "picture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\npicture 0\n"
+    },
+    "picture-01.txt": {
+     "modifiedAtMs": 1798537899907,
+     "text": "picture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\npicture 1\n"
+    },
+    "picture-02.txt": {
+     "modifiedAtMs": 1798537899907,
+     "text": "picture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\npicture 2\n"
+    }
+   },
+   "folder": "Camera"
+  }
+ },
+ "home": {
+  "cloud": {
+   "files": {
+    ".vapor-root": {
+     "modifiedAtMs": 1798537899557,
+     "text": "{\n  \"rootId\": \"9da6b7d2bab4fc7c77a0b5cee2343ae3\",\n  \"createdAtMs\": 1798537899557,\n  \"createdBy\": \"manageds-virtual-machine-5a0k\"\n}"
+    },
+    ".vapor-tmp-manageds-virtual-machine-5a0k-p4ea14058-op84-a0-t1798537961606": {
+     "bytes": 28457638,
+     "modifiedAtMs": 1798537969847
+    },
+    ".vapor-tmp-manageds-virtual-machine-5a0k-p4ea14058-op85-a0-t1798537962005": {
+     "modifiedAtMs": 1798537962137,
+     "text": ""
+    },
+    ".vapor-tmp-manageds-virtual-machine-5a0k-p4ea14058-op86-a0-t1798537962005": {
+     "modifiedAtMs": 1798537962139,
+     "text": ""
+    },
+    ".vapor/cloud-trash/2026-12-29/notes/01/note-00001.txt": {
+     "modifiedAtMs": 1798537900747,
+     "tag": "manageds-virtual-machine-5a0k-p4ea14058-op6-a0-t1798537900728",
+     "text": "note 1\nnote 1\n"
+    },
+    ".vapor/cloud-trash/2026-12-29/notes/03/note-00003.txt": {
+     "modifiedAtMs": 1798537900747,
+     "tag": "manageds-virtual-machine-5a0k-p4ea14058-op8-a0-t1798537900728",
+     "text": "note 3\nnote 3\nnote 3\nnote 3\n"
+    },
+    ".vapor/cloud-trash/2026-12-29/notes/05/note-00005.txt": {
+     "modifiedAtMs": 1798537900747,
+     "tag": "manageds-virtual-machine-5a0k-p4ea14058-op10-a0-t1798537900728",
+     "text": "note 5\nnote 5\nnote 5\nnote 5\nnote 5\nnote 5\n"
+    },
+    ".vapor/cloud-trash/2026-12-29/notes/07/note-00007.txt": {
+     "modifiedAtMs": 1798537900747,
+     "tag": "manageds-virtual-machine-5a0k-p4ea14058-op12-a0-t1798537900728",
+     "text": "note 7\nnote 7\nnote 7\nnote 7\nnote 7\nnote 7\nnote 7\nnote 7\n"
+    },
+    ".vapor/cloud-trash/2026-12-29/notes/09/note-00009.txt": {
+     "modifiedAtMs": 1798537900748,
+     "tag": "manageds-virtual-machine-5a0k-p4ea14058-op14-a0-t1798537900728",
+     "text": "note 9\nnote 9\nnote 9\nnote 9\nnote 9\nnote 9\nnote 9\nnote 9\nnote 9\nnote 9\n"
+    },
+    ".vaporignore": {
+     "modifiedAtMs": 1798537907025,
+     "tag": "manageds-virtual-machine-5a0k-p4ea14058-op56-a0-t1798537907021",
+     "text": "drafts/\n"
+    },
+    "drafts/secret.key": {
+     "modifiedAtMs": 1798537900747,
+     "tag": "manageds-virtual-machine-5a0k-p4ea14058-op4-a0-t1798537900728",
+     "text": "a file that a rule hides later\n"
+    },
+    "film-4.bin": {
+     "bytes": 40000000,
+     "modifiedAtMs": 1798537960881
+    },
+    "notes/10/note-00010.txt": {
+     "modifiedAtMs": 1798537899904,
+     "text": "note 10\nnote 10\nnote 10\nnote 10\nnote 10\nnote 10\nnote 10\nnote 10\nnote 10\nnote 10\nnote 10\n"
+    },
+    "notes/11/note-00011.txt": {
+     "modifiedAtMs": 1798537900754,
+     "tag": "manageds-virtual-machine-5a0k-p4ea14058-op16-a0-t1798537900728",
+     "text": "note 11\nnote 11\nnote 11\nnote 11\nnote 11\nnote 11\nnote 11\nnote 11\nnote 11\nnote 11\nnote 11\nnote 11\n"
+    },
+    "notes/12/note-00012.txt": {
+     "modifiedAtMs": 1798537899905,
+     "text": "note 12\nnote 12\nnote 12\nnote 12\nnote 12\nnote 12\nnote 12\nnote 12\nnote 12\nnote 12\nnote 12\nnote 12\nnote 12\n"
+    },
+    "notes/13/note-00013.txt": {
+     "modifiedAtMs": 1798537900754,
+     "tag": "manageds-virtual-machine-5a0k-p4ea14058-op18-a0-t1798537900728",
+     "text": "note 13\nnote 13\nnote 13\nnote 13\nnote 13\nnote 13\nnote 13\nnote 13\nnote 13\nnote 13\nnote 13\nnote 13\nnote 13\nnote 13\n"
+    },
+    "notes/14/note-00014.txt": {
+     "modifiedAtMs": 1798537899905,
+     "text": "note 14\nnote 14\nnote 14\nnote 14\nnote 14\nnote 14\nnote 14\nnote 14\nnote 14\nnote 14\nnote 14\nnote 14\nnote 14\nnote 14\nnote 14\n"
+    },
+    "notes/15/note-00015.txt": {
+     "modifiedAtMs": 1798537900755,
+     "tag": "manageds-virtual-machine-5a0k-p4ea14058-op20-a0-t1798537900728",
+     "text": "note 15\nnote 15\nnote 15\nnote 15\nnote 15\nnote 15\nnote 15\nnote 15\nnote 15\nnote 15\nnote 15\nnote 15\nnote 15\nnote 15\nnote 15\nnote 15\n"
+    },
+    "notes/16/note-00016.txt": {
+     "modifiedAtMs": 1798537899905,
+     "text": "note 16\nnote 16\nnote 16\nnote 16\nnote 16\nnote 16\nnote 16\nnote 16\nnote 16\nnote 16\nnote 16\nnote 16\nnote 16\nnote 16\nnote 16\nnote 16\nnote 16\n"
+    },
+    "notes/17/note-00017.txt": {
+     "modifiedAtMs": 1798537900759,
+     "tag": "manageds-virtual-machine-5a0k-p4ea14058-op22-a0-t1798537900728",
+     "text": "note 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\n"
+    },
+    "notes/18/note-00018.txt": {
+     "modifiedAtMs": 1798537899905,
+     "text": "note 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\n"
+    },
+    "notes/19/note-00019.txt": {
+     "modifiedAtMs": 1798537900760,
+     "tag": "manageds-virtual-machine-5a0k-p4ea14058-op24-a0-t1798537900728",
+     "text": "note 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\n"
+    },
+    "notes/20/note-00020.txt": {
+     "modifiedAtMs": 1798537899906,
+     "text": "note 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\n"
+    },
+    "notes/21/note-00021.txt": {
+     "modifiedAtMs": 1798537900760,
+     "tag": "manageds-virtual-machine-5a0k-p4ea14058-op26-a0-t1798537900728",
+     "text": "note 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\n"
+    },
+    "notes/22/note-00022.txt": {
+     "modifiedAtMs": 1798537899906,
+     "text": "note 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\n"
+    },
+    "notes/23/note-00023.txt": {
+     "modifiedAtMs": 1798537900761,
+     "tag": "manageds-virtual-machine-5a0k-p4ea14058-op28-a0-t1798537900745",
+     "text": "note 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\n"
+    },
+    "plan.txt": {
+     "modifiedAtMs": 1798537922670,
+     "tag": "manageds-virtual-machine-5a0k-p4ea14058-op3-a0-t1798537900728",
+     "text": "changed in the cloud folder\n"
+    },
+    "plan~conflict-manageds-virtual-machine-5a0k-1798537922690.txt": {
+     "modifiedAtMs": 1798537923859,
+     "tag": "manageds-virtual-machine-5a0k-p4ea14058-op76-a0-t1798537923852",
+     "text": "changed on this Mac\n"
+    },
+    "report/page.txt": {
+     "modifiedAtMs": 1798537922671,
+     "text": "a folder there\n"
+    }
+   },
+   "folder": "CloudDrive/Vapor"
+  },
+  "local": {
+   "files": {
+    ".vapor-root": {
+     "modifiedAtMs": 1798537899557,
+     "text": "{\n  \"rootId\": \"a71feb5f4fa2474461e6b53413ae8cf9\",\n  \"createdAtMs\": 1798537899557,\n  \"createdBy\": \"manageds-virtual-machine-5a0k\"\n}"
+    },
+    ".vapor-tmp-dl-manageds-virtual-machine-5a0k-p4ea14058-op87": {
+     "bytes": 26182428,
+     "modifiedAtMs": 1798537969846
+    },
+    ".vaporignore": {
+     "modifiedAtMs": 1798537906579,
+     "text": "drafts/\n"
+    },
+    "closed.txt": {
+     "cannotBeRead": true,
+     "modifiedAtMs": 1798537963936
+    },
+    "drafts/secret.key": {
+     "modifiedAtMs": 1798537899906,
+     "text": "a file that a rule hides later\n"
+    },
+    "film-1.bin": {
+     "bytes": 40000000,
+     "modifiedAtMs": 1798537960552
+    },
+    "film-2.bin": {
+     "bytes": 40000000,
+     "modifiedAtMs": 1798537960663
+    },
+    "film-3.bin": {
+     "bytes": 40000000,
+     "modifiedAtMs": 1798537960772
+    },
+    "notes/10/note-00010.txt": {
+     "modifiedAtMs": 1798537901956,
+     "tag": "manageds-virtual-machine-5a0k-p4ea14058-op15-a1-t1798537901952",
+     "text": "note 10\nnote 10\nnote 10\nnote 10\nnote 10\nnote 10\nnote 10\nnote 10\nnote 10\nnote 10\nnote 10\n"
+    },
+    "notes/11/note-00011.txt": {
+     "modifiedAtMs": 1798537963936,
+     "text": "one more version\n"
+    },
+    "notes/12/note-00012.txt": {
+     "modifiedAtMs": 1798537901956,
+     "tag": "manageds-virtual-machine-5a0k-p4ea14058-op17-a1-t1798537901952",
+     "text": "note 12\nnote 12\nnote 12\nnote 12\nnote 12\nnote 12\nnote 12\nnote 12\nnote 12\nnote 12\nnote 12\nnote 12\nnote 12\n"
+    },
+    "notes/13/note-00013.txt": {
+     "modifiedAtMs": 1798537899905,
+     "text": "note 13\nnote 13\nnote 13\nnote 13\nnote 13\nnote 13\nnote 13\nnote 13\nnote 13\nnote 13\nnote 13\nnote 13\nnote 13\nnote 13\n"
+    },
+    "notes/14/note-00014.txt": {
+     "modifiedAtMs": 1798537901956,
+     "tag": "manageds-virtual-machine-5a0k-p4ea14058-op19-a1-t1798537901952",
+     "text": "note 14\nnote 14\nnote 14\nnote 14\nnote 14\nnote 14\nnote 14\nnote 14\nnote 14\nnote 14\nnote 14\nnote 14\nnote 14\nnote 14\nnote 14\n"
+    },
+    "notes/15/note-00015.txt": {
+     "modifiedAtMs": 1798537899905,
+     "text": "note 15\nnote 15\nnote 15\nnote 15\nnote 15\nnote 15\nnote 15\nnote 15\nnote 15\nnote 15\nnote 15\nnote 15\nnote 15\nnote 15\nnote 15\nnote 15\n"
+    },
+    "notes/16/note-00016.txt": {
+     "modifiedAtMs": 1798537901956,
+     "tag": "manageds-virtual-machine-5a0k-p4ea14058-op21-a1-t1798537901952",
+     "text": "note 16\nnote 16\nnote 16\nnote 16\nnote 16\nnote 16\nnote 16\nnote 16\nnote 16\nnote 16\nnote 16\nnote 16\nnote 16\nnote 16\nnote 16\nnote 16\nnote 16\n"
+    },
+    "notes/17/note-00017.txt": {
+     "modifiedAtMs": 1798537899905,
+     "text": "note 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\nnote 17\n"
+    },
+    "notes/18/note-00018.txt": {
+     "modifiedAtMs": 1798537901957,
+     "tag": "manageds-virtual-machine-5a0k-p4ea14058-op23-a1-t1798537901952",
+     "text": "note 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\nnote 18\n"
+    },
+    "notes/19/note-00019.txt": {
+     "modifiedAtMs": 1798537899906,
+     "text": "note 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\nnote 19\n"
+    },
+    "notes/20/note-00020.txt": {
+     "modifiedAtMs": 1798537901957,
+     "tag": "manageds-virtual-machine-5a0k-p4ea14058-op25-a1-t1798537901952",
+     "text": "note 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\nnote 20\n"
+    },
+    "notes/21/note-00021.txt": {
+     "modifiedAtMs": 1798537899906,
+     "text": "note 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\nnote 21\n"
+    },
+    "notes/22/note-00022.txt": {
+     "modifiedAtMs": 1798537901957,
+     "tag": "manageds-virtual-machine-5a0k-p4ea14058-op27-a1-t1798537901952",
+     "text": "note 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\nnote 22\n"
+    },
+    "notes/23/note-00023.txt": {
+     "modifiedAtMs": 1798537899906,
+     "text": "note 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\nnote 23\n"
+    },
+    "plan.txt": {
+     "modifiedAtMs": 1798537923859,
+     "tag": "manageds-virtual-machine-5a0k-p4ea14058-op75-a0-t1798537923852",
+     "text": "changed in the cloud folder\n"
+    },
+    "plan~conflict-manageds-virtual-machine-5a0k-1798537922690.txt": {
+     "modifiedAtMs": 1798537922670,
+     "text": "changed on this Mac\n"
+    },
+    "report": {
+     "modifiedAtMs": 1798537922671,
+     "text": "a file here\n"
+    },
+    "waits-1.txt": {
+     "modifiedAtMs": 1798537963939,
+     "text": "waits 1\n"
+    },
+    "waits-2.txt": {
+     "modifiedAtMs": 1798537963939,
+     "text": "waits 2\n"
+    },
+    "waits-3.txt": {
+     "modifiedAtMs": 1798537963939,
+     "text": "waits 3\n"
+    },
+    "waits-4.txt": {
+     "modifiedAtMs": 1798537963939,
+     "text": "waits 4\n"
+    },
+    "waits-5.txt": {
+     "modifiedAtMs": 1798537963939,
+     "text": "waits 5\n"
+    },
+    "with\\backslash.txt": {
+     "modifiedAtMs": 1798537922671,
+     "text": "no sync path\n"
+    }
+   },
+   "folder": "Vapor"
+  }
+ },
+ "inbox": {
+  "cloud": {
+   "files": {
+    ".vapor-root": {
+     "modifiedAtMs": 1798537899574,
+     "text": "{\n  \"rootId\": \"e7fb733dacc81edeed501970eac0278f\",\n  \"createdAtMs\": 1798537899558,\n  \"createdBy\": \"manageds-virtual-machine-5a0k\"\n}"
+    },
+    "mail-00.txt": {
+     "modifiedAtMs": 1798537899907,
+     "text": "mail 0\n"
+    },
+    "mail-01.txt": {
+     "modifiedAtMs": 1798537899907,
+     "text": "mail 1\n"
+    },
+    "mail-02.txt": {
+     "modifiedAtMs": 1798537899907,
+     "text": "mail 2\n"
+    }
+   },
+   "folder": "CloudDrive/Inbox"
+  },
+  "local": {
+   "files": {
+    ".vapor-root": {
+     "modifiedAtMs": 1798537899574,
+     "text": "{\n  \"rootId\": \"49af0e820f62e5dd589f300e7835f29e\",\n  \"createdAtMs\": 1798537899558,\n  \"createdBy\": \"manageds-virtual-machine-5a0k\"\n}"
+    }
+   },
+   "folder": "Inbox"
+  }
+ }
+}

@@ -93,3 +93,32 @@ func whatWasNotifiedOutlivesTheAppAndAnOlderFileKeepsItsProfile() throws {
   #expect(!text.contains("uncountedFiles"))
   #expect(fixture.store.load() == memory)
 }
+
+/// What each published version wrote is what this build remembers after an
+/// update, and a write of this build keeps each of its keys.
+@Test
+func theMemoryOfEachPublishedVersionStays() throws {
+  let published = URL(fileURLWithPath: #filePath)
+    .appendingPathComponent("../../../../../core/daemon/tests/published").standardized
+  let files = try FileManager.default
+    .contentsOfDirectory(at: published, includingPropertiesForKeys: nil)
+    .map { $0.appendingPathComponent("vapor-dir/state/app.json") }
+    .filter { FileManager.default.fileExists(atPath: $0.path) }
+  #expect(!files.isEmpty)
+  for file in files {
+    let fixture = try MemoryFixture()
+    let written = try Data(contentsOf: file)
+    try written.write(to: fixture.fileURL)
+    let memory = fixture.store.load()
+    #expect(memory != AppMemory(), "\(file.path)")
+    fixture.store.save(memory)
+    let before = try #require(
+      try JSONSerialization.jsonObject(with: written) as? [String: NSObject])
+    let after = try #require(
+      try JSONSerialization.jsonObject(with: Data(contentsOf: fixture.fileURL))
+        as? [String: NSObject])
+    for (key, value) in before {
+      #expect(after[key] == value, "\(file.path): \(key)")
+    }
+  }
+}

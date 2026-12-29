@@ -155,15 +155,19 @@ Recovery verification:
 ## 4) State database set aside
 
 At its start the daemon found a state database that it cannot use: a
-damaged file, or a file of a newer schema version. Until the first
-migration ships, it is each other version. It moved the file
-aside and started with an empty one
+damaged file, or a file of a newer schema version, as after the install
+of an older Vapor. It moved the file aside and started with an empty one
 (`architecture/state-schema-migrations.md`).
+
+A file of an older schema version is no incident: an update carries the
+database over and leaves a copy of the old one, with the number of the
+older version in its name. The log then says "Carried the durable state
+DB of an older version over to this one".
 
 Detection:
 
 - The daemon log names both paths: an ERROR line for a damaged file,
-  an INFO line for another schema version (`vapor logs`).
+  an INFO line for a newer schema version (`vapor logs`).
 - Next to the database is a file `vapor.sqlite.corrupt-<ms>` or
   `vapor.sqlite.schema-v<n>-<ms>`.
 - `vapor status` shows a whole-scope reconcile.
