@@ -1052,6 +1052,12 @@ can put it back:
   it.
 - An upload of the file landed, and Vapor stopped before it stored that.
 
+One more case has a folder in it. The user moves a folder to a place where a rule
+hides one of its files, and the file leaves this device there. In the same moment
+another device moves the folder of the cloud out of that place. When Vapor hears of
+that before it has the answer to its own move, or stops between the two, the file
+goes to the trash of the cloud.
+
 A folder that got another name here and was then hidden, before the cloud had
 the new name, comes down again under the old one, next to the hidden folder.
 
@@ -1062,19 +1068,24 @@ every row, and the scan of the start takes the mark away from each file that
 is on both sides. So a removal that waited in the queue is undone too, and a
 file that got another name before the stop can be here under both names.
 
-The rows of a folder that moved get a pass too, because a rule can hide the
-new name. That pass asks the rules in force, and every other row has its mark
-already. So its note keeps the digest of these rules. A start under the same
-rules asks them about each row again, marks only what they hide, and carries
-the waiting removals over. A start under other rules marks every row, also
-when the other rule is in an ignore file of the folder that moved. So does a
-start after a stop before that pass was over, when the upload of a file ran
-whose new name a rule hid: only memory knew that. A tick that panics after it
-wrote a row notes an open pass too, and an error of the state database keeps
-what is left for the next tick. A pass leaves out the rows that an answer of
-the user wrote: the question named those files, and the removal rests on their
-rows. The scan after the end of a rule takes the mark away from a file that is
-on both sides, so a later removal reaches the cloud.
+The rows of a folder that moved get a pass too, because a rule can hide the new
+name. The user can remove the folder a moment after the move, and the ignore
+file with it. So the filter keeps the rules from the start of the move until
+this pass, and the pass asks them all. It comes before the one for newer rules,
+which asks only those. Most often the rules did not change, and every other row
+has its mark already. So its note keeps the digest of these rules. Before the
+cloud made the move, a removal of the file is one for the cloud too: a rename
+to a name that the rules hide is a removal. A start under the same rules asks
+them about each row again, marks only what they hide, and carries the waiting
+removals over. A start under other rules marks every row, also when the other
+rule is in an ignore file of the folder that moved. So does a start after a
+stop before that pass was over, when the upload of a file ran whose new name a
+rule hid: only memory knew that. A tick that panics after it wrote a row notes
+an open pass too, and an error of the state database keeps what is left for the
+next tick. A pass leaves out the rows that an answer of the user wrote: the
+question named those files, and the removal rests on their rows. The scan after
+the end of a rule takes the mark away from a file that is on both sides, so a
+later removal reaches the cloud.
 
 In the `.git` of a repository only a rule counts that names something in
 it, with `.git/` written in the rule (`OfARepository` in

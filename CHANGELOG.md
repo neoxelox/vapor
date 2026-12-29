@@ -30,6 +30,7 @@ in its pull request and in the documents under `docs/`.
 - Vapor needs much less memory for a folder with many projects. Each `.gitignore` and `.vaporignore` in it cost memory, and a few hundred of them took hundreds of megabytes.
 - Sync no longer stops for a moment, with a warning about `deviceId` in the log, when another program saves `vapor.json` at the moment that Vapor reads it.
 - A file that cannot sync stands in `vapor blocked` one time. It could stand there two times, once for your save and once for a scan, and Vapor tried both.
+- A file that an ignore rule hides stays in the cloud also when you move its folder under that rule and remove it a moment later. It went to the trash of the cloud.
 - A new one-way profile with an empty folder asks one question. It asked two, one after the other.
 - An empty folder in the cloud stays when nobody removed it. After a sleep of the device, Vapor could take its own removal or rename at that path for one of yours, and put the folder in the cloud into the trash.
 - The copy of a git repository in the cloud is whole. An ignore rule such as `logs/` or `build/` also hid the reflogs and a branch `build/x` in `.git`. These parts go up after the update. So does the whole `.git` of a project whose `.gitignore` has `*`. A rule that names `.git` still counts, and `*` in a `.vaporignore` too.

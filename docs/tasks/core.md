@@ -591,6 +591,41 @@ Vapor's trash off, such a file is gone at once.
       trash of the cloud. The file stays on this device. P-139 has the
       same end. Done when a test with a rename to a hidden name between
       the pair and its comparison keeps the cloud copy. 2026-12-24.
+- [ ] P-363 (fault) Keep the cloud copy of a hidden file also when another device moves
+      its folder right after this one did. A rule hides `*.raw` in the folder `pics`. The
+      user moves the folder `in` there, with `x.raw` in it, and the cloud makes the move.
+      Two orders are left. `x.raw` leaves this device under the rule in both, and another
+      device moves the folder of the cloud to a place where no rule hides the file. Then
+      `x.raw` goes to the trash of the cloud, and it should stay.
+      1. Vapor stops one or two ticks after the move, less than a second. The user removes
+         `pics/in` while it is stopped.
+         Forced at 72 moments: `main` (`6cbcb65f0`) and #407 lose the file in 4.
+         The steps, for `run` in `core/daemon/src/runtime_rule_order_tests.rs` with passes
+         of 250 ms: `[RemoveFile(10), Ticks(3, 6000), Rule(5, 0), MoveFolder(0),
+         Ticks(2, 250), StopOrStart, RemoveFolder(1), CloudMovesFolder(1)]`.
+      2. No stop. The news of the other device comes before the answer to the own move, or
+         with it. The rows go to their last place then, and nobody asks the rules of the
+         place in between.
+         Forced at 216 moments: `main` (`0eb047545`) loses the file in 75, #407 in 27.
+         The steps, with `World` in the same file: `RemoveFile(10)`, `Ticks(3, 6000)`,
+         `Rule(5, 0)`, `HoldLandings`, `MoveFolder(0)`, ticks until the cloud has
+         `pics/in/x.raw`, `RemoveFile(1)`, `NoRule(0)`, the cloud moves `pics/in` to `in`,
+         `Ticks(1, 1000)`, `HoldLandings` for the answer, `Ticks(3, 1000)`.
+      Two more things about the rules that Vapor keeps during a move, from two reviews that
+      read the code. No test forces them, and no file is lost. With two moves at the same
+      time, a file that came with the second one can get the mark of a rule that went
+      before: when the user removes it, it comes back one time. And a folder with hidden
+      files only, which the user moves two times during one move of the cloud, can be there
+      two times.
+      A way to do it: ask the rules when the move starts, and not when it ends. The rows
+      are still under the old name then, and `mark_a_part` can ask for the new one, as it
+      does for a name that the cloud does not have yet (`name_carries`). The marks go along
+      with the rows and outlive a stop, and nothing has to keep old rules. Look at two
+      things first: a folder whose rows are all marked is no pair for a move any more
+      (`folder_pairs`), and a move that is given up leaves marks that the scan after it has
+      to take away.
+      Done when a test for each of the two orders keeps the file, and the two other things
+      are gone or are a stated limit. 2026-12-29.
 - [ ] P-181 (fault) Give each row a note of the disk also when the disk is
       silent right after the take of the cloud folder. The write that
       adopts the folder holds the note. When the disk answers the take,

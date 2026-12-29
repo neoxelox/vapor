@@ -711,6 +711,14 @@ impl World {
         }
     }
 
+    fn tick_until_the_cloud_has(&mut self, name: &str) {
+        let until = Instant::now() + Duration::from_secs(60);
+        while !self.device.cloud.root.join(name).exists() {
+            assert!(Instant::now() < until, "{name} did not come to the cloud");
+            self.take(&Step::Ticks(1, 250));
+        }
+    }
+
     fn check(&self, when: &str) -> Result<(), String> {
         // The daemon goes on after a panic in a worker, so nothing else says it.
         if self.device.cloud.book().turn.is_poisoned() {
@@ -728,6 +736,19 @@ impl World {
         Ok(())
     }
 
+    /// Lets the device come to rest in passes of `pass_ms`, first with the rules that
+    /// are there, and then with none.
+    fn loses_nothing(mut self, pass_ms: u64) -> Result<(), String> {
+        self.come_to_rest(pass_ms)?;
+        self.check("under the last rules")?;
+        for _ in IGNORE_FILES {
+            self.take(&Step::NoRule(0));
+        }
+        self.come_to_rest(pass_ms)?;
+        self.scan(pass_ms)?;
+        self.check("after the last rule went")
+    }
+
     /// Whether the check is red once the cloud file `name` is gone by nobody's act.
     fn finds_the_loss_of(&mut self, name: &str, pass_ms: u64) -> bool {
         let now = timestamp_ms(self.device.now_ms);
@@ -737,21 +758,13 @@ impl World {
     }
 }
 
-/// Takes `steps`, then lets the device come to rest in passes of `pass_ms`,
-/// first with the rules that are there, and then with none.
+/// Takes `steps`, and then looks for what the cloud lost ([`World::loses_nothing`]).
 fn run(steps: &[Step], pass_ms: u64) -> Result<(), String> {
     let mut world = World::new(steps);
     for step in steps {
         world.take(step);
     }
-    world.come_to_rest(pass_ms)?;
-    world.check("under the last rules")?;
-    for _ in IGNORE_FILES {
-        world.take(&Step::NoRule(0));
-    }
-    world.come_to_rest(pass_ms)?;
-    world.scan(pass_ms)?;
-    world.check("after the last rule went")
+    world.loses_nothing(pass_ms)
 }
 
 /// Orders that lost a file, or that never ended, as the test below found them.
@@ -821,6 +834,64 @@ fn the_orders_that_lost_a_file_lose_none() {
             assert_eq!(run(steps, pass_ms), Ok(()), "{what}, {pass_ms} ms");
         }
     }
+}
+
+/// A rule hides a file in the folder `pics`. The user moves the folder `in` there, with a
+/// file that the rule hides, and removes `pics` a moment later, with the ignore file in it.
+/// The file that moved in left this device under the rule, so the cloud keeps it. That is
+/// so at each moment of the removal: before the cloud made the move, while it makes it, and
+/// before the rows of the folder were asked about the rule.
+#[test]
+fn a_folder_that_moves_under_a_rule_and_leaves_with_it_stays_in_the_cloud() {
+    use Step::*;
+    let the_rule = [RemoveFile(10), Ticks(3, 6_000), Rule(5, 0)];
+    let mut wrong = String::new();
+    for with_a_save in [true, false] {
+        for later in 0..5 {
+            for before_the_move in [0, 1] {
+                let mut steps = the_rule.to_vec();
+                steps.extend([Ticks(before_the_move, 250), MoveFolder(0)]);
+                steps.extend(with_a_save.then_some(SaveRules(0)));
+                steps.extend([Ticks(later, 250), RemoveFolder(2)]);
+                if let Err(what) = run(&steps, LONG_PASS_MS) {
+                    wrong += &format!(
+                        "\nsave: {with_a_save}, {before_the_move} ticks before the move and \
+                         {later} after it: {what}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The same folder, and the cloud made its move, but Vapor does not know that yet: the
+/// answer is on its way. It comes while the cloud is away for a moment, or while the user
+/// paused the sync.
+#[test]
+fn a_folder_that_leaves_before_the_answer_to_its_move_stays_in_the_cloud() {
+    use Step::*;
+    let mut wrong = String::new();
+    for stands_still in [AwayOrBack, PauseOrGoOn] {
+        for later in 0..6 {
+            let mut world = World::new(&[HoldLandings]);
+            for step in [RemoveFile(10), Ticks(3, 6_000), Rule(5, 0)] {
+                world.take(&step);
+            }
+            world.take(&HoldLandings);
+            world.take(&MoveFolder(0));
+            world.tick_until_the_cloud_has("pics/in/x.raw");
+            let moment = [RemoveFolder(2), Ticks(later, 250), stands_still.clone()];
+            let answer = [HoldLandings, Ticks(4, 250), stands_still.clone()];
+            for step in moment.iter().chain(&answer) {
+                world.take(step);
+            }
+            if let Err(what) = world.loses_nothing(250) {
+                wrong += &format!("\n{stands_still:?}, {later} ticks after the removal: {what}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
 }
 
 /// Another device moves a folder to a place where a rule hides one of its files,
