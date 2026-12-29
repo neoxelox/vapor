@@ -96,6 +96,8 @@ to develop and to release. Updates from inside Vapor (`core.md` P-345) come in
    TR-38. It starts with a design together with the owner, as soon as
    possible.
 1. Before the next release: `core.md` P-341 (an update keeps everything).
+   With the same weight: git repositories stay whole, on the device and in
+   the cloud (P-346, its proof TR-39, and P-347).
    Then a sync that moves: P-331 (fewer questions to Google Drive for
    each file), P-332 (uploads that wait behind scans), P-340 (the numbers of
    a long sync), P-339 (the built-in ignore rules).

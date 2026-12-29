@@ -23,6 +23,52 @@ The order is in `README.md` ("What the first real sync found"). A task that
 says "design first" has more than one good answer: it goes through the
 `vapor-design` skill with the owner.
 
+- [ ] P-346 (improvement) Keep a repository of a version control system whole, on this device and
+      in the cloud: review it from end to end, find the faults, and repair them, git first
+      (owner, 2026-12-29: "I don't want Vapor to break my repositories because of its syncing";
+      the owner works in git repositories all day, with many coding agents that act on them).
+      Today Vapor has no idea of a repository. Each file in `.git` is a file of its own, goes in
+      any order, and gets a conflict copy of its own. What to answer, each with a forced case
+      before a repair: (1) Can Vapor write into a `.git` on this device while git runs there, or
+      while `index.lock` is held? A download, a rename from the cloud, a removal, and a conflict
+      copy are the four ways. Can Vapor hold a file open or take a name in the moment in which
+      git renames over it? (2) Is the copy in the cloud a repository at each moment? A branch can
+      arrive before the objects that it names, and a stop in between leaves it so. A second
+      device gets that state. (3) Two devices work in one repository: a mix of `HEAD`, `index`,
+      and `packed-refs` from two sides must not happen. One question for the repository, and none
+      for each of its files. It goes with P-337. (4) `git gc`, `repack`, and `pack-refs` replace
+      many files at once, and an old pack must not leave the cloud before the new one is there.
+      An empty folder that git needs is missing in the copy (P-343). (5) Linked worktrees,
+      submodules, and a `.git` that is a file. Design with the owner: whether Vapor treats a
+      repository as one thing that it sends when it is at rest, as a snapshot, or file by file
+      with a fixed order. Look at Mercurial, Jujutsu, and Subversion after git. It takes TR-39 as
+      its proof. Done when each point has its answer in the spec, each fault that was found has a
+      test, and TR-39 is green. 2026-12-29.
+- [ ] TR-39 (test) Prove that very active git repositories survive the sync (owner, 2026-12-29).
+      In a Tier VM guest with the installed product, against a cloud folder on a disk and against
+      Google Drive with the test account, with a user at the device and idle, with one device and
+      with two. Several repositories work at the same time: commits, branches, merges, rebases,
+      stashes, worktrees, `gc`, `repack`, tags, refs that agent tools write, files that live some
+      milliseconds, a rename over a file, locks, a large checkout, and a clone. Also with a
+      daemon that is killed, a lost connection, and an update of Vapor in the middle. Each
+      repository has a control: the same work with the same dates outside the synced folder. What
+      must hold: the commit ids, the index, and the work tree are those of the control; `git fsck
+      --full` is clean on this device, in the cloud copy, and on the second device; both sides
+      are equal file by file; no conflict copy, no question, and no download into the device that
+      works; git never fails because of Vapor; the queue ends; and other files still sync
+      meanwhile, within a limit that the test sets. A short form is a scenario of Tier E2E, and a
+      long form is a cell of the soak with random git work. An older check in a sandbox was green
+      for three rounds of such work with a cloud folder on a disk. Done when both forms run in
+      the gate, and the long one ran a night with no fault. 2026-12-29.
+- [ ] P-347 (fault) Let no ignore rule reach into `.git` but the ones that name it. A `logs/` in
+      the `.gitignore` of a project hides `.git/logs`, and `local_*` hides a branch of that name
+      in `.git/refs`. A built-in rule does the same: a branch `build/x` loses
+      `.git/refs/heads/build`. git itself never applies its rules there. So the copy in the cloud
+      misses parts of the repository, and nothing says it. In a real folder with about 100
+      repositories, 23 were hit, with 28 such entries. Nothing is wrong on this device. Done when
+      only a rule that has `.git/` in it counts under a `.git`, the parts that were hidden go up
+      after the update, and a test has a rule for a folder, a rule with a wildcard, and a
+      built-in one. 2026-12-29.
 - [ ] TR-38 (improvement) Review the whole way of a change with the owner, and make it much
       faster: which tests there are, where each one runs, how long it takes, and what repeats,
       while somebody develops, for a pull request, and for a release (owner, 2026-12-27 and
@@ -128,31 +174,32 @@ says "design first" has more than one good answer: it goes through the
       folders of one user (owner, 2026-12-29). (1) `vendor/` leaves the list: a folder of that
       name often holds code that a person wrote, and a `.gitignore` still hides the one of a
       package tool. (2) These join it: `site-packages/` (Python packages, also in an environment
-      that is not named `venv`), `.vs/` and `*.ipch` (Visual Studio and VS Code), `~$*` and
-      `.~lock.*` (a document that is open in Office or LibreOffice), and `.claude/worktrees/`.
-      (3) So do the parts of `.git` that only this device can use: `worktrees/`, `rr-cache/`, the
-      `*.lock` files, and what agents write there, `refs/t3/` with `logs/refs/t3/` and
-      `t3-checkpoint-indexes/` (T3 Code), `refs/conductor-*/` (Conductor), and `cursor/`
-      (Cursor). Each turn of an agent in a synced project made Vapor scan the whole `.git` again.
-      The commits still sync. Codex, Factory, and the Conductor of today keep their worktrees in
-      the home folder. Look up the other tools first. (4) A built-in rule with a `/` inside works
-      at the top of the synced folder only, so `.yarn/cache/` and `.yarn/unplugged/` do nothing
-      for a project in a folder below (`expand_glob_patterns` in
-      `core/daemon/src/path_filter.rs`). Each such rule needs `**/` before it, and a test puts
-      each one three folders deep. Left out on purpose, because the name can be a person's own:
-      `Lib/`, `db/`, `Debug/`, `Release/`, `cache/`, and `*.obj`, which is also a 3D model. A
-      tool that few people use gets no rule. A person puts such a rule into a `.vaporignore`,
-      which syncs. The constant, its Swift mirror, `docs/product/ignore-rules.md`, and the e2e
-      scenarios change together. A user who saved a list of their own keeps it. A file that
-      synced before a rule came stays on both sides. Done when a new install syncs a folder
-      `vendor`, leaves the others out at each depth, and a commit in a project with 5 000
-      checkpoints makes no scan of its whole `.git`. 2026-12-29.
+      that is not named `venv`), `.vs/` and `ipch/` (Visual Studio and VS Code; the folder and
+      not `*.ipch`, because it has other files too), `~$*` and `.~lock.*` (a document that is
+      open in Office or LibreOffice), and `.claude/worktrees/`. (3) So do the parts of `.git`
+      that only this device can use: `worktrees/`, `rr-cache/`, the `*.lock` files, and what
+      agents write there, `refs/t3/` with `logs/refs/t3/` and `t3-checkpoint-indexes/` (T3 Code),
+      `refs/conductor-*/` (Conductor), and `cursor/` (Cursor). Each turn of an agent in a synced
+      project made Vapor scan the whole `.git` again. The commits still sync. Codex, Factory, and
+      the Conductor of today keep their worktrees in the home folder. Look up the other tools
+      first. (4) A built-in rule with a `/` inside works at the top of the synced folder only, so
+      `.yarn/cache/` and `.yarn/unplugged/` do nothing for a project in a folder below
+      (`expand_glob_patterns` in `core/daemon/src/path_filter.rs`). Each such rule needs `**/`
+      before it, and a test puts each one three folders deep. Left out on purpose, because the
+      name can be a person's own: `Lib/`, `db/`, `Debug/`, `Release/`, `cache/`, and `*.obj`,
+      which is also a 3D model. A tool that few people use gets no rule. A person puts such a
+      rule into a `.vaporignore`, which syncs. The constant, its Swift mirror,
+      `docs/product/ignore-rules.md`, and the e2e scenarios change together. A user who saved a
+      list of their own keeps it. A file that synced before a rule came stays on both sides. Done
+      when a new install syncs a folder `vendor`, leaves the others out at each depth, and a
+      commit in a project with 5 000 checkpoints makes no scan of its whole `.git`. 2026-12-29.
 - [ ] P-340 (gap) Give the numbers of a long sync: files done, files in all, bytes left, and the
       time left at the speed of now. The status has only the queue, which grows while the scan
       still finds files, so a first sync looks as if it went backwards. It also says "running"
-      while no file moves. Done when `vapor status --json` has these numbers, says after some
-      minutes without one finished file that nothing moves and why, and the app can show both
-      (`macos.md` M3-37). 2026-12-28.
+      while no file moves. And the app calls a change stuck that only waits some seconds, as the
+      removal of a folder whose files leave first. Done when `vapor status --json` has these
+      numbers, says after some minutes without one finished file that nothing moves and why, and
+      the app can show both (`macos.md` M3-37). 2026-12-28.
 - [ ] P-341 (gap) Prove that an update keeps everything, and build the first migration before the
       format of the state database changes. Decided on 2026-12-29
       (`docs/specs/2026-12-29-updates-keep-state.md`): an update from `1.0.0-alpha.2` or later
