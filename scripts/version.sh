@@ -328,7 +328,7 @@ ensure_release_branch_does_not_exist() {
 }
 
 ensure_clean_worktree_except_changelog() {
-  local status_line path dirty_paths=()
+  local status_line path dirty_paths=() removed=false
 
   while IFS= read -r status_line; do
     [[ -z "$status_line" ]] && continue
@@ -338,7 +338,10 @@ ensure_clean_worktree_except_changelog() {
       path="${path##* -> }"
     fi
 
-    if [[ "$path" != "CHANGELOG.md" ]]; then
+    # The lines of the version moved from their files into CHANGELOG.md.
+    if [[ "$status_line" == ?D" .changelogs/"* || "$status_line" == "D  .changelogs/"* ]]; then
+      removed=true
+    elif [[ "$path" != "CHANGELOG.md" ]]; then
       dirty_paths+=("$path")
     fi
   done < <(git -C "$ROOT_DIR" status --porcelain=v1 --untracked-files=all)
@@ -347,6 +350,9 @@ ensure_clean_worktree_except_changelog() {
     printf '[version] release preparation requires a clean worktree except CHANGELOG.md\n' >&2
     printf '[version] dirty paths: %s\n' "${dirty_paths[*]}" >&2
     exit 1
+  fi
+  if [[ "$removed" == true ]] && git -C "$ROOT_DIR" diff --quiet HEAD -- CHANGELOG.md; then
+    die "files of .changelogs/ are gone, and CHANGELOG.md does not have their lines: git restore --staged --worktree .changelogs"
   fi
 }
 
@@ -368,6 +374,20 @@ PY
   then
     die "CHANGELOG.md missing section for [$version]"
   fi
+}
+
+# Each pull request left its line in a file (scripts/changelog.sh). They go into
+# the section of the version, and then a person reads it: the section is the text
+# of the release.
+collect_changelog() {
+  local version="$1" waits
+  waits="$("$ROOT_DIR/scripts/changelog.sh" waits)" || die "scripts/changelog.sh does not say what waits"
+  [[ "$waits" == yes ]] || return 0
+
+  read_remote_refs "$(release_branch_name "$version")" "v$version"
+  ensure_main_matches_origin
+  "$ROOT_DIR/scripts/changelog.sh" collect "$version" || die "the lines of the version are not in CHANGELOG.md"
+  die "read the section [$version] of CHANGELOG.md, make it short, and run the same command again"
 }
 
 # Reads REMOTE_HAS_TAG, so read_remote_refs runs first.
@@ -416,6 +436,7 @@ prepare_release_version() {
   branch="$(release_branch_name "$version")"
   ensure_on_main
   ensure_clean_worktree_except_changelog
+  collect_changelog "$version"
   ensure_changelog_entry_exists "$version"
   read_remote_refs "$branch" "v$version"
   ensure_main_matches_origin
@@ -426,6 +447,10 @@ prepare_release_version() {
 
   if [[ -f "$CARGO_LOCK" ]]; then
     staged_paths+=(Cargo.lock)
+  fi
+
+  if [[ -d "$ROOT_DIR/.changelogs" ]]; then
+    staged_paths+=(.changelogs)
   fi
 
   git -C "$ROOT_DIR" add "${staged_paths[@]}"
@@ -491,7 +516,7 @@ refuse_ungated() {
 # that commit.
 tag_release() {
   local gated="" version tag_name branch main_ref line sha subject
-  local release_commit="" release_subject="" merged_version later prepared_tree gated_sha
+  local release_commit="" release_subject="" merged_version later prepared_tree gated_sha left
 
   case "$#" in
     0) ;;
@@ -529,6 +554,11 @@ tag_release() {
     || die "the release commit ${release_commit:0:12} of $tag_name has no VERSION file"
   [[ "$merged_version" == "$version" ]] \
     || die "the release commit ${release_commit:0:12} of $tag_name holds VERSION '$merged_version', not '$version'"
+
+  # The tag would hold lines that its CHANGELOG.md does not have, and no tag moves.
+  left="$(git -C "$ROOT_DIR" ls-tree -r --name-only "$release_commit" -- .changelogs | sed '/\/README\.md$/d')"
+  [[ -z "$left" ]] \
+    || die "the release commit ${release_commit:0:12} of $tag_name still has ${left//$'\n'/, }: another pull request merged before it. Revert that commit, and prepare the version again"
 
   # A revert of the release, or a later release, changes VERSION again.
   later="$(git -C "$ROOT_DIR" rev-list --first-parent -n 1 "$release_commit..$main_ref" -- VERSION)"

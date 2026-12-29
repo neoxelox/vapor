@@ -155,8 +155,9 @@ The repository is public. Keep personal information, paths copied from
 your machine, and real logs or reports out of commits, branch names,
 and PR text (`AGENTS.md` §6.1).
 
-**Before committing anything non-trivial**, add release-note lines to
-the `Unreleased` section of [`CHANGELOG.md`](CHANGELOG.md).
+**A change that a user can notice** has one line in a file of its own
+under [`.changelogs/`](.changelogs/README.md). A release puts these
+files into [`CHANGELOG.md`](CHANGELOG.md), so nobody else edits that one.
 
 **Push protection is on.** GitHub rejects a push whose commits contain
 anything shaped like a known credential (API keys, OAuth tokens, private

@@ -222,7 +222,7 @@ to scripts.
   - calls `lint`, `test`, `perf`, and `soak` (once for Linux, once for macOS with three cells at one time) in parallel, each with `fresh`: no cache
 - Release workflow (`.github/workflows/release.yml`)
   - trigger: pushed `v*` tags
-  - `preflight` validates tag format, `VERSION` match, tag ancestry on `main`, that the tag commit is the release commit (`./scripts/version.sh check-release`), the changelog section, and the assets of every published release (`./scripts/rollback.sh`), and looks for a run of `prove.yml` on this tree (`./scripts/proof.sh`)
+  - `preflight` validates tag format, `VERSION` match, tag ancestry on `main`, that the tag commit is the release commit (`./scripts/version.sh check-release`), the changelog section, that no file is left under `.changelogs/`, and the assets of every published release (`./scripts/rollback.sh`), and looks for a run of `prove.yml` on this tree (`./scripts/proof.sh`)
   - calls `prove` when there is no such run, and for now also when there is one: `COUNTS` in the file is `false`
   - `package (<platform>)` declares `needs: [preflight, prove]` and starts when `prove` is green, or was left out because `preflight` found that run; one matrix entry per shipping platform (`macos` on `macos-latest` under `release-macos` today), `./scripts/build.sh package`, the installer checked and installed on the runner (`verify-package.sh --install`), assets uploaded as the `release-<platform>` artifact
   - `publish` declares `needs: [preflight, package]`, downloads every platform's assets, writes `Checksums.txt`, `gh release create/edit/upload` on a draft, then `./scripts/rollback.sh --draft <tag>`

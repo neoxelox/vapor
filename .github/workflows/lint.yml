@@ -98,6 +98,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # scripts/changelog.sh compares the merge of the pull request with
+          # `main`, its first parent.
+          fetch-depth: 2
 
       # The job always starts and reports, because the ruleset of main
       # requires this check by name. With no answer it runs in full.

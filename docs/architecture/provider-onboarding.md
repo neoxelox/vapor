@@ -297,7 +297,7 @@ text and stores it whole.
    a new provider that got its ids back reports a renamed folder and a
    renamed file with both paths, and a removal by its path.
 9. **Docs + tasks.** Update `docs/architecture/README.md` if you add
-   docs, the per-surface task file, and `CHANGELOG.md` in the same
+   docs, the per-surface task file, and a file under `.changelogs/` in the same
    change set (AGENTS.md §10).
 
 ## Engine invariants the provider must respect

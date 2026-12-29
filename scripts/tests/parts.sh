@@ -59,6 +59,8 @@ case_each_file_has_its_parts() {
   expect_parts M scripts/notes.sh "script heavy" "script notes"
   expect_parts M scripts/words.sh "script heavy" "script try" "script words"
   expect_parts M scripts/try.sh "script heavy" "script try"
+  expect_parts M scripts/changelog.sh "script changelog" "script heavy" "script version"
+  expect_parts A .changelogs/a-change.md docs
   expect_parts M scripts/soak.sh "script heavy"
   expect_parts M scripts/fuzz.sh "script heavy" "reader vapor-fuzz"
   expect_parts M scripts/tests/version.sh "script heavy" "script parts" "script version"
@@ -165,7 +167,7 @@ prepare() {
   mkdir -p "$here"/scripts/{rust,swift,tests} "$here/bin" "$here"/core/{daemon,shared,cli}/src \
     "$here/apps/macos/Sources/Vapor" "$here/assets/locales" "$here/docs"
   cp "$ROOT_DIR"/scripts/{lint,test,parts,chains}.sh "$here/scripts/"
-  printf '#!/bin/sh\n' >"$here/scripts/titles.sh"
+  printf '#!/bin/sh\n' | tee "$here/scripts/titles.sh" >"$here/scripts/changelog.sh"
   echo 'vapor_heavy_script() { :; }' >"$here/scripts/heavy.sh"
   for script in rust/lint rust/format rust/test swift/lint swift/test tests/heavy tests/notes tests/package tests/parts; do
     printf '#!/usr/bin/env bash\necho "%s" $* >>"%s/log"\n[[ ! -e "%s/fails" ]] || [[ "%s" != "$(cat "%s/fails")" ]] || { echo "a broken test"; exit 7; }\n' \

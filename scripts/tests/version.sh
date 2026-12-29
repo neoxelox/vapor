@@ -90,6 +90,7 @@ make_repo() {
 
   mkdir -p "$repo/scripts"
   cp "$SOURCE_SCRIPT" "$repo/scripts/version.sh"
+  cp "$ROOT_DIR/scripts/changelog.sh" "$repo/scripts/"
   chmod +x "$repo/scripts/version.sh"
 
   cat > "$repo/VERSION" <<EOF
@@ -112,7 +113,7 @@ EOF
 EOF
 
   git -C "$repo" init -b main >/dev/null
-  git -C "$repo" add VERSION Cargo.toml CHANGELOG.md scripts/version.sh
+  git -C "$repo" add VERSION Cargo.toml CHANGELOG.md scripts
   git -C "$repo" commit -m "chore: seed version test fixture" >/dev/null
 
   printf '%s\n' "$repo"
@@ -328,6 +329,72 @@ test_requires_matching_changelog_entry() {
   assert_contains "$output" "CHANGELOG.md missing section for [0.2.0]" "changelog gate"
   version="$(tr -d '[:space:]' < "$repo/VERSION")"
   assert_equals "$version" "0.1.0" "missing changelog VERSION"
+}
+
+# The lines of the version come from the files of the pull requests, and a person
+# reads them before the release commit.
+test_collects_the_changelog_files_first() {
+  local repo output
+  repo="$(make_published_repo "0.1.0")"
+  cp "$ROOT_DIR/scripts/changelog.sh" "$repo/scripts/"
+  mkdir "$repo/.changelogs"
+  echo "How to write one." >"$repo/.changelogs/README.md"
+  printf '### Fixed\n\n- A line of a pull request.\n' >"$repo/.changelogs/a-change.md"
+  git -C "$repo" add -A
+  git -C "$repo" commit -qm "fix: a change"
+
+  # Another commit can hold one more file.
+  assert_refused "$repo" "origin/main" "a main that is not on GitHub" set 0.2.0
+  [[ -f "$repo/.changelogs/a-change.md" ]] || fail "it collected on another main"
+
+  git -C "$repo" push -q origin main
+  assert_refused "$repo" "read the section [0.2.0]" "the first call" set 0.2.0
+  assert_contains "$(cat "$repo/CHANGELOG.md")" "- A line of a pull request." "the collected line"
+  assert_equals "$(ls "$repo/.changelogs")" "README.md" "the files after the first call"
+
+  # Half of it undone: the lines would be nowhere.
+  cp "$repo/CHANGELOG.md" "$repo/../collected.md"
+  git -C "$repo" restore CHANGELOG.md
+  assert_refused "$repo" "git restore --staged --worktree .changelogs" "a changelog without the lines" set 0.2.0
+  git -C "$repo" rm -q --cached .changelogs/a-change.md
+  assert_refused "$repo" "git restore --staged --worktree .changelogs" "the same with a staged removal" set 0.2.0
+  mv "$repo/../collected.md" "$repo/CHANGELOG.md"
+
+  output="$(cd "$repo" && ./scripts/version.sh set 0.2.0)"
+  assert_equals "$(git -C "$repo" status --porcelain)" "" "the checkout after the release commit"
+  assert_equals "$(git -C "$repo" show --format= --name-status HEAD | tr '\t\n' ' ,')" \
+    "D .changelogs/a-change.md,M CHANGELOG.md,M Cargo.toml,M VERSION," "the release commit"
+}
+
+# The lines that wait in `Unreleased` move too, with no file at all.
+test_collects_the_lines_of_unreleased() {
+  local repo
+  repo="$(make_published_repo "0.1.0")"
+  printf '# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- An old line.\n' >"$repo/CHANGELOG.md"
+  git -C "$repo" commit -qam "fix: a change"
+  git -C "$repo" push -q origin main
+  assert_refused "$repo" "read the section [0.2.0]" "lines with no file" set 0.2.0
+  (cd "$repo" && ./scripts/version.sh set 0.2.0 >/dev/null)
+  assert_contains "$(git -C "$repo" show HEAD:CHANGELOG.md | sed -n '/0.2.0/,$p')" "- An old line." "the line in its version"
+}
+
+# Another pull request came in before the one of the release: its line is in no
+# version, and a tag never moves.
+test_tags_no_commit_with_a_file_that_is_left() {
+  local repo
+  repo="$(make_published_repo "0.1.0")"
+  write_changelog_entry "$repo" "0.2.0"
+  (cd "$repo" && ./scripts/version.sh set 0.2.0 >/dev/null)
+  git -C "$repo" switch -q main
+  git -C "$repo" merge -q --squash release/v0.2.0
+  mkdir "$repo/.changelogs"
+  echo "How to write one." >"$repo/.changelogs/README.md"
+  printf '### Fixed\n\n- Too late.\n' >"$repo/.changelogs/late.md"
+  git -C "$repo" add -A
+  git -C "$repo" commit -qm "release: v0.2.0 (#2)"
+  git -C "$repo" push -q origin main
+  assert_refused "$repo" "still has .changelogs/late.md" "a tag with a line that is left" tag
+  assert_refused "$repo" "still has .changelogs/late.md" "the same after a gate" tag --gated HEAD
 }
 
 test_set_commits_on_a_release_branch_and_leaves_main() {
@@ -659,6 +726,9 @@ test_tag_refuses_a_tree_that_the_gate_did_not_test() {
 TESTS=(
   test_rejects_dirty_worktree_except_changelog
   test_requires_matching_changelog_entry
+  test_collects_the_changelog_files_first
+  test_collects_the_lines_of_unreleased
+  test_tags_no_commit_with_a_file_that_is_left
   test_set_commits_on_a_release_branch_and_leaves_main
   test_prerelease_command_moves_along_the_current_prerelease
   test_refuses_a_version_that_sorts_lower

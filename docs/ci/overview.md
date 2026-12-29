@@ -152,7 +152,8 @@ hooks").
 
 - `full` runs every step. `docs` runs the text checks of lint
   (`./scripts/lint.sh docs`: the locale catalogs parse, the titles of
-  the Mac app are in title case, and no tracked file holds an em dash).
+  the Mac app are in title case, no tracked file holds an em dash, and a change
+  of what ships has its line for the changelog, `scripts/changelog.sh`).
   `skip` runs nothing. `passed` is for a push
   that keeps the code of an earlier green run ("A push with the same
   code", below). `tested` runs nothing: the pull request did all of the
@@ -283,7 +284,7 @@ green. A part that is red, cancelled, or left out makes it red.
 
 A pull request that conflicts with a `main` that moved needs a rebase
 and a push, and that push often changes no code of the pull request:
-the fix of a conflict in `CHANGELOG.md` or a task list, a rebase over a
+the fix of a conflict in a task list or a table of scenarios, a rebase over a
 `main` that moved in other files, a change to a document. `test` and
 `build` then do not repeat a pass of the same code on the same system
 (owner, 2026-12-05). A pull request that is only behind `main` needs
@@ -579,6 +580,6 @@ The files and the tag of a published release are locked (repository setting *Imm
 
 `perf.yml` and `soak.yml` have no schedule and no PR trigger: `prove.yml` calls both through `workflow_call` for a release, and `workflow_dispatch` runs either by hand with a duration and a seed (`perf.yml` also with `rounds`, `soak.yml` with the `systems` to run on, `all`, `macos`, or `linux`, one `cell`, and `at_once`, the number of cells that run at the same time).
 
-`release.yml` runs on pushed tags matching `v*`. Preflight validates that the tag exactly matches `VERSION`, that the tagged commit is on `main` and is the release commit that the release pull request merged (`./scripts/version.sh check-release`), that `CHANGELOG.md` has the tag's section, and that every published release still holds its installers (`./scripts/rollback.sh`, read only, with the workflow token); then it looks for a run of `prove.yml` on the tree of the tag, and calls that workflow when there is none ("A tag of a tree that was tested"). After that, `package (<platform>)` runs once per shipping platform, on that platform's runner and under its protected environment (`release-macos` in the matrix today; `release-windows` and `release-linux` exist with the same protection and join the matrix when those surfaces ship), and uploads its assets as the `release-<platform>` artifact (`Vapor-macos-arm64.pkg` on macOS, after the same install check as the `build` job); `./scripts/build.sh package` stays the source of truth. The `publish` job then downloads every platform's assets, writes one `Checksums.txt` over all of them, creates or updates the draft GitHub Release, and compares the files of the draft with `Checksums.txt` (`./scripts/rollback.sh --draft <tag>`, read only). A person publishes the draft. Preflight and `publish` run on `ubuntu-latest`: nothing in them is platform work.
+`release.yml` runs on pushed tags matching `v*`. Preflight validates that the tag exactly matches `VERSION`, that the tagged commit is on `main` and is the release commit that the release pull request merged (`./scripts/version.sh check-release`), that `CHANGELOG.md` has the tag's section, that no line is left under `.changelogs/`, and that every published release still holds its installers (`./scripts/rollback.sh`, read only, with the workflow token); then it looks for a run of `prove.yml` on the tree of the tag, and calls that workflow when there is none ("A tag of a tree that was tested"). After that, `package (<platform>)` runs once per shipping platform, on that platform's runner and under its protected environment (`release-macos` in the matrix today; `release-windows` and `release-linux` exist with the same protection and join the matrix when those surfaces ship), and uploads its assets as the `release-<platform>` artifact (`Vapor-macos-arm64.pkg` on macOS, after the same install check as the `build` job); `./scripts/build.sh package` stays the source of truth. The `publish` job then downloads every platform's assets, writes one `Checksums.txt` over all of them, creates or updates the draft GitHub Release, and compares the files of the draft with `Checksums.txt` (`./scripts/rollback.sh --draft <tag>`, read only). A person publishes the draft. Preflight and `publish` run on `ubuntu-latest`: nothing in them is platform work.
 
 The `main` ruleset (required checks, bypass policy, how to inspect and recreate it) is documented in `docs/ci/required-checks.md`.

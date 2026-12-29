@@ -105,7 +105,7 @@ SHA.
     `matches!` still compile, and leave the new one out;
   - an IPC payload or `--json` shape both sides extended; a schema
     version both bumped; a scenario id, a task id, or a decision
-    number both took; two entries under `CHANGELOG.md` `Unreleased`.
+    number both took.
 - If main already fixed the bug or removed the code, stop and report.
 
 ```sh
@@ -121,7 +121,6 @@ the branch.
   side wholesale. The result carries both intents.
 - When the intents contradict and you cannot decide, run
   `git rebase --abort` and report both to the owner.
-- In `CHANGELOG.md`, keep both entries.
 - No marker may remain:
   `grep -n '^<<<<<<<\|^=======\|^>>>>>>>' <files>`.
 
@@ -146,8 +145,8 @@ run of `main`, and a red `main` gets its fix before the next merge.
 for an open PR whose checks were green on its last push, less than
 seven days ago. It holds when all of these are true:
 
-- the `comm` output above lists documents only (`CHANGELOG.md`, a task
-  list);
+- the `comm` output above lists documents only (a task list, a table of
+  scenarios);
 - the study above found no overlap with no textual conflict;
 - `main` did not change `.github/workflows/test.yml` or `build.yml`;
 - you changed no code since the last push.
@@ -406,7 +405,7 @@ for each area, three at most.
 | CLI and app: `core/cli`, `apps/macos` | A `--json` shape or exit code changed with no shape test. Business logic or lifecycle policy in Swift. Window close tied to daemon stop. UI copy outside `assets/locales`. A literal key or default outside the constants modules. |
 | Scripts, CI, release: `scripts/`, `.github/`, `tools/` | A script that can touch `~/.vapor` or the network. An action that is not allowlisted and SHA-pinned. A secret that crosses platform environments. A required check renamed without the ruleset. |
 | Docs and agent files | Rules that contradict each other or the code. A stale name for a command, key, or path. A skill without its symlink or index rows. A task id or decision number in a code comment or a system doc. A README claim that is not true yet. |
-| Every area | Personal information (`AGENTS.md` §6.1). Changed behaviour with no test, e2e scenario, or Tier VM scenario. A test that sleeps, retries, or restates the code. A breaking change with no `CHANGELOG.md` line. A stored format that changed with no way for the form of a published version (`AGENTS.md` §1.1). |
+| Every area | Personal information (`AGENTS.md` §6.1). Changed behaviour with no test, e2e scenario, or Tier VM scenario. A test that sleeps, retries, or restates the code. A breaking change with no line under `.changelogs/`. A stored format that changed with no way for the form of a published version (`AGENTS.md` §1.1). |
 
 **Triage.** A finding is a claim to verify, not an order. Read the
 code it points at, with its callers and tests. Reproduce a runtime

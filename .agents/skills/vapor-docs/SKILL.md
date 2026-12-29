@@ -1,6 +1,6 @@
 ---
 name: vapor-docs
-description: Keeps Vapor's documentation in step with a change (CHANGELOG Unreleased line, root README Features and Configuration, the owning docs/ file, group README entrypoints, plans, tasks, and specs, AGENTS.md when a rule changes), and applies the writing rules for each document class. Use for any non-trivial change and whenever a file is added, removed, or renamed under docs/.
+description: Keeps Vapor's documentation in step with a change (the changelog file of the change, root README Features and Configuration, the owning docs/ file, group README entrypoints, plans, tasks, and specs, AGENTS.md when a rule changes), and applies the writing rules for each document class. Use for any non-trivial change and whenever a file is added, removed, or renamed under docs/.
 license: GPL-3.0-only
 ---
 
@@ -11,20 +11,20 @@ describe the new behaviour. Do this before the commit, not after.
 
 ## Every non-trivial change
 
-1. `CHANGELOG.md` `Unreleased`: one line for each pull request, under
-   `Added`, `Changed`, `Fixed`, `Docs`, or `Tooling / CI` (one group of
-   each in a section, no other group names). One or two sentences, 300
-   characters at most, in words a user can notice: what is different
-   for them, not how it was built. The section becomes the release
-   body, and GitHub refuses a body over 125 000 characters. The detail
-   belongs in the pull request and in the owning document. In a
-   coordinated build, the line goes right after the anchor line that
-   the coordinator gives, not at the end of a group, where the lines
-   of two pull requests conflict. The changelog stays one file, with no
-   folder of fragments to avoid such conflicts (owner, 2026-12-05). A
-   `merge=union` line in `.gitattributes` does not help either: git reads
-   it for a local merge, and not in a bare repository, where a server
-   merges.
+1. `.changelogs/<branch>.md`: a file of its own for each pull request
+   that changes `core/` or `apps/`, named after the branch without its
+   prefix. It has a section `### Added`, `### Changed`, `### Fixed`, or
+   `### Removed`, and one line: one or two sentences, 300 characters at
+   most, in words a user can notice, so what is different for them and
+   not how it was built. When no user notices the change, the file is
+   the one line `Nothing that a user notices: <why>`. The lines become
+   the release body, and GitHub refuses a body over 125 000 characters.
+   The detail belongs in the pull request and in the owning document.
+   No pull request but the one of a release touches `CHANGELOG.md`:
+   the release puts the files into it and removes them (owner,
+   2026-12-29; it replaces the one file without fragments of
+   2026-12-05). `.changelogs/README.md` shows the form, and `lint`
+   checks it.
 2. The owning document under `docs/` (architecture for design,
    operations for runbooks, development for workflow, ci for pipeline,
    performance for budgets, product for status). If none owns it, add a
@@ -36,7 +36,12 @@ describe the new behaviour. Do this before the commit, not after.
    it. Shortened README content moves into `docs/`, never disappears.
 4. `docs/tasks/<surface>.md` and `docs/tasks/README.md`: close or add
    the task, and update the wave orchestrator when a wave opens, closes,
-   or changes dependencies. A bug or an improvement that the work
+   or changes dependencies. In a coordinated build a stage takes no
+   finished task out: the coordinator does it one time a day, in one
+   change for all of them, because the rows of two stages stand next to
+   each other and conflict (owner, 2026-12-29). The description of the
+   pull request names the tasks that it closes. A bug or an improvement
+   that the work
    found and that is related to it is fixed in the same change; one
    that the change cannot hold gets a TODO task here, or a BACKLOG
    entry when it is an idea (`AGENTS.md` §8). `docs/plans/<surface>.md` when the scope, a

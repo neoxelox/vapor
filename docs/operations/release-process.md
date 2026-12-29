@@ -47,7 +47,7 @@ Release invariants:
 - `Cargo.toml` synced from `VERSION` via `./scripts/version.sh`.
 - `Cargo.lock` refreshed after the version change so workspace package versions stay aligned.
 - Run release preparation from a `main` that equals `origin/main`.
-- Before invoking `./scripts/version.sh`, the worktree must be clean except for `CHANGELOG.md`.
+- Before invoking `./scripts/version.sh`, the worktree must be clean except for `CHANGELOG.md` and the removed files of `.changelogs/`.
 - A quiet `main`: nothing else merges between the release gate and the merge of the release pull request.
 - The platform's GitHub Environment (`release-macos`; `release-windows` /
   `release-linux` when those surfaces ship) exists, and its protections were
@@ -273,13 +273,17 @@ tests is the tree that merges, and the tag step checks it.
    - Choose the target version. `./scripts/version.sh current` prints
      the current one.
    - Update `CHANGELOG.md`:
-     - Move items from `Unreleased` into a new `## [<VERSION>] - YYYY-MM-DD` section.
+     - The first call of `./scripts/version.sh` in step 2 puts the lines of
+       the version there: the files of `.changelogs/` in the order of their
+       merges, after what stands under `Unreleased`. It removes the files
+       and stops, so that somebody reads the section `## [<VERSION>] -
+       YYYY-MM-DD`. `./scripts/changelog.sh show` prints the lines before.
      - Keep the section short: one line for each change a user can
        notice. GitHub refuses a release body over 125 000 characters;
        the workflow cuts a longer section at a line end and links the
        changelog, so a long section costs the reader, not the release.
    - Ensure docs and CI references are current.
-   - Confirm only `CHANGELOG.md` is dirty.
+   - Confirm that only `CHANGELOG.md` and the removed files of `.changelogs/` are dirty, and call the command of step 2 again.
 
 2. Run release preparation
    - Run one `./scripts/version.sh` command:
@@ -416,7 +420,16 @@ tests is the tree that merges, and the tag step checks it.
      delete the release branch. Fix the bug in a pull request. When
      that pull request is merged, update `main` and start again at
      step 1. The same version can be prepared again, because `main`
-     never got it.
+     never got it. To keep the text that you edited, take it from the old
+     release commit before you delete the branch, together with the
+     removal of the files that it holds. Lines of files that are newer come
+     in at the next call:
+
+     ```
+     old="$(git rev-parse release/v<VERSION>)"
+     git restore --source "$old" -- CHANGELOG.md
+     git diff --name-only --diff-filter=D "$old^" "$old" -- .changelogs | xargs git rm --quiet --
+     ```
    - Optionally run local package rehearsal: `./scripts/build.sh package`.
 
 4. Push the release branch and open its pull request
@@ -477,7 +490,7 @@ tests is the tree that merges, and the tag step checks it.
 6. Workflow execution (`.github/workflows/release.yml`)
      - Triggered on `push.tags: ["v*"]`.
      - Preflight looks for a run of `prove.yml` on the tree of the tag (`./scripts/proof.sh`). With none, and for now with one too (`COUNTS` is `false`), the workflow calls `prove.yml`, which runs `lint.yml`, `test.yml`, `perf.yml`, and `soak.yml`, about two hours. The summary of the job says which one it is, and why.
-     - Preflight verifies the tag ref is valid, exactly matches `VERSION`, the tag commit is reachable from `origin/main`, the tag commit is the release commit (`./scripts/version.sh check-release`: its subject is `release: v<version>`, with or without ` (#N)`; a later commit of `main` holds the same `VERSION` and fails here), `CHANGELOG.md` holds the tag's section, and every published release still holds its installers (`./scripts/rollback.sh`, see "Rollback and corrective release policy").
+     - Preflight verifies the tag ref is valid, exactly matches `VERSION`, the tag commit is reachable from `origin/main`, the tag commit is the release commit (`./scripts/version.sh check-release`: its subject is `release: v<version>`, with or without ` (#N)`; a later commit of `main` holds the same `VERSION` and fails here), `CHANGELOG.md` holds the tag's section, no file is left under `.changelogs/`, and every published release still holds its installers (`./scripts/rollback.sh`, see "Rollback and corrective release policy").
      - `package (<platform>)` runs once per shipping platform (`macos` on `macos-latest` under the `release-macos` environment today; Windows and Linux entries join the matrix when those surfaces ship, each under its own environment) and declares `needs: [preflight, prove]`, so packaging does not begin unless ref validation and every test pass, here or in the run that preflight found.
      - The macOS entry imports the Developer ID certificate into a temporary keychain and creates the `notarytool` profile on-runner when signing/notarization is configured, verifies the imported keychain actually contains `VAPOR_SIGN_IDENTITY` and `VAPOR_INSTALLER_SIGN_IDENTITY` before packaging begins, and passes the temporary keychain path into packaging so `notarytool submit` resolves the stored profile explicitly.
      - Every entry runs `./scripts/build.sh package`, validates its own artifact structure, and uploads its assets as the `release-<platform>` workflow artifact. The macOS entry runs `apps/macos/scripts/verify-package.sh --install`: it checks what the installer holds, installs it on the runner, and checks that `vapor` is on the `PATH` and finds the daemon inside the app.
@@ -610,8 +623,8 @@ see a release that a person deleted. So the rules are:
 ## Release checklist
 
 - [ ] The search for lost files ran on the `main` of the release (`search.yml`), and each red run is read.
-- [ ] Changelog entry exists for target version.
-- [ ] Worktree is clean except for `CHANGELOG.md` before running `./scripts/version.sh`, on a `main` that equals `origin/main`.
+- [ ] `CHANGELOG.md` has the section of the target version, somebody read it, and `.changelogs/` holds only its `README.md`.
+- [ ] Worktree is clean except for `CHANGELOG.md` and the removed files of `.changelogs/` before running `./scripts/version.sh`, on a `main` that equals `origin/main`.
 - [ ] `./scripts/version.sh ...` created commit `release: v$(cat VERSION)` on the branch `release/v$(cat VERSION)`.
 - [ ] `./scripts/release.sh` passed on that commit (the immutable releases setting, the installer of the last release, the Google Drive latency cases, `format`, `lint`, `test`, e2e for every provider, the app against Google Drive in a guest, the e2e scenarios with a disk image in a guest, the Google Drive soak cell, the stories of a person on Google Drive, Tier VM).
 - [ ] No fix was committed on `main` for this release; every gate fix went through a pull request.
