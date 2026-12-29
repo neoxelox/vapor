@@ -5751,6 +5751,23 @@ impl DurableStateDb {
             .is_some())
     }
 
+    /// Whether the index knows nothing at `path` or under it: no file, and no folder by
+    /// its id or by what tells it from another one.
+    pub fn sync_index_knows_nothing_at_or_under(&self, path: &Path) -> Result<bool, StateDbError> {
+        let (lower, upper) = rows_under_bounds(path)?;
+        let knows_something: bool = self
+            .connection
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM sync_index
+                                WHERE path_text = ?1 OR (path_text >= ?2 AND path_text < ?3))
+                     OR EXISTS (SELECT 1 FROM sync_folders
+                                WHERE (path_text = ?1 OR (path_text >= ?2 AND path_text < ?3))
+                                  AND (remote_id IS NOT NULL OR folder_here IS NOT NULL))",
+            )?
+            .query_row(params![path_to_text(path)?, lower, upper], |row| row.get(0))?;
+        Ok(!knows_something)
+    }
+
     /// Whether a synced file lies under the folder `directory` whose
     /// row is evidence for what this device did to it: a row with the
     /// mark of [`Self::mark_sync_index_hidden`] is none. A folder whose

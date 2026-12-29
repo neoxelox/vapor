@@ -1,12 +1,13 @@
-//! A folder that Vapor removes on this device, on a device that reports it a minute
-//! later because it was busy or asleep. The report is no removal by the user, so
-//! nothing leaves the cloud for it. A folder that the user removes still leaves the
-//! cloud, also when the index has no record of it.
+//! What Vapor removes or renames on this device, on a device that reports it late because it was
+//! busy or asleep. The report is no removal by the user, so nothing leaves the cloud for it. What
+//! the user removes still leaves the cloud, also when the index has no record of the folder.
 
 use super::*;
 
-/// Longer than the life of any record with a clock.
+/// Later than the time for which a removal by Vapor needs no other proof.
 const LATE_MS: u64 = 60_000;
+/// Later than the time for which Vapor remembers a rename that it made.
+const LATE_FOR_A_RENAME_MS: u64 = 360_000;
 
 fn folders_in_the_cloud(device: &Device) -> Vec<String> {
     folders_under(&device.cloud.root)
@@ -36,41 +37,81 @@ fn a_folder_that_a_failed_download_took_back_stays_in_the_cloud() {
             assert_eq!(removals.count(), 0, "nobody removed a folder");
         }
     };
+    let echoes = |run: &mut Run| run.device.running().suppressed_echoes;
+    let before = echoes(&mut run);
     minutes(&mut run, 90);
+    assert!(echoes(&mut run) > before, "a report of the folder came");
     somebody_removes(&mut run, &long);
     minutes(&mut run, 60);
     assert!(!run.drive.book().is_in_the_trash(&above));
 }
 
-/// Another device removes a folder, this device follows, and then the other device makes an
-/// empty folder of that name. With a file of the system in the folder here, a worker removes it.
+/// Another device takes something away, this device follows, and then the other device makes
+/// empty folders at the old paths. They stay, whatever was there before: folders, a file, or a
+/// folder or a file that got another name.
 #[test]
-fn a_folder_that_left_with_the_cloud_takes_no_new_one_of_its_name_away() {
-    let files: &[(&str, &[u8])] = &[("in/sub/a.txt", b"a"), ("next.txt", b"next")];
-    for without_ids in [false, true] {
-        for has_a_system_file in [false, true] {
-            let case = format!("{without_ids}, {has_a_system_file}");
-            let mut device = Device::synced_on(SyncMode::TwoWay, files, without_ids);
-            if has_a_system_file {
-                for folder in ["in", "in/sub"] {
-                    let file = device.local(folder).join(".DS_Store");
+fn an_empty_folder_at_a_path_that_vapor_emptied_stays_in_the_cloud() {
+    let files: &[(&str, &[u8])] = &[
+        ("in/sub/a.txt", b"a"),
+        ("old.txt", b"old"),
+        ("next.txt", b"next"),
+    ];
+    type Act = fn(&Device);
+    let cases: [(&str, Act, &[&str], u64); 4] = [
+        (
+            "a folder goes",
+            |device| device.cloud.remove_folder("in"),
+            &["in", "in/sub"],
+            LATE_MS,
+        ),
+        (
+            "a file goes",
+            |device| device.cloud.remove("old.txt"),
+            &["old.txt"],
+            LATE_MS,
+        ),
+        (
+            "a folder gets another name",
+            |device| device.cloud.rename("in", "out"),
+            &["in", "in/sub"],
+            LATE_FOR_A_RENAME_MS,
+        ),
+        (
+            "a file gets another name",
+            |device| device.cloud.rename("old.txt", "new.txt"),
+            &["old.txt"],
+            LATE_FOR_A_RENAME_MS,
+        ),
+    ];
+    for (what, act, left, late_ms) in cases {
+        for without_ids in [false, true] {
+            for has_a_system_file in [false, true] {
+                let case = format!("{what}, {without_ids}, {has_a_system_file}");
+                let mut device = Device::synced_on(SyncMode::TwoWay, files, without_ids);
+                if has_a_system_file {
+                    let file = device.local("in/sub/.DS_Store");
                     std::fs::write(file, b"the view of a folder").expect("a file of the system");
                 }
-            }
-            device.start();
-            device.converge();
-            device.cloud.remove_folder("in");
-            for _ in 0..200 {
-                device.tick(1_000);
-                if !device.local("in").exists() {
-                    break;
+                device.start();
+                device.converge();
+                act(&device);
+                for _ in 0..200 {
+                    device.tick(1_000);
+                    if !device.local(left[0]).exists() {
+                        break;
+                    }
+                }
+                assert!(!device.local(left[0]).exists(), "{case}");
+                for folder in left {
+                    std::fs::create_dir(device.cloud.root.join(folder)).expect("the new folder");
+                    device.cloud.announce_folder(folder);
+                }
+                device.tick(late_ms);
+                device.converge_in_steps_of(LATE_MS);
+                for folder in left {
+                    assert!(device.cloud.root.join(folder).is_dir(), "{case}: {folder}");
                 }
             }
-            assert!(!device.local("in").exists(), "{case}");
-            std::fs::create_dir(device.cloud.root.join("in")).expect("the new folder");
-            device.cloud.announce_folder("in");
-            device.converge_in_steps_of(LATE_MS);
-            assert_eq!(folders_in_the_cloud(&device), ["in"], "{case}");
         }
     }
 }
@@ -112,7 +153,7 @@ fn a_folder_with_no_record_that_the_user_removes_leaves_the_cloud() {
     }
 }
 
-/// Vapor removed the folder, and the report of that ended the note about it. The user makes a
+/// Vapor removed the folder, and the report of that ended the record of it. The user makes a
 /// folder of the name, it syncs, and the user removes it: that removal is the user's.
 #[test]
 fn a_new_folder_of_the_user_at_the_name_leaves_the_cloud_with_its_removal() {
@@ -125,10 +166,12 @@ fn a_new_folder_of_the_user_at_the_name_leaves_the_cloud_with_its_removal() {
         device.converge_in_steps_of(step_ms);
         let folder = device.local("in");
         assert!(!folder.exists(), "{step_ms}");
-        let an_hour_later = timestamp_ms(device.now_ms + 3_600_000);
-        let echoes = &mut device.running().runtime.local_echoes;
-        let is_noted = echoes.removed_the_folder(&folder, an_hour_later);
-        assert!(!is_noted, "{step_ms}: the report ended the note");
+        for _ in 0..2 {
+            device.tick(LATE_MS);
+        }
+        let echoes = &device.runtime().local_echoes;
+        let is_noted = echoes.can_be_a_late_report(&folder.to_string_lossy());
+        assert!(!is_noted, "{step_ms}: the report ended the record");
         std::fs::create_dir(&folder).expect("a new folder");
         std::fs::write(device.local("in/b.txt"), b"b").expect("a new file");
         device.converge_in_steps_of(step_ms);
@@ -202,71 +245,62 @@ fn what_comes_into_a_folder_as_its_removal_goes_out_brings_it_back() {
     }
 }
 
-/// A note about a folder that Vapor removed can be out of date: what is there now was never
-/// reported. When the index knows something at the path or under it, the removal is the user's.
+/// The record of a removal by Vapor can be out of date: what is there now was never reported. When the index knows something at the path or under it, the removal is the user's.
+/// Some disks do not tell a folder from another one, as each disk on Windows, and there the
+/// index knows a folder by its id alone.
 #[test]
-fn an_old_note_hides_no_removal_of_something_that_synced() {
+fn an_old_record_hides_no_removal_of_something_that_synced() {
+    use crate::root_identity::{NOTHING_TELLS_FOLDERS_APART, what_tells_a_folder_inside};
     let files: &[(&str, &[u8])] = &[("in/a.txt", b"a"), ("next.txt", b"next")];
-    for (known, without_ids) in [
-        ("a file under it", false),
-        ("a file under it", true),
-        ("the folder, by its id", false),
-        (
-            "the folder, on a disk that does not tell folders apart",
-            false,
-        ),
-        ("the folder, with no id", true),
-        ("a file at the path", false),
-    ] {
-        let case = format!("{known}, without ids: {without_ids}");
-        let mut device = Device::synced_on(SyncMode::TwoWay, files, without_ids);
-        device.start();
-        device.converge();
-        let mut path = device.local("in");
-        if known.starts_with("a file") {
-            // Only the files count here.
-            let state_db = device.running().runtime.state_db_mut();
-            state_db.forget_the_record_of(&path);
-        } else {
-            std::fs::remove_file(device.local("in/a.txt")).expect("the user removes it");
+    for nothing_tells in [false, true] {
+        NOTHING_TELLS_FOLDERS_APART.set(nothing_tells);
+        for (known, without_ids) in [
+            ("a file under it", false),
+            ("a file under it", true),
+            ("the folder", false),
+            ("the folder", true),
+            ("a file at the path", false),
+        ] {
+            let case = format!("{known}, without ids: {without_ids}, {nothing_tells}");
+            let mut device = Device::synced_on(SyncMode::TwoWay, files, without_ids);
+            device.start();
             device.converge();
-            let now = timestamp_ms(device.now_ms);
-            let state_db = device.running().runtime.state_db_mut();
-            let id = state_db.synced_folder_id(&path).expect("read");
-            if known.contains("does not tell") {
-                let id = id.as_deref().expect("an id");
-                (state_db.record_synced_folder_as(&path, id, None, now)).expect("its record");
+            let mut path = device.local("in");
+            let the_disk_tells = what_tells_a_folder_inside(&path).is_some();
+            if known == "the folder" && without_ids && !the_disk_tells {
+                // With no file in it, the index knows nothing there.
+                continue;
             }
-            let mark = state_db.folder_mark(&path).expect("read");
-            assert_eq!(mark.is_none(), known.contains("does not tell"), "{case}");
-        }
-        if known == "a file at the path" {
-            path = device.local("next.txt");
-        }
-        assert!(
-            device
-                .cloud
-                .root
-                .join(path.file_name().expect("a name"))
-                .exists()
-        );
+            if known == "the folder" {
+                std::fs::remove_file(device.local("in/a.txt")).expect("the user removes it");
+                device.converge();
+                let state_db = device.runtime().state_db();
+                let id = state_db.synced_folder_id(&path).expect("read");
+                let mark = state_db.folder_mark(&path).expect("read");
+                let by = (id.is_some(), mark.is_some());
+                assert_eq!(by, (!without_ids, the_disk_tells), "{case}");
+            } else {
+                // Only the files count here.
+                let state_db = device.running().runtime.state_db_mut();
+                state_db.forget_the_record_of(&path);
+            }
+            if known == "a file at the path" {
+                path = device.local("next.txt");
+            }
+            let there = device.cloud.root.join(path.file_name().expect("a name"));
+            assert!(there.exists(), "{case}");
 
-        let now = timestamp_ms(device.now_ms);
-        let echoes = &mut device.running().runtime.local_echoes;
-        echoes.record_folder_removal(&path, now);
-        device.tick(LATE_MS);
-        match path.is_dir() {
-            true => std::fs::remove_dir_all(&path).expect("the user removes it"),
-            false => std::fs::remove_file(&path).expect("the user removes it"),
+            let now = timestamp_ms(device.now_ms);
+            let echoes = &mut device.running().runtime.local_echoes;
+            echoes.record_delete(crate::executor::path_key(&path), now);
+            device.tick(LATE_MS);
+            match path.is_dir() {
+                true => std::fs::remove_dir_all(&path).expect("the user removes it"),
+                false => std::fs::remove_file(&path).expect("the user removes it"),
+            }
+            device.converge();
+            assert!(!there.exists(), "{case}");
         }
-        device.converge();
-        assert!(
-            !device
-                .cloud
-                .root
-                .join(path.file_name().expect("a name"))
-                .exists(),
-            "{case}"
-        );
     }
+    NOTHING_TELLS_FOLDERS_APART.set(false);
 }

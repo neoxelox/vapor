@@ -1857,7 +1857,7 @@ impl StagedExecutor {
             } else if not_behind_a_link(env.local_root, &folder)
                 && fs_ops::remove_empty_folder(&folder).is_ok()
             {
-                env.local_echoes.record_folder_removal(&folder, now);
+                env.local_echoes.record_delete(path_key(&folder), now);
             }
         }
     }
@@ -15622,19 +15622,14 @@ struct DiscardKind {
 /// user and goes to the cloud, where another device may have made the
 /// folder again.
 #[derive(Clone, Default)]
-struct RemovedByWorker(Arc<std::sync::Mutex<Vec<Removed>>>);
-
-enum Removed {
-    File(PathBuf),
-    Folder(PathBuf),
-}
+struct RemovedByWorker(Arc<std::sync::Mutex<Vec<PathBuf>>>);
 
 impl RemovedByWorker {
-    fn add(&self, removed: Removed) {
+    fn add(&self, path: &Path) {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(removed);
+            .push(path.to_path_buf());
     }
 
     /// Records each removal that no tick recorded yet, as the planner
@@ -15652,18 +15647,9 @@ impl RemovedByWorker {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        for one in removed {
-            let path = match one {
-                Removed::File(path) => {
-                    local_echoes.record_delete(path_key(&path), now);
-                    path
-                }
-                Removed::Folder(path) => {
-                    local_echoes.record_folder_removal(&path, now);
-                    path
-                }
-            };
+        for path in removed {
             let _ = tags.remove(&path);
+            local_echoes.record_delete(path_key(&path), now);
             forget_deleted_path(state_db, &path);
         }
     }
@@ -16017,7 +16003,7 @@ impl OsFileWalk<'_> {
                 continue;
             }
             discard_outcome(done, failed, &file)?;
-            self.removed.add(Removed::File(file));
+            self.removed.add(&file);
         }
         if !(self.may_go_on)() {
             return Err(LocalWorkError::NotTheAdoptedRoot);
@@ -16026,7 +16012,7 @@ impl OsFileWalk<'_> {
         a_link_took_a_folder_above(self.local_root, folder)?;
         match fs_ops::remove_empty_folder(folder) {
             Ok(()) => {
-                self.removed.add(Removed::Folder(folder.to_path_buf()));
+                self.removed.add(folder);
                 Ok(())
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -16448,7 +16434,7 @@ fn guarded_remove_dir(
         Ok(Left::Nothing) => match fs_ops::remove_empty_folder(dir) {
             Ok(()) => {
                 let _ = env.tags.remove(dir);
-                env.local_echoes.record_folder_removal(dir, now);
+                env.local_echoes.record_delete(path_key(dir), now);
                 PlanOutcome::AppliedLocally
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -16540,7 +16526,7 @@ fn remove_dir_preserving_unsynced(
                 Left::Nothing => match fs_ops::remove_empty_folder(&child) {
                     Ok(()) => {
                         let _ = env.tags.remove(&child);
-                        env.local_echoes.record_folder_removal(&child, now);
+                        env.local_echoes.record_delete(path_key(&child), now);
                         forget_deleted_path(state_db, &child);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
