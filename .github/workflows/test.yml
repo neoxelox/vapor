@@ -518,6 +518,12 @@ jobs:
           VAPOR_TEST_MAX_SECONDS: "300"
         run: ./scripts/test.sh --app
 
+      # A step of its own, so the limit of the next one counts the tests alone.
+      - name: Compile the tests with real cards
+        if: steps.scope.outputs.mode == 'full'
+        shell: bash
+        run: ./scripts/cards.sh --no-run
+
       - name: Run the tests with real cards
         if: steps.scope.outputs.mode == 'full'
         shell: bash

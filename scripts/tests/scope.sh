@@ -1221,7 +1221,7 @@ case_no_job_chooses_among_the_tests() {
   local calls
   calls="$(cat "$ROOT_DIR"/.github/workflows/{lint,test}.yml | grep -oE '^[^#]*\./scripts/(test|e2e|cards)\.sh.*' |
     sed -E 's/^(        run:)? +//' | sort)"
-  [[ "$calls" == "$(printf '%s\n' './scripts/cards.sh' './scripts/e2e.sh' './scripts/e2e.sh --full' './scripts/e2e.sh --jobs 32' \
+  [[ "$calls" == "$(printf '%s\n' './scripts/cards.sh' './scripts/cards.sh --no-run' './scripts/e2e.sh' './scripts/e2e.sh --full' './scripts/e2e.sh --jobs 32' \
     './scripts/test.sh --app' './scripts/test.sh --daemon' './scripts/test.sh --daemon --no-run' './scripts/test.sh --daemon-rest' './scripts/test.sh --others' \
     './scripts/test.sh --others --no-run' './scripts/test.sh --scripts' './scripts/test.sh --suites' | sort)" ]] ||
     fail "the workflows call the tests in another way: $calls"

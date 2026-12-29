@@ -38,7 +38,8 @@ vapor_work_of() {
         "Run the tests of the other crates"
       ;;
     others:macos)
-      printf '%s\n' "Run the tests of the app" "Run the tests with real cards" "Run e2e verification"
+      printf '%s\n' "Run the tests of the app" "Compile the tests with real cards" \
+        "Run the tests with real cards" "Run e2e verification"
       ;;
     total:macos) printf '%s\n' "Add up the parts" ;;
     build:macos)

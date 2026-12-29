@@ -14,7 +14,7 @@ set -euo pipefail
 # with it (`macos-latest-mode=skip`), and a third line for each says
 # which runner the job takes (`macos-latest-runner=ubuntu-latest`): a job
 # with nothing to do on its own system takes the runner that waits the
-# least. The tests of the daemon are a job of their own on macOS, and
+# least. The tests of the Rust workspace are a job of their own on macOS, and
 # `macos-latest-daemon-runner` is its runner.
 #
 #   full    run every step of the job
@@ -549,7 +549,7 @@ if is_a_draft; then
 elif [[ "${GITHUB_EVENT_NAME:-}:${VAPOR_SCOPE_DRAFT:-}" == pull_request:true ]]; then
   AT_READY=true
 fi
-# Only the word `true` makes a job wait: with no answer it runs.
+# Only the word `true` in the message of the run makes a job wait.
 if [[ "$OS:$DRAFT:$MODE" == macos:true:full ]]; then
   MODE=later
   say "$WORKFLOW on $OS: later. This pull request is a draft, and no Mac works for one. \`gh pr ready\` starts this job."

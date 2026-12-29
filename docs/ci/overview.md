@@ -319,7 +319,7 @@ Macs.
   `scripts/scope.sh` looks at the steps of their work, and not at their colour.
 - A change with nothing to do on macOS does not wait: its three checks are green
   in the draft, as for each pull request.
-- Only the word `true` of GitHub makes a Mac wait. With any other answer it runs.
+- Only the word `true` in the message of a run makes a Mac wait.
 - When the message of a run says "draft", `scripts/scope.sh` asks GitHub what the
   pull request is now. On 2026-12-29 a push and "ready" came in one second: GitHub
   started the runs of the push alone, their message said "draft", and the Macs
