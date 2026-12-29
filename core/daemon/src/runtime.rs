@@ -1617,6 +1617,10 @@ pub struct DaemonRuntime {
     rows_in_one_part: usize,
     /// The folders that moved and whose rows still get a pass.
     moved_folders: std::collections::VecDeque<PathBuf>,
+    /// While a move of this device is on its way to the cloud, or a folder of
+    /// these waits, the filter keeps the rules that were in force when that
+    /// began, and each set since then. This is the number of the set before.
+    before_the_rules_of_the_move: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// The names that the scan of one folder found on neither side, while
     /// their rows can be those of an entry that the cloud has at another
     /// place ([`Self::forget_names_that_left`]).
@@ -3393,11 +3397,18 @@ impl DaemonRuntime {
         }
         loop {
             let (last, number) = (marked.load(Ordering::Acquire), filter.rules_number());
-            let mut pass = match self.marks_under_way.take() {
-                Some(pass) => pass,
-                None if number > last => {
-                    // It looks at the rows of each folder too.
-                    self.moved_folders.clear();
+            let mut pass = match (self.marks_under_way.take(), self.moved_folders.front()) {
+                (Some(pass), _) => pass,
+                // The folders that moved come first. A rule that hid something
+                // at the new place can be gone in the newer rules, which are
+                // all that the next pass asks. A folder leaves the list when
+                // its pass is over.
+                (None, Some(folder)) => crate::rule_marks::Pass {
+                    folder: Some(folder.clone()),
+                    upto: number,
+                    ..Default::default()
+                },
+                (None, None) if number > last => {
                     let hidden = Arc::new(std::mem::take(&mut self.unsynced_changes.hidden));
                     if !hidden.is_empty() {
                         let in_work = self.staged_executor.paths_in_work();
@@ -3411,19 +3422,13 @@ impl DaemonRuntime {
                         ..Default::default()
                     }
                 }
-                // It leaves the list when its pass is over.
-                None => match self.moved_folders.front().cloned() {
-                    Some(folder) => crate::rule_marks::Pass {
-                        folder: Some(folder),
-                        upto: number,
-                        ..Default::default()
-                    },
-                    None => return Ok(true),
-                },
+                (None, None) => return Ok(true),
             };
-            let last = match pass.folder {
-                Some(_) => pass.upto.saturating_sub(1),
-                None => last,
+            let newest_marked = last;
+            let last = match (&pass.folder, &self.before_the_rules_of_the_move) {
+                (None, _) => last,
+                (Some(_), Some(before)) => before.load(Ordering::Acquire),
+                (Some(_), None) => pass.upto.saturating_sub(1),
             };
             let (sets, digest) = filter.with_rules_between(last, pass.upto, |rules| {
                 let newest = rules.last().map(|rules| rules.digest().to_string());
@@ -3471,7 +3476,10 @@ impl DaemonRuntime {
                     self.marks_under_way = Some(pass);
                     return Ok(self.goes_on_at_once());
                 }
-                let was_the_last = self.moved_folders.len() == usize::from(pass.folder.is_some());
+                let was_the_last = match pass.folder {
+                    Some(_) => self.moved_folders.len() == 1 && pass.upto == newest_marked,
+                    None => self.moved_folders.is_empty(),
+                };
                 if was_the_last {
                     self.state_db.set_state(key, &digest, now)?;
                 }
@@ -3606,7 +3614,24 @@ impl DaemonRuntime {
             self.renamed_in_work
                 .retain(|path, _| in_work.contains(path));
         }
+        self.keep_the_rules_of_a_move();
         Ok(())
+    }
+
+    /// The user moved a folder to a place where a rule hides something in it, and
+    /// its rows follow when the cloud made the move. That rule can be gone by
+    /// then. So the rules stay from the start of the move until the rows of the
+    /// folder had their pass.
+    fn keep_the_rules_of_a_move(&mut self) {
+        let Some(filter) = self.path_filter.as_ref() else {
+            return;
+        };
+        if self.staged_executor.a_name_moves_in_the_cloud() || !self.moved_folders.is_empty() {
+            self.before_the_rules_of_the_move
+                .get_or_insert_with(|| filter.marks_rows());
+        } else if self.before_the_rules_of_the_move.take().is_some() {
+            filter.forget_marked_rules();
+        }
     }
 
     /// Whether the file that the row of `file` describes got a name that rules
@@ -4716,6 +4741,7 @@ impl DaemonRuntime {
             looked_for_an_open_pass: false,
             rows_in_one_part: crate::rule_marks::ROWS_IN_ONE_PART,
             moved_folders: std::collections::VecDeque::new(),
+            before_the_rules_of_the_move: None,
             names_that_left: Vec::new(),
             hidden_in_work: std::collections::BTreeSet::new(),
             renamed_in_work: std::collections::BTreeMap::new(),
@@ -13297,6 +13323,7 @@ impl DaemonRuntime {
     /// rows with them, and not for this one.
     pub(crate) fn leave_the_shared_rules(&mut self) {
         self.rules_marked = None;
+        self.before_the_rules_of_the_move = None;
     }
 
     /// Reclaims every shared-workgate permit this runtime holds when it is

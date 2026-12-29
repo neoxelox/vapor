@@ -1436,6 +1436,12 @@ impl StagedExecutor {
         })
     }
 
+    /// Whether the cloud makes a move for a new name or a new place that this device
+    /// gave an entry. The index rows follow when it is made.
+    pub(crate) fn a_name_moves_in_the_cloud(&self) -> bool {
+        (self.active.values()).any(|work| matches!(work.stage, ActiveStage::RespellRunning { .. }))
+    }
+
     /// The paths of the work that is under way.
     pub(crate) fn paths_in_work(&self) -> BTreeSet<PathBuf> {
         let paths = self.active.values().map(|work| work.intent.path.clone());
