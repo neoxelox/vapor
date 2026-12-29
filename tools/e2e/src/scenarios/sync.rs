@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use vapor_shared::constants;
 
+use crate::daemon::Signal;
 use crate::host::Need;
 use crate::sandbox::Home;
 use crate::scenario::{
@@ -172,6 +173,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: folder_that_the_cloud_left,
+        },
+        Scenario {
+            id: "S357",
+            name: "a-late-report-of-an-own-removal",
+            proves: "a daemon that stands still, as on a device that sleeps, right after it removed a folder that left the cloud leaves an empty folder of that name alone that another device makes in the meantime; and a folder that the user removes after that still leaves the cloud",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: a_late_report_of_an_own_removal,
         },
         Scenario {
             id: "S309",
@@ -1757,6 +1766,37 @@ fn folder_that_the_cloud_left(ctx: &mut Ctx) -> Result<(), Failure> {
         );
     }
     Ok(())
+}
+
+/// Longer than the 30 seconds for which the daemon knows its own writes.
+const A_SLEEP: Duration = Duration::from_secs(33);
+
+fn a_late_report_of_an_own_removal(ctx: &mut Ctx) -> Result<(), Failure> {
+    let daemon = start_primary(ctx)?;
+    let (here, there) = (ctx.primary.local.join("in"), ctx.primary.cloud.join("in"));
+    write_file(&here.join("a.txt"), "a\n")?;
+    write_file(&ctx.primary.local.join("stays.txt"), "stays\n")?;
+    ctx.wait_exists(&there.join("a.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    fs::remove_dir_all(&there)?;
+    ctx.wait_absent(&here, CONVERGE_TIMEOUT)?;
+    ctx.daemon(daemon).signal(Signal::Stop)?;
+    fs::create_dir(&there)?;
+    std::thread::sleep(A_SLEEP);
+    ctx.daemon(daemon).signal(Signal::Cont)?;
+    ctx.cli().reconcile()?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        there.is_dir(),
+        "the daemon took its own removal for one of the user, and the new folder left the cloud"
+    );
+
+    write_file(&here.join("b.txt"), "b\n")?;
+    ctx.wait_exists(&there.join("b.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    fs::remove_dir_all(&here)?;
+    ctx.wait_absent(&there, CONVERGE_TIMEOUT)
 }
 
 fn removal_after_two_folders_changed_names(ctx: &mut Ctx) -> Result<(), Failure> {

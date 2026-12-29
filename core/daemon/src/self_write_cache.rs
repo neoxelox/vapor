@@ -44,8 +44,6 @@ struct SelfWriteRecord {
     /// What tells the file from another one with its size and its date, from the
     /// same look.
     number: Option<u64>,
-    /// When the watcher first reported the path after a removal.
-    reported_at: Option<SystemTime>,
     expires_at: SystemTime,
 }
 
@@ -81,8 +79,8 @@ pub struct SelfWriteCache {
     renames: VecDeque<OwnRename>,
     ttl: Duration,
     max_entries: usize,
-    /// The record of a removal stays until the watcher reported it.
-    waits_for_reports: bool,
+    /// The record of a removal stays past its time.
+    keeps_removals: bool,
     recorded_count: u64,
     suppressed_count: u64,
 }
@@ -101,18 +99,19 @@ impl SelfWriteCache {
             renames: VecDeque::new(),
             ttl: Duration::from_millis(constants::self_write_cache::DEFAULT_TTL_MILLIS),
             max_entries: constants::self_write_cache::MAX_ENTRIES,
-            waits_for_reports: false,
+            keeps_removals: false,
             recorded_count: 0,
             suppressed_count: 0,
         }
     }
 
     /// The cache for what the daemon does on this device. A device that is busy
-    /// or asleep reports a removal late, so the record of one stays until its
-    /// report, as long as there is room for it.
+    /// or asleep reports a removal late, and no clock says how late. So the record
+    /// of one stays past its time, until something is there again or its place is
+    /// needed ([`Self::can_be_a_late_report`]).
     pub fn of_this_device() -> Self {
         Self {
-            waits_for_reports: true,
+            keeps_removals: true,
             ..Self::new()
         }
     }
@@ -152,7 +151,6 @@ impl SelfWriteCache {
                 modified_at,
                 changed_at: None,
                 number: None,
-                reported_at: None,
                 expires_at: now + self.ttl,
             },
         );
@@ -327,14 +325,17 @@ impl SelfWriteCache {
         matched
     }
 
-    /// Whether the report that nothing is at `key` can be the late one of a removal
-    /// by the daemon. It is no proof, as [`Self::matches_delete`] is: something else
-    /// can have come and gone there since. The caller has to know that nothing
-    /// synced at the path or under it.
-    pub fn can_be_a_late_report(&self, key: &str) -> bool {
-        self.entries
-            .get(key)
-            .is_some_and(|record| record.kind == SelfWriteKind::Delete)
+    /// Whether the report that nothing is at `path` can be the late one of a removal
+    /// by the daemon: of the path, or of a folder above it, which took the path along.
+    /// It is no proof, as [`Self::matches_delete`] is: something else can have come
+    /// and gone there since. The caller has to know that nothing synced at the path or
+    /// under it.
+    pub fn can_be_a_late_report(&self, path: &Path) -> bool {
+        path.ancestors().any(|place| {
+            self.entries
+                .get(&*place.to_string_lossy())
+                .is_some_and(|record| record.kind == SelfWriteKind::Delete)
+        })
     }
 
     /// Drops the delete record of `key`, if it has one. The caller saw
@@ -415,7 +416,7 @@ impl SelfWriteCache {
         self.note_put_with_all_in_it(to);
         // The old path left, and its report can come when the rename is no longer
         // remembered.
-        if self.waits_for_reports {
+        if self.keeps_removals {
             self.keep(from.to_string_lossy().into_owned(), removal(now));
         }
         if self.renames.len() >= OWN_RENAMES_MAX {
@@ -436,9 +437,6 @@ impl SelfWriteCache {
     /// were both reported ends one debounce window later.
     pub fn note_reported(&mut self, path: &Path, now: SystemTime) {
         let window = Duration::from_millis(constants::engine::MAX_DEBOUNCE_WINDOW_MILLIS);
-        if let Some(record) = self.entries.get_mut(&*path.to_string_lossy()) {
-            record.reported_at.get_or_insert(now);
-        }
         for rename in self
             .renames
             .iter_mut()
@@ -496,18 +494,17 @@ impl SelfWriteCache {
     /// TTL sweep; runs on the 1s throttle-sampling cadence.
     pub fn purge_expired(&mut self, now: SystemTime) {
         self.renames.retain(|rename| rename.ends_at > now);
-        let window = Duration::from_millis(constants::engine::MAX_DEBOUNCE_WINDOW_MILLIS);
-        let waits_for_its_report = |record: &SelfWriteRecord| {
-            self.waits_for_reports
-                && record.kind == SelfWriteKind::Delete
-                && record.reported_at.is_none_or(|at| at + window > now)
-        };
+        let stays =
+            |record: &SelfWriteRecord| self.keeps_removals && record.kind == SelfWriteKind::Delete;
         let expired: Vec<String> = self
             .entries
             .iter()
-            .filter(|(_, record)| record.expires_at <= now && !waits_for_its_report(record))
+            .filter(|(_, record)| record.expires_at <= now && !stays(record))
             .map(|(key, _)| key.clone())
             .collect();
+        if expired.is_empty() {
+            return;
+        }
         for key in expired {
             self.entries.remove(&key);
         }
@@ -574,7 +571,6 @@ fn removal(expires_at: SystemTime) -> SelfWriteRecord {
         modified_at: None,
         changed_at: None,
         number: None,
-        reported_at: None,
         expires_at,
     }
 }
@@ -599,47 +595,55 @@ mod tests {
         SystemTime::UNIX_EPOCH + Duration::from_millis(1_750_000_000_000 + ms)
     }
 
-    /// A device that slept reports a removal late. The record ends by its report, and
-    /// when something is there again. The cache of the feed has no such record.
+    /// A device that slept reports a removal late. No clock ends the record, and no
+    /// report: one of what was there before can come first. Something that is there
+    /// again ends it. The cache of the feed keeps no such record.
     #[test]
-    fn a_removal_on_this_device_is_known_until_it_is_reported() {
+    fn a_removal_on_this_device_is_known_until_something_is_there_again() {
         let folder = Path::new("/home/sam/Sync/odd");
         let key = "/home/sam/Sync/odd";
-        let late = 400_000;
+        let late = ts(400_000);
         let mut cache = SelfWriteCache::of_this_device();
         cache.record_delete(key, ts(0));
-        cache.purge_expired(ts(late));
-        assert!(!cache.matches_delete(key, ts(late)), "no proof any more");
-        assert!(cache.can_be_a_late_report(key));
-        assert!(!cache.can_be_a_late_report("/home/sam/Sync/other"));
-        cache.note_reported(folder, ts(late));
-        cache.purge_expired(ts(late + 1_000));
-        assert!(cache.can_be_a_late_report(key), "the same burst");
-        cache.purge_expired(ts(late + 10_000));
-        assert!(!cache.can_be_a_late_report(key), "a later removal");
+        cache.purge_expired(late);
+        assert!(!cache.matches_delete(key, late), "no proof any more");
+        cache.note_reported(folder, late);
+        cache.purge_expired(late + Duration::from_secs(60));
+        assert!(cache.can_be_a_late_report(folder));
+        assert!(
+            cache.can_be_a_late_report(&folder.join("sub")),
+            "it went along"
+        );
+        assert!(!cache.can_be_a_late_report(Path::new("/home/sam/Sync/odd-2")));
 
         for there_again in [folder.to_path_buf(), folder.join("sub/new.txt")] {
             cache.record_delete(key, ts(0));
             cache.note_put(&there_again);
-            assert!(
-                !cache.can_be_a_late_report(key),
-                "{there_again:?} was there"
-            );
+            assert!(!cache.can_be_a_late_report(folder), "{there_again:?}");
         }
 
         // A folder that the daemon renamed left its old path.
         let to = Path::new("/home/sam/Sync/new");
         cache.record_rename(folder, to, ts(0));
         assert!(!cache.matches_delete(key, ts(0)), "the rename says more");
-        cache.purge_expired(ts(late));
+        cache.purge_expired(late);
         assert!(!cache.remembers_a_rename());
-        assert!(cache.can_be_a_late_report(key));
+        assert!(cache.can_be_a_late_report(folder));
+
+        // The oldest one goes when the cache is full, and never a younger write.
+        cache.set_bounds(Duration::from_secs(30), 0);
+        cache.record_write("/home/sam/Sync/w.txt", None, None, None, None, late);
+        for count in 1..constants::self_write_cache::MIN_ENTRIES {
+            cache.record_delete(format!("/home/sam/Sync/{count}"), late);
+        }
+        assert!(!cache.can_be_a_late_report(folder));
+        assert!(cache.has_write_record("/home/sam/Sync/w.txt", late));
 
         let mut of_the_feed = SelfWriteCache::new();
         of_the_feed.record_delete(key, ts(0));
         of_the_feed.record_rename(folder, to, ts(0));
-        of_the_feed.purge_expired(ts(late));
-        assert!(!of_the_feed.can_be_a_late_report(key));
+        of_the_feed.purge_expired(late);
+        assert!(!of_the_feed.can_be_a_late_report(folder));
     }
 
     #[test]

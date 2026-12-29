@@ -13909,7 +13909,7 @@ fn is_local_self_write_echo(
 /// removal by the user it would take an empty folder of that name out of the cloud. An
 /// index that cannot be read says nothing.
 fn is_a_late_report(local_echoes: &SelfWriteCache, state_db: &DurableStateDb, path: &Path) -> bool {
-    local_echoes.can_be_a_late_report(&path.to_string_lossy())
+    local_echoes.can_be_a_late_report(path)
         && !crate::name_collision::exactly_present(path)
         && matches!(
             state_db.sync_index_knows_nothing_at_or_under(path),

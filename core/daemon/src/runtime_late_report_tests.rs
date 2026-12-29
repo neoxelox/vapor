@@ -106,7 +106,12 @@ fn an_empty_folder_at_a_path_that_vapor_emptied_stays_in_the_cloud() {
                     std::fs::create_dir(device.cloud.root.join(folder)).expect("the new folder");
                     device.cloud.announce_folder(folder);
                 }
+                let before = device.running().suppressed_echoes;
                 device.tick(late_ms);
+                assert!(
+                    device.running().suppressed_echoes > before,
+                    "{case}: a late report"
+                );
                 device.converge_in_steps_of(LATE_MS);
                 for folder in left {
                     assert!(device.cloud.root.join(folder).is_dir(), "{case}: {folder}");
@@ -153,8 +158,8 @@ fn a_folder_with_no_record_that_the_user_removes_leaves_the_cloud() {
     }
 }
 
-/// Vapor removed the folder, and the report of that ended the record of it. The user makes a
-/// folder of the name, it syncs, and the user removes it: that removal is the user's.
+/// Vapor removed the folder. The user makes a folder of the name, it syncs, and the user removes
+/// it: that removal is the user's.
 #[test]
 fn a_new_folder_of_the_user_at_the_name_leaves_the_cloud_with_its_removal() {
     for step_ms in [1_000, LATE_MS] {
@@ -166,12 +171,6 @@ fn a_new_folder_of_the_user_at_the_name_leaves_the_cloud_with_its_removal() {
         device.converge_in_steps_of(step_ms);
         let folder = device.local("in");
         assert!(!folder.exists(), "{step_ms}");
-        for _ in 0..2 {
-            device.tick(LATE_MS);
-        }
-        let echoes = &device.runtime().local_echoes;
-        let is_noted = echoes.can_be_a_late_report(&folder.to_string_lossy());
-        assert!(!is_noted, "{step_ms}: the report ended the record");
         std::fs::create_dir(&folder).expect("a new folder");
         std::fs::write(device.local("in/b.txt"), b"b").expect("a new file");
         device.converge_in_steps_of(step_ms);
