@@ -13669,9 +13669,7 @@ impl StagedExecutor {
             &intent.path,
             env.device_id,
             timestamp_ms,
-            |candidate: &Path| {
-                candidate.exists() || self.a_held_rename_names(&path_in_work_key(candidate))
-            },
+            |copy: &Path| crate::conflict::is_taken(copy, state_db),
         );
         if let Err(error) = state_db.enqueue_intents_coalesced(
             &[(intent.path.clone(), PendingIntentKind::Download, now)],
@@ -13754,7 +13752,7 @@ impl StagedExecutor {
             &saved_at,
             env.device_id,
             timestamp_ms,
-            |name: &Path| name.exists() || self.a_held_rename_names(&path_in_work_key(name)),
+            |copy: &Path| crate::conflict::is_taken(copy, state_db),
         );
         // A rule can hide the copy, or a rule that is not known yet.
         let syncs = env.path_filter.is_none_or(|filter| {
@@ -17094,6 +17092,7 @@ fn settle_the_set_aside(
         &plan.local_path,
         env.device_id,
         intent.enqueued_at,
+        Some(&*state_db),
     )
     .map_err(|error| format!("cannot stage conflict copy from displaced file: {error}"))?;
     let _ = env.tags.relocate_side_file(&file.path, &copy);
@@ -18099,6 +18098,7 @@ mod tests {
                 total.completed += report.completed;
                 total.retried += report.retried;
                 total.failed += report.failed;
+                total.moves += report.moves;
                 total.mirror_deletes += report.mirror_deletes;
                 total.mirror_reverts += report.mirror_reverts;
                 total.cloud_root_suspect |= report.cloud_root_suspect;
@@ -19161,7 +19161,7 @@ mod tests {
         plan_at(&mut fixture, &new, timestamp_ms(4_000)).expect("the download waits");
         fixture
             .state_db
-            .enqueue_intent(&new, PendingIntentKind::Download, timestamp_ms(0))
+            .enqueue_download_from(&new, "docs/new.bin", timestamp_ms(0))
             .expect("a second row for the path");
         plan_at(&mut fixture, &new, timestamp_ms(4_000)).expect("it waits too");
         let docs = fixture.local_root.join("docs");
@@ -22628,6 +22628,51 @@ mod tests {
         }
     }
 
+    /// A scan can find the new name of a file before the watcher reports the rename, and the
+    /// report joins its row, or the other way round. The new name takes the object of the old
+    /// one along in both orders: the removal of the old name waits for it, and the cloud gets
+    /// no second object.
+    #[test]
+    fn a_new_name_that_a_scan_asked_for_too_takes_the_object_along() {
+        use crate::safeguards::IntentSource::{Fresh, ReconcileBacklog};
+        for asked in [
+            [
+                (PendingIntentKind::Upload, ReconcileBacklog),
+                (PendingIntentKind::Rename, Fresh),
+            ],
+            [
+                (PendingIntentKind::Rename, Fresh),
+                (PendingIntentKind::Upload, ReconcileBacklog),
+            ],
+        ] {
+            let mut fixture = Fixture::new();
+            let [old, new] = ["old.txt", "new.txt"].map(|name| fixture.local_root.join(name));
+            seed_a_file_and_its_object(&mut fixture, &old, b"one text", 30);
+            std::fs::rename(&old, &new).expect("the user renames it");
+            let rows = [(&old, PendingIntentKind::Delete, Fresh)]
+                .into_iter()
+                .chain(asked.map(|(kind, source)| (&new, kind, source)));
+            for (path, kind, source) in rows {
+                let row = (path.clone(), kind, timestamp_ms(0));
+                (fixture.state_db.enqueue_intents_coalesced(&[row], source)).expect("queue");
+            }
+            assert_eq!(fixture.state_db.queue_depth().expect("depth"), 2);
+
+            let mut moves = 0;
+            for wait in [0, 60] {
+                let now = fixture_now() + Duration::from_secs(wait);
+                while let Some(intent) = fixture.state_db.lease_next_ready(now).expect("lease") {
+                    start(&mut fixture, intent);
+                    moves += fixture.run_to_quiescence_at(now, 16).moves;
+                }
+            }
+            assert_eq!(moves, 1, "{asked:?}");
+            assert_eq!(fixture.state_db.queue_depth().expect("depth"), 0);
+            assert_eq!(bodies_in(&fixture.cloud_root), ["one text"], "{asked:?}");
+            assert!(fixture.cloud_root.join("new.txt").exists());
+        }
+    }
+
     /// A save landed in the backup of another program, and the backup went. The file here
     /// goes with it only when another version of the saved file holds the save, by its row,
     /// by its content here, and by its content in the cloud. Each case takes one of these
@@ -24164,6 +24209,92 @@ mod tests {
             }
         }
         assert!(asked > 0, "the user is asked");
+    }
+
+    /// The walk gives the cloud file `A.txt` the name of a conflict copy next to `a.txt`,
+    /// and queues its download. `a.txt` needs a copy too, by a row of the same walk, so the
+    /// two names differ only in capitals. A disk can take them for one, so the name that
+    /// waits in the queue is taken. The download lands before the file gets its name.
+    #[test]
+    fn a_file_gets_no_copy_name_that_waits_for_a_download() {
+        #[derive(Debug)]
+        enum Case {
+            /// The upload lost a race.
+            Upload,
+            /// The download of `a.txt` finds an edit.
+            Landing,
+            /// A save that was in the backup of a program goes up again.
+            SaveThatComesBack,
+        }
+        for case in [Case::Upload, Case::Landing, Case::SaveThatComesBack] {
+            let mut fixture = Fixture::new();
+            fixture.adopt_local_root();
+            let [file, backup, other] =
+                ["a.txt", "a.txt.old", "A.txt"].map(|name| fixture.local_root.join(name));
+            let (from, kind) = match case {
+                Case::Upload => (&file, PendingIntentKind::Upload),
+                Case::Landing => (&file, PendingIntentKind::Download),
+                Case::SaveThatComesBack => (&backup, PendingIntentKind::Upload),
+            };
+            std::fs::write(from, b"the text here").expect("the file");
+            match case {
+                Case::SaveThatComesBack => {
+                    std::fs::write(&file, b"a new text").expect("another file");
+                    let (hash, now) = (hash_hex_of_bytes(b"the text here"), fixture_now());
+                    let db = &mut fixture.state_db;
+                    db.record_upload_asked("id", "op1", "base", &hash, now)
+                        .expect("the save leaves");
+                    db.keep_upload_that_left_its_name("id", "op1", &file, now)
+                        .expect("it lands in the backup");
+                    db.note_that_a_save_comes_back("id", &backup, now)
+                        .expect("the backup goes");
+                }
+                _ => {
+                    seed_synced_index(&mut fixture, &file, b"synced");
+                    std::fs::write(fixture.cloud_root.join("a.txt"), b"the text there")
+                        .expect("cloud");
+                }
+            }
+            let row = fixture.enqueue_and_lease(from, kind);
+            let asked_at = row.enqueued_at;
+            let millis = asked_at.duration_since(SystemTime::UNIX_EPOCH);
+            let millis = millis.expect("a time").as_millis() as u64;
+            let comes_down =
+                crate::conflict::conflict_copy_path(&other, "testdev", millis, |_| false);
+            fixture
+                .state_db
+                .enqueue_download_from(&comes_down, "A.txt", asked_at)
+                .expect("the walk queues it");
+
+            fixture.executor.hold_until_saved();
+            start(&mut fixture, row);
+            fixture.run_to_quiescence(16);
+            std::fs::write(&comes_down, b"the other file").expect("it lands");
+            fixture.executor.release_after_save(
+                &fixture.state_db,
+                Some(&fixture.local_root),
+                &mut fixture.local_echoes,
+                &fixture.tags,
+            );
+
+            let copies: Vec<PathBuf> = names_in(&fixture.local_root)
+                .into_iter()
+                .filter(|name| name.contains("~conflict-"))
+                .map(|name| fixture.local_root.join(name))
+                .collect();
+            let holds = |text: &[u8]| {
+                let holds = |copy: &&PathBuf| std::fs::read(copy).expect("a copy") == text;
+                copies.iter().find(holds)
+            };
+            let kept = holds(b"the text here");
+            assert!(holds(b"the other file").is_some(), "{case:?}: {copies:?}");
+            assert!(kept.is_some(), "{case:?}: {copies:?}");
+            assert_ne!(
+                kept.map(|copy| path_in_work_key(copy)),
+                Some(path_in_work_key(&comes_down)),
+                "{case:?}: one name for a disk that joins capitals"
+            );
+        }
     }
 
     /// The rename of a conflict waits for the save of the tick, and the
@@ -41188,16 +41319,12 @@ mod tests {
         fixture.run_to_quiescence_at(at, 16);
 
         // The event made a row of its own, as the first one was not
-        // pending, and that row is due with the event: the failed try
-        // does not hold it back.
+        // pending, and the first one took it in when it failed. It is due
+        // with the event: the failed try does not hold it back.
         let rows = upload_rows(&fixture, &local);
-        assert_eq!(rows.len(), 2, "{rows:?}");
-        let from_the_event = rows
-            .iter()
-            .find(|row| row.wait_count == 0)
-            .expect("the row of the event");
+        assert_eq!(rows.len(), 1, "{rows:?}");
         assert!(
-            from_the_event.available_at <= at + Duration::from_secs(1),
+            rows[0].available_at <= at + Duration::from_secs(1),
             "{rows:?}"
         );
     }

@@ -1095,7 +1095,7 @@ impl LocalTrash {
             if !fs_ops::volume_keeps_change_times(path) {
                 // Nobody can say what changed after that time.
                 still_at_its_path()?;
-                let at = crate::conflict::rename_to_a_copy(path, path, &self.device_id, now)?;
+                let at = crate::conflict::rename_to_a_copy(path, path, &self.device_id, now, None)?;
                 return Ok(Disposition::Kept { at, why: None });
             }
             if fs_ops::change_time(&before).is_none_or(|changed| changed > time) {

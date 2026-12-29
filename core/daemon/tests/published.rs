@@ -298,6 +298,51 @@ fn each_state_database_opens_with_every_row_and_with_the_tables_of_this_build() 
     }
 }
 
+/// A scan of an older version could add a second row for a file that cannot be read, while
+/// a try of the first one ran. Both waited then, each with tries of its own, and the file
+/// counted two times. The first start of this build makes one row of them, with the longer
+/// story, and touches no other row.
+#[test]
+fn a_start_joins_the_two_rows_of_a_file_that_cannot_be_read() {
+    for published in Published::all() {
+        let database = &published.databases()["home"];
+        let connection = Connection::open(database).expect("the database");
+        let added = connection
+            .execute(
+                "INSERT INTO queue_intents (path_text, kind, state, priority_rank,
+                     enqueued_at_ms, available_at_ms, attempt_count, last_error)
+                 SELECT path_text, 'upload', state, 6, enqueued_at_ms + 1000,
+                     available_at_ms + 1000, attempt_count + 3, last_error
+                 FROM queue_intents WHERE path_text LIKE '%/closed.txt'",
+                [],
+            )
+            .expect("the row of the scan");
+        assert_eq!(added, 1, "{}: the closed file waits", published.version);
+        drop(connection);
+
+        let mut db = DurableStateDb::open(database).expect("the update");
+        let queue = |db: &DurableStateDb| {
+            let rows = db.list_queue_intents(1_000).expect("the queue");
+            let tries = |row: &vapor_daemon::state_db::DurableIntentRecord| row.attempt_count;
+            rows.iter()
+                .map(|row| (row.path.clone(), tries(row)))
+                .collect::<Vec<_>>()
+        };
+        let before = queue(&db);
+        db.recover_leased(an_hour_later()).expect("a start");
+        let after = queue(&db);
+        let is_closed = |(path, _): &&(PathBuf, u32)| path.ends_with("closed.txt");
+        let tries: Vec<u32> = after.iter().filter(is_closed).map(|row| row.1).collect();
+        assert_eq!(tries, [5], "{}", published.version);
+        assert_eq!(after.len() + 1, before.len(), "{}", published.version);
+        let paths = |rows: &[(PathBuf, u32)]| {
+            let paths = rows.iter().map(|(path, _)| path.clone());
+            paths.collect::<BTreeSet<_>>()
+        };
+        assert_eq!(paths(&after), paths(&before), "{}", published.version);
+    }
+}
+
 /// A profile that synced before the update is not in its first sync, however
 /// much still waits in its queue. One with no synced file is.
 #[test]

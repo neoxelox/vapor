@@ -63,7 +63,8 @@ const STATE_LEASED: &str = "leased";
 const UNRESOLVED_CONFLICT_COPY_QUERY: &str =
     "SELECT path_text FROM sync_index WHERE path_text LIKE '%~conflict-%'
      UNION
-     SELECT path_text FROM queue_intents WHERE path_text LIKE '%~conflict-%' AND kind = 'upload'";
+     SELECT path_text FROM queue_intents
+     WHERE path_text LIKE '%~conflict-%' AND kind IN ('upload', 'rename')";
 
 #[derive(Debug)]
 pub enum StateDbError {
@@ -1076,6 +1077,34 @@ impl DurableStateDb {
         Ok(kinds)
     }
 
+    /// Whether the queue holds work, waiting or under way, about a file with
+    /// the name `copy` of a conflict copy, in any spelling that a volume can
+    /// take for it. Its rows have a partial index, and the device and the time
+    /// in the name leave few of them.
+    pub(crate) fn has_work_at_a_copy_name(&self, copy: &Path) -> Result<bool, StateDbError> {
+        let path_text = path_to_text(copy)?;
+        let marker = constants::conflict::COPY_MARKER;
+        let Some((_, after_the_marker)) = path_text.rsplit_once(marker) else {
+            return Ok(false);
+        };
+        let of_the_same_moment = after_the_marker.split('.').next().unwrap_or_default();
+        let mut statement = self.connection.prepare_cached(
+            "SELECT path_text FROM queue_intents
+             WHERE path_text LIKE '%~conflict-%' AND instr(path_text, ?1) > 0",
+        )?;
+        let queued = statement
+            .query_map(params![format!("{marker}{of_the_same_moment}")], |row| {
+                row.get::<_, String>(0)
+            })?;
+        let key = crate::name_collision::widest_fold(&path_text);
+        for queued in queued {
+            if crate::name_collision::widest_fold(&queued?) == key {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Number of queued intents (pending or leased) whose path lies
     /// strictly under `directory`, excluding `except_id`. A directory
     /// delete uses it to tell "children still being worked on" from
@@ -1786,29 +1815,22 @@ impl DurableStateDb {
     pub fn hand_over_leased_to_queued(&mut self, id: i64) -> Result<bool, StateDbError> {
         let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
         let twins: Option<(i64, Option<String>, Option<String>)> = transaction
-            .prepare_cached(
+            .prepare_cached(&format!(
                 "SELECT queued.id, queued.last_error, leased.last_error
                  FROM queue_intents AS leased
                  JOIN queue_intents AS queued
                    ON queued.path_text = leased.path_text
-                  AND (queued.kind = leased.kind
-                       OR (queued.kind IN (?4, ?5) AND leased.kind IN (?4, ?5)))
+                  AND {}
                   AND queued.remote_path_text IS leased.remote_path_text
                   AND queued.state = ?2
                  WHERE leased.id = ?1 AND leased.state = ?3
                  ORDER BY queued.id
                  LIMIT 1",
-            )?
-            .query_row(
-                params![
-                    id,
-                    STATE_PENDING,
-                    STATE_LEASED,
-                    intent_kind_label(PendingIntentKind::Upload),
-                    intent_kind_label(PendingIntentKind::Rename),
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
+                same_kind_of_work("leased.kind", "queued.kind")
+            ))?
+            .query_row(params![id, STATE_PENDING, STATE_LEASED], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
             .optional()?;
         let Some((queued, queued_error, leased_error)) = twins else {
             return Ok(false);
@@ -1845,7 +1867,8 @@ impl DurableStateDb {
         reason: &str,
     ) -> Result<bool, StateDbError> {
         let available_at_ms = system_time_to_millis(available_at)?;
-        let changed = self.connection.execute(
+        let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
+        let changed = transaction.execute(
             "UPDATE queue_intents
              SET state = ?, available_at_ms = ?, leased_at_ms = NULL,
                  wait_count = wait_count + 1, last_error = ?
@@ -1858,6 +1881,9 @@ impl DurableStateDb {
                 STATE_LEASED
             ],
         )?;
+        let taken_in = take_in_what_was_asked_meanwhile(&transaction, id, None)?;
+        transaction.commit()?;
+        self.tally.all_went(taken_in);
         if changed > 0 && is_unknown_rules_mark(reason) {
             self.tally.failed(id);
         }
@@ -2241,7 +2267,8 @@ impl DurableStateDb {
         last_error: Option<&str>,
     ) -> Result<bool, StateDbError> {
         let available_at_ms = system_time_to_millis(available_at)?;
-        let changed = self.connection.execute(
+        let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
+        let changed = transaction.execute(
             "UPDATE queue_intents
              SET state = ?, available_at_ms = ?, leased_at_ms = NULL, last_error = ?
              WHERE id = ? AND state = ?",
@@ -2253,6 +2280,9 @@ impl DurableStateDb {
                 STATE_LEASED
             ],
         )?;
+        let taken_in = take_in_what_was_asked_meanwhile(&transaction, id, None)?;
+        transaction.commit()?;
+        self.tally.all_went(taken_in);
         Ok(changed > 0)
     }
 
@@ -2345,6 +2375,12 @@ impl DurableStateDb {
                 "intent {id} is not currently leased"
             )));
         }
+        // What was asked for meanwhile ends no pause that the provider wants.
+        let not_before = match failure_kind {
+            RetryFailureKind::RateLimited { .. } => available_at,
+            _ => now + Duration::from_millis(constants::state::RETRY_WAKE_GRACE_MILLIS),
+        };
+        let taken_in = take_in_what_was_asked_meanwhile(&transaction, id, Some(not_before))?;
         if let Some(slowdown_ms) = slowdown_value {
             let key = constants::state::RETRY_SLOWDOWN_UNTIL_KEY;
             validate_state_key(key)?;
@@ -2358,6 +2394,7 @@ impl DurableStateDb {
             )?;
         }
         transaction.commit()?;
+        self.tally.all_went(taken_in);
         self.tally.failed(id);
 
         let intent = self
@@ -2449,7 +2486,33 @@ impl DurableStateDb {
              WHERE state = ?",
             params![STATE_PENDING, now_ms, STATE_LEASED],
         )?;
+        self.join_the_rows_of_one_path()?;
         Ok(stale_leases_count + fresh_leases_count)
+    }
+
+    /// Joins the waiting rows of each path that do the same work, when many rows wait
+    /// again at one time. The one with the most tries takes the others in: its reason is
+    /// the one to show. An older version could leave two rows for one file.
+    fn join_the_rows_of_one_path(&mut self) -> Result<(), StateDbError> {
+        let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
+        let ids: Vec<i64> = transaction
+            .prepare_cached(
+                "SELECT id FROM queue_intents
+                 WHERE state = ?1 AND path_text IN (
+                     SELECT path_text FROM queue_intents WHERE state = ?1
+                     GROUP BY path_text HAVING COUNT(*) > 1
+                 )
+                 ORDER BY attempt_count DESC, wait_count DESC, id",
+            )?
+            .query_map(params![STATE_PENDING], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut taken_in = Vec::new();
+        for id in ids {
+            taken_in.extend(take_in_what_was_asked_meanwhile(&transaction, id, None)?);
+        }
+        transaction.commit()?;
+        self.tally.all_went(taken_in);
+        Ok(())
     }
 
     /// In-run recovery sweep: returns leases older than the lease timeout
@@ -2459,7 +2522,11 @@ impl DurableStateDb {
     /// Suspended stall no longer trips the sweep. Retry history is kept
     /// (an in-run recovery is not a fresh start).
     pub fn recover_stale_leases(&mut self, now: SystemTime) -> Result<usize, StateDbError> {
-        self.recover_stale_leases_inner(now, false)
+        let recovered = self.recover_stale_leases_inner(now, false)?;
+        if recovered > 0 {
+            self.join_the_rows_of_one_path()?;
+        }
+        Ok(recovered)
     }
 
     fn recover_stale_leases_inner(
@@ -3521,11 +3588,14 @@ impl DurableStateDb {
     }
 
     /// Enqueues a batch of intents in one transaction, coalescing each
-    /// against an existing **pending** row with the same `(path, kind)`:
+    /// against an existing **pending** row of the same path that does the
+    /// same work ([`same_kind_of_work`]):
     /// a path that is already queued (including one waiting out a retry
     /// backoff) does not grow a duplicate row. Leased rows do not
     /// coalesce: work already in flight may have read stale content, so
-    /// a fresh pending row is the correct "run again after" signal.
+    /// a fresh pending row is the correct "run again after" signal. When
+    /// that work ends with no result, the two rows become one
+    /// ([`take_in_what_was_asked_meanwhile`]).
     ///
     /// `source` sets the durable lease priority: reconcile-walk backlog
     /// ranks below fresh work. Coalescing keeps the better (lower) rank,
@@ -3565,14 +3635,21 @@ impl DurableStateDb {
         for (path, kind, observed_at) in intents {
             let path_text = path_to_text(path)?;
             let existing_pending = transaction
-                .prepare_cached(
-                    "SELECT id, priority_rank FROM queue_intents
-                     WHERE path_text = ? AND kind = ? AND state = ?
+                .prepare_cached(&format!(
+                    "SELECT id, priority_rank, kind = ?2 FROM queue_intents
+                     WHERE path_text = ?1 AND {} AND state = ?3
                      LIMIT 1",
-                )?
+                    same_kind_of_work("?2", "kind")
+                ))?
                 .query_row(
                     params![path_text, intent_kind_label(*kind), STATE_PENDING],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, bool>(2)?,
+                        ))
+                    },
                 )
                 .optional()?;
             // A scan that asks for the path finds the file as it is now:
@@ -3588,13 +3665,16 @@ impl DurableStateDb {
             ] {
                 wake_waits_with_prefix(&transaction, &path_text, *observed_at, prefix)?;
             }
-            if let Some((existing_id, existing_rank)) = existing_pending {
+            if let Some((existing_id, existing_rank, is_the_kind)) = existing_pending {
                 self.tally.came(existing_id, *kind, path, false);
                 if *kind == PendingIntentKind::ReconcileSubtree {
                     self.scans_asked_again.insert(path.clone());
                 }
                 if source == crate::safeguards::IntentSource::Fresh {
                     wake_retries_of(&transaction, &path_text, *observed_at)?;
+                    if !is_the_kind {
+                        wake_an_upload_of_a_save(&transaction, existing_id, *observed_at)?;
+                    }
                 }
                 let new_rank = i64::from(crate::safeguards::durable_intent_priority_rank(
                     path, *kind, source,
@@ -7161,10 +7241,11 @@ impl DurableStateDb {
         for (id, path, kind, remote_path, approved) in &waiting {
             let path = format!("{to_prefix}{}", &path[lower.len()..]);
             let at_the_new_path: Option<i64> = transaction
-                .prepare_cached(
+                .prepare_cached(&format!(
                     "SELECT id FROM queue_intents
-                     WHERE path_text = ?1 AND kind = ?2 AND state = ?3 LIMIT 1",
-                )?
+                     WHERE path_text = ?1 AND {} AND state = ?3 LIMIT 1",
+                    same_kind_of_work("?2", "kind")
+                ))?
                 .query_row(params![path, kind, STATE_PENDING], |row| row.get(0))
                 .optional()?;
             if let Some(joined) = at_the_new_path {
@@ -7670,6 +7751,28 @@ fn wake_retries_of(
         .execute(params![now_ms, path_text, now_ms.saturating_sub(grace_ms)])?)
 }
 
+/// A program saved a file with a rename while the upload `id` of the file waits for its next
+/// try, or wrote into one that waits after a rename. No try of an upload leaves such an
+/// event, so this is a change of the file, and the upload is due with it. After a failed try
+/// it is due at the end of the grace of [`wake_retries_of`], and not at the end of a wait
+/// that can have grown to minutes.
+fn wake_an_upload_of_a_save(
+    connection: &Connection,
+    id: i64,
+    observed_at: SystemTime,
+) -> Result<(), StateDbError> {
+    let grace_ms = i64::try_from(constants::state::RETRY_WAKE_GRACE_MILLIS).unwrap_or(i64::MAX);
+    connection
+        .prepare_cached(&format!(
+            "UPDATE queue_intents
+             SET available_at_ms = MIN(available_at_ms, MAX(?1, last_attempt_at_ms + ?3))
+             WHERE id = ?2 AND {} AND last_attempt_at_ms IS NOT NULL",
+            waiting_retry_predicate()
+        ))?
+        .execute(params![system_time_to_millis(observed_at)?, id, grace_ms])?;
+    Ok(())
+}
+
 /// A new event for `path_text`, or a scan that asks for it: a transfer
 /// that waits because its file changed while it was read is due now. An
 /// event comes when the file stays the same, so it is no trace of the
@@ -7711,6 +7814,79 @@ fn wake_waits_with_prefix(
             prefix.len() as i64,
             prefix
         ])?)
+}
+
+/// SQL that holds when the kinds `one` and `other` are the same work at a path. An upload
+/// and a rename of a path are both an upload of the file at the path: the watcher reports a
+/// save that a program made with a rename as one, and a scan that finds the file as the other.
+fn same_kind_of_work(one: &str, other: &str) -> String {
+    let [upload, rename] =
+        [PendingIntentKind::Upload, PendingIntentKind::Rename].map(intent_kind_label);
+    let sends = format!("IN ('{upload}', '{rename}')");
+    format!("({one} = {other} OR ({one} {sends} AND {other} {sends}))")
+}
+
+/// The row `id` waits again, and takes in each other waiting row of its path that does the
+/// same work. A row in work takes no request in, so one that came meanwhile has a row of
+/// its own. When the work ends with no result, the path has one row again, and a file that
+/// cannot sync counts one time.
+///
+/// The row takes the better place and the higher approval, as a waiting row does that a
+/// request joins. The tries stay, as they do there: a file that changes during each try is
+/// blocked too after some of them. The row is due with the request, and not before
+/// `not_before`. Each try reads the file as it is then.
+///
+/// Two removals stay apart. The time of a removal is evidence: it says what synced after it,
+/// and if the user asked for it or Vapor queued it again. So do two scans: the one in work
+/// can have passed a folder before the change that the other one is for.
+///
+/// Returns the rows that left the queue.
+fn take_in_what_was_asked_meanwhile(
+    connection: &Connection,
+    id: i64,
+    not_before: Option<SystemTime>,
+) -> Result<Vec<i64>, StateDbError> {
+    let not_before_ms = not_before.map_or(Ok(0), system_time_to_millis)?;
+    let [scan, removal, cloud_removal] = [
+        PendingIntentKind::ReconcileSubtree,
+        PendingIntentKind::Delete,
+        PendingIntentKind::ApplyRemoteDelete,
+    ]
+    .map(intent_kind_label);
+    let asked: Vec<i64> = connection
+        .prepare_cached(&format!(
+            "SELECT asked.id
+             FROM queue_intents AS here
+             JOIN queue_intents AS asked
+               ON asked.path_text = here.path_text
+              AND {}
+              AND asked.remote_path_text IS here.remote_path_text
+             WHERE here.id = ?1 AND here.state = ?2
+               AND here.kind NOT IN ('{scan}', '{removal}', '{cloud_removal}')
+               AND asked.id <> here.id AND asked.state = ?2",
+            same_kind_of_work("here.kind", "asked.kind")
+        ))?
+        .query_map(params![id, STATE_PENDING], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    for other in &asked {
+        connection
+            .prepare_cached(
+                "UPDATE queue_intents AS here
+                 SET priority_rank = MIN(here.priority_rank, asked.priority_rank),
+                     approved = MAX(here.approved, asked.approved),
+                     attempt_count = MAX(here.attempt_count, asked.attempt_count),
+                     wait_count = MAX(here.wait_count, asked.wait_count),
+                     available_at_ms =
+                         MIN(here.available_at_ms, MAX(asked.available_at_ms, ?3))
+                 FROM queue_intents AS asked
+                 WHERE here.id = ?1 AND asked.id = ?2",
+            )?
+            .execute(params![id, other, not_before_ms])?;
+        connection
+            .prepare_cached("DELETE FROM queue_intents WHERE id = ?1")?
+            .execute(params![other])?;
+    }
+    Ok(asked)
 }
 
 fn insert_intent(
@@ -13810,6 +13986,28 @@ mod tests {
         assert_eq!(waits(&to.join("a.txt")), [compare]);
     }
 
+    /// The upload of a file moves along with its folder, and the watcher asked for the file
+    /// at the new place already, as a rename. That is one upload of one file.
+    #[test]
+    fn an_upload_that_moves_along_joins_the_rename_at_its_new_place() {
+        let mut database = DurableStateDb::open_in_memory().expect("open");
+        let [from, to] = ["Photos", "Pics"].map(|name| Path::new("/tmp/vapor-root").join(name));
+        for (folder, kind) in [
+            (&from, PendingIntentKind::Upload),
+            (&to, PendingIntentKind::Rename),
+        ] {
+            database
+                .enqueue_intent(&folder.join("a.txt"), kind, timestamp_ms(1))
+                .expect("queue");
+        }
+        database
+            .move_waiting_work_under(&from, &to, ("/Photos", "/Pics"), timestamp_ms(2))
+            .expect("move");
+        assert_eq!(database.queue_depth().expect("depth"), 1);
+        let kinds = database.queued_kinds_at(&to.join("a.txt")).expect("read");
+        assert_eq!(kinds, [PendingIntentKind::Rename]);
+    }
+
     /// While the cloud is owed the move of a folder, another folder at the old
     /// path goes up too. It does not become the folder of the rows there.
     #[test]
@@ -15646,6 +15844,285 @@ mod tests {
         assert_eq!(database.leased_depth().expect("leased depth"), 1);
     }
 
+    /// A row in work takes no request in, so one that comes meanwhile gets a row of
+    /// its own. When the work ends with no result, the path has one row again, with the
+    /// better place and what the user answered. It is due with the request, or ten seconds
+    /// after a failed try. The tries stay, so a blocked file stays blocked until a try
+    /// succeeds.
+    #[test]
+    fn a_row_that_waits_again_takes_in_what_was_asked_for_meanwhile() {
+        use crate::safeguards::IntentSource::{Fresh, ReconcileBacklog};
+        type End = fn(&mut DurableStateDb, i64);
+        let ends: [(&str, End); 4] = [
+            ("a failed try", |db, id| {
+                db.schedule_retry(id, RetryFailureKind::Transient, "closed", timestamp_ms(300))
+                    .expect("retry");
+            }),
+            ("a wait", |db, id| {
+                let is_leased = db.defer_leased(id, timestamp_ms(90_000), "closed");
+                assert!(is_leased.expect("wait"));
+            }),
+            ("no place", |db, id| {
+                let is_leased = db.requeue_leased(id, timestamp_ms(90_000), Some("closed"));
+                assert!(is_leased.expect("requeue"));
+            }),
+            ("a new start", |db, _| {
+                db.recover_leased(timestamp_ms(300)).expect("recover");
+            }),
+        ];
+        // The watcher asks for a file under a new name as a rename, and a scan asks for the
+        // same file as an upload.
+        let kinds = [
+            [PendingIntentKind::Upload; 2],
+            [PendingIntentKind::Rename, PendingIntentKind::Upload],
+            [PendingIntentKind::Upload, PendingIntentKind::Rename],
+            [PendingIntentKind::Download; 2],
+            [PendingIntentKind::CompareContent; 2],
+        ];
+        let cases = ends
+            .into_iter()
+            .flat_map(|(end, act)| kinds.map(|kinds| (end, kinds, act)))
+            .flat_map(|case| [Fresh, ReconcileBacklog].map(|source| (case, source)));
+        for ((end, kinds, act), source) in cases {
+            let name = format!("{end}, {kinds:?}, {source:?}");
+            let temp_dir = TempDir::new().expect("temp dir");
+            let mut db = DurableStateDb::open(temp_dir.path().join("vapor.sqlite")).expect("open");
+            let ask = |db: &mut DurableStateDb, kind, at_ms, source, approval| {
+                let row = (PathBuf::from("/watch/file.txt"), kind, timestamp_ms(at_ms));
+                db.enqueue_intents_coalesced_with(&[row], source, approval)
+                    .expect("ask")
+            };
+            ask(&mut db, kinds[0], 100, ReconcileBacklog, Approval::None);
+            db.connection
+                .execute(
+                    "UPDATE queue_intents SET attempt_count = 6, last_error = 'closed'",
+                    [],
+                )
+                .expect("six tries");
+            let first = db.lease_next_ready(timestamp_ms(100)).expect("lease");
+            let first = first.expect("a row");
+            let asked = ask(&mut db, kinds[1], 200, source, Approval::Guards);
+            assert_eq!(asked, 1, "{name}: a row of its own");
+
+            act(&mut db, first.id);
+
+            let rows = db.list_queue_intents(8).expect("rows");
+            assert_eq!(rows.len(), 1, "{name}: {rows:?}");
+            let row = &rows[0];
+            assert_eq!((row.id, row.kind), (first.id, first.kind), "{name}");
+            assert_eq!(row.enqueued_at, first.enqueued_at, "{name}");
+            assert!(row.approved && !first.approved, "{name}");
+            let is_new = source == Fresh;
+            assert_eq!(row.priority_rank < first.priority_rank, is_new, "{name}");
+            let (tries, due_ms) = match end {
+                "a failed try" => ((7, 0), 10_300),
+                "a wait" => ((6, 1), 200),
+                _ => ((6, 0), 200),
+            };
+            assert_eq!((row.attempt_count, row.wait_count), tries, "{name}");
+            assert_eq!(row.available_at, timestamp_ms(due_ms), "{name}: due");
+            assert_eq!(db.blocked_depth().expect("blocked"), 1, "{name}");
+            let count = db.queue_count(1, 1, timestamp_ms(300));
+            let count = count.expect("count");
+            assert_eq!((count.files, count.waiting), (1, 1), "{name}");
+            let again = db.lease_next_ready(timestamp_ms(9_000_000)).expect("lease");
+            assert_eq!(again.map(|row| row.id), Some(first.id), "{name}");
+            assert!(db.complete_leased(first.id).expect("complete"));
+            assert_eq!(db.queue_depth().expect("depth"), 0, "{name}");
+        }
+    }
+
+    /// The provider refuses a try and names a time. A save during that try joins the row,
+    /// and does not make the pause shorter.
+    #[test]
+    fn a_save_during_a_refused_try_ends_no_pause_of_the_provider() {
+        let mut db = DurableStateDb::open_in_memory().expect("open");
+        let row = |at_ms| {
+            let path = PathBuf::from("/watch/file.txt");
+            [(path, PendingIntentKind::Upload, timestamp_ms(at_ms))]
+        };
+        let fresh = crate::safeguards::IntentSource::Fresh;
+        db.enqueue_intents_coalesced(&row(100), fresh)
+            .expect("a save");
+        let leased = db.lease_next_ready(timestamp_ms(100)).expect("lease");
+        db.enqueue_intents_coalesced(&row(200), fresh)
+            .expect("one more");
+        let refused = RetryFailureKind::RateLimited {
+            retry_after: Some(Duration::from_secs(600)),
+        };
+        let id = leased.expect("a row").id;
+        db.schedule_retry(id, refused, "too many", timestamp_ms(300))
+            .expect("retry");
+        let rows = db.list_queue_intents(8).expect("rows");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].available_at >= timestamp_ms(600_300), "{rows:?}");
+    }
+
+    /// The watcher reports a save that a program made with a rename as a rename. The file
+    /// cannot be read, so the row waits with its tries. A scan asks for the same file as an
+    /// upload, and joins the row: the file counts one time, and it stays blocked.
+    #[test]
+    fn a_scan_joins_the_row_that_waits_for_a_renamed_file() {
+        use crate::safeguards::IntentSource::{Fresh, ReconcileBacklog};
+        for [first, then] in [
+            [PendingIntentKind::Rename, PendingIntentKind::Upload],
+            [PendingIntentKind::Upload, PendingIntentKind::Rename],
+        ] {
+            let temp_dir = TempDir::new().expect("temp dir");
+            let mut db = DurableStateDb::open(temp_dir.path().join("vapor.sqlite")).expect("open");
+            let path = PathBuf::from("/watch/file.txt");
+            let row = |kind, at_ms| [(path.clone(), kind, timestamp_ms(at_ms))];
+            db.enqueue_intents_coalesced(&row(first, 100), Fresh)
+                .expect("the save");
+            db.connection
+                .execute(
+                    "UPDATE queue_intents SET attempt_count = 6, last_error = 'closed'",
+                    [],
+                )
+                .expect("six tries");
+            let added = db.enqueue_intents_coalesced(&row(then, 200), ReconcileBacklog);
+            assert_eq!(added.expect("the scan"), 0, "{first:?}, {then:?}");
+            assert_eq!(db.blocked_depth().expect("blocked"), 1);
+            let rows = db.list_queue_intents(8).expect("rows");
+            let rows: Vec<_> = rows.iter().map(|row| (row.kind, row.tries())).collect();
+            assert_eq!(rows, [(first, 6)]);
+
+            // The next try comes in an hour. A save with the other word is a change of the
+            // file, so the row is due with it, but for ten seconds after a failed try. A row
+            // that never failed waits for something else, which a save does not end.
+            for (last_try, saved_ms, due_ms) in [
+                (None, 5_000, 3_600_000),
+                (Some(4_000), 5_000, 14_000),
+                (Some(4_000), 20_000, 20_000),
+            ] {
+                db.connection
+                    .execute(
+                        "UPDATE queue_intents SET available_at_ms = 3600000, last_attempt_at_ms = ?",
+                        params![last_try],
+                    )
+                    .expect("a long wait");
+                let added = db.enqueue_intents_coalesced(&row(then, saved_ms), Fresh);
+                assert_eq!(added.expect("the save"), 0);
+                let rows = db.list_queue_intents(8).expect("rows");
+                let due: Vec<_> = rows.iter().map(|row| row.available_at).collect();
+                assert_eq!(due, [timestamp_ms(due_ms)], "{first:?}, {last_try:?}");
+            }
+        }
+    }
+
+    /// Rows that ask for something else stay apart: a scan, which can have looked at a
+    /// folder before the change that the other scan is for, a removal, whose time says who
+    /// asked for it and what synced after it, a removal next to an upload, and a file of
+    /// another cloud path.
+    #[test]
+    fn a_row_that_waits_again_leaves_other_requests_alone() {
+        use crate::safeguards::IntentSource::Fresh;
+        let path = Path::new("/watch/thing");
+        let at = timestamp_ms(200);
+        type Ask = fn(&mut DurableStateDb, &Path, SystemTime);
+        let removal_again: Ask = |db, path, at| {
+            db.enqueue_intent(path, PendingIntentKind::Delete, at)
+                .expect("one more removal");
+        };
+        let cloud_removal_again: Ask = |db, path, at| {
+            db.enqueue_intent(path, PendingIntentKind::ApplyRemoteDelete, at)
+                .expect("one more removal");
+        };
+        let others: [(&str, PendingIntentKind, Ask); 5] = [
+            ("a removal", PendingIntentKind::Delete, removal_again),
+            (
+                "a removal in the cloud",
+                PendingIntentKind::ApplyRemoteDelete,
+                cloud_removal_again,
+            ),
+            (
+                "a scan",
+                PendingIntentKind::ReconcileSubtree,
+                |db, path, at| {
+                    let scan = (path.to_path_buf(), PendingIntentKind::ReconcileSubtree, at);
+                    db.enqueue_intents_coalesced(&[scan], Fresh).expect("scan");
+                },
+            ),
+            ("another kind", PendingIntentKind::Upload, |db, path, at| {
+                let removal = (path.to_path_buf(), PendingIntentKind::Delete, at);
+                db.enqueue_intents_coalesced(&[removal], Fresh)
+                    .expect("removal");
+            }),
+            (
+                "another cloud path",
+                PendingIntentKind::Download,
+                |db, path, at| {
+                    db.enqueue_download_from(path, "Thing", at)
+                        .expect("download");
+                },
+            ),
+        ];
+        for (name, kind, ask) in others {
+            let temp_dir = TempDir::new().expect("temp dir");
+            let mut db = DurableStateDb::open(temp_dir.path().join("vapor.sqlite")).expect("open");
+            db.enqueue_intent(path, kind, timestamp_ms(100))
+                .expect("the first row");
+            let leased = db.lease_scan(at, None).expect("lease");
+            let leased = leased.or_else(|| db.lease_next_ready(at).expect("lease"));
+            ask(&mut db, path, at);
+            let id = leased.expect("a row").id;
+            assert!(
+                db.defer_leased(id, timestamp_ms(300), "waits")
+                    .expect("wait")
+            );
+            let rows = db.list_queue_intents(8).expect("rows");
+            let mut times: Vec<_> = rows.iter().map(|row| row.enqueued_at).collect();
+            times.sort();
+            assert_eq!(times, [timestamp_ms(100), at], "{name}");
+        }
+    }
+
+    /// The name of a conflict copy waits in the queue, in each state of its row and in each
+    /// spelling that a disk can take for it. Another device, moment, number, or folder makes
+    /// another name.
+    #[test]
+    fn work_at_the_name_of_a_copy_is_found_in_each_spelling() {
+        let folder = Path::new("/watch/Docs");
+        let of = |name: &str, end: &str| folder.join(format!("{name}~conflict-{end}"));
+        const MOMENT: &str = "nas.local-1750000000000";
+        for (waits, asked, is_one) in [
+            (
+                of("a", "nas.local-1750000000000.txt"),
+                of("A", "nas.local-1750000000000.TXT"),
+                true,
+            ),
+            (of("caf\u{e9}", MOMENT), of("cafe\u{301}", MOMENT), true),
+            (
+                of("a", "nas.local-1750000000000-2.txt"),
+                of("A", "nas.local-1750000000000-2.txt"),
+                true,
+            ),
+            (
+                of("a", "nas.local-1750000000000-2.txt"),
+                of("A", "nas.local-1750000000000.txt"),
+                false,
+            ),
+            (of("a", MOMENT), of("a", "nas.other-1750000000000"), false),
+            (of("a", MOMENT), of("a", "nas.local-1750000000001"), false),
+            (of("a", MOMENT), of("b", MOMENT), false),
+            (
+                of("a", MOMENT),
+                Path::new("/watch").join(format!("a~conflict-{MOMENT}")),
+                false,
+            ),
+            (folder.join("a.txt"), folder.join("a.txt"), false),
+        ] {
+            let mut db = DurableStateDb::open_in_memory().expect("open");
+            db.enqueue_intent(&waits, PendingIntentKind::Download, timestamp_ms(1))
+                .expect("a download");
+            let is_there = |db: &DurableStateDb| db.has_work_at_a_copy_name(&asked).expect("read");
+            assert_eq!(is_there(&db), is_one, "{waits:?}, {asked:?}");
+            let leased = db.lease_next_ready(timestamp_ms(1)).expect("lease");
+            assert!(leased.is_some());
+            assert_eq!(is_there(&db), is_one, "in work: {waits:?}, {asked:?}");
+        }
+    }
+
     #[test]
     fn in_run_stale_lease_sweep_recovers_only_stale_leases() {
         let temp_dir = TempDir::new().expect("temp dir");
@@ -15675,13 +16152,30 @@ mod tests {
             .expect("lease fresh")
             .expect("fresh lease");
 
+        // Both files were saved during their work. The row that comes back takes the new
+        // request in, and the one in work does not.
+        for path in [&stale_path, &fresh_path] {
+            let save = (
+                path.clone(),
+                PendingIntentKind::Upload,
+                timestamp_ms(lease_timeout + 1_500),
+            );
+            let added =
+                database.enqueue_intents_coalesced(&[save], crate::safeguards::IntentSource::Fresh);
+            assert_eq!(added.expect("a save"), 1);
+        }
+
         let recovered = database
             .recover_stale_leases(timestamp_ms(lease_timeout + 2_000))
             .expect("stale sweep");
 
         assert_eq!(recovered, 1);
         assert_eq!(database.leased_depth().expect("leased depth"), 1);
-        assert_eq!(database.pending_depth().expect("pending depth"), 1);
+        assert_eq!(database.pending_depth().expect("pending depth"), 2);
+        assert_eq!(
+            database.queued_kinds_at(&stale_path).expect("read").len(),
+            1
+        );
         let replayed = database
             .lease_next_ready(timestamp_ms(lease_timeout + 3_000))
             .expect("lease replayed")

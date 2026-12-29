@@ -218,7 +218,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S224",
             name: "blocked-names-each-file-that-cannot-sync",
-            proves: "a file that the daemon cannot read is listed by vapor blocked, as text and as JSON, with its profile, the reason, its tries and the time of the next try, also with the daemon stopped and with --profile; an unknown profile is refused; when the file can be read again a scan syncs it and the list is empty; while an ignore file at the top that cannot be read holds the whole profile, vapor blocked gives that reason and does not say that every file can sync",
+            proves: "a file that the daemon cannot read is listed by vapor blocked, as text and as JSON, with its profile, the reason, its tries and the time of the next try, also with the daemon stopped and with --profile; it counts one time, also after a scan found it too; an unknown profile is refused; when the file can be read again a scan syncs it and the list is empty; while an ignore file at the top that cannot be read holds the whole profile, vapor blocked gives that reason and does not say that every file can sync",
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
             expect: Expect::Pass,
             run: blocked_names_each_file_that_cannot_sync,
@@ -2567,8 +2567,11 @@ fn blocked_names_each_file_that_cannot_sync(ctx: &mut Ctx) -> Result<(), Failure
     let home = ctx.primary.clone();
     let daemon = start_primary(ctx)?;
     let closed = home.local.join("closed.txt");
-    write_file(&closed, "closed\n")?;
-    crate::scenarios::sync::set_mode(&closed, 0o000)?;
+    // As a program saves that writes another file and gives it the name.
+    let unnamed = home.local.with_file_name("closed.new");
+    write_file(&unnamed, "closed\n")?;
+    crate::scenarios::sync::set_mode(&unnamed, 0o000)?;
+    fs::rename(&unnamed, &closed)?;
     if fs::read(&closed).is_ok() {
         ctx.note("permissions do not stop this user: the file can be read");
         crate::scenarios::sync::set_mode(&closed, 0o644)?;
@@ -2612,7 +2615,9 @@ fn blocked_names_each_file_that_cannot_sync(ctx: &mut Ctx) -> Result<(), Failure
         .unwrap_or_default();
     ensure!(
         row["kind"] == "blocked"
-            && row["action"] == constants::intent::ACTION_UPLOAD
+            // The scan of the start or the watcher asked first.
+            && [constants::intent::ACTION_UPLOAD, constants::intent::ACTION_RENAME]
+                .contains(&row["action"].as_str().unwrap_or_default())
             && row["reason"]
                 .as_str()
                 .is_some_and(|reason| reason.contains("Permission denied"))
@@ -2631,6 +2636,29 @@ fn blocked_names_each_file_that_cannot_sync(ctx: &mut Ctx) -> Result<(), Failure
     ensure!(
         text.contains("closed.txt") && text.contains("Permission denied"),
         "the text of vapor blocked does not name the file and the reason: {text}"
+    );
+
+    // A scan finds the file too. It is one file still, with one row in the queue.
+    let db = ctx.db();
+    let no_scan_waits = || {
+        let scans = "SELECT COUNT(*) FROM queue_intents WHERE kind = 'reconcile_subtree';";
+        db.scalar_i64(scans) == Some(0)
+    };
+    // A blocked file gets a comparison of its folder. The scan would join it.
+    wait::wait_until(CONVERGE_TIMEOUT, "the comparison to end", no_scan_waits)?;
+    let asked_before = db.enqueue_high_water();
+    cli.reconcile()?;
+    wait::wait_until(CONVERGE_TIMEOUT, "the scan to end", || {
+        db.enqueue_high_water() > asked_before && no_scan_waits()
+    })?;
+    wait::wait_until(Duration::from_secs(10), "one row for the file", || {
+        db.scalar_i64("SELECT COUNT(*) FROM queue_intents WHERE path_text LIKE '%/closed.txt';")
+            == Some(1)
+    })?;
+    let (report, rows) = blocked_rows(&cli, &["blocked", "--json"], "/closed.txt")?;
+    ensure!(
+        rows.len() == 1 && report["blocked"] == 1,
+        "after a scan the file does not count one time: {report}"
     );
 
     // The list is read from the state database, so it needs no daemon.

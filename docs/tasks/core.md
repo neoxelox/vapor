@@ -3138,17 +3138,6 @@ Vapor's trash off, such a file is gone at once.
       none lost a text. Done when the faults behind the eight rounds of
       2026-12-25 are repaired (P-234, P-247, P-263, P-266, P-274, P-275),
       and each such round is red again. 2026-12-25.
-- [ ] P-284 (fault) Give two files whose names differ only in capitals two
-      names for their conflict copies at once. On a disk that joins
-      capitals, `A.txt` and `a.txt` can each need a conflict copy in the
-      same millisecond. The two names of the copies then differ only in
-      capitals too, and the disk takes them for one. Vapor finds the second
-      name taken ("Could not move a local file to its conflict name ... File
-      exists"), takes another one, and keeps both files. But it logs a
-      WARNING, which a user could take for a fault. Seen one time, in S291
-      on a runner of GitHub (2026-12-25), which was red by that line alone.
-      Done when the second copy takes the next free name with no warning,
-      and a test makes both in one millisecond. 2026-12-25.
 - [ ] P-288 (test) Let the cloud with ids of the daemon tests answer as Google
       Drive does in three more orders. It is `IdCloud` in
       `core/daemon/src/runtime_cloud_rename_tests.rs`, a folder on the disk with
