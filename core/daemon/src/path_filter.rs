@@ -165,8 +165,13 @@ struct NameAt {
 /// A byte that is the same for equal names, and most often another one for
 /// two names that differ.
 fn mark_of(name: &str) -> u8 {
-    let mix = |mixed: u64, byte: u8| (mixed ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-    (name.bytes().fold(name.len() as u64, mix) >> 32) as u8
+    // The highest bits of a product depend on every bit before it, so names of
+    // one or two letters get marks of their own too.
+    let mix = |mixed: u64, byte: u8| {
+        let factor = 0x9E37_79B9_7F4A_7C15;
+        (mixed ^ u64::from(byte)).wrapping_mul(factor)
+    };
+    (name.bytes().fold(name.len() as u64, mix) >> 56) as u8
 }
 
 impl<'p> Names<'p> {
@@ -752,18 +757,17 @@ impl RuleList {
     /// the same ignore file, and a new read of a tree finds most files as they
     /// were.
     fn of_file(bytes: &[u8], is_for_git: bool, fold: NameFold) -> Arc<Self> {
-        let content = <[u8; 32]>::from(Sha256::digest(bytes));
-        let key = (content, is_for_git, fold as u8);
-        let held = |lists: &BTreeMap<_, Weak<Self>>| lists.get(&key).and_then(Weak::upgrade);
-        if let Some(list) = held(&lists_in_use()) {
+        let content = (Sha256::digest(bytes).into(), is_for_git, fold as u8);
+        if let Some(list) = lists_in_use().list(&content) {
             return list;
         }
         let lines = lines_of(bytes);
         let list = Self::of_lines(lines.iter().map(String::as_str), is_for_git, fold);
         let mut lists = lists_in_use();
-        held(&lists).unwrap_or_else(|| {
+        // Another thread can have compiled an equal file meanwhile.
+        lists.list(&content).unwrap_or_else(|| {
             let list = Arc::new(list);
-            lists.insert(key, Arc::downgrade(&list));
+            lists.add(content, &list);
             list
         })
     }
@@ -807,11 +811,44 @@ impl RuleList {
     }
 }
 
-/// The lists of the ignore files that a filter holds, by what the file holds.
-type ListsInUse = BTreeMap<([u8; 32], bool, u8), Weak<RuleList>>;
+/// What an ignore file holds: the hash of its bytes, whether it is one for
+/// git, and how the volume folds names.
+type Content = ([u8; 32], bool, u8);
+
+/// The lists of ignore files that something still holds.
+#[derive(Debug)]
+struct ListsInUse {
+    by_content: BTreeMap<Content, Weak<RuleList>>,
+    /// How many entries fit before those of dropped lists have to go.
+    room: usize,
+}
+
+impl ListsInUse {
+    const LEAST_ROOM: usize = 64;
+
+    const fn new() -> Self {
+        Self {
+            by_content: BTreeMap::new(),
+            room: Self::LEAST_ROOM,
+        }
+    }
+
+    fn list(&self, content: &Content) -> Option<Arc<RuleList>> {
+        self.by_content.get(content).and_then(Weak::upgrade)
+    }
+
+    fn add(&mut self, content: Content, list: &Arc<RuleList>) {
+        if self.by_content.len() >= self.room {
+            self.by_content.retain(|_, list| list.strong_count() > 0);
+            // Twice what is in use, so the next look at all of them is far.
+            self.room = Self::LEAST_ROOM.max(self.by_content.len() * 2);
+        }
+        self.by_content.insert(content, Arc::downgrade(list));
+    }
+}
 
 fn lists_in_use() -> std::sync::MutexGuard<'static, ListsInUse> {
-    static LISTS: std::sync::Mutex<ListsInUse> = std::sync::Mutex::new(BTreeMap::new());
+    static LISTS: std::sync::Mutex<ListsInUse> = std::sync::Mutex::new(ListsInUse::new());
     LISTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1216,7 +1253,6 @@ impl EventPathFilter {
             FoundIgnoreFiles::default()
         };
         let rules = found.take_rules(first, last);
-        lists_in_use().retain(|_, list| list.strong_count() > 0);
         let files_named = |file_name: &str| {
             let is_one = |path: &&PathBuf| path.file_name().is_some_and(|name| name == file_name);
             found.states.keys().filter(is_one).count().to_string()
@@ -2198,6 +2234,7 @@ fn normalize_relative_path(path: &Path) -> String {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use std::collections::BTreeSet;
     use tempfile::TempDir;
 
     #[test]
@@ -4170,6 +4207,67 @@ mod tests {
         ));
         assert_eq!(lists.len(), 159);
         assert!(lists.values().all(|list| Arc::ptr_eq(list, shared)));
+    }
+
+    /// A mark that many names share lets no name be refused without a search.
+    #[test]
+    fn short_names_have_marks_of_their_own() {
+        let one_letter: BTreeSet<u8> = ('a'..='z')
+            .map(|letter| mark_of(&letter.to_string()))
+            .collect();
+        assert_eq!(one_letter.len(), 26);
+        let names = [
+            "src", "lib", "bin", "app", "out", "tmp", "env", "doc", "api", "web", "img", "css",
+            "dist", "docs", "test", "build",
+        ];
+        let marks: BTreeSet<u8> = names.iter().map(|name| mark_of(name)).collect();
+        assert!(marks.len() >= 14, "{marks:?}");
+    }
+
+    /// The entry of a list that nobody holds any more goes, also when no
+    /// filter is built: a walk that reads the rules on its way builds none.
+    #[test]
+    fn the_entries_of_dropped_lists_go() {
+        let list = || Arc::new(RuleList::of_lines([], true, NameFold::Nothing));
+        let content = |number: u32| {
+            let mut hash = [0; 32];
+            hash[..4].copy_from_slice(&number.to_le_bytes());
+            (hash, true, 0)
+        };
+        let mut lists = ListsInUse::new();
+        let held = list();
+        lists.add(content(0), &held);
+        for number in 1..1_000 {
+            lists.add(content(number), &list());
+        }
+        assert!(lists.by_content.len() <= ListsInUse::LEAST_ROOM);
+        let found = lists.list(&content(0)).expect("the list in use");
+        assert!(Arc::ptr_eq(&found, &held));
+        assert!(lists.list(&content(999)).is_none());
+    }
+
+    /// One bad rule costs that rule only, in an ignore file, in another one
+    /// with the same bytes, and in a list of `vapor.json`. Each file keeps
+    /// what the log says about it.
+    #[test]
+    fn a_rule_that_cannot_be_read_costs_that_rule_only() {
+        let (_guard, root) = create_test_directory();
+        let file = "*.key\n[a\n.env\n";
+        write_files(&root, &[("a/.gitignore", file), ("b/.gitignore", file)]);
+        let filter = on_a_volume(&root, &["*.pem", "[b", "*.crt"], NameFold::Nothing);
+        for path in [
+            "a/id.key", "a/.env", "b/id.key", "b/.env", "id.pem", "id.crt",
+        ] {
+            assert!(filter.should_ignore(&root.join(path)), "{path}");
+        }
+        for path in ["a/[a", "b/[a", "[b", "id.key"] {
+            assert!(!filter.should_ignore(&root.join(path)), "{path}");
+        }
+        for (folder, list) in lists_by_folder(&filter) {
+            let skipped = list.skipped.iter();
+            let skipped: Vec<_> = skipped.map(|rule| (rule.line, &*rule.text)).collect();
+            assert_eq!(skipped, [(2, "[a")], "{folder}");
+        }
     }
 
     /// A `.gitignore` and a `.vaporignore` with the same bytes share no list:

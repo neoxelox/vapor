@@ -255,7 +255,9 @@ fn class(rest: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<ByteSet,
             set.add(*byte, *byte);
         }
         if from != to {
-            // The range goes from the last byte of one to the first of the other.
+            // The crate writes the bytes of both characters around the `-`. So
+            // for characters of more bytes, the range goes from the last byte of
+            // one to the first byte of the other.
             set.add(first[first.len() - 1], last[0]);
         }
     }
