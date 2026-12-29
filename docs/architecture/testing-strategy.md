@@ -910,7 +910,7 @@ its log before you change the test. These differences come back:
   For a runtime-affecting change the contributor also runs the scenarios
   of the change locally, by name (`AGENTS.md §9.8`). Runs the shipped
   binaries sandboxed under `.vapor/e2e/`; scenarios run one per core,
-  or three per core on a virtual Mac, in their own sandboxes. On a
+  or six per core on a virtual Mac, in their own sandboxes. On a
   twelve-core Mac the default suite takes about the length of its
   slowest scenario, a little over a minute. The
   daemon scenarios run on macOS (FSEvents) and Linux (inotify) and

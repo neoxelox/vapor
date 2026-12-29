@@ -57,9 +57,9 @@ pub fn default_jobs() -> usize {
     }
 }
 
-/// A guest with four cores ran the suite at this number with a quarter of
-/// its CPU.
-const JOBS_PER_CORE_OF_A_VIRTUAL_MAC: usize = 3;
+/// A guest with four cores ran the suite at three for each core with a
+/// quarter of its CPU.
+const JOBS_PER_CORE_OF_A_VIRTUAL_MAC: usize = 6;
 
 /// How many Google Drive scenarios run at a time. Every one of them
 /// talks to one account, which other runs and other people use at the
@@ -345,6 +345,15 @@ pub fn run(options: &RunOptions) -> Result<RunReport, Failure> {
             drive: drive.as_ref(),
         },
     );
+    if jobs > 1 {
+        let unknown = unknown_long_ones(&scenarios, &results);
+        if !unknown.is_empty() {
+            println!(
+                "[e2e] these took long and are not in the list of the longest ones (LONGEST in tools/e2e/src/runner.rs), so a run with no record starts them late: {}",
+                unknown.join(", ")
+            );
+        }
+    }
     let mut keep_root = options.keep || results.iter().any(|result| result.sandbox.is_some());
     report.scenarios = results;
     if crate::wait::stop_requested() {
@@ -426,11 +435,39 @@ pub fn run(options: &RunOptions) -> Result<RunReport, Failure> {
 
 /// The scenarios that take 45 seconds or more, the longest first. A run
 /// with no record of an earlier one, as on a CI runner, starts with them,
-/// so that none of them starts last and keeps the run open alone.
-const LONGEST: [&str; 15] = [
-    "S303", "S308", "S281", "S148", "S149", "S225", "S218", "S244", "S123", "S95", "S122", "S98",
-    "S192", "S150", "S170",
+/// so that none of them starts last and keeps the run open alone. The first
+/// five need Google Drive.
+const LONGEST: [&str; 31] = [
+    "S303", "S308", "S281", "S148", "S149", "S276", "S298", "S275", "S283", "S271", "S225", "S272",
+    "S244", "S218", "S95", "S250", "S290", "S268", "S270", "S249", "S252", "S305", "S123", "S98",
+    "S224", "S192", "S274", "S122", "S234", "S150", "S245",
 ];
+
+/// How many seconds make a scenario one of [`LONGEST`].
+const LONG: f64 = 45.0;
+
+/// The scenarios that took long and that [`LONGEST`] does not know, with a third
+/// more than its number, because a busy runner is slower. A run with no record
+/// starts them late. The launchd round-trip needs no place in the list.
+fn unknown_long_ones(scenarios: &[Scenario], results: &[ScenarioResult]) -> Vec<&'static str> {
+    let took_long = |id: &str| {
+        let mut results = results.iter();
+        // One that failed can have waited until its deadline.
+        results.any(|result| {
+            result.id == id && result.verdict == Verdict::Pass && result.seconds >= LONG * 4.0 / 3.0
+        })
+    };
+    let mut ids = Vec::new();
+    for scenario in scenarios {
+        if !LONGEST.contains(&scenario.id)
+            && !scenario.needs.contains(&Need::Launchd)
+            && took_long(scenario.id)
+        {
+            ids.push(scenario.id);
+        }
+    }
+    ids
+}
 
 /// The scenarios in the order that they start, each with its place in the
 /// catalog. The launchd round-trip is the first one: real crash-loop
@@ -797,6 +834,32 @@ mod tests {
         last.insert("S03".to_string(), 9.0);
         last.remove("S05");
         assert_eq!(ids(&last)[..4], ["R01", "S05", "S03", "S01"]);
+    }
+
+    #[test]
+    fn a_long_scenario_that_is_not_in_the_list_is_named() {
+        let all = scenarios::all();
+        let took = |id: &str, seconds: f64| ScenarioResult {
+            id: id.to_string(),
+            name: String::new(),
+            proves: String::new(),
+            verdict: Verdict::Pass,
+            reasons: Vec::new(),
+            seconds,
+            sandbox: None,
+            notes: Vec::new(),
+        };
+        let results = [
+            took("R01", 70.0),
+            took("S01", 61.0),
+            took("S02", 50.0),
+            ScenarioResult {
+                verdict: Verdict::Fail,
+                ..took("S03", 120.0)
+            },
+            took(LONGEST[5], 200.0),
+        ];
+        assert_eq!(unknown_long_ones(&all, &results), ["S01"]);
     }
 
     #[test]

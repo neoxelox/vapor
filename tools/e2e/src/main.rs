@@ -63,7 +63,7 @@ enum Cmd {
         /// Write the JSON report here (default: inside the run root).
         #[arg(long)]
         json: Option<PathBuf>,
-        /// Scenarios to run at once (default: one per core, three per
+        /// Scenarios to run at once (default: one per core, six per
         /// core on a virtual Mac, and three for Google Drive, where
         /// every scenario talks to one account). Each has its own sandbox; deadlines grow with the
         /// count so a loaded host does not read as a failure.
