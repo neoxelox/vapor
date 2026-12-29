@@ -2409,43 +2409,6 @@ Vapor's trash off, such a file is gone at once.
       swapped folders are such ones. Done when a forced swap in that time
       goes up, and the report of a rename by Vapor still sends nothing.
       2026-12-25.
-- [ ] P-258 (fault) Take each removal by the user in a folder that Vapor or
-      the user made again. Vapor remembers its own deletions on this
-      device for 30 seconds (`SelfWriteCache` in
-      `core/daemon/src/self_write_cache.rs`), and whatever Vapor puts at a
-      path ends the records of that place and of each folder above it
-      (`note_put`). Three cases are left. In each one a removal by the
-      user counts as Vapor's own, and the item stays in the cloud until
-      the next whole scan. Nothing is lost.
-      1. Another device removes the folder `pack` and gives the folder
-         `later` its name, and both hold `sub/a.txt`. Vapor removes
-         `pack` here and renames `later`. The records of `pack/sub` and
-         `pack/sub/a.txt` stay, because a rename ends only the ones of
-         its own place and above. The user removes one of the two within
-         30 seconds. The end is one pass over the records below the new
-         place that ends the ones whose path is there now, as
-         `note_left` does. Not all of them: a late report of a real
-         removal has to stay an echo.
-      2. The cloud removes the folder `in`, and Vapor removes it here.
-         The user makes `in/sub/new.txt` within 30 seconds, and removes
-         `in` before its report. The report of the file ends only the
-         record of its own path (`is_local_self_write_echo` in
-         `core/daemon/src/runtime.rs`). `note_put` there ends the ones of
-         the folders above it too.
-      3. The user answers "remove" for a folder, the cloud keeps it for a
-         new hidden file, and Vapor makes it again
-         (`make_kept_folder_again` in `core/daemon/src/executor.rs`) with
-         no `note_put`. From reading the code; nobody ran it.
-      The test `a_folder_that_vapor_made_again_leaves_the_cloud_when_the_user_removes_it`
-      has no firm proof for a file that Vapor moves there: without that
-      call it is red in 10 of 20 runs, because the way depends on the
-      workers. Done when a test forces each of the three cases, and that
-      test asserts which way each of its cases takes and holds a real
-      rename of a folder with the ids of the cloud. A test of the model
-      of Google Drive
-      (`an_old_folder_that_comes_back_during_a_sleep_takes_no_name_away`)
-      lets a request land 30 hours after it left, and Google Drive takes
-      24 at most: let it land after one hour of the sleep. 2026-12-25.
 - [ ] P-271 (fault) Give a folder that holds only folders its id in the sync
       index at the first sync. Google Drive only. An upload names the
       folders on its way with their ids, so the index has them at once. But

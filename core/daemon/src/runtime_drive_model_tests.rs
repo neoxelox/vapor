@@ -9957,8 +9957,9 @@ fn an_old_folder_that_comes_back_during_a_sleep_takes_no_name_away() {
     run.run_for(60_000);
     run.step(Who::Here, &write("src/h0/new.txt", "own n00001"));
     run.run_for(60_000);
-    run.sleeps_for(30 * 3_600_000);
+    run.sleeps_for(3_600_000);
     what_was_late_lands(&mut run);
+    run.sleeps_for(29 * 3_600_000);
     // The look asks first, and then the move to that name does.
     let asks = "name = 'h0~conflict-replaced-";
     for fault in [Fault::None, Fault::NotMade] {

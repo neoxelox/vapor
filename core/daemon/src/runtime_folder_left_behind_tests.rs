@@ -271,7 +271,16 @@ fn the_user_works_on(
     if sides[0] != sides[1] || !is_right(&sides[0]) {
         let [here, there] =
             sides.map(|files| -> Vec<String> { files.into_iter().map(|(name, _)| name).collect() });
-        wrong += &format!(" here {here:?}, in the cloud {there:?};");
+        let rows = (device.runtime().state_db()).sync_index_rows_under(&device.watch_root);
+        let rows: Vec<PathBuf> = (rows.expect("the index").into_iter())
+            .map(|row| row.path)
+            .collect();
+        wrong += &format!(
+            " here {here:?}, in the cloud {there:?}, in the trash {:?}, in the index {rows:?}, \
+             failed for good {:?};",
+            trashed(&device),
+            device.runtime().state_db().failed_summaries()
+        );
     }
     match wrong.is_empty() {
         true => Ok(()),

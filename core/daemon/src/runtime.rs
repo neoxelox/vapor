@@ -13834,9 +13834,10 @@ fn is_local_self_write_echo(
         return local_echoes.matches_delete(&key, now);
     };
 
-    // The path is here. A delete the daemon made at it is over: what
-    // is here now came after, and its removal will be a real one.
-    local_echoes.forget_delete(&key);
+    // The path is here, and so is each folder above it. A delete the daemon
+    // made at one of them is over: what is here now came after, and its
+    // removal will be a real one.
+    local_echoes.note_put(&event.path);
 
     // A write echo is the file exactly as the daemon applied it: the
     // size and the modification time the apply recorded. The op-id tag
@@ -34490,6 +34491,78 @@ mod tests {
         assert_eq!(runtime.state_db().failed_depth().expect("failed"), 0);
     }
 
+    /// Another device removed the folder, and the volume of this one takes a copy
+    /// to the trash. Each file waits then in its folder, under a name of Vapor, for
+    /// the question who has it open. The folder is looked at while the synced file
+    /// waits there, and one more time while the file of the OS does. The question
+    /// takes long on the clock, as on a busy device.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_the_cloud_removed_goes_when_the_last_file_in_it_waited() {
+        let mut fixture = BidirectionalFixture::new();
+        let mut trash = crate::trash::LocalTrash::new(
+            "default",
+            fixture._temp.path().join("trash/default"),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        );
+        trash.rename_crosses_devices = true;
+        fixture.runtime.attach_trash(trash);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let questions = asked.clone();
+        fixture
+            .runtime
+            .files_aside
+            .ask(Arc::new(vapor_platform::InMemoryOpenFiles::answering(
+                move |path| {
+                    let name = path.display().to_string();
+                    questions.lock().expect("the questions").push(name);
+                    let (nobody_sends, waits) = std::sync::mpsc::channel::<()>();
+                    let _ = waits.recv_timeout(Duration::from_millis(400));
+                    drop(nobody_sends);
+                    vapor_platform::Hold::Nobody
+                },
+            )));
+        std::fs::create_dir(fixture.watch_root.join("Inbox")).expect("the folder");
+        fixture.write_local("Inbox/a.txt", b"synced");
+        let there = fixture.cloud_root.join("Inbox");
+        assert!(fixture.tick_until(1_000, |_| there.join("a.txt").is_file()));
+        fixture.converge(32);
+        let inbox = fixture.watch_root.join("Inbox");
+        std::fs::write(inbox.join(".DS_Store"), b"a view").expect("the file of the OS");
+        // The first question comes at once. The next ones keep their distance.
+        let notes = fixture.watch_root.join("notes.txt");
+        let aside = crate::conflict::aside_path(&notes, "asked-about-first-1");
+        std::fs::write(&aside, b"old").expect("an old version");
+        let old = crate::files_aside::FileAside::at(&aside, &notes, "replaced");
+        let old = old.expect("a look").expect("a file");
+        fixture.runtime.files_aside.files().add(old);
+        fixture.tick(1_000);
+        assert!(!aside.exists(), "the first question had its answer");
+        let scanned_before = fixture.runtime.last_whole_scope_scan_at;
+
+        std::fs::remove_dir_all(&there).expect("removed there");
+        for gone in [there.join("a.txt"), there.clone()] {
+            fixture
+                .feed
+                .emit_removed(gone, timestamp_ms(fixture.now_ms));
+        }
+        let mut seconds = 0;
+        while inbox.exists() && seconds < 120 {
+            fixture.tick(1_000);
+            seconds += 1;
+        }
+        let asked = asked.lock().expect("the questions");
+        let names = ["notes.txt", "a.txt", ".DS_Store"];
+        let is_about = |(question, name): (&String, &str)| question.ends_with(name);
+        assert!(
+            asked.len() == 3 && asked.iter().zip(names).all(is_about),
+            "each file waits for its own question: {asked:?}"
+        );
+        assert_eq!(fixture.runtime.last_whole_scope_scan_at, scanned_before);
+        assert!(!inbox.exists() && seconds <= 30, "it took {seconds} s");
+    }
+
     /// The user hides the file while its old version waits, and a program has
     /// that one open.
     #[test]
@@ -38322,6 +38395,33 @@ mod tests {
         let history = cloud_only_questions(&fixture.runtime, true);
         assert_eq!(history.len(), 1);
         assert!(history[0].applied_at.is_some());
+    }
+
+    /// The answer removes the file in the cloud and the folder here. Before the
+    /// folder goes in the cloud, another file that does not sync comes into it.
+    /// So the cloud keeps the folder, and Vapor makes it here again.
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_of_a_folder_right_after_the_cloud_kept_it_is_one_of_the_user() {
+        let (mut fixture, plans, odd, question) = a_folder_kept_for_a_file_that_does_not_sync();
+        let answered_at_ms = fixture.now_ms;
+        (fixture.runtime.state_db_mut())
+            .resolve_decision(question.id, "remove", timestamp_ms(answered_at_ms))
+            .expect("resolve");
+        assert!(fixture.tick_until(100, |_| !plans.exists()));
+        let late = odd.with_file_name("late\\name");
+        std::fs::write(&late, b"cloud only").expect("the folder is still in the cloud");
+        assert!(fixture.tick_until(100, |_| plans.is_dir()), "it comes back");
+
+        vapor_platform::fs_ops::remove_empty_folder(&plans).expect("the user removes it");
+        fixture.record_local_event(&plans, FsEventKind::Removed, fixture.now_ms);
+        assert!(
+            fixture.tick_until(500, |_| plans.is_dir()),
+            "the cloud keeps it again, so it comes back"
+        );
+        let after_ms = fixture.now_ms - answered_at_ms;
+        assert!(after_ms < constants::self_write_cache::DEFAULT_TTL_MILLIS);
+        assert!(late.is_file());
     }
 
     /// The answer removes the files in the cloud. The folder on this device

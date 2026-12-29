@@ -31,6 +31,31 @@ mod windows;
 #[cfg(target_os = "windows")]
 pub use windows::NativePlatformMetricsSampler;
 
+/// The time that the processor gave this thread so far. A clock also counts
+/// the time in which other programs had the processor. `None` where the system
+/// is not asked (Windows).
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub fn processor_time_of_this_thread() -> Option<std::time::Duration> {
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: `time` has room for one `timespec`, which the call fills when it
+    // returns 0.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, time.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: the call returned 0, so it wrote the whole struct.
+    let time = unsafe { time.assume_init() };
+    Some(std::time::Duration::new(
+        time.tv_sec.try_into().ok()?,
+        time.tv_nsec.try_into().ok()?,
+    ))
+}
+
+#[cfg(not(unix))]
+pub fn processor_time_of_this_thread() -> Option<std::time::Duration> {
+    None
+}
+
 pub trait PlatformMetricsSampler: Send + Sync {
     fn sample(&self) -> ThrottleInputs;
 }
