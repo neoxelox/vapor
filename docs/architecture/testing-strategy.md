@@ -123,9 +123,12 @@ Target modules with heavy coverage expected in `core/daemon`:
 - `path_filter.rs`: gitignore/vaporignore precedence; nested discovery;
   an ignore file is read exactly where its folder syncs, and a hidden
   folder is never listed; one table of spellings for a volume that folds
-  nothing, the Unicode forms, and capitals too.
+  nothing, the Unicode forms, and capitals too; equal ignore files share
+  one list of rules, and a change of one file makes one list new.
 - `rule_glob.rs`: each sign of a rule means what it means in git; the
   table of the test holds the answers of `git check-ignore`.
+- `rule_pattern.rs`: a random glob names what it names in the `globset`
+  crate.
 - `event_intents.rs`: compaction; deferred markers; bounded caps.
 - `fs_events.rs`: bridge discipline (platform watch events →
   normalize → filter → recorder); rejection of a path behind a link; path

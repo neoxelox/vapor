@@ -1,4 +1,6 @@
-//! A rule of an ignore file, written as a glob of the `globset` crate.
+//! A rule of an ignore file, written as a glob in the signs of the `globset`
+//! crate. [`crate::rule_pattern`] reads them, and the state database holds a
+//! mark of them, so that a new version knows the rules that were in force.
 //!
 //! The rules mean what they mean in git. The crate reads most signs as git
 //! does, and three things in another way: it takes `{a,b}` for a choice,
@@ -6,7 +8,7 @@
 //! inside a class; and it lets a class match a `/`. Without this, a file
 //! that a rule hides in git could go to the cloud.
 
-/// A pattern of a rule, for the crate.
+/// A pattern of a rule, for [`crate::rule_pattern`].
 pub(crate) struct PatternGlob {
     pub glob: String,
     pub wildcards: Wildcards,
@@ -273,13 +275,9 @@ mod tests {
 
     fn matches(pattern: &str, name: &str) -> bool {
         glob_of(pattern, &str::to_string).is_ok_and(|PatternGlob { glob, .. }| {
-            globset::GlobBuilder::new(&glob)
-                .literal_separator(true)
-                .backslash_escape(true)
-                .build()
+            crate::rule_pattern::RulePattern::new(&glob)
                 .unwrap_or_else(|error| panic!("{pattern} gives {glob:?}: {error}"))
-                .compile_matcher()
-                .is_match(name)
+                .names(name)
         })
     }
 

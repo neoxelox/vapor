@@ -6,7 +6,6 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-globset = "=0.4.18"
 md-5 = { workspace = true }
 # `hooks`: the commit hook that keeps a lost batch from landing in part.
 rusqlite = { workspace = true, features = ["hooks"] }
@@ -19,6 +18,8 @@ vapor-providers = { path = "../providers" }
 vapor-shared = { path = "../shared" }
 
 [dev-dependencies]
+# The judge of `rule_pattern`, which reads the globs of this crate.
+globset = "=0.4.18"
 proptest = { workspace = true }
 tempfile = { workspace = true }
 # The scripted HTTP transport, so a test here runs the Google Drive

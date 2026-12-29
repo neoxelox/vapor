@@ -181,10 +181,6 @@ says "design first" has more than one good answer: it goes through the
       `build/` hid before, and an older version of one in the cloud takes its name here. S327 of
       Tier E2E is a known gap for it. The same goes for a folder `vendor`, which that update no
       longer hides. 2026-12-29.
-- [ ] P-338 (fault) Find why the daemon uses 600 to 700 MB of memory in a large first sync. About
-      100 000 files waited in the queue. `vapor stats` itself said "Vapor used more memory than it
-      should". Not looked at yet. Done when the cause is known, and the daemon stays inside the
-      budget of `docs/performance/` with 100 000 files in the queue. 2026-12-28.
 - [ ] P-341 (gap) Prove that the install of an update keeps everything. The state has its proof:
       the recorded state of `1.0.0-alpha.2`, the frame of the migrations, and scenario S329
       (`docs/architecture/state-schema-migrations.md`). What is left is the installer, in Tier VM:
@@ -3854,3 +3850,10 @@ is not counted as open work (`README.md`).
       before it. Nothing is lost, and an entry costs no request of its own.
       The idea: a shorter pause between two full pages. From the log of one
       run, 2026-12-26.
+- [ ] P-354 (speed) Keep each id of Google Drive one time in memory. The
+      provider has a map from the path to the id and one from the id to
+      the path, and both hold the two texts: about 450 bytes for each file
+      and folder. Counted with a fake server on 2026-12-29: 65 MiB for
+      120 000 files in 27 000 folders. With the rest of the daemon, the
+      memory budget ends at about 600 000 files, which is a calculation
+      and no measurement.

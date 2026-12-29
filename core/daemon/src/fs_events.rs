@@ -908,7 +908,7 @@ impl SharedEventPathFilter {
                 .filter
                 .write()
                 .expect("SharedEventPathFilter lock poisoned");
-            let changed = filter.signature() != rebuilt.signature();
+            let changed = filter.digest() != rebuilt.digest();
             (changed, std::mem::replace(&mut *filter, rebuilt))
         };
         self.log_the_change_of_unknown_rules(&unknown_before);

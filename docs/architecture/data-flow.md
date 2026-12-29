@@ -1054,6 +1054,16 @@ asked for, so a storm in one folder looks at its chain of folders one
 time. A copy that reached the cloud before the rules were read stays
 there: Vapor deletes nothing in the cloud on the word of a rule.
 
+**What the rules cost.** The rules of each ignore file are one list, which
+does not know its folder. A path is asked only of the lists of the folders
+above it, each with the part of the path below that folder. So another
+project with an ignore file costs a path nothing. Files with the same
+bytes share one list (`RuleList::of_file`), and a new read of the tree
+compiles only the files that changed. A rule is compared with a path as it
+is (`rule_pattern.rs`), with no automaton: an automaton needs a working copy
+for each thread that asks it, and with the rules of some hundred projects
+each copy took about 28 MiB.
+
 The rules are read off the tick thread, the first time included. A
 profile starts with the rules `vapor.json` gives, and the walk of the
 tree for its ignore files runs on a worker. It goes from the top down
