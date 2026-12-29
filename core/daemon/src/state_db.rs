@@ -8786,6 +8786,28 @@ impl DurableStateDb {
         Ok(count > 0)
     }
 
+    /// The evidence of each decision of `kind` at `path` that the user answered
+    /// with `choice`.
+    pub fn evidence_of_answers(
+        &self,
+        kind: &str,
+        path: &Path,
+        choice: &str,
+    ) -> Result<Vec<serde_json::Value>, StateDbError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT evidence_json FROM pending_decisions
+             WHERE kind = ? AND path_text = ? AND choice = ?",
+        )?;
+        let rows = statement.query_map(params![kind, path_to_text(path)?, choice], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut evidence = Vec::new();
+        for row in rows {
+            evidence.push(serde_json::from_str(&row?).unwrap_or(serde_json::Value::Null));
+        }
+        Ok(evidence)
+    }
+
     /// The paths of the decisions of `kind` that are not applied yet:
     /// open, or answered with the answer still to act.
     pub fn paths_not_applied(

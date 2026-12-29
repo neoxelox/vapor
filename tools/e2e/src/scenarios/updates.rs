@@ -34,7 +34,7 @@ pub fn scenarios() -> Vec<Scenario> {
     vec![Scenario {
         id: "S329",
         name: "state-of-a-published-version",
-        proves: "this build starts on the state that each published version left in the middle of its work, sets no database aside, makes no conflict copy and no deletion of its own, sends no file again that was synced, ends the work that waited, carries over a removal that the user made while no daemon ran, asks the same questions under the same numbers and does what an answer says, gives a file back from the trash, and ends a removal that was not over",
+        proves: "this build starts on the state that each published version left in the middle of its work, sets no database aside, makes no conflict copy and no deletion of its own, sends no file again that was synced, ends the work that waited, carries over a removal that the user made while no daemon ran, asks the same questions under the same numbers, but for the one about a file with a backslash in its name, whose place the question of its folder takes, and which an answered skip keeps away, does what an answer says, gives a file back from the trash, and ends a removal that was not over",
         needs: &[
             Need::NativeWatcher,
             Need::Filesystem,
@@ -63,6 +63,7 @@ fn state_of_a_published_version(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.set_oracle(crate::scenario::OracleMode::Homes(Vec::new()));
     ctx.allow_warning("Local root is missing");
     ctx.allow_warning("type mismatch");
+    ctx.allow_warning("has names that one side cannot hold");
     let recorded = ctx.paths.repo_root.join(RECORDED);
     let mut versions: Vec<PathBuf> = fs::read_dir(&recorded)?
         .flatten()
@@ -75,6 +76,7 @@ fn state_of_a_published_version(ctx: &mut Ctx) -> Result<(), Failure> {
         let name = version.file_name().unwrap_or_default().to_string_lossy();
         ctx.note(format!("the state of {name}"));
         an_update_from(ctx, &version, &name)
+            .and_then(|()| an_update_after_a_skip(ctx, &version, &name))
             .map_err(|failure| Failure::new(format!("from {name}: {failure}")))?;
     }
     Ok(())
@@ -94,14 +96,73 @@ impl Folders {
     }
 }
 
-fn an_update_from(ctx: &mut Ctx, version: &Path, name: &str) -> Result<(), Failure> {
-    let home = ctx.new_home(&format!("v{}", name.replace('.', "-")))?;
+/// The words of the question about one file with a backslash in its name, as
+/// `1.0.0-alpha.2` asked it, and those of the question about its folder.
+fn the_question_about_a_name(of_home: &Folders) -> (String, String) {
+    let folder = of_home.local.display();
+    let file = "with\\backslash.txt";
+    (
+        format!(" unsyncable-name {folder}/{file} cannot be synced: "),
+        format!(
+            " folder-names One name in {folder} cannot be synced. Vapor can rename: \"{file}\" to \
+             \"with-backslash.txt\". "
+        ),
+    )
+}
+
+/// The questions that do not hold `words`.
+fn without(questions: &[String], words: &str) -> Vec<String> {
+    let others = questions.iter().filter(|one| !one.contains(words));
+    others.cloned().collect()
+}
+
+/// A new home with what the version left.
+fn what_it_left(
+    ctx: &mut Ctx,
+    version: &Path,
+    home: &str,
+) -> Result<(Home, BTreeMap<String, Folders>), Failure> {
+    let home = ctx.new_home(home)?;
     let user = home.local.clone();
     fs::create_dir_all(&user)?;
     let user = vapor_shared::paths::canonicalize(&user)?;
     put_the_runtime_directory(&version.join("vapor-dir"), &home.dir, &user)?;
     let folders = put_the_folders(&version.join("folders.json"), &user)?;
     know_the_folders(&home, &folders)?;
+    Ok((home, folders))
+}
+
+/// The user skipped the name before the update, so the question of the folder does not come,
+/// and every other question is there as before.
+fn an_update_after_a_skip(ctx: &mut Ctx, version: &Path, name: &str) -> Result<(), Failure> {
+    let (home, folders) = what_it_left(ctx, version, &format!("v{}-skip", name.replace('.', "-")))?;
+    let of_home = &folders[HOME];
+    let (goes, _) = the_question_about_a_name(of_home);
+    let before = open_questions(&home)?;
+    if !before.iter().any(|question| question.contains(&goes)) {
+        return Ok(());
+    }
+    let cli = ctx.cli_for(&home);
+    let list = cli.json(&["decisions", "list", "--json"])?;
+    let question = (list["decisions"].as_array().into_iter().flatten())
+        .find(|question| question["kind"] == "unsyncable-name")
+        .ok_or_else(|| Failure::new(format!("no question about a name: {list}")))?;
+    let answer = answer_with_its_mark(&cli, question, "skip")?;
+    ensure!(answer.success(), "the skip was refused: {answer:?}");
+
+    let daemon = ctx.start_daemon_in(&home, DaemonKind::CliRun, false)?;
+    wait_until(SETTLE, "the daemon to answer", || cli.status().is_some())?;
+    ctx.settle_home_profile(&home, HOME, SETTLE)?;
+    let now = open_questions(&home)?;
+    ensure!(
+        now == without(&before, &goes),
+        "after a skip the open questions are {now:?}, before the update {before:?}"
+    );
+    ctx.stop_daemon(daemon)
+}
+
+fn an_update_from(ctx: &mut Ctx, version: &Path, name: &str) -> Result<(), Failure> {
+    let (home, folders) = what_it_left(ctx, version, &format!("v{}", name.replace('.', "-")))?;
     let questions_before = open_questions(&home)?;
     let copies_before = conflict_copies(&folders)?;
     let numbers_before = numbers(&folders)?;
@@ -191,10 +252,17 @@ fn an_update_from(ctx: &mut Ctx, version: &Path, name: &str) -> Result<(), Failu
         }
     }
 
-    // The questions are the same ones, and an answer does what it says.
+    // The questions are the same ones under the same numbers, but for the one about the
+    // file with a backslash in its name: it goes, and the one of its folder comes in its
+    // place, with a name for the file. An answer does what it says.
     let questions = open_questions(&home)?;
+    let (goes, comes) = the_question_about_a_name(of_home);
+    let has = |all: &[String], words: &str| all.iter().filter(|one| one.contains(words)).count();
+    let was_there = has(&questions_before, &goes);
     ensure!(
-        questions == questions_before,
+        has(&questions, &goes) == 0
+            && has(&questions, &comes) == was_there
+            && without(&questions, &comes) == without(&questions_before, &goes),
         "the open questions are {questions:?}, before the update {questions_before:?}"
     );
     keeps_the_cloud_version(ctx, &cli, of_home)?;

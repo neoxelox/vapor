@@ -95,7 +95,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S255",
             name: "two-names-here-and-one-in-the-cloud",
-            proves: "a case-sensitive local folder that holds a.txt and A.txt, and two folders whose names differ only in capitals, with a cloud folder that folds case: the first of each two syncs and goes on syncing, the second opens one unsyncable-name decision and no upload is tried again; another name on this device closes the question and the file or the folder syncs, with no restart",
+            proves: "a case-sensitive local folder that holds a.txt and A.txt, and two folders whose names differ only in capitals, with a cloud folder that folds case: the first of each two syncs and goes on syncing, the second opens one unsyncable-name decision and no upload is tried again; another name that the user gives the file on this device closes its question, and the answer rename gives the folder a number: both sync, with no restart",
             needs: &[
                 Need::NativeWatcher,
                 Need::Filesystem,
@@ -537,6 +537,7 @@ fn local_root_on_a_read_only_card(ctx: &mut Ctx) -> Result<(), Failure> {
 }
 
 fn two_names_here_and_one_in_the_cloud(ctx: &mut Ctx) -> Result<(), Failure> {
+    use crate::scenarios::cli::answer_with_its_mark;
     use crate::scenarios::modes::{open_decisions, wait_for_a_taken_name};
     let mut home = ctx.primary.clone();
     let disk = DiskImage::create(
@@ -572,7 +573,7 @@ fn two_names_here_and_one_in_the_cloud(ctx: &mut Ctx) -> Result<(), Failure> {
         crate::scenarios::structure::stored_names(&home.local)
     );
     wait_for_a_taken_name(ctx, &home.local.join("A.txt"), "a.txt")?;
-    wait_for_a_taken_name(ctx, &home.local.join("docs"), "Docs")?;
+    let docs = wait_for_a_taken_name(ctx, &home.local.join("docs"), "Docs")?;
 
     // The first of the two goes on, and the second stays out of it.
     write_file(&home.local.join("a.txt"), "the first file, changed\n")?;
@@ -594,10 +595,11 @@ fn two_names_here_and_one_in_the_cloud(ctx: &mut Ctx) -> Result<(), Failure> {
         "one question for each name"
     );
 
-    // Other names: both sync, and both questions close.
+    // Other names, one by hand and one by the answer: both sync, and both questions close.
     fs::rename(home.local.join("A.txt"), home.local.join("b.txt"))?;
-    fs::rename(home.local.join("docs"), home.local.join("papers"))?;
-    for name in ["b.txt", "papers/two.txt", "papers/three.txt"] {
+    let answer = answer_with_its_mark(&cli, &docs, constants::decision::OPTION_RENAME)?;
+    ensure!(answer.success(), "the answer was refused: {answer:?}");
+    for name in ["b.txt", "docs (2)/two.txt", "docs (2)/three.txt"] {
         ctx.wait_same_content(
             &home.local.join(name),
             &home.cloud.join(name),
@@ -608,6 +610,12 @@ fn two_names_here_and_one_in_the_cloud(ctx: &mut Ctx) -> Result<(), Failure> {
         open_decisions(&cli).is_ok_and(|open| open.is_empty())
     })?;
     ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        crate::scenarios::structure::stored_names(&home.local)
+            == ["Docs", "a.txt", "b.txt", "docs (2)"],
+        "the names here: {:?}",
+        crate::scenarios::structure::stored_names(&home.local)
+    );
     ctx.keep_alive(Box::new(disk));
     Ok(())
 }

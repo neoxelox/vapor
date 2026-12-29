@@ -5669,7 +5669,13 @@ fn a_file_that_gets_a_name_with_a_slash_leaves_its_path_and_is_no_move() {
 
     // The user gives `notes.txt` the name `10/2026 notes.txt` in
     // Drive. No sync path can hold that name: read as a path, it is a
-    // file in a folder `10`, which the cloud does not have.
+    // file in a folder `10`, which the cloud does not have. The user has
+    // to hear of it, and only a listing of the folder tells of such a
+    // name, so the feed names one that nothing in the folder has.
+    let look = (
+        vapor_shared::new_name::NAME_OF_NOTHING.to_string(),
+        RemoteChangeKind::FolderMoved,
+    );
     let before = transport.recorded_requests().len();
     assert_eq!(
         poll_the_feed(
@@ -5678,8 +5684,11 @@ fn a_file_that_gets_a_name_with_a_slash_leaves_its_path_and_is_no_move() {
             &file_entry("f9", "10/2026 notes.txt", "root-folder", "h9"),
             &[]
         ),
-        vec![("notes.txt".to_string(), RemoteChangeKind::Removed)],
-        "the old path is left, and no path stands for the new name"
+        vec![
+            look.clone(),
+            ("notes.txt".to_string(), RemoteChangeKind::Removed)
+        ],
+        "the old path is left, no path stands for the new name, and the folder is looked at"
     );
     assert_eq!(
         transport.recorded_requests().len() - before,
@@ -5687,16 +5696,13 @@ fn a_file_that_gets_a_name_with_a_slash_leaves_its_path_and_is_no_move() {
         "the feed alone"
     );
 
-    // A new file with such a name has no path either: the feed says
-    // nothing, and a listing tells the user.
-    assert!(
-        poll_the_feed(
-            &provider,
-            &transport,
-            &file_entry("f20", "2024/budget.txt", "root-folder", "h20"),
-            &[]
-        )
-        .is_empty()
+    // A new file with such a name has no path either, and two of them in
+    // one folder are one look at it.
+    let two = [("f20", "2024/budget.txt"), ("f21", "2025/budget.txt")]
+        .map(|(id, name)| file_entry(id, name, "root-folder", "h20"));
+    assert_eq!(
+        poll_the_feed(&provider, &transport, &two.join(","), &[]),
+        vec![look],
     );
 
     // The name is judged again when it changes: a name that a path can

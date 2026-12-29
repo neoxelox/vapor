@@ -1054,6 +1054,9 @@ pub mod decision {
     /// A local name that cannot be a sync path (not valid UTF-8, or
     /// with a backslash in it).
     pub const KIND_UNSYNCABLE_NAME: &str = "unsyncable-name";
+    /// The names in one folder that one of the two sides cannot hold, each
+    /// with a name that both can.
+    pub const KIND_FOLDER_NAMES: &str = "folder-names";
     /// A file changed in more than one place before the changes synced;
     /// Vapor kept every version, and one has to stay.
     pub const KIND_CONFLICT: &str = "conflict";
@@ -1095,8 +1098,10 @@ pub mod decision {
     pub const OPTION_KEEP_BOTH: &str = "keep-both";
     pub const OPTION_PREFER_LOCAL: &str = "prefer-local";
     pub const OPTION_PREFER_CLOUD: &str = "prefer-cloud";
-    /// `unsyncable-name`: leave the file out of sync.
+    /// `unsyncable-name` and `folder-names`: leave them out of sync.
     pub const OPTION_SKIP: &str = "skip";
+    /// `folder-names`: give each name the new one that the question shows.
+    pub const OPTION_RENAME: &str = "rename";
     /// `one-way-mode`: run the mirror for this mode and these two roots.
     pub const OPTION_ENABLE: &str = "enable";
     /// `cloud-only-files`: remove the files that the question names

@@ -42,6 +42,7 @@ use vapor_providers::{
 use vapor_shared::{ProviderErrorKind, SyncMode};
 
 use crate::event_intents::PendingIntentKind;
+use crate::folder_names::{BadName, Side, Why};
 use crate::fs_events::SharedEventPathFilter;
 use crate::local_hash::{SetAsideFile, SetAsideVerdict};
 use crate::local_version::LocalVersion;
@@ -138,6 +139,8 @@ struct OutOfSight<'a> {
 /// What the cloud says about one folder.
 struct CloudFolder {
     entries: Vec<RemoteEntry>,
+    /// The entries whose name cannot be a sync path.
+    unsyncable: Vec<vapor_providers::UnsyncableRemoteName>,
     /// The names in the folder that the provider leaves out of sync (a
     /// disk mounted at that folder of the cloud folder). Not an entry,
     /// and not a name that is gone.
@@ -202,6 +205,11 @@ pub struct ReconcileWalker {
     /// Local names this walk could not carry to the other side; the
     /// runtime asks about each once.
     unsyncable_names: Vec<crate::unsyncable::UnsyncableName>,
+    /// The folders that were compared whole and have names which one of the two
+    /// sides cannot hold, and those of `folders_asked_about` with none left.
+    folder_names: Vec<crate::folder_names::NamesOfAFolder>,
+    /// The folders with an open question about such names.
+    folders_asked_about: std::collections::HashSet<PathBuf>,
     /// The names here that the cloud folder refused because it holds
     /// another spelling of them.
     names_taken: BTreeMap<PathBuf, crate::unsyncable::TakenHere>,
@@ -388,6 +396,8 @@ impl ReconcileWalker {
             links_in_the_way: Vec::new(),
             questions_gone: Vec::new(),
             unsyncable_names: Vec::new(),
+            folder_names: Vec::new(),
+            folders_asked_about: Default::default(),
             names_taken: BTreeMap::new(),
             name_verdicts: Vec::new(),
             stale_temp_folders: Vec::new(),
@@ -658,6 +668,16 @@ impl ReconcileWalker {
 
     pub fn take_name_verdicts(&mut self) -> Vec<(PathBuf, crate::unsyncable::NameVerdict)> {
         std::mem::take(&mut self.name_verdicts)
+    }
+
+    /// Says which folders have an open question about their names: the walk tells of
+    /// each of them, also when no such name is left.
+    pub fn note_folders_asked_about(&mut self, folders: std::collections::HashSet<PathBuf>) {
+        self.folders_asked_about = folders;
+    }
+
+    pub fn take_folder_names(&mut self) -> Vec<crate::folder_names::NamesOfAFolder> {
+        std::mem::take(&mut self.folder_names)
     }
 
     pub fn take_unsyncable_names(&mut self) -> Vec<crate::unsyncable::UnsyncableName> {
@@ -2011,8 +2031,11 @@ impl ReconcileWalker {
             // A name the cloud folder holds and no sync path can carry
             // is no entry of the comparison. The user is asked about
             // it, as about such a name on this device.
-            let unsyncable: Vec<_> = listing
+            let (shared, unsyncable_there): (Vec<_>, Vec<_>) = listing
                 .unsyncable
+                .into_iter()
+                .partition(|name| name.shared_by.is_some());
+            let unsyncable: Vec<_> = shared
                 .iter()
                 .filter(|name| !self.outside_the_pass(&directory, &name.name))
                 .map(|name| crate::unsyncable::UnsyncableName::in_the_cloud(&directory, name))
@@ -2062,13 +2085,10 @@ impl ReconcileWalker {
                 &directory,
                 CloudFolder {
                     entries: listing.entries,
+                    unsyncable: unsyncable_there,
                     left_out_folds_names: left_out.folds_names,
                     left_out: left_out.names,
-                    shown_in_part: listing
-                        .unsyncable
-                        .into_iter()
-                        .map(|name| name.name)
-                        .collect(),
+                    shown_in_part: shared.into_iter().map(|name| name.name).collect(),
                     listed: requested_ticket,
                 },
                 requested_at,
@@ -2320,6 +2340,115 @@ impl ReconcileWalker {
         }
     }
 
+    /// The entry here, when no sync path can carry its name and no rule hides it.
+    fn bad_name_here(&self, entry: &fs::DirEntry) -> Option<BadName> {
+        let name = entry.file_name();
+        let why = match name.to_str() {
+            None => Why::NotText,
+            Some(text) if text.contains('\\') => Why::Sign,
+            Some(_) => return None,
+        };
+        let is_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        (!self.ignores(&entry.path(), is_folder)).then(|| BadName::here(&name, is_folder, why))
+    }
+
+    /// The names of the cloud that no sync path can carry and no rule hides. A rule
+    /// reads such a name as it would show here.
+    fn bad_names_there(
+        &self,
+        directory: &Path,
+        there: &[vapor_providers::UnsyncableRemoteName],
+    ) -> Vec<BadName> {
+        let bad = there.iter().filter_map(|there| {
+            let why = match there.name.contains(char::REPLACEMENT_CHARACTER) {
+                true => Why::NotText,
+                false => Why::Sign,
+            };
+            let shown = crate::unsyncable::shown_in(directory, &there.name);
+            (!self.ignores(&shown, there.folder)).then(|| {
+                let (name, id) = (there.name.clone(), there.id.clone());
+                BadName::new(name, Side::Cloud, there.folder, why, id)
+            })
+        });
+        bad.collect()
+    }
+
+    /// The names of `directory` in a pass that compares one name of it. The listing has
+    /// all of them, so a question about the folder opens, changes, and ends with no walk
+    /// of what is under it.
+    fn names_in_the_pass(
+        &self,
+        sync_mode: SyncMode,
+        directory: &Path,
+        entries: &[RemoteEntry],
+        unsyncable_there: &[vapor_providers::UnsyncableRemoteName],
+    ) -> Option<crate::folder_names::NamesOfAFolder> {
+        if unsyncable_there.is_empty() && !self.folders_asked_about.contains(directory) {
+            return None;
+        }
+        // A folder that nobody can read says nothing about its names.
+        let here: Vec<fs::DirEntry> = match fs::read_dir(directory) {
+            Ok(entries) => entries.flatten().collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(_) => return None,
+        };
+        let mut bad: Vec<BadName> = here
+            .iter()
+            .filter_map(|one| self.bad_name_here(one))
+            .collect();
+        bad.extend(self.bad_names_there(directory, unsyncable_there));
+        if sync_mode != SyncMode::PushOnly {
+            bad.extend(entries.iter().filter_map(|entry| {
+                let name = entry.path.file_name()?;
+                let is_folder = entry.kind == RemoteEntryKind::Directory;
+                let is_refused = crate::folder_names::the_disk_refuses(&self.scope_root, name)
+                    && !self.ignores(&directory.join(name), is_folder);
+                is_refused.then(|| self.refused_by_the_disk(name, is_folder, entry.id.as_deref()))
+            }));
+        }
+        self.names_to_tell(sync_mode, directory, bad, || {
+            let there = entries.iter().filter_map(|entry| entry.path.file_name());
+            let here = here
+                .iter()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned());
+            there.map(str::to_string).chain(here).collect()
+        })
+    }
+
+    /// A name of the cloud that the disk here refuses. A backend with no id for a file
+    /// finds it by its name.
+    fn refused_by_the_disk(&self, name: &str, is_folder: bool, id: Option<&str>) -> BadName {
+        let id = id.map_or_else(
+            || crate::folder_names::key_of(name.as_ref()),
+            str::to_string,
+        );
+        BadName::new(name.to_string(), Side::Cloud, is_folder, Why::Disk, id)
+    }
+
+    /// The names of `directory` that one of the two sides cannot hold, each with a new name
+    /// that none of `others` has. A folder with an open question and no such name any more
+    /// is told of too.
+    fn names_to_tell(
+        &self,
+        sync_mode: SyncMode,
+        directory: &Path,
+        mut names: Vec<BadName>,
+        others: impl FnOnce() -> Vec<String>,
+    ) -> Option<crate::folder_names::NamesOfAFolder> {
+        if names.is_empty() {
+            if !self.folders_asked_about.contains(directory) {
+                return None;
+            }
+        } else {
+            names.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+            crate::folder_names::with_new_names(&mut names, &self.scope_root, sync_mode, others());
+        }
+        Some(crate::folder_names::NamesOfAFolder {
+            folder: directory.to_path_buf(),
+            names,
+        })
+    }
+
     /// Judges the name `path`, which the cloud folder refused because it
     /// holds another spelling of it. While both names are there and
     /// neither goes by itself, the user is asked and the name takes no
@@ -2410,6 +2539,7 @@ impl ReconcileWalker {
     ) -> Result<(), WalkError> {
         let CloudFolder {
             entries: remote_entries,
+            unsyncable: unsyncable_there,
             left_out: left_out_in_the_cloud,
             left_out_folds_names,
             shown_in_part,
@@ -2589,17 +2719,22 @@ impl ReconcileWalker {
         // folder either.
         let mut links_here: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         let in_the_pass = self.pass_in(directory).is_some();
+        // Told only when the folder is compared: what its rules hide has to be known.
+        let names_of_the_pass = match in_the_pass {
+            true => {
+                self.names_in_the_pass(sync_mode, directory, &remote_entries, &unsyncable_there)
+            }
+            false => None,
+        };
+        let mut bad_names: Vec<BadName> = Vec::new();
         match fs::read_dir(directory) {
             Ok(entries) => {
                 for entry in entries.flatten() {
                     let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
                         // Non-UTF-8 names are unrepresentable in the sync
-                        // path model; the runtime asks about the file
-                        // once instead of logging on every walk.
-                        if !in_the_pass {
-                            self.unsyncable_names
-                                .push(crate::unsyncable::UnsyncableName::not_utf8(&entry.path()));
-                        }
+                        // path model; the runtime asks about them one time
+                        // instead of logging on every walk.
+                        bad_names.extend(self.bad_name_here(&entry));
                         continue;
                     };
                     // The ignore file of the folder holds the rules for
@@ -2625,8 +2760,7 @@ impl ReconcileWalker {
                         // about one time, like a name that is not UTF-8;
                         // a folder is not entered, so nothing under it
                         // logs a warning on every pass.
-                        self.unsyncable_names
-                            .push(crate::unsyncable::UnsyncableName::backslash(&entry.path()));
+                        bad_names.extend(self.bad_name_here(&entry));
                         continue;
                     }
                     if vapor_providers::filesystem::is_internal_file_name(&name) {
@@ -2969,6 +3103,37 @@ impl ReconcileWalker {
                 &pairs,
                 listed_at,
             )?;
+        }
+
+        // The disk of this device can refuse a name of the cloud. Such an entry
+        // takes no part in the comparison: no download can give it its name.
+        if sync_mode != SyncMode::PushOnly {
+            let refused: Vec<String> = pairs
+                .iter()
+                .filter(|(_, pair)| pair.local.is_none() && pair.remote.is_some())
+                .filter(|(name, _)| crate::folder_names::the_disk_refuses(&self.scope_root, name))
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in refused {
+                let remote = pairs.remove(&name).and_then(|pair| pair.remote);
+                let is_folder = (remote.as_ref())
+                    .is_some_and(|remote| remote.kind == RemoteEntryKind::Directory);
+                let id = remote.and_then(|remote| remote.id);
+                bad_names.push(self.refused_by_the_disk(&name, is_folder, id.as_deref()));
+            }
+        }
+        self.folder_names.extend(names_of_the_pass);
+        // The second look at a folder has only a part of its names. A folder that the first
+        // look held is compared whole then.
+        if !in_the_pass && held_here.is_none() {
+            bad_names.extend(self.bad_names_there(directory, &unsyncable_there));
+            let told = self.names_to_tell(sync_mode, directory, bad_names, || {
+                let of_the_cloud = pairs.keys().chain(&hidden).chain(&left_out).cloned();
+                let here = fs::read_dir(directory).into_iter().flatten().flatten();
+                let here = here.map(|entry| entry.file_name().to_string_lossy().into_owned());
+                of_the_cloud.chain(here).collect()
+            });
+            self.folder_names.extend(told);
         }
 
         // Remote-only names that differ only by case cannot all
@@ -6573,9 +6738,11 @@ mod tests {
                     listing
                         .unsyncable
                         .push(vapor_providers::UnsyncableRemoteName {
+                            id: "id-1".to_string(),
+                            folder: false,
                             name: entry.path.file_name().expect("name").to_string(),
                             reason: "a second entry has this name".to_string(),
-                            shared_by: None,
+                            shared_by: Some("two files"),
                         });
                 }
             }
@@ -9541,6 +9708,54 @@ mod tests {
         remote_entry_with_id("Pictures", RemoteEntryKind::Directory, 0, "id-photos")
     }
 
+    /// The second look reads a few names of the folder, and says nothing of the others.
+    #[test]
+    fn the_second_look_leaves_the_question_about_the_names_as_it_is() {
+        let mut fixture = Fixture::new();
+        let held = cloud_folder_that_the_first_look_holds(&mut fixture);
+        let long = "l".repeat(256);
+        let mut walker = walk_listing(
+            &mut fixture,
+            vec![held, remote_file(&long, 3)],
+            SyncMode::TwoWay,
+        );
+        assert!(walker.second_look, "the second look ran");
+        let told = walker.take_folder_names();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].names[0].name, long);
+    }
+
+    /// The cloud renamed a folder that the user removed here. The first look holds it, and the
+    /// second one compares it for the first time, with every name in it.
+    #[test]
+    fn the_second_look_tells_of_the_names_in_a_folder_that_the_first_one_held() {
+        let mut fixture = Fixture::new();
+        let root = fixture.local_root.clone();
+        seed_synced(&mut fixture, "Photos/a.jpg", b"123", Some("id-a"));
+        fixture
+            .state_db
+            .record_synced_folder(&root.join("Photos"), "id-photos", before_the_walk())
+            .expect("folder row");
+        std::fs::remove_dir_all(root.join("Photos")).expect("the user removes it");
+        let long = "l".repeat(256);
+        let inside = RemoteEntry {
+            path: RemotePath::new(format!("Pictures/{long}")).expect("path"),
+            ..remote_file(&long, 3)
+        };
+        let mut walker = walk_listing(
+            &mut fixture,
+            vec![
+                remote_entry_with_id("Pictures", RemoteEntryKind::Directory, 0, "id-photos"),
+                inside,
+            ],
+            SyncMode::TwoWay,
+        );
+        assert!(walker.second_look, "the first look held the folder");
+        let told = walker.take_folder_names();
+        let folders: Vec<_> = told.iter().map(|told| &told.folder).collect();
+        assert_eq!(folders, [&root.join("Pictures")], "{told:?}");
+    }
+
     #[test]
     fn the_second_look_counts_for_a_change_of_a_held_name_and_of_no_other() {
         let mut fixture = Fixture::new();
@@ -9781,6 +9996,7 @@ mod tests {
                     &root,
                     CloudFolder {
                         entries: Vec::new(),
+                        unsyncable: Vec::new(),
                         left_out: vec!["docs".to_string()],
                         left_out_folds_names: true,
                         shown_in_part: Vec::new(),

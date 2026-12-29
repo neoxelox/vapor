@@ -11,10 +11,11 @@ use serde_json::Value;
 use vapor_shared::config::VaporConfigLoadResult;
 use vapor_shared::constants::config::KEY_TRASH;
 use vapor_shared::constants::decision::{
-    KIND_CLOUD_ONLY_FILES, KIND_CONFLICT, KIND_ONE_WAY_MODE, KIND_ROOT_MISSING, KIND_ROOT_REPLACED,
-    KIND_TYPE_MISMATCH, KIND_UNSYNCABLE_NAME, LOSS_NONE, LOSS_PERMANENT, LOSS_TRASH, OPTION_ENABLE,
-    OPTION_KEEP, OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD, OPTION_PREFER_LOCAL, OPTION_REATTACH,
-    OPTION_RECREATE, OPTION_REMOVE, OPTION_SKIP,
+    KIND_CLOUD_ONLY_FILES, KIND_CONFLICT, KIND_FOLDER_NAMES, KIND_ONE_WAY_MODE, KIND_ROOT_MISSING,
+    KIND_ROOT_REPLACED, KIND_TYPE_MISMATCH, KIND_UNSYNCABLE_NAME, LOSS_NONE, LOSS_PERMANENT,
+    LOSS_TRASH, OPTION_ENABLE, OPTION_KEEP, OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD,
+    OPTION_PREFER_LOCAL, OPTION_REATTACH, OPTION_RECREATE, OPTION_REMOVE, OPTION_RENAME,
+    OPTION_SKIP,
 };
 
 /// What an option loses, the least first. Where one part of an answer
@@ -103,7 +104,8 @@ pub fn of_option(kind: &str, option: &str, evidence: &Value, trashes: Trashes) -
         // In a mirror these two end its confirmation: the profile asks
         // again before the mirror overwrites or removes anything.
         (KIND_ROOT_MISSING, OPTION_RECREATE) | (KIND_ROOT_REPLACED, OPTION_REATTACH) => Loss::None,
-        (KIND_UNSYNCABLE_NAME, OPTION_SKIP)
+        (KIND_UNSYNCABLE_NAME | KIND_FOLDER_NAMES, OPTION_SKIP)
+        | (KIND_UNSYNCABLE_NAME | KIND_FOLDER_NAMES, OPTION_RENAME)
         | (KIND_CLOUD_ONLY_FILES, OPTION_KEEP)
         | (KIND_TYPE_MISMATCH, OPTION_KEEP_BOTH) => Loss::None,
         (KIND_TYPE_MISMATCH, OPTION_PREFER_LOCAL) | (KIND_CLOUD_ONLY_FILES, OPTION_REMOVE) => {
@@ -213,6 +215,27 @@ mod tests {
                 nothing,
             ),
             row(
+                KIND_UNSYNCABLE_NAME,
+                OPTION_RENAME,
+                none.clone(),
+                nothing,
+                nothing,
+            ),
+            row(
+                KIND_FOLDER_NAMES,
+                OPTION_SKIP,
+                none.clone(),
+                nothing,
+                nothing,
+            ),
+            row(
+                KIND_FOLDER_NAMES,
+                OPTION_RENAME,
+                none.clone(),
+                nothing,
+                nothing,
+            ),
+            row(
                 KIND_TYPE_MISMATCH,
                 OPTION_KEEP_BOTH,
                 none.clone(),
@@ -292,7 +315,20 @@ mod tests {
     fn offered() -> Vec<(&'static str, Vec<DecisionOption>)> {
         use crate::cloud_only_files::Here;
         use crate::root_identity::{RootSide, missing_options, replaced_options};
-        let mut offered = vec![(KIND_UNSYNCABLE_NAME, crate::unsyncable::options().to_vec())];
+        let mut offered = vec![
+            (KIND_UNSYNCABLE_NAME, crate::unsyncable::options().to_vec()),
+            (
+                KIND_UNSYNCABLE_NAME,
+                crate::unsyncable::options_with(Some("build (2)")),
+            ),
+        ];
+        for new_name in [None, Some("a-b.txt".to_string())] {
+            let name = std::ffi::OsStr::new("a\\b.txt");
+            let mut bad =
+                crate::folder_names::BadName::here(name, false, crate::folder_names::Why::Sign);
+            bad.new_name = new_name;
+            offered.push((KIND_FOLDER_NAMES, crate::folder_names::options(&[bad])));
+        }
         for side in [RootSide::Local, RootSide::Cloud] {
             offered.push((KIND_ROOT_MISSING, missing_options(side, SyncMode::TwoWay)));
         }

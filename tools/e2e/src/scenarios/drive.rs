@@ -80,6 +80,9 @@ const CLOUD_POLL: Duration = Duration::from_secs(2);
 const LARGE_FILE_BYTES: usize = 24 * 1024 * 1024;
 const _: () = assert!(LARGE_FILE_BYTES > 5 * 1024 * 1024);
 
+/// When an object was made that is older than all of a scenario.
+const LONG_AGO: &str = "2020-01-02T03:04:05.000Z";
+
 const NEEDS: &[Need] = &[Need::NativeWatcher, Need::Gdrive];
 const NEEDS_UNIX: &[Need] = &[Need::NativeWatcher, Need::Gdrive, Need::Unix];
 
@@ -416,6 +419,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: NEEDS,
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(folder_takes_the_name_of_a_synced_file(ctx)),
+        },
+        Scenario {
+            id: "S358",
+            name: "drive-names-that-no-device-can-hold",
+            proves: "with Google Drive, a folder with a slash, a backslash, two dots, a NUL, a name of 300 letters, and a letter that the disk does not know is one question that shows each old and new name; one answer renames each object by its id, so it is the same object in the cloud, one that is taken gets a number, everything comes down, also a folder with what is in it, and no question is left",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(names_that_no_device_can_hold(ctx)),
         },
         Scenario {
             id: "S310",
@@ -990,8 +1001,89 @@ fn folder_takes_the_name_of_a_synced_file(ctx: &mut Ctx) -> Result<(), Failure> 
     ctx.settle(TO_THE_CLOUD)
 }
 
+fn names_that_no_device_can_hold(ctx: &mut Ctx) -> Result<(), Failure> {
+    use crate::scenarios::cli::answer_with_its_mark;
+    use crate::scenarios::modes::{listed_names, open_decisions};
+
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    ctx.allow_warning("has names that one side cannot hold");
+    ctx.allow_warning("has a name that cannot be a sync path");
+    let drive = ctx.drive()?;
+    let folder = format!("{}/Plans", home.cloud.to_string_lossy());
+    drive.make_folder(&folder)?;
+    let folder_id = drive
+        .folder_id(&folder)?
+        .ok_or_else(|| Failure::new("the folder of the names has no id"))?;
+    // APFS knows no such letter, and the other disks of a test do not look.
+    let probe = ctx.sandbox.root.join("letter\u{378}");
+    let knows_the_letter = fs::write(&probe, b"").is_ok();
+    let _ = fs::remove_file(&probe);
+    let long = "y".repeat(296) + ".txt";
+    let short = "y".repeat(196) + ".txt";
+    let names = [
+        ("plan 3-4.pdf", "plan 3-4.pdf"),
+        ("plan 3/4.pdf", "plan 3-4 (2).pdf"),
+        ("back\\slash.txt", "back-slash.txt"),
+        ("..", "--"),
+        ("nul\u{0}here.txt", "nul-here.txt"),
+        (&long, &short),
+        (
+            "new\u{378}letter.txt",
+            match knows_the_letter {
+                true => "new\u{378}letter.txt",
+                false => "new-letter.txt",
+            },
+        ),
+    ];
+    let mut ids = Vec::new();
+    for (name, _) in names {
+        ids.push(drive.make_file(&folder_id, name, &document(name))?);
+    }
+    let odd = drive.make_folder_of_another_device(&folder_id, "2024/2025", LONG_AGO)?;
+    drive.make_file(&odd, "inside.txt", &document("inside"))?;
+    ids.push(odd);
+    let names: Vec<_> = names
+        .into_iter()
+        .chain([("2024/2025", "2024-2025")])
+        .collect();
+    let cli = ctx.cli_for(&home);
+    let mut asked = Vec::new();
+    let mut expected: Vec<(String, String)> = (names.iter())
+        .filter(|(name, new)| name != new)
+        .map(|(name, new)| (name.to_string(), new.to_string()))
+        .collect();
+    expected.sort();
+    cli.reconcile()?;
+    wait_for_the_cloud(FROM_THE_CLOUD, "one question with all names", || {
+        asked = open_decisions(&cli)?;
+        Ok(asked.len() == 1 && listed_names(&asked[0]) == expected)
+    })
+    .map_err(|failure| Failure::new(format!("{}: {asked:?}", failure.message)))?;
+
+    answer_with_its_mark(&cli, &asked[0], constants::decision::OPTION_RENAME)?;
+    wait_for_the_cloud(FROM_THE_CLOUD, "each file on this device", || {
+        Ok(names.iter().all(|(name, new)| {
+            let here = home.local.join("Plans").join(new);
+            match *name {
+                "2024/2025" => file_holds(&here.join("inside.txt"), &document("inside")),
+                name => file_holds(&here, &document(name)),
+            }
+        }))
+    })?;
+    ctx.settle(FROM_THE_CLOUD)?;
+    for ((name, new), id) in names.iter().zip(&ids) {
+        let now = cloud.id_of(&format!("Plans/{new}"))?;
+        ensure!(
+            now.as_ref() == Some(id),
+            "{name:?} is another object in the cloud"
+        );
+    }
+    let open = open_decisions(&cli)?;
+    ensure!(open.is_empty(), "a question is left: {open:?}");
+    Ok(())
+}
+
 fn older_file_takes_the_name_of_a_new_one(ctx: &mut Ctx) -> Result<(), Failure> {
-    const LONG_AGO: &str = "2020-01-02T03:04:05.000Z";
     let (home, cloud, _) = signed_in_device(ctx)?;
     let content = document("one text in each of these files");
     let mark = ctx.mark();

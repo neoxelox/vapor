@@ -385,8 +385,11 @@ pub struct RemoteIdentity {
 /// object stays in the cloud only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnsyncableRemoteName {
+    /// The backend's own key for the object, as in [`UnlistedObject::id`].
+    pub id: String,
     /// The name, as closely as text can show it.
     pub name: String,
+    pub folder: bool,
     /// Why the sync path model cannot carry it, in words for the user.
     pub reason: String,
     /// Two objects of the directory have this name, and only the first one syncs: what the
@@ -742,6 +745,30 @@ pub struct UnlistedRemoval {
     pub refused: Vec<(UnlistedObject, String)>,
     /// Not touched: the caller stopped the call before it came to them.
     pub not_reached: Vec<UnlistedObject>,
+}
+
+/// Another name for one object of a cloud folder ([`Provider::rename_objects`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewName {
+    /// The backend's own key for the object, as in [`UnlistedObject::id`].
+    pub id: String,
+    /// The name that it has to have still, as closely as text can show it.
+    pub name: String,
+    pub new_name: String,
+}
+
+/// What [`Provider::rename_objects`] did with one object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Renamed {
+    /// It has this name now: the new one, or the same with a number when another
+    /// object has that one.
+    To(String),
+    /// It has another name, is in another folder, or is gone. It was not touched.
+    Elsewhere,
+    /// The backend refuses the name for this object, with the reason.
+    Refused(String),
+    /// The caller stopped the call before it came to this object.
+    NotReached,
 }
 
 /// Outcome of a changes poll.
@@ -1254,6 +1281,24 @@ pub trait Provider: Send + Sync {
         let _ = (objects, go_on);
         Err(ProviderError::permanent(format!(
             "this backend keeps no object that a listing leaves out, so {folder} holds none"
+        )))
+    }
+
+    /// Gives objects of the folder `folder` other names in it, each by its key,
+    /// so a file keeps its versions, its shares, and its link. An object that
+    /// is no longer as the caller names it is not touched, and no object is
+    /// ever replaced: a new name that is taken gets a number. The answer has one
+    /// entry for each of `names`, in their order. A call that failed can be made
+    /// again: what it renamed before has another name by then.
+    fn rename_objects(
+        &self,
+        folder: &RemotePath,
+        names: &[NewName],
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<Vec<Renamed>, ProviderError> {
+        let _ = (names, go_on);
+        Err(ProviderError::permanent(format!(
+            "this backend gives no object of {folder} another name"
         )))
     }
 

@@ -950,6 +950,11 @@ impl RemotePoller {
                 // the cloud folder holds another spelling of them, read
                 // once, for a page with an entry that left its name.
                 let mut names_taken = None;
+                // The folders with an open question about their names. A change in one can
+                // be the good name that somebody gave a file there. One listing of the
+                // folder tells, also of the top one: nothing under it is walked for it.
+                let mut asked_about =
+                    state_db.paths_not_applied(crate::folder_names::DECISION_KIND)?;
                 while let Some(mut change) = changes.pop_front() {
                     if is_from_before_a_move(state_db, local_root, &change, self.page_asked) {
                         change = the_place_alone(&change);
@@ -968,6 +973,16 @@ impl RemotePoller {
                         RemoteChangeKind::Moved { from, .. } => Some(from),
                         RemoteChangeKind::CreatedOrModified | RemoteChangeKind::FolderMoved => None,
                     };
+                    if !asked_about.is_empty()
+                        && let Some(folder) = change.path.parent()
+                        && let Some(folder) = asked_about.take(&folder.to_local(local_root))
+                    {
+                        moved_folders.push(MovedFolder {
+                            folder: folder.join(vapor_shared::new_name::NAME_OF_NOTHING),
+                            event_time: change.observed_at,
+                            id: None,
+                        });
+                    }
                     if let Some(left) = left {
                         let names_taken = match &mut names_taken {
                             Some(names) => names,

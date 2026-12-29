@@ -1,35 +1,34 @@
-//! The `unsyncable-name` decision: a file whose name cannot be
-//! carried to the other side, so it never syncs. On this device that
-//! is a name that is not valid UTF-8 (possible on Linux; macOS refuses
-//! to create one) and a name with a backslash in it (macOS allows one;
-//! the sync path model keeps `\` for the Windows separator and refuses
-//! it in a name). In the cloud it is whatever the provider's listing
-//! reports as no sync path: the same two in a cloud folder on a drive,
-//! a `/` in a Google Drive name.
+//! The `unsyncable-name` decision: a name that is taken, so a file or a
+//! folder never syncs. A name that no path can carry, and one that the disk
+//! refuses, is a matter of its folder ([`crate::folder_names`]).
 //!
-//! A name can also be taken: the cloud folder folds case, holds the
-//! entry under other capitals, and cannot hold both (`photos` here, with
-//! a `Photos` in the cloud that an ignore rule hides, or with a second
-//! folder `Photos` on a device that keeps the two apart). The provider
-//! refuses the upload, and a walk of the name decides: it has both
-//! listings, so it tells a taken name from a rename that another device
-//! made a moment before. The name of a folder is one question, whatever
-//! the folder holds.
+//! The cloud folder folds case, holds the entry under other capitals, and
+//! cannot hold both (`photos` here, with a `Photos` in the cloud that an ignore
+//! rule hides, or with a second folder `Photos` on a device that keeps the two
+//! apart). The provider refuses the upload, and a walk of the name decides: it
+//! has both listings, so it tells a taken name from a rename that another device
+//! made a moment before. The name of a folder is one question, whatever the
+//! folder holds.
 //!
 //! A file here has no name in the cloud either when a cloud folder that
-//! an ignore rule hides has that very name.
+//! an ignore rule hides has that very name. And Google Drive lets two objects
+//! in one folder have one name, of which a device can hold one.
 //!
-//! Nothing is at stake but the user's awareness, so the question
-//! has one answer, `skip`, which stops the asking; the fix is a rename,
-//! after which the walk finds the name gone and withdraws the
-//! question. Design: `docs/architecture/data-flow.md` §Decisions.
+//! `rename` gives an entry here the same name with a number, which replaces
+//! nothing. `skip` stops the asking. After a rename by hand the walk finds the
+//! name gone and withdraws the question. Design: `docs/architecture/data-flow.md` §Decisions.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::state_db::{DecisionOption, DurableStateDb, StateDbError};
 
-pub use vapor_shared::constants::decision::{KIND_UNSYNCABLE_NAME as DECISION_KIND, OPTION_SKIP};
+pub use vapor_shared::constants::decision::{
+    KIND_UNSYNCABLE_NAME as DECISION_KIND, OPTION_RENAME, OPTION_SKIP,
+};
+
+/// The key of the evidence that holds the name which `rename` gives the entry here.
+pub const NEW_NAME: &str = "newName";
 
 /// The key of the evidence that holds the name in the cloud folder that
 /// takes the place of the name here.
@@ -82,18 +81,6 @@ pub enum NameVerdict {
 }
 
 impl UnsyncableName {
-    /// A name with a backslash in it.
-    pub fn backslash(path: &Path) -> Self {
-        Self {
-            shown_path: path.to_path_buf(),
-            reason: "its name has a backslash in it, which the sync path model cannot carry"
-                .to_string(),
-            in_the_cloud: false,
-            taken_by: None,
-            shared_by: None,
-        }
-    }
-
     /// A name here in whose place the cloud folder holds `stored`.
     pub fn taken(path: &Path, stored: &str) -> Self {
         let only_capitals = path
@@ -125,7 +112,7 @@ impl UnsyncableName {
         name: &vapor_providers::UnsyncableRemoteName,
     ) -> Self {
         Self {
-            shown_path: local_directory.join(name.name.replace('/', "\u{2215}")),
+            shown_path: shown_in(local_directory, &name.name),
             reason: name.reason.clone(),
             in_the_cloud: true,
             taken_by: None,
@@ -145,15 +132,15 @@ impl UnsyncableName {
         }
     }
 
-    pub fn not_utf8(path: &Path) -> Self {
-        Self {
-            shown_path: PathBuf::from(path.to_string_lossy().into_owned()),
-            reason: "its name is not valid UTF-8, which the sync path model cannot carry"
-                .to_string(),
-            in_the_cloud: false,
-            taken_by: None,
-            shared_by: None,
-        }
+    /// What `rename` makes of the name. An entry of the cloud has none, and in
+    /// `pull-only` nothing here goes up under any name.
+    pub fn new_name(&self, sync_mode: vapor_shared::SyncMode) -> Option<String> {
+        let is_offered = !self.in_the_cloud && sync_mode != vapor_shared::SyncMode::PullOnly;
+        let (folder, name) = (
+            self.shown_path.parent()?,
+            self.shown_path.file_name()?.to_str()?,
+        );
+        is_offered.then(|| crate::folder_names::with_a_free_number(folder, name))
     }
 
     /// What the question keeps of the name.
@@ -170,6 +157,12 @@ impl UnsyncableName {
         }
         evidence
     }
+}
+
+/// Where a cloud file named `name` would be in `folder` on this device. A `/`
+/// cannot be in a name there, so it shows as the division slash.
+pub fn shown_in(folder: &Path, name: &str) -> PathBuf {
+    folder.join(name.replace('/', "\u{2215}"))
 }
 
 /// The names here that the user was asked about because the cloud folder
@@ -288,6 +281,30 @@ pub fn options() -> [DecisionOption; 1] {
     }]
 }
 
+/// [`options`] with `rename`, which gives the entry the name `new_name`.
+pub fn options_with(new_name: Option<&str>) -> Vec<DecisionOption> {
+    let rename = new_name.map(|_| DecisionOption {
+        key: OPTION_RENAME.to_string(),
+        label: "Rename".to_string(),
+    });
+    rename.into_iter().chain(options()).collect()
+}
+
+/// The question about `name`, its options, and what it keeps, for `sync_mode`.
+pub fn asked(
+    name: &UnsyncableName,
+    sync_mode: vapor_shared::SyncMode,
+) -> (String, Vec<DecisionOption>, serde_json::Value) {
+    let new_name = name.new_name(sync_mode);
+    let mut text = question(name);
+    let mut evidence = name.evidence();
+    if let Some(new) = &new_name {
+        text += &format!(" Or choose rename, and it gets the name \"{new}\" and syncs.");
+        evidence[NEW_NAME] = new.as_str().into();
+    }
+    (text, options_with(new_name.as_deref()), evidence)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,6 +337,8 @@ mod tests {
         let twice = UnsyncableName::in_the_cloud(
             Path::new("/home/sam/Sync"),
             &vapor_providers::UnsyncableRemoteName {
+                id: "id-1".to_string(),
+                folder: false,
                 name: "Photos".to_string(),
                 reason: "a second folder there has this name".to_string(),
                 shared_by: Some("two folders"),
@@ -338,7 +357,7 @@ mod tests {
         let temp = tempfile::TempDir::new().expect("temp");
         let mut db = DurableStateDb::open(temp.path().join("vapor.sqlite")).expect("open");
         let root = Path::new("/home/sam/Sync");
-        let (taken, backslash) = (root.join("photos"), root.join("a\\b.txt"));
+        let (taken, hidden) = (root.join("photos"), root.join("build"));
         let mut ask = |name: UnsyncableName| {
             db.create_decision(
                 DECISION_KIND,
@@ -353,7 +372,7 @@ mod tests {
         };
         let ids = [
             ask(UnsyncableName::taken(&taken, "Photos")),
-            ask(UnsyncableName::backslash(&backslash)),
+            ask(UnsyncableName::taken_by_a_hidden_folder(&hidden)),
         ];
         let compared = |db: &DurableStateDb| -> Vec<(PathBuf, bool)> {
             taken_names(db)
@@ -378,7 +397,7 @@ mod tests {
                 .expect("read")
         };
         assert!(!skipped(&taken), "the user is asked again there");
-        assert!(skipped(&backslash), "no cloud folder can hold that name");
+        assert!(skipped(&hidden), "a rule of this device hides that name");
     }
 
     /// The change that frees a name is at one of the two names, or at a

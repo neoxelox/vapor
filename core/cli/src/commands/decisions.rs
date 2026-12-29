@@ -663,7 +663,12 @@ pub fn render_show(decision: &DecisionJson) -> String {
         )),
         (Some(choice), Some(_)) => lines.push(format!("Status: applied {choice}")),
     }
-    if !decision.evidence.is_null() {
+    if decision.kind == codes::KIND_FOLDER_NAMES {
+        // The text of the question stops after some of them.
+        lines.push("Names:".to_string());
+        let names = vapor_daemon::folder_names::from_evidence(&decision.evidence);
+        lines.extend(names.iter().map(|bad| format!("  {bad}")));
+    } else if !decision.evidence.is_null() {
         lines.push("Evidence:".to_string());
         for line in serde_json::to_string_pretty(&decision.evidence)
             .unwrap_or_default()
@@ -678,6 +683,44 @@ pub fn render_show(decision: &DecisionJson) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_question_about_the_names_of_a_folder_shows_each_old_and_new_one() {
+        let name = |name: &str, new_name: Option<&str>| {
+            serde_json::json!({
+                "name": name, "newName": new_name, "side": "cloud", "folder": false,
+                "why": "sign", "id": "id-1",
+            })
+        };
+        let names: Vec<_> = (0..12)
+            .map(|count| name(&format!("{count}/a.txt"), Some(&format!("{count}-a.txt"))))
+            .chain([name("b\n/.txt", None)])
+            .collect();
+        let decision = DecisionJson {
+            profile_id: "main".to_string(),
+            id: 7,
+            mark: "mark".to_string(),
+            kind: codes::KIND_FOLDER_NAMES.to_string(),
+            scope: codes::SCOPE_PATH.to_string(),
+            path: Some(PathBuf::from("/home/sam/Sync/Plans")),
+            question: "13 names?".to_string(),
+            options: Vec::new(),
+            evidence: serde_json::json!({ "names": names }),
+            created_at_ms: 0,
+            resolved_at_ms: None,
+            choice: Some("skip".to_string()),
+            applied_at_ms: None,
+        };
+        let shown = render_show(&decision);
+        for count in 0..12 {
+            let line = format!("  \"{count}/a.txt\" to \"{count}-a.txt\"");
+            assert!(
+                shown.lines().any(|shown| shown == line),
+                "{line} in {shown}"
+            );
+        }
+        assert!(shown.ends_with("\n  \"b\\u{a}/.txt\""), "{shown}");
+    }
 
     mod conflict_answers {
         use super::*;

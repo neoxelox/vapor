@@ -130,9 +130,6 @@ pub struct StagedExecutorReport {
     /// ask), and went back to the queue before it removed a local
     /// file. The runtime checks the root at once.
     pub cloud_root_suspect: bool,
-    /// Files whose name cannot be carried to the cloud, found when an
-    /// intent for one was planned. The runtime asks about each one time.
-    pub unsyncable_names: Vec<crate::unsyncable::UnsyncableName>,
     /// Names here that the cloud folder refused because it holds another
     /// spelling of them, each with that spelling. The runtime walks each
     /// one, and the walk says whether the user is asked.
@@ -1105,10 +1102,6 @@ enum PlanOutcome {
     /// A cloud-side rename applied as a local rename: the synced file
     /// at `source` became the plan's local path, no bytes moved.
     MovedLocally,
-    /// The path has a name the remote path model refuses. Nothing can
-    /// be done with the intent: it completes, and the user is asked
-    /// about the name one time.
-    Unsyncable(crate::unsyncable::UnsyncableName),
     /// A file here has the name of a cloud folder that holds files that
     /// the index cannot vouch for (one or more; the first is the reason
     /// that the question gives). Nothing is removed: the intent
@@ -2619,8 +2612,7 @@ impl StagedExecutor {
             // The plan read what has the name on this device. In another
             // folder at the path of the local root that is no entry of
             // the profile, and nothing about it is a question.
-            PlanOutcome::Unsyncable(_)
-            | PlanOutcome::FileAgainstFolder(_)
+            PlanOutcome::FileAgainstFolder(_)
             | PlanOutcome::CompareTheName(..)
             | PlanOutcome::LinkInTheWay(_)
             | PlanOutcome::AnotherFolder(_)
@@ -2638,11 +2630,6 @@ impl StagedExecutor {
                     ],
                 );
                 report.names_to_compare.push(name);
-                self.complete(state_db, &intent, report)?;
-                Ok(None)
-            }
-            PlanOutcome::Unsyncable(name) => {
-                report.unsyncable_names.push(name);
                 self.complete(state_db, &intent, report)?;
                 Ok(None)
             }
@@ -8737,14 +8724,9 @@ fn plan_intent(
                 // An event can be about an entry that went since, or
                 // about one of another folder that had the path of the
                 // local root for a while.
-                if entry_here(Some(local_root), &intent.path)
-                    .is_err_and(|error| nothing_is_there(&error))
-                {
-                    return PlanOutcome::Noop("nothing here has the name that cannot sync");
-                }
-                return PlanOutcome::Unsyncable(crate::unsyncable::UnsyncableName::backslash(
-                    &intent.path,
-                ));
+                let is_here = !entry_here(Some(local_root), &intent.path)
+                    .is_err_and(|error| nothing_is_there(&error));
+                return a_name_that_no_path_can_carry(state_db, &intent.path, is_here, now);
             }
             None => {
                 return PlanOutcome::Fail {
@@ -8887,6 +8869,11 @@ fn plan_intent(
         }
         PendingIntentKind::Delete => plan_delete(env, state_db, intent, remote_path, op_id, now),
         PendingIntentKind::Download => {
+            if let Some(outcome) =
+                a_name_that_the_disk_refuses(state_db, local_root, &intent.path, now)
+            {
+                return outcome;
+            }
             // Before the wait for a folder that is not here: a folder that cannot
             // be read is no such folder. A wait that began before starts again.
             if let Err((RetryFailureKind::Transient, message)) =
@@ -9140,6 +9127,80 @@ fn plan_intent(
             failure: RetryFailureKind::Permanent,
             message: "reconcile intents are routed to the reconcile controller, not the executor"
                 .to_string(),
+        },
+    }
+}
+
+/// The entry at `path`, or a folder above it, has a name here that no path can carry. A walk
+/// of its folder asks about it, one time. When it is gone, the walk ends the question.
+fn a_name_that_no_path_can_carry(
+    state_db: &mut DurableStateDb,
+    path: &Path,
+    is_here: bool,
+    now: SystemTime,
+) -> PlanOutcome {
+    let has_the_sign = |name: &std::ffi::OsStr| name.to_string_lossy().contains('\\');
+    let first = path
+        .ancestors()
+        .filter(|entry| entry.file_name().is_some_and(has_the_sign))
+        .last();
+    let Some((folder, name)) = first.and_then(|entry| entry.parent().zip(entry.file_name())) else {
+        return PlanOutcome::Noop("no name here is one that cannot sync");
+    };
+    let name = name.to_string_lossy();
+    let is_settled = match is_here {
+        true => {
+            crate::folder_names::was_told(state_db, folder, crate::folder_names::Side::Local, &name)
+        }
+        false => (state_db.open_decision(crate::folder_names::DECISION_KIND, Some(folder)))
+            .map(|asked| asked.is_none()),
+    };
+    compare_the_names_of(state_db, folder, is_settled, now)
+}
+
+/// The disk of this device cannot hold the file at `path`, or a folder above it, under its
+/// name. Nothing is fetched, and a walk of the folder that holds the name asks about it.
+fn a_name_that_the_disk_refuses(
+    state_db: &mut DurableStateDb,
+    local_root: &Path,
+    path: &Path,
+    now: SystemTime,
+) -> Option<PlanOutcome> {
+    let mut folder = local_root.to_path_buf();
+    for name in path.strip_prefix(local_root).ok()?.iter() {
+        let text = name.to_str()?;
+        if crate::folder_names::the_disk_refuses(local_root, text) {
+            let side = crate::folder_names::Side::Cloud;
+            let is_settled = crate::folder_names::was_told(state_db, &folder, side, text);
+            return Some(compare_the_names_of(state_db, &folder, is_settled, now));
+        }
+        folder.push(name);
+    }
+    None
+}
+
+fn compare_the_names_of(
+    state_db: &mut DurableStateDb,
+    folder: &Path,
+    is_settled: Result<bool, StateDbError>,
+    now: SystemTime,
+) -> PlanOutcome {
+    let queued = is_settled.and_then(|is_settled| {
+        if is_settled {
+            return Ok(0);
+        }
+        let walk = [(
+            folder.to_path_buf(),
+            PendingIntentKind::ReconcileSubtree,
+            now,
+        )];
+        state_db.enqueue_intents_coalesced(&walk, crate::safeguards::IntentSource::Fresh)
+    });
+    match queued {
+        Ok(_) => PlanOutcome::Noop("one side cannot hold this name, and the question says so"),
+        Err(error) => PlanOutcome::Fail {
+            failure: RetryFailureKind::Transient,
+            message: format!("cannot ask about a name: {error}"),
         },
     }
 }
@@ -18158,7 +18219,6 @@ mod tests {
                 total.local_root_suspect |= report.local_root_suspect;
                 total.kept_cloud_folders.extend(report.kept_cloud_folders);
                 total.links_in_the_way.extend(report.links_in_the_way);
-                total.unsyncable_names.extend(report.unsyncable_names);
                 total.names_taken.extend(report.names_taken);
                 total.names_to_compare.extend(report.names_to_compare);
                 total
@@ -28690,39 +28750,37 @@ mod tests {
         }
     }
 
-    /// The plan of an upload asks about a name with no look at the cloud.
-    /// In another folder at the path of the root it waits too.
+    /// An event about a name that no path can carry has a walk of its folder ask about it, and
+    /// one time only. With no entry at the path the walk runs only to end an open question.
     #[cfg(unix)]
     #[test]
-    fn a_name_that_cannot_sync_is_not_asked_about_in_a_local_root_that_was_swapped() {
-        let mut fixture = Fixture::new();
-        fixture.adopt_local_root();
-        let path = fixture.local_root.join("a\\b.txt");
-        std::fs::write(&path, b"x").expect("a name");
-        let upload = fixture.enqueue_and_lease(&path, PendingIntentKind::Upload);
-        swap_the_local_root(&fixture.local_root, &["a\\b.txt"]);
-        fixture
-            .executor
-            .try_start(&mut fixture.app, upload, timestamp_ms(0));
-
-        let report = fixture.run_to_quiescence(4);
-
-        assert_eq!(report.unsyncable_names, Vec::new());
-        assert_waits_for_the_local_root(&fixture, &report, "a name");
-    }
-
-    /// A name that cannot sync is a question about an entry of this
-    /// device. With no entry at the path (it was one of another folder
-    /// that had the path of the root for a while) there is nothing to
-    /// ask about.
-    #[cfg(unix)]
-    #[test]
-    fn a_name_that_cannot_sync_is_asked_about_only_while_it_is_there() {
-        for there in [true, false] {
+    fn a_name_that_cannot_sync_is_left_to_a_walk_of_its_folder() {
+        use crate::folder_names::{BadName, DECISION_KIND, Why, evidence, options, question};
+        for (there, asked, walks) in [
+            (true, false, true),
+            (true, true, false),
+            (false, false, false),
+            (false, true, true),
+        ] {
             let mut fixture = Fixture::new();
-            let path = fixture.local_root.join("a\\b.txt");
+            let folder = fixture.local_root.clone();
+            let path = folder.join("a\\b.txt");
             if there {
                 std::fs::write(&path, b"x").expect("a name");
+            }
+            if asked {
+                let names = [BadName::here("a\\b.txt".as_ref(), false, Why::Sign)];
+                (fixture.state_db)
+                    .create_decision(
+                        DECISION_KIND,
+                        crate::state_db::DecisionScope::Path,
+                        Some(&folder),
+                        &question(&folder, &names),
+                        &options(&names),
+                        &evidence(&names),
+                        timestamp_ms(0),
+                    )
+                    .expect("the question");
             }
             let upload = fixture.enqueue_and_lease(&path, PendingIntentKind::Upload);
             fixture
@@ -28731,8 +28789,11 @@ mod tests {
 
             let report = fixture.run_to_quiescence(4);
 
-            assert_eq!(report.unsyncable_names.len(), usize::from(there), "{there}");
-            assert_eq!(report.completed, 1, "{there}");
+            let case = format!("there: {there}, asked: {asked}");
+            assert_eq!(report.completed, 1, "{case}");
+            let queued = fixture.state_db.queued_kinds_at(&folder).expect("queue");
+            let walk = vec![PendingIntentKind::ReconcileSubtree];
+            assert_eq!(queued, if walks { walk } else { vec![] }, "{case}");
         }
     }
 

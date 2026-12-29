@@ -617,7 +617,7 @@ model keeps the MD5 of every content it made, and checks 1 to 6 run on
 the listing as they run on a tree. Two checks belong to Google Drive:
 
 7. **Every name syncs.** No two objects have one name in one folder,
-   and no name is one that no path can hold (`unsyncable-name`). The
+   and no name is one that no path can hold (`folder-names`). The
    workload makes neither.
 8. **A removal goes to the trash.** Each file that left the listing
    since the phase before is asked for by its id, with the folders

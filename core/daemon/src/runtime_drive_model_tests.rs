@@ -22,6 +22,8 @@ use vapor_providers::http::{HttpRequest, HttpResponse, HttpTransport, HttpTransp
 
 #[path = "runtime_late_report_tests.rs"]
 mod late_reports;
+#[path = "runtime_names_tests.rs"]
+mod names;
 
 const FOLDER: &str = "application/vnd.google-apps.folder";
 const MY_DRIVE: &str = "my-drive";
@@ -12579,10 +12581,10 @@ fn a_download_over_a_folder_whose_file_comes_back_is_a_question() {
 }
 
 fn asks_about_a_name(run: &Run) -> bool {
-    let kind = vapor_shared::constants::decision::KIND_UNSYNCABLE_NAME;
+    use vapor_shared::constants::decision::{KIND_FOLDER_NAMES, KIND_UNSYNCABLE_NAME};
     open_questions(&run.device)
         .iter()
-        .any(|one| one.kind == kind)
+        .any(|one| [KIND_FOLDER_NAMES, KIND_UNSYNCABLE_NAME].contains(&one.kind.as_str()))
 }
 
 fn tagged(case: &str, lines: String) -> String {

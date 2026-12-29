@@ -353,6 +353,17 @@ decomposed form of a name for one name is a question of its own
 capitals apart and folds the forms. No call of macOS says it, so macOS
 answers yes for each volume, and the disk then says it for each name.
 
+`refuses_name(folder, name)` says whether the volume can hold a name at
+all, before anything is written under it. A name can be too long: on a Mac
+each volume takes 255 UTF-16 units, and ext4 takes 255 bytes. One look at
+the name says that. APFS also refuses a letter that the system does not
+know, as an emoji of a newer Unicode, and says so only for a new entry. So
+a letter that can be unknown is tried with an empty file in a folder of
+Vapor's own that goes again, one time for each run of the daemon: 10,000
+names with one emoji cost one file. A letter in the basic plane of Unicode
+that the table of Vapor has is in no doubt, so a name with accents costs
+one look.
+
 Tag API: `read_tag` / `write_tag` / `remove_tag` carry the
 engine's op-id (`sh.arn.vapor.op-id`) on files. The Unix native impl
 uses the `xattr` crate; `supports_xattr()` reports whether the store is
