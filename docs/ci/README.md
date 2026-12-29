@@ -34,7 +34,8 @@ triggers them, and which ones gate a release.
 Testing runs in five tiers. Authoritative definition:
 `docs/architecture/testing-strategy.md §CI tier execution`.
 
-- **Tier 1**: `./scripts/test.sh`, as `--suites` in `test.yml` and, for
+- **Tier 1**: `./scripts/test.sh`, as `--suites` in `test.yml` (on macOS as
+  its two halves, `--daemon` and `--others`) and, for
   the script tests, as `--scripts` in `lint.yml` (runs on every PR that
   changes what it covers, see `overview.md`; a
   required check on `main` via the `main` ruleset, next to `lint.yml`
@@ -57,8 +58,8 @@ Testing runs in five tiers. Authoritative definition:
   disk-full fault on macOS only), with the no-loss oracle after every
   phase. The sixth runs short stories of a person on two devices.
   **Not a PR gate.**
-- **Tier E2E**: `./scripts/e2e.sh` at the end of every `test.yml`
-  job, `--full` on the macOS one (every PR; part of the required
+- **Tier E2E**: `./scripts/e2e.sh` in `test.yml`, at the end of the
+  Linux and Windows jobs and of the job `others` on macOS, there with `--full` (every PR; part of the required
   `test` check). Black-box run of the real `vapor` + `vapord` binaries
   in a sandbox under the repo-local `.vapor/e2e/`: the daemon
   scenarios run on macOS (FSEvents) and Linux (inotify) and skip by

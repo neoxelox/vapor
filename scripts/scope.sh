@@ -14,7 +14,8 @@ set -euo pipefail
 # with it (`macos-latest-mode=skip`), and a third line for each says
 # which runner the job takes (`macos-latest-runner=ubuntu-latest`): a job
 # with nothing to do on its own system takes the runner that waits the
-# least.
+# least. The tests of the daemon are a job of their own on macOS, and
+# `macos-latest-daemon-runner` is its runner.
 #
 #   full    run every step of the job
 #   docs    run the text checks only (`scripts/lint.sh docs`)
@@ -140,6 +141,11 @@ if [[ $# -gt 2 ]]; then
     echo "$name-mode=$mode"
     echo "$name-record=$(sed -n 's/^record=//p' <<<"$answer")"
     echo "$name-runner=$(runner_for "$name" "$mode")"
+    if [[ "$WORKFLOW:$name" == test:macos-* ]]; then
+      # It compiles nothing for a pass of the same code.
+      [[ "$mode" != passed ]] || mode=skip
+      echo "$name-daemon-runner=$(runner_for "$name" "$mode")"
+    fi
   done
   exit 0
 fi
@@ -362,13 +368,29 @@ passed_before() {
   return 1
 }
 
+# Whether each job that does the work of this one did it in the run `$1`, on
+# the tree `$3`. `$2` is the runner in the names of the jobs.
+the_run_did_the_work() {
+  local parts part work step steps
+  parts="$(vapor_parts_of_job "$WORKFLOW" "$OS")" || parts=""
+  while IFS= read -r part; do
+    if ! work="$(vapor_work_of "$part" "$OS")" || [[ -z "$work" ]]; then
+      echo "[scope] the work of the job [$part] is not known" >&2
+      return 1
+    fi
+    steps=("Work on the tree $3")
+    while IFS= read -r step; do steps+=("$step"); done <<<"$work"
+    vapor_job_did "$1" "$part ($2)" "${steps[@]}" || return 1
+  done <<<"$parts"
+}
+
 # Whether a pull request run of this workflow did the work of the job on the
 # runner `$1`, on exactly the tree of this push to `main` (see the top of
 # this file). Prints the id of that run. Fails, and says why, when that is
 # not known.
 tested_before_the_merge() {
-  local label="$1" gh="${VAPOR_SCOPE_GH:-gh}" before="${VAPOR_SCOPE_BEFORE:-}" system tree parents work caches=0
-  local key count lines line run repo head_repo event path step steps=()
+  local label="$1" gh="${VAPOR_SCOPE_GH:-gh}" before="${VAPOR_SCOPE_BEFORE:-}" system tree parents caches=0
+  local key count lines line run repo head_repo event path
   if [[ "${GITHUB_RUN_ATTEMPT:-1}" != 1 ]]; then
     echo "[scope] this run is attempt ${GITHUB_RUN_ATTEMPT}: a run again runs in full" >&2
     return 1
@@ -408,12 +430,10 @@ tested_before_the_merge() {
     echo "[scope] the workflow names no cache of this job" >&2
     return 1
   fi
-  if ! work="$(vapor_work_of "$WORKFLOW" "$OS")" || [[ -z "$work" ]] ||
-    ! tree="$(git -C "$ROOT_DIR" rev-parse --verify --quiet 'HEAD^{tree}')" || [[ -z "$tree" ]]; then
-    echo "[scope] the work of this job, or the tree of this commit, is not known" >&2
+  if ! tree="$(git -C "$ROOT_DIR" rev-parse --verify --quiet 'HEAD^{tree}')" || [[ -z "$tree" ]]; then
+    echo "[scope] the tree of this commit is not known" >&2
     return 1
   fi
-  while IFS= read -r step; do steps+=("$step"); done <<<"$work"$'\n'"Work on the tree $tree"
   # The head of a pull request that holds all of `main` has the tree of the
   # merge. That finds the run, one line for each, and it proves nothing.
   if ! lines="$(VAPOR_TREE="$tree" "$gh" api "repos/$GITHUB_REPOSITORY/actions/workflows/$WORKFLOW.yml/runs?event=pull_request&status=success&per_page=100" \
@@ -430,7 +450,7 @@ tested_before_the_merge() {
       echo "[scope] run $run comes from a fork: not counted" >&2
     elif [[ "$event:$path" != "pull_request:.github/workflows/$WORKFLOW.yml" ]]; then
       echo "[scope] run $run is not a pull request run of $WORKFLOW.yml: not counted" >&2
-    elif vapor_job_did "$run" "$WORKFLOW ($label)" "${steps[@]}"; then
+    elif the_run_did_the_work "$run" "$label" "$tree"; then
       echo "$run"
       return 0
     fi

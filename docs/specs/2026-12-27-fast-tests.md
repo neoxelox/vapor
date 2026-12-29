@@ -75,8 +75,10 @@ Measured on 2026-12-27, unless a line says estimate.
    hours old, and with no cache. With no such run, everything runs. The
    first release runs it next to the old way. The same rule ends the
    second test of `main` after a merge.
-2. **A pull request in about 11 min** (estimate). Tier E2E gets jobs of
-   its own, and the required check adds the parts up.
+2. **A pull request in about 11 min** (estimate). macOS runs its tests in
+   two jobs, and the required check adds the parts up. The tests of the
+   daemon have a job alone, because they are at the limit of Tier 1. The
+   other tests go with Tier E2E (coordinator, 2026-12-29).
 3. **Tier VM.** Both guest places take shared scenarios (47 min,
    estimate). Then the installed app on GitHub runners, when the trial
    holds.

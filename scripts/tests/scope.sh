@@ -772,14 +772,19 @@ case_the_runner_of_each_job() {
     skip:ubuntu-latest skip:ubuntu-latest full:windows-latest
   expect_runners "test of the core" "$(answers_for test Cargo.lock)" \
     full:macos-latest full:ubuntu-latest full:windows-latest
+  # The tests of the daemon have a runner of their own on macOS.
+  [[ "$(output_of macos-latest-daemon-runner "$(answers_for test Cargo.lock)")" == macos-latest ]] || fail "the daemon in the test of the core"
+  [[ "$(output_of macos-latest-daemon-runner "$(answers_for test "$windows_only")")" == ubuntu-latest ]] || fail "the daemon in the test of the Windows app"
+  [[ -z "$(output_of macos-latest-daemon-runner "$(answers_for build Cargo.lock)")" ]] || fail "the daemon in the build"
 
-  # A pass of the same code. The macOS `test` job still compiles the
-  # Swift tests, so it alone needs its own system.
+  # A pass of the same code. The job `others` of macOS still compiles the
+  # Swift tests, so that job alone needs its own system.
   records_repo runners
   export SYSTEMS="macos-latest ubuntu-latest windows-latest"
   out="$(with_runs test "$pass")"
   expect_runners "test of code that passed" "$out" \
     passed:macos-latest passed:ubuntu-latest passed:ubuntu-latest
+  [[ "$(output_of macos-latest-daemon-runner "$out")" == ubuntu-latest ]] || fail "the daemon in the test of code that passed: $out"
   [[ "$(output_of windows-latest-record "$out")" == vapor-test-passed-windows-* ]] ||
     fail "want the record of each system, got $out"
   expect_runners "build of code that passed" "$(with_runs build "$pass")" \
@@ -868,7 +873,7 @@ FAKE
 # What GitHub has when a pull request ran `$1` in full on the tree of the
 # newest commit.
 a_tested_main() {
-  local tree began os step steps
+  local tree began os part step steps
   WORKFLOW="$1"
   before="$(git_in "$repo" rev-parse HEAD^)"
   tree="$(git_in "$repo" rev-parse 'HEAD^{tree}')"
@@ -880,11 +885,13 @@ a_tested_main() {
   # shellcheck source=scripts/ran.sh
   source "$ROOT_DIR/scripts/ran.sh"
   for os in macos ubuntu windows; do
-    steps="Checkout"$'\n'"Work on the tree $tree"
-    while IFS= read -r step; do steps+=$'\n'"$step"; done < <(vapor_work_of "$WORKFLOW" "${os/ubuntu/linux}")
-    jq -n --arg name "$WORKFLOW ($os-latest)" --arg began "$began" --arg steps "$steps" \
-      '{name: $name, status: "completed", conclusion: "success", runner_group_name: "GitHub Actions",
-        started_at: $began, steps: [$steps | split("\n")[] | {name: ., conclusion: "success"}]}'
+    while IFS= read -r part; do
+      steps="Checkout"$'\n'"Work on the tree $tree"
+      while IFS= read -r step; do steps+=$'\n'"$step"; done < <(vapor_work_of "$part" "${os/ubuntu/linux}")
+      jq -n --arg name "$part ($os-latest)" --arg began "$began" --arg steps "$steps" \
+        '{name: $name, status: "completed", conclusion: "success", runner_group_name: "GitHub Actions",
+          started_at: $began, steps: [$steps | split("\n")[] | {name: ., conclusion: "success"}]}'
+    done < <(vapor_parts_of_job "$WORKFLOW" "${os/ubuntu/linux}")
   done | jq -s '{total_count: length, jobs: .}' >"$ANSWERS/jobs.json"
 }
 
@@ -973,6 +980,73 @@ case_main_with_a_job_that_did_not_do_its_work() {
     expect_full_on_main "a second step $step was left out" \
       JOBS="($linux).steps += [{name: \"$step\", conclusion: \"skipped\"}]"
   done <<<"$steps"
+}
+
+# The check of macOS adds two jobs up, so each of them has to have done its
+# work. That the check itself is green says nothing here.
+case_main_with_a_part_that_did_not_do_its_work() {
+  local part step here
+  main_repo main-parts
+  SYSTEMS=macos-latest
+  [[ "$(on_main)" == $'mode=tested\n'* ]] || fail "the two parts did their work, got $(on_main)"
+  for part in daemon others; do
+    here=".jobs[] | select(.name == \"$part (macos-latest)\")"
+    expect_full_on_main "no part $part" JOBS="del($here)"
+    expect_full_on_main "a red part $part" JOBS="($here).conclusion = \"failure\""
+    expect_full_on_main "a part $part that somebody cancelled" JOBS="($here).conclusion = \"cancelled\""
+    expect_full_on_main "a part $part on another tree" \
+      JOBS="($here).steps[] |= (.name |= sub(\"Work on the tree .*\"; \"Work on the tree 0123456789abcdef0123456789abcdef01234567\"))"
+    while IFS= read -r step; do
+      expect_full_on_main "the step $step of $part was left out" \
+        JOBS="($here).steps[] |= (if .name == \"$step\" then .conclusion = \"skipped\" else . end)"
+    done < <(vapor_work_of "$part" macos)
+  done
+}
+
+# The job that the ruleset of main requires for macOS, as it stands in
+# test.yml: it waits for every other job of macOS, starts whatever they did,
+# and is green only when each one is.
+case_the_check_of_macos_adds_its_parts_up() {
+  local file="$ROOT_DIR/.github/workflows/test.yml" total parts step answer daemon others status
+  total="$(awk '/^  total:$/ { on = 1; next } on && /^  [a-z]/ { exit } on' "$file")"
+  parts="$(awk '/^  [a-z0-9]+:$/ { job = $1; sub(/:/, "", job) } /^    name: .*\(macos-latest\)$/ { print job }' "$file" |
+    grep -vx total | tr '\n' ' ')"
+  [[ "$parts" == "daemon others " ]] || fail "the jobs of macOS are: $parts"
+  grep -Fxq "    name: test (macos-latest)" <<<"$total" || fail "the check has another name: $total"
+  grep -Fxq "    needs: [scope, daemon, others]" <<<"$total" || fail "the check does not wait for each part: $total"
+  # A check that a condition leaves out counts as green.
+  grep -Fxq '    if: ${{ always() }}' <<<"$total" || fail "the check can be left out: $total"
+  grep -Fxq '          DAEMON: ${{ needs.daemon.result }}' <<<"$total" || fail "it does not read the tests of the daemon: $total"
+  grep -Fxq '          OTHERS: ${{ needs.others.result }}' <<<"$total" || fail "it does not read the other tests: $total"
+  # No step before it, and no way to go on after a red one.
+  [[ "$(grep -m 1 '^      - name: ' <<<"$total")" == "      - name: Add up the parts" ]] || fail "another first step: $total"
+  ! grep -q "continue-on-error" <<<"$total" || fail "a red sum goes on: $total"
+
+  step="$(awk '/^        run: \|$/ { on = 1; next } on && !/^          / { exit } on { sub(/^          /, ""); print }' <<<"$total")"
+  [[ -n "$step" ]] || fail "the check runs nothing: $total"
+  for daemon in success failure cancelled skipped ""; do
+    for others in success failure cancelled skipped ""; do
+      status=0
+      # GitHub starts the bash of a step this way.
+      DAEMON="$daemon" OTHERS="$others" bash --noprofile --norc -eo pipefail -c "$step" >/dev/null || status=$?
+      answer=red
+      [[ "$status" != 0 ]] || answer=green
+      [[ "$answer" == "$([[ "$daemon$others" == successsuccess ]] && echo green || echo red)" ]] ||
+        fail "the daemon [$daemon] and the others [$others] give $answer"
+    done
+  done
+}
+
+# Each script of the tests runs whole: a job that runs a part of them leaves
+# the others out with no notice.
+case_no_job_chooses_among_the_tests() {
+  local calls
+  calls="$(cat "$ROOT_DIR"/.github/workflows/{lint,test}.yml | grep -oE '^[^#]*\./scripts/(test|e2e)\.sh.*' |
+    sed -E 's/^(        run:)? +//' | sort)"
+  [[ "$calls" == "$(printf '%s\n' './scripts/e2e.sh' './scripts/e2e.sh --full' './scripts/e2e.sh --jobs 32' \
+    './scripts/test.sh --daemon' './scripts/test.sh --daemon --no-run' './scripts/test.sh --others' \
+    './scripts/test.sh --others --no-run' './scripts/test.sh --scripts' './scripts/test.sh --suites' | sort)" ]] ||
+    fail "the workflows call the tests in another way: $calls"
 }
 
 # The question about a job, asked with less than it needs.
@@ -1071,7 +1145,7 @@ BROKEN
 # So a new one cannot be left out with no notice. The end of a name says that
 # the step is for one system only.
 case_the_list_of_the_work() {
-  local workflow os listed in_the_file no_work names_the_tree="Work on the tree \${{ steps.scope.outputs.tree }}"
+  local workflow os job part listed in_the_file no_work names_the_tree="Work on the tree \${{ steps.scope.outputs.tree }}"
   # shellcheck source=scripts/ran.sh
   source "$ROOT_DIR/scripts/ran.sh"
   # What prepares the work, what tells of it, and what another mode does.
@@ -1080,41 +1154,55 @@ Stop with no mode
 $names_the_tree
 Install cargo-deny
 Run the text checks
-Compile the Swift tests (macOS)
-Make a volume in memory for the tests (macOS)
-Take the volume in memory away (macOS)
+Compile the Swift tests
+Make a volume in memory for the tests
+Take the volume in memory away
 Write the record of this pass"
-  for workflow in lint test build; do
-    grep -Fxq "      - name: $names_the_tree" "$ROOT_DIR/.github/workflows/$workflow.yml" ||
-      fail "no step of $workflow.yml names the tree that it works on"
-    for os in macos linux windows; do
-      listed="$(vapor_work_of "$workflow" "$os" | sort)"
-      in_the_file="$(awk -v os="$os" '
-        /^  [a-z]+:$/ { job = $1 }
-        /^      - / { name = "" }
-        /^      - name: / { name = $0; sub(/^      - name: /, "", name) }
-        /^        run: / && job != "scope:" {
-          only = name ~ /\(macOS\)$/ ? "macos" : name ~ /\(Linux\)$/ ? "linux" : name ~ /\(Windows\)$/ ? "windows" : os
-          if (only == os) print (name == "" ? "a step with no name" : name)
-        }' "$ROOT_DIR/.github/workflows/$workflow.yml" | grep -Fxv -e "$no_work" | sort)"
-      [[ -n "$listed" && "$listed" == "$in_the_file" ]] ||
-        fail "the work of $workflow on $os in scripts/ran.sh is not the one in its workflow: [$listed] and [$in_the_file]"
-    done
-  done
+  # Each job of the file is one that somebody asks about.
+  [[ "$(sed -nE '/^jobs:$/,$s/^  ([a-z0-9]+):$/\1/p' "$ROOT_DIR/.github/workflows/test.yml" | tr '\n' ' ')" == "scope test daemon others total " ]] ||
+    fail "test.yml has other jobs"
+  while read -r workflow part os; do
+    job="$(awk -v job="$part" '/^  [a-z0-9]+:$/ { on = $1 == job ":" } on' "$ROOT_DIR/.github/workflows/$workflow.yml")"
+    [[ "$part" == total ]] || grep -Fxq "      - name: $names_the_tree" <<<"$job" ||
+      fail "no step of the job $part of $workflow.yml names the tree that it works on"
+    listed="$(vapor_work_of "$part" "$os" | sort)"
+    in_the_file="$(awk -v os="$os" '
+      /^      - / { name = "" }
+      /^      - name: / { name = $0; sub(/^      - name: /, "", name) }
+      /^        run: / {
+        only = name ~ /\(macOS\)$/ ? "macos" : name ~ /\(Linux\)$/ ? "linux" : name ~ /\(Windows\)$/ ? "windows" : os
+        if (only == os) print (name == "" ? "a step with no name" : name)
+      }' <<<"$job" | grep -Fxv -e "$no_work" | sort)"
+    [[ -n "$listed" && "$listed" == "$in_the_file" ]] ||
+      fail "the work of $part on $os in scripts/ran.sh is not the one in $workflow.yml: [$listed] and [$in_the_file]"
+  done <<'JOBS'
+lint lint macos
+lint lint linux
+lint lint windows
+test test linux
+test test windows
+test daemon macos
+test others macos
+test total macos
+build build macos
+build build linux
+build build windows
+JOBS
 }
 
 # The keys that `scope` asks for are the ones that the steps write. SwiftPM
-# has a cache on macOS only, and a key of Windows ends before its hash.
+# and the tests of the daemon have a cache on macOS only, and a key of Windows
+# ends before its hash.
 case_the_list_of_the_caches() {
   local workflow system file asked written
   for workflow in lint test build; do
     file="$ROOT_DIR/.github/workflows/$workflow.yml"
     for system in macOS Linux Windows; do
       asked="$(sed -n "/VAPOR_SCOPE_CACHES: |/,/GH_TOKEN/s/^            $system-/-/p" "$file" | sort)"
-      written="$(sed -n 's/^          key: \${{ runner.os }}//p' "$file" | sort)"
+      written="$(sed -n 's/^          key: \${{ runner.os }}//p' "$file" | sort -u)"
       case "$system" in
-        Linux) written="$(grep -v '^-spm-' <<<"$written")" ;;
-        Windows) written="$(grep -v '^-spm-' <<<"$written" | sed 's/\${{ hashFiles.*//')" ;;
+        Linux) written="$(grep -vE '^-(spm|cargo-daemon)-' <<<"$written")" ;;
+        Windows) written="$(grep -vE '^-(spm|cargo-daemon)-' <<<"$written" | sed 's/\${{ hashFiles.*//')" ;;
       esac
       [[ -n "$asked" && "$asked" == "$written" ]] ||
         fail "$workflow.yml asks for other caches of $system than it writes: [$asked] and [$written]"
@@ -1161,10 +1249,13 @@ CASES=(
   case_a_shell_that_ends_early
   case_the_runner_of_each_job
   case_main_with_a_job_that_did_not_do_its_work
+  case_main_with_a_part_that_did_not_do_its_work
   case_main_that_has_to_run
   case_main_with_a_run_that_does_not_count
   case_main_with_a_tree_that_was_tested
   case_the_list_of_the_work
+  case_the_check_of_macos_adds_its_parts_up
+  case_no_job_chooses_among_the_tests
   case_the_list_of_the_caches
   case_main_with_work_that_is_not_known
   case_a_job_with_no_name_or_no_work

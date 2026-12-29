@@ -8,7 +8,8 @@ export VAPOR_ENV="${VAPOR_ENV:-dev}"
 mkdir -p "$VAPOR_DIR/logs" "$VAPOR_DIR/state"
 
 # usage: test.sh [--changed | --branch] [--no-run]
-#        test.sh --suites | --scripts
+#        test.sh --suites | --daemon | --others [--no-run]
+#        test.sh --scripts
 #   (none)     Tier 1
 #   --changed  the tests of what the next commit changes: the staged
 #              files, or every change of the checkout when nothing is
@@ -19,6 +20,9 @@ mkdir -p "$VAPOR_DIR/logs" "$VAPOR_DIR/state"
 #   --no-run   compile the tests and run none. The pre-commit hook does
 #              this for what the commit changes, and CI runs all of Tier 1.
 #   --suites   Tier 1 without the script tests: the `test` jobs of CI
+#   --daemon   the half of --suites with the tests of the daemon
+#   --others   the other half: every other crate, and the Mac app. The two
+#              macOS jobs of CI run one half each.
 #   --scripts  the script tests alone: the `lint` jobs of CI. There they
 #              share no cores with the suites, which have a time budget.
 MODE=all
@@ -26,13 +30,13 @@ no_run=false
 for option in "$@"; do
   case "$MODE $option" in
     "$MODE --no-run") no_run=true ;;
-    "all --changed" | "all --branch" | "all --suites" | "all --scripts") MODE="$option" ;;
+    "all --changed" | "all --branch" | "all --suites" | "all --daemon" | "all --others" | "all --scripts") MODE="$option" ;;
     *) MODE=unknown ;;
   esac
 done
 case "$MODE $no_run" in
-  unknown* | "--suites true" | "--scripts true")
-    echo "usage: $0 [--changed | --branch] [--no-run] | --suites | --scripts" >&2
+  unknown* | "--scripts true")
+    echo "usage: $0 [--changed | --branch | --suites | --daemon | --others] [--no-run] | --scripts" >&2
     exit 2
     ;;
 esac
@@ -81,8 +85,13 @@ for file in "$ROOT_DIR"/scripts/tests/*.sh; do
   fi
 done
 
+half=()
 if [[ "$MODE" == "--suites" ]]; then
   script_tests=()
+elif [[ "$MODE" == "--daemon" || "$MODE" == "--others" ]]; then
+  script_tests=()
+  half=("$MODE")
+  [[ "$MODE" == "--others" ]] || swift=false
 elif [[ "$MODE" == "--scripts" ]]; then
   rust=false swift=false
 elif [[ "$MODE" == --* ]]; then
@@ -139,9 +148,9 @@ if [[ "$rust" == true || "$swift" == true || ${#script_tests[@]} -gt 0 ]]; then
 fi
 [[ -z "$plan" ]] || vapor_say_plan test "$parts" "$plan"
 
-build_rust() { "$ROOT_DIR/scripts/rust/test.sh" build; }
+build_rust() { "$ROOT_DIR/scripts/rust/test.sh" build ${half[@]+"${half[@]}"}; }
 build_swift() { "$ROOT_DIR/scripts/swift/test.sh" build; }
-run_rust() { "$ROOT_DIR/scripts/rust/test.sh" run ${crates[@]+"${crates[@]}"}; }
+run_rust() { "$ROOT_DIR/scripts/rust/test.sh" run ${half[@]+"${half[@]}"} ${crates[@]+"${crates[@]}"}; }
 run_swift() { "$ROOT_DIR/scripts/swift/test.sh" run; }
 # Every script test runs, also after one that failed, and the last line
 # names those.

@@ -885,7 +885,8 @@ its log before you change the test. These differences come back:
   platform-trait contract + property + shape-lock tests and the script
   tests under `scripts/tests/`. On CI the script tests run in the `lint`
   jobs (`./scripts/test.sh --scripts`) and the rest in the `test` jobs
-  (`--suites`). Runs on every PR that changes what it
+  (`--suites`). macOS runs that rest in two jobs, the tests of the daemon
+  (`--daemon`) and all others (`--others`). Runs on every PR that changes what it
   covers (`docs/ci/overview.md`). Required check on
   `main`. Budget: under **5 minutes** per OS in the matrix for the run
   itself. The script builds the tests first and times only the run, so
@@ -905,8 +906,8 @@ its log before you change the test. These differences come back:
 - **Tier S**: `soak.yml`, a release gate (`release.yml` calls it)
   and on demand, never a PR gate. Long soak cells across modes, loads,
   faults, and throttle walks, on macOS and Linux runners.
-- **Tier E2E**: `scripts/e2e.sh`, at the end of every `test.yml`
-  OS job (every PR; part of the required `test` check on `main`).
+- **Tier E2E**: `scripts/e2e.sh` in `test.yml`, at the end of the Linux
+  and Windows jobs and of the second macOS job (every PR; part of the required `test` check on `main`).
   For a runtime-affecting change the contributor also runs the scenarios
   of the change locally, by name (`AGENTS.md §9.8`). Runs the shipped
   binaries sandboxed under `.vapor/e2e/`; scenarios run one per core,
