@@ -2481,6 +2481,21 @@ Vapor's trash off, such a file is gone at once.
       its turn next to one with a long backlog; the scans of two profiles
       both go on; and each profile looks at the free places with its own
       caps. 2026-12-29.
+- [ ] P-361 (fault) Let the move of a folder wait when the folder above it
+      left in the cloud. Another device renames `docs` to `papers`, and the
+      news of it is late. In that moment the user renames `docs/deep` to
+      `docs/inner`. The move of the inner folder finds no source in the cloud,
+      four times, and then its files go one by one. After that, each other file
+      of `docs` goes to the trash of this device and comes down again. Nothing
+      is lost, and both names are there at the end, but large files travel two
+      times. Seen in a test with three files, when the watcher reports the inner
+      folder only. With a report about `docs`, the upload of a file in it finds
+      first that the folder left, and everything waits for the news. The test ran
+      on a branch with a change to the reports of the watcher, and not on a build
+      of `main`. None of that change runs in this case. An idea for the repair: the move asks for the folder above when its
+      source is not there, and waits for the news, as an upload does
+      (`FolderWaits::found_gone`). Done when the three files stay in their place
+      in that test, with no download. 2026-12-29.
 
 ### A question, the status, or an ignore rule is not right
 

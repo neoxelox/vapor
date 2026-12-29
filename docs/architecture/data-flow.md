@@ -4471,7 +4471,11 @@ a person has to choose, open a decision.
 ### A file that keeps failing
 
 A transfer that fails is tried again with a growing wait, up to 15
-minutes between tries. After five failures in a row the file counts as
+minutes between tries. That holds too when a look at a folder on the way
+to the file fails, here or in a cloud folder on a disk: such an error says
+nothing about the file, and it can pass in a moment. Once Vapor knows that
+a folder on this device cannot be listed, the work in it waits as the next
+section says, and spends no try. After five failures in a row the file counts as
 blocked: `vapor status` takes it out of the queued count and names it
 with the reason of the last try (a file that cannot be read, a target
 that is locked), so a file that no retry will fix does not show as

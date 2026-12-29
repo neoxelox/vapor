@@ -8873,6 +8873,17 @@ fn plan_intent(
         }
         PendingIntentKind::Delete => plan_delete(env, state_db, intent, remote_path, op_id, now),
         PendingIntentKind::Download => {
+            // Before the wait for a folder that is not here: a folder that cannot
+            // be read is no such folder. A wait that began before starts again.
+            if let Err((RetryFailureKind::Transient, message)) =
+                no_link_on_the_way(local_root, &intent.path)
+            {
+                env.downloads_waiting_for_a_folder.remove(&intent.id);
+                return PlanOutcome::Fail {
+                    failure: RetryFailureKind::Transient,
+                    message,
+                };
+            }
             match folder_of_a_download(env, state_db, intent, local_root, now) {
                 FolderOfDownload::There | FolderOfDownload::Make { .. } => {}
                 FolderOfDownload::UnderAFile(file) => {
@@ -8895,11 +8906,8 @@ fn plan_intent(
                 }
                 FolderOfDownload::Wait(wait) => return *wait,
             }
-            if let Err(reason) = verify_within_local_root(local_root, &intent.path) {
-                return PlanOutcome::Fail {
-                    failure: RetryFailureKind::Permanent,
-                    message: reason,
-                };
+            if let Err((failure, message)) = no_link_on_the_way(local_root, &intent.path) {
+                return PlanOutcome::Fail { failure, message };
             }
             let staging_path =
                 staged_file_of(&intent.path, env.device_id, env.profile_id, intent.id);
@@ -15483,16 +15491,35 @@ fn local_size(path: &Path) -> u64 {
 /// path is checked when its work is planned, and again right before a
 /// step that a link made since then would take somewhere else.
 pub(crate) fn verify_within_local_root(local_root: &Path, target: &Path) -> Result<(), String> {
+    no_link_on_the_way(local_root, target).map_err(|(_, reason)| reason)
+}
+
+/// [`verify_within_local_root`], with whether a later try can help. A link
+/// stays, and so does a name that is too long, or a path that is not in the
+/// root. Any other failed look says nothing about the path: the next one can
+/// have an answer.
+fn no_link_on_the_way(local_root: &Path, target: &Path) -> Result<(), (RetryFailureKind, String)> {
     match vapor_shared::paths::link_above(local_root, target) {
         Ok(None) => Ok(()),
-        Ok(Some(link)) => Err(format!(
-            "refusing to act on {}: {} is a link, and links are no part of the sync",
-            target.display(),
-            link.display()
+        Ok(Some(link)) => Err((
+            RetryFailureKind::Permanent,
+            format!(
+                "refusing to act on {}: {} is a link, and links are no part of the sync",
+                target.display(),
+                link.display()
+            ),
         )),
-        Err(error) => Err(format!(
-            "cannot verify that {} stays in the sync root: {error}",
-            target.display()
+        Err(error) => Err((
+            match error.kind() {
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidFilename => {
+                    RetryFailureKind::Permanent
+                }
+                _ => RetryFailureKind::Transient,
+            },
+            format!(
+                "cannot verify that {} stays in the sync root: {error}",
+                target.display()
+            ),
         )),
     }
 }
@@ -26982,6 +27009,104 @@ mod tests {
             reads_before,
             "the tick thread hashed nothing"
         );
+    }
+
+    /// A folder that nobody may read, until the guard goes.
+    #[cfg(unix)]
+    struct NoPermission(PathBuf);
+
+    #[cfg(unix)]
+    impl NoPermission {
+        /// `None` for a user that permissions do not stop.
+        fn on(folder: &Path) -> Option<Self> {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o000))
+                .expect("lock the folder");
+            let guard = Self(folder.to_path_buf());
+            std::fs::read_dir(folder).is_err().then_some(guard)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for NoPermission {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    /// The folder above the one of a download cannot be read. That can pass in a
+    /// moment, or last: then the file shows as blocked, with the reason, and each
+    /// try waits longer. The time in which the download would wait for a folder
+    /// that the user renamed does not run meanwhile.
+    #[cfg(unix)]
+    #[test]
+    fn a_download_into_a_folder_that_cannot_be_read_is_tried_again() {
+        let mut fixture = Fixture::new();
+        let folder = fixture.local_root.join("b");
+        std::fs::create_dir_all(folder.join("again")).expect("the folders here");
+        std::fs::create_dir_all(fixture.cloud_root.join("b/again")).expect("the cloud folders");
+        std::fs::write(fixture.cloud_root.join("b/again/own.txt"), b"own").expect("the cloud file");
+        let target = folder.join("again/own.txt");
+        // The index knows another file there, so a missing folder can be a renamed one.
+        let beside = folder.join("again/beside.txt");
+        std::fs::write(&beside, b"beside").expect("the file beside it");
+        (fixture.state_db)
+            .set_sync_index(&beside, "a-hash", 6, None, None, "op", timestamp_ms(0))
+            .expect("its row");
+        let Some(locked) = NoPermission::on(&folder) else {
+            return;
+        };
+        let queued = PendingIntentKind::Download;
+        let queued = (fixture.state_db).enqueue_intent(&target, queued, timestamp_ms(0));
+        let id = queued.expect("queue the download").id;
+        let mut now = fixture_now();
+        let mut waits = Vec::new();
+        while fixture.state_db.blocked_depth().expect("blocked") == 0 {
+            assert!(waits.len() < 9, "it never shows as blocked: {waits:?}");
+            let download = fixture.state_db.lease_next_ready(now).expect("lease");
+            start(&mut fixture, download.expect("due"));
+            let report = fixture.run_to_quiescence_at(now, 12);
+            let failed = fixture.state_db.failed_summaries();
+            assert_eq!((report.retried, report.failed), (1, 0), "{failed:?}");
+            let row = fixture.state_db.intent_record(id).expect("the queue");
+            let due = row.expect("a wait").available_at;
+            waits.push(due.duration_since(now).expect("later"));
+            now = due;
+        }
+        assert!(
+            waits[waits.len() - 1] > waits[0] * 4,
+            "each wait is about two times as long: {waits:?}"
+        );
+        let blocked = fixture.state_db.blocked_intents(9).expect("blocked");
+        let reason = blocked[0].last_error.clone().expect("a reason");
+        assert!(reason.contains("ermission denied"), "{reason}");
+        assert!(fixture.downloads_waiting_for_a_folder.is_empty());
+
+        drop(locked);
+        // The fifth failure queued a comparison of the folder too.
+        let due = || fixture.state_db.lease_next_ready(now).expect("lease");
+        let download = std::iter::from_fn(due).find(|work| work.id == id);
+        start(&mut fixture, download.expect("the download is due"));
+        assert_eq!(fixture.run_to_quiescence_at(now, 16).completed, 1);
+        assert_eq!(std::fs::read(&target).expect("the file"), b"own");
+    }
+
+    /// Nothing that a later look can change.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_outside_the_root_and_a_name_that_is_too_long_are_no_retry() {
+        let fixture = Fixture::new();
+        let too_long = fixture
+            .local_root
+            .join("n".repeat(300))
+            .join("deep/file.txt");
+        let outside = fixture.cloud_root.join("file.txt");
+        for path in [too_long, outside] {
+            let refused = no_link_on_the_way(&fixture.local_root, &path);
+            let (failure, _) = refused.expect_err("no way there");
+            assert_eq!(failure, RetryFailureKind::Permanent, "{}", path.display());
+        }
     }
 
     /// A synced local file whose cloud copy is gone, with the deletion

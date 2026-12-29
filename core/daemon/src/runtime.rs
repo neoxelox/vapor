@@ -32682,10 +32682,17 @@ mod tests {
     /// A failure for good of an upload of `path`, written now. Returns
     /// the id of its row.
     fn seed_a_failure(fixture: &mut BidirectionalFixture, path: &Path) -> i64 {
+        seed_a_failure_of(fixture, path, PendingIntentKind::Upload)
+    }
+
+    fn seed_a_failure_of(
+        fixture: &mut BidirectionalFixture,
+        path: &Path,
+        kind: PendingIntentKind,
+    ) -> i64 {
         let now = timestamp_ms(fixture.now_ms);
         let db = fixture.runtime.state_db_mut();
-        db.enqueue_intent(path, PendingIntentKind::Upload, now)
-            .expect("enqueue");
+        db.enqueue_intent(path, kind, now).expect("enqueue");
         let leased = db.lease_next_ready(now).expect("lease").expect("leased");
         assert_eq!(leased.path, path, "the queue held nothing else");
         db.finalize_leased_failure(
@@ -32705,6 +32712,30 @@ mod tests {
             .failed_record(id)
             .expect("read")
             .is_some()
+    }
+
+    /// A download of `1.0.0-alpha.2` can have failed for good at one refused look. The
+    /// feed told of the file one time, so only a scan of everything brings it.
+    #[test]
+    fn a_scan_of_everything_brings_a_file_whose_download_failed_for_good() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        std::fs::write(fixture.cloud_root.join("own.txt"), b"own").expect("the cloud file");
+        let here = fixture.watch_root.join("own.txt");
+        let failure = seed_a_failure_of(&mut fixture, &here, PendingIntentKind::Download);
+        fixture.converge(32);
+        assert!(
+            !here.exists() && failure_stays(&fixture, failure),
+            "nothing asks for it"
+        );
+        let now = timestamp_ms(fixture.now_ms);
+        let scan = fixture.runtime.enqueue_whole_scope_reconcile(now);
+        scan.expect("queue the scan");
+        assert!(
+            fixture.tick_until(1_000, |fixture| !failure_stays(fixture, failure)),
+            "the failure ends"
+        );
+        assert_eq!(std::fs::read(&here).expect("the file"), b"own");
     }
 
     #[test]
