@@ -262,10 +262,12 @@ The daemon decides in one place (`core/daemon/src/change_messages.rs`),
 from the status that it publishes. A figure that moves all the time, such
 as the load or the rate, sends nothing. Nor does a figure inside a text,
 such as the time until the next try: two texts that differ only in their
-figures count as one. Each of the two messages goes out at once,
-then at most one time in 1.5 seconds (`APP_MESSAGE_GAP_MILLIS`), and the
-last change always goes out. One more goes out with the first answer of a
-daemon, and one at the end of an orderly stop.
+figures count as one. `state` goes out at once. `progress` waits a
+quarter of a second first, because a small file is queued and done in a
+moment, and one message says both. After that each goes out at most one
+time in 1.5 seconds (`APP_MESSAGE_GAP_MILLIS`), and the last change always
+goes out. One more goes out with the first answer of a daemon, and one at
+the end of an orderly stop.
 
 After a message the app reads `vapor status --json` alone. It makes the
 whole read when the last one is 30 seconds old, when no daemon ran at the

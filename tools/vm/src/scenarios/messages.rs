@@ -14,7 +14,7 @@ use vapor_shared::constants::service::{HEALTH_TICK_INTERVAL_SECONDS, SUPERVISOR_
 
 use super::activity::{fresh_timeline, wait_file_within};
 use crate::scenario::{
-    APP_PATH, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, MENU, MENU_BAR_ITEM, OVERVIEW_STATUS,
+    APP_PATH, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, MENU_BAR_ITEM, OVERVIEW_STATUS,
     PROCESS_TIMEOUT, READ_TIMEOUT, SIDEBAR_ACTIVITY, SIDEBAR_OVERVIEW, STATUS_TIMEOUT, Scenario,
     Start,
 };
@@ -112,18 +112,18 @@ fn a_synced_file_shows_at_once(ctx: &mut Ctx) -> Result<(), Failure> {
     restart_app_with_its_commands(ctx)?;
     ctx.open_main_window()?;
 
-    // Where the user looks, what the app reads for it, and where the name
-    // of the file has to be. Activity comes first, while its file is alone:
+    // Where the user looks, what the app reads for it, and whether it shows
+    // the name of the file. Activity comes first, while its file is alone:
     // several files are one row with their count. Analytics gives a number
     // and no name.
     let window = Some(MAIN_WINDOW);
     let places = [
-        ("activity", Some(SIDEBAR_ACTIVITY), TIMELINE, window),
-        ("home", Some(SIDEBAR_OVERVIEW), TIMELINE, window),
-        ("analytics", Some(SIDEBAR_ANALYTICS), STATS, None),
-        ("menu", None, TIMELINE, Some(MENU)),
+        ("activity", Some(SIDEBAR_ACTIVITY), TIMELINE, true),
+        ("home", Some(SIDEBAR_OVERVIEW), TIMELINE, true),
+        ("analytics", Some(SIDEBAR_ANALYTICS), STATS, false),
+        ("menu", None, TIMELINE, true),
     ];
-    for (place, item, command, shows_in) in places {
+    for (place, item, command, names_it) in places {
         match item {
             Some(item) => drop(ctx.app().click(item, window)?),
             // The menu alone, with no window that shows a file too.
@@ -143,9 +143,14 @@ fn a_synced_file_shows_at_once(ctx: &mut Ctx) -> Result<(), Failure> {
         let row = wait_file_within(ctx, STATUS_TIMEOUT, DEFAULT, &name, "added")?;
         let synced_at = row["timestampMs"].as_u64().unwrap_or(0);
         read_at_once(ctx, command, synced_at, &format!("the file on {place}"))?;
-        if shows_in.is_some() {
+        if names_it {
+            // The menu says the name and what happened in one text.
             wait_until(READ_TIMEOUT, &format!("{name} on {place}"), || {
-                ctx.app().says(&name, shows_in)
+                ctx.app().tree().is_ok_and(|nodes| {
+                    nodes
+                        .iter()
+                        .any(|node| node.is_on_screen() && node.text().starts_with(&name))
+                })
             })?;
         }
         ctx.shot(place)?;

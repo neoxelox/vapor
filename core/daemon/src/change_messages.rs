@@ -22,6 +22,10 @@ use crate::ipc_service::DaemonStatusSnapshot;
 use crate::logging;
 
 const GAP: Duration = Duration::from_millis(constants::engine::APP_MESSAGE_GAP_MILLIS);
+/// A small file waits in the queue and is done in one moment. One message
+/// says both, and the end does not wait for the gap after the start.
+const PROGRESS_SETTLES: Duration =
+    Duration::from_millis(constants::engine::STATUS_BUSY_REPUBLISH_MILLIS);
 const WORK_SHOWS_AFTER: Duration =
     Duration::from_millis(constants::engine::WORK_SHOWS_AFTER_MILLIS);
 
@@ -142,17 +146,39 @@ impl Seen {
 
 /// The messages of one topic: at most one in each [`GAP`], and the last
 /// change always goes out.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Pending {
-    waits: bool,
+    topic: Topic,
+    /// How long the first change waits for the ones right after it.
+    settles: Duration,
+    /// The first change that no message told yet.
+    changed_at: Option<Instant>,
     sent_at: Option<Instant>,
 }
 
 impl Pending {
-    /// When the message that waits goes out.
-    fn due_at(&self, now: Instant) -> Option<Instant> {
-        self.waits
-            .then(|| self.sent_at.map_or(now, |sent_at| sent_at + GAP))
+    fn new(topic: Topic, settles: Duration) -> Self {
+        Self {
+            topic,
+            settles,
+            changed_at: None,
+            sent_at: None,
+        }
+    }
+
+    fn note(&mut self, changed: bool, now: Instant) {
+        if changed {
+            self.changed_at.get_or_insert(now);
+        }
+    }
+
+    /// When the message about the change goes out.
+    fn due_at(&self) -> Option<Instant> {
+        let settled = self.changed_at? + self.settles;
+        Some(
+            self.sent_at
+                .map_or(settled, |sent_at| settled.max(sent_at + GAP)),
+        )
     }
 }
 
@@ -182,8 +208,8 @@ impl ChangeMessages {
             works_since: BTreeMap::new(),
             shown_work: None,
             pace: ThrottleState::Light,
-            state: Pending::default(),
-            progress: Pending::default(),
+            state: Pending::new(Topic::State, Duration::ZERO),
+            progress: Pending::new(Topic::Progress, PROGRESS_SETTLES),
             send_fails: false,
         }
     }
@@ -193,8 +219,10 @@ impl ChangeMessages {
     pub fn look(&mut self, status: &DaemonStatusSnapshot, settings: u64, now: Instant) {
         let seen = Seen::of(status, settings);
         let before = self.seen.replace(seen);
-        self.state.waits |= before.map(|before| before.state) != Some(seen.state);
-        self.progress.waits |= before.map(|before| before.progress) != Some(seen.progress);
+        let state = before.map(|before| before.state) != Some(seen.state);
+        self.state.note(state, now);
+        let progress = before.map(|before| before.progress) != Some(seen.progress);
+        self.progress.note(progress, now);
 
         self.pace = status.throttle_state;
         // A profile that is paused or held shows that, whatever waits in it.
@@ -216,7 +244,7 @@ impl ChangeMessages {
 
     /// Sends what is due. `entry` is the last sequence of the timeline.
     pub fn send_due(&mut self, entry: u64, now: Instant) {
-        self.progress.waits |= entry != self.entry;
+        self.progress.note(entry != self.entry, now);
         self.entry = entry;
 
         let shown: Vec<String> = self
@@ -226,18 +254,15 @@ impl ChangeMessages {
             .map(|(id, _)| id.clone())
             .collect();
         let shown_work = (!shown.is_empty()).then_some((shown, self.pace));
-        self.state.waits |= shown_work != self.shown_work;
+        self.state.note(shown_work != self.shown_work, now);
         self.shown_work = shown_work;
 
-        for topic in [Topic::State, Topic::Progress] {
-            let pending = match topic {
-                Topic::State => &mut self.state,
-                Topic::Progress => &mut self.progress,
-            };
-            if pending.due_at(now).is_some_and(|due_at| due_at <= now) {
-                pending.waits = false;
+        for pending in [&mut self.state, &mut self.progress] {
+            if pending.due_at().is_some_and(|due_at| due_at <= now) {
+                pending.changed_at = None;
                 pending.sent_at = Some(now);
-                self.send(topic);
+                let result = self.messages.send(pending.topic);
+                note_a_send(&result, &mut self.send_fails);
             }
         }
     }
@@ -249,28 +274,28 @@ impl ChangeMessages {
             .values()
             .map(|since| *since + WORK_SHOWS_AFTER)
             .filter(|shows_at| *shows_at > now);
-        [self.state.due_at(now), self.progress.due_at(now)]
+        [self.state.due_at(), self.progress.due_at()]
             .into_iter()
             .flatten()
             .chain(work)
             .min()
             .map(|due_at| due_at.saturating_duration_since(now))
     }
+}
 
-    /// A host that refuses the messages refuses each one, so one line says
-    /// so. The timer of an app still finds every change.
-    fn send(&mut self, topic: Topic) {
-        let result = self.messages.send(topic);
-        if result.is_err() != self.send_fails {
-            self.send_fails = result.is_err();
-            match result {
-                Ok(()) => logging::info("The messages to the app work again", &[]),
-                Err(error) => logging::warning(
-                    "The app gets no message about a change; it shows each one within half a minute",
-                    &[("error", error.to_string())],
-                ),
-            }
-        }
+/// A host that refuses the messages refuses each one, so one line says so.
+/// The timer of an app still finds every change.
+fn note_a_send(result: &std::io::Result<()>, fails: &mut bool) {
+    if result.is_err() == *fails {
+        return;
+    }
+    *fails = result.is_err();
+    match result {
+        Ok(()) => logging::info("The messages to the app work again", &[]),
+        Err(error) => logging::warning(
+            "The app gets no message about a change; it shows each one within half a minute",
+            &[("error", error.to_string())],
+        ),
     }
 }
 
@@ -315,7 +340,7 @@ mod tests {
                 sent,
                 now: Instant::now(),
             };
-            assert_eq!(fixture.show(&status()), (1, 1), "the first answer");
+            assert_eq!(fixture.settle(&status()), (1, 1), "the first answer");
             fixture.pass(60_000);
             assert_eq!(fixture.messages.rest(fixture.now), None);
             fixture
@@ -326,6 +351,13 @@ mod tests {
         fn show(&mut self, status: &DaemonStatusSnapshot) -> (usize, usize) {
             self.messages.look(status, 0, self.now);
             self.pass(0)
+        }
+
+        /// The same, and those that come once the change settled.
+        fn settle(&mut self, status: &DaemonStatusSnapshot) -> (usize, usize) {
+            let at_once = self.show(status);
+            let later = self.pass(PROGRESS_SETTLES.as_millis() as u64);
+            (at_once.0 + later.0, at_once.1 + later.1)
         }
 
         fn pass(&mut self, millis: u64) -> (usize, usize) {
@@ -419,11 +451,11 @@ mod tests {
                 let mut fixture = Fixture::at_rest();
                 let mut status = status();
                 change(&mut status);
-                let (state, progress) = fixture.show(&status);
+                let (state, progress) = fixture.settle(&status);
                 // A profile that comes has numbers too.
                 let seen = if state > 0 { (state, 0) } else { (0, progress) };
                 assert_eq!(seen, expected, "{what}");
-                assert_eq!(fixture.show(&status), (0, 0), "{what}: one time");
+                assert_eq!(fixture.settle(&status), (0, 0), "{what}: one time");
             }
         }
     }
@@ -476,12 +508,12 @@ mod tests {
         assert_eq!(fixture.show(&works(false)).0, 0, "a saved file");
         assert_eq!(fixture.pass(10_000).0, 0);
 
-        assert_eq!(fixture.show(&works(true)).0, 0);
+        assert_eq!(fixture.settle(&works(true)).0, 0);
         let rest = fixture
             .messages
             .rest(fixture.now)
             .expect("the work can last");
-        assert_eq!(rest, WORK_SHOWS_AFTER);
+        assert_eq!(rest, WORK_SHOWS_AFTER - PROGRESS_SETTLES);
         assert_eq!(fixture.pass(rest.as_millis() as u64).0, 1, "it shows");
         assert_eq!(fixture.pass(600_000).0, 0, "one time");
         let mut slower = works(true);
@@ -553,7 +585,7 @@ mod tests {
             let mut fixture = Fixture::at_rest();
             let mut status = status();
             text(0, &mut status);
-            let first = fixture.show(&status);
+            let first = fixture.settle(&status);
             assert_eq!(first.0 + first.1, 1, "{what}: the text comes");
             fixture.pass(60_000);
             for second in 1..600 {
@@ -563,7 +595,7 @@ mod tests {
             }
             fixture.pass(60_000);
             status.profiles[0].reconcile.detail = "waiting: another cause".to_string();
-            assert_eq!(fixture.show(&status), (0, 1), "{what}: another cause");
+            assert_eq!(fixture.settle(&status), (0, 1), "{what}: another cause");
         }
     }
 
@@ -571,8 +603,23 @@ mod tests {
     fn an_entry_of_the_timeline_is_told_to_the_one_who_looks() {
         let mut fixture = Fixture::at_rest();
         fixture.messages.send_due(7, fixture.now);
-        assert_eq!(fixture.sent.count(Topic::Progress), 2);
-        assert_eq!(fixture.sent.count(Topic::State), 1);
+        assert_eq!(fixture.pass(1_000), (0, 1));
+        assert_eq!(fixture.pass(600_000), (0, 0));
+    }
+
+    /// The end of the file would wait for the gap after its start.
+    #[test]
+    fn a_file_that_is_done_in_a_moment_gives_one_message() {
+        let mut fixture = Fixture::at_rest();
+        let mut queued = status();
+        queued.profiles[0].queued = 1;
+        assert_eq!(fixture.show(&queued), (0, 0));
+        fixture.now += Duration::from_millis(20);
+        fixture.messages.look(&status(), 0, fixture.now);
+        fixture.messages.send_due(7, fixture.now);
+        let rest = fixture.messages.rest(fixture.now).expect("one waits");
+        assert_eq!(rest, PROGRESS_SETTLES - Duration::from_millis(20));
+        assert_eq!(fixture.pass(rest.as_millis() as u64), (0, 1));
         assert_eq!(fixture.pass(600_000), (0, 0));
     }
 }
