@@ -67,8 +67,9 @@ try() { # what the script prints, and `status`
 }
 
 is() { [[ "$status" == "$1" ]] || fail "status $status and not $1: $out"; }
-says() { grep -qF -- "$1" <<<"$out" || fail "it does not say \`$1\`: $out"; }
-never_says() { if grep -qF -- "$1" <<<"$out"; then fail "it says \`$1\`: $out"; fi; }
+# No grep: it takes each line of a text as a text of its own.
+says() { [[ "$out" == *"$1"* ]] || fail "it does not say \`$1\`: $out"; }
+never_says() { [[ "$out" != *"$1"* ]] || fail "it says \`$1\`: $out"; }
 
 case_a_wrong_call_starts_nothing() {
   prepare wrong
@@ -197,6 +198,35 @@ RED" ]] || fail "each system has its report: $out"
   try --tests a --on windows
   is 0
   grep -qF -- '-f changed=false -f systems=["windows-latest"] ' "$calls" || fail "another call: $(cat "$calls")"
+  printf '%s\n' "[try] report" "GREEN" "[try] end of the report" | log_of >"$here.log"
+  try --changed --on linux
+  is 0
+  grep -qF -- '-f changed=true -f systems=["ubuntu-latest"] ' "$calls" || fail "another call: $(cat "$calls")"
+
+  # A branch can have no test for one system, and one with none at all is no pass.
+  echo "completed success" >"$here.answer"
+  {
+    printf '%s\n' "[try] report" "GREEN" "[try] end of the report" | log_of
+    printf '%s\n' "[try] report" "NOTHING RAN" "[try] end of the report" | log_of windows-latest
+  } >"$here.log"
+  try --changed
+  is 0
+  sed -i.bak 's/GREEN/NOTHING RAN/' "$here.log"
+  try --changed
+  is 1
+  says "no test ran on any system"
+}
+
+# The whole log of a red part comes before the report.
+case_a_report_inside_a_log_is_not_the_report() {
+  prepare quoted
+  echo "completed failure" >"$here.answer"
+  printf '%s\n' "FAIL: status 0 and not 1:" "[try] report" "GREEN" "[try] end of the report" \
+    "[try] report" "  RED scripts/tests/try.sh" "RED" "[try] end of the report" | log_of >"$here.log"
+  try --tests a
+  is 1
+  says "RED scripts/tests/try.sh"
+  never_says GREEN
 }
 
 case_a_run_with_no_report_is_red() {
@@ -229,6 +259,26 @@ case_a_log_that_comes_late_is_read() {
   is 0
   says GREEN
   [[ ! -e "$here.late" ]] || fail "it did not look at the empty log first"
+}
+
+# What the script gives the workflow, and what the workflow gives the job, are
+# lists in two files. A name that is only in one of them does nothing.
+case_no_input_gets_lost_on_the_way() {
+  python3 -I - "$ROOT_DIR/scripts/try.sh" "$ROOT_DIR/.github/workflows/try.yml" <<'PY'
+import re, sys
+
+script, workflow = (open(path, encoding="utf-8").read() for path in sys.argv[1:])
+inputs = set(re.findall(r"^      (\w+):\n        description:", workflow, re.M))
+given = set(re.findall(r" -f (\w+)=", script))
+assert given == inputs, (given, inputs)
+used = set(re.findall(r"inputs\.(\w+)", workflow))
+assert used == inputs, (used, inputs)
+read = set(re.findall(r"\$\{(TRY_\w+)", script))
+passed = dict(re.findall(r"^          (TRY_\w+): \$\{\{ (.*) \}\}$", workflow, re.M))
+assert read == set(passed), (read, passed)
+for name, value in passed.items():
+    assert f"inputs.{name[4:].lower()}" in value, (name, value)
+PY
 }
 
 case_a_run_that_never_ends_ends_the_wait() {
@@ -408,13 +458,35 @@ e2e.sh --jobs 32 --only S01" ]] || fail "other calls: $(cat "$calls")"
   rm "$here.clippy"
 
   # The tests of a script are tests. A branch of documents has none.
-  printf '[test] scripts/tests/try.sh took 3 s\n' >"$here.tests"
+  printf '%s\n' "[test] this checks the whole branch, which changes script try. This runs the script tests of try." \
+    "[test] scripts/tests/try.sh took 3 s" >"$here.tests"
   job "" "" "" 1 true
   is 0
+  says "This runs the script tests of try."
+  [[ "$(in_the_report GREEN)" == 1 ]] || fail "it is green: $out"
   echo "[test] the tests of the change ran in 0s" >"$here.tests"
   job "" "" "" 1 true
+  is 0
+  says "NOTHING RAN"
+  never_says GREEN
+}
+
+# A script test that fails prints what the script said, and that can look like
+# the line of another test. This one does.
+case_a_red_script_test_is_red_whatever_it_prints() {
+  on_github redscript
+  printf '%s\n' "[test] scripts/tests/heavy.sh took 1 s" "FAIL: status 0 and not 1" "[e2e] FAIL S208: 2 differences" \
+    "[test] scripts/tests/try.sh took 3 s" "[test] FAILED: scripts/tests/try.sh" >"$here.tests"
+  job "" "" "" 1 true
   is 1
-  says "no test ran"
+  says "  RED scripts/tests/try.sh
+    FAIL: status 0 and not 1"
+  never_says "RED scripts/tests/heavy.sh"
+  # Also when the last line is not there.
+  printf '%s\n' "[e2e] FAIL S208: quoted" "[test] scripts/tests/try.sh took 3 s" "error: it ended" >"$here.tests"
+  job "" "" "" 1 true
+  is 1
+  says "RED the tests"
 }
 
 case_a_crash_shows_the_end_of_the_log() {
@@ -473,13 +545,16 @@ run_cases try "$TEST_ROOT/logs" \
   case_it_tests_the_commit_on_github \
   case_each_system_says_what_is_red \
   case_a_run_with_no_report_is_red \
+  case_a_report_inside_a_log_is_not_the_report \
   case_a_log_that_comes_late_is_read \
+  case_no_input_gets_lost_on_the_way \
   case_a_run_that_never_ends_ends_the_wait \
   case_the_job_runs_each_round_and_says_a_message_one_time \
   case_what_did_not_run_is_red \
   case_a_red_scenario_says_each_reason \
   case_code_that_does_not_compile_runs_nothing \
   case_a_branch_gets_clippy_and_its_tests \
+  case_a_red_script_test_is_red_whatever_it_prints \
   case_a_crash_shows_the_end_of_the_log \
   case_rounds_with_no_time_left_are_red \
   case_the_job_checks_its_inputs_too \

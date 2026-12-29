@@ -7,8 +7,9 @@
 #   ./scripts/try.sh --tests all --crates vapor-providers
 #   ./scripts/try.sh --scenarios S137,S208 --rounds 5 [<branch>]
 #
-#   --changed            clippy, and every test of what the branch changes, on
-#                        both systems: before the pull request opens
+#   --changed            clippy, and every test of the crates and scripts that
+#                        the branch changes, on both systems. A crate that uses
+#                        a changed one compiles, and the pull request tests it
 #   --tests <names>      parts of the names of tests, or `all`
 #   --crates <names>     the crates of these tests (vapor-daemon)
 #   --scenarios <ids>    scenarios of Tier E2E. They run on Linux only
@@ -115,13 +116,13 @@ job() {
   # From standard input: Git for Windows changes what looks like a path in the
   # arguments of a program, and here only the first one is a path.
   python3 -I -X utf8 - "$logs" "$rounds" "$REPORT_BEGINS" "$REPORT_ENDS" \
-    "${tests_list[*]-}" "${scenarios_list[*]-}" <<<"$REPORT"
+    "${tests_list[*]-}" "${scenarios_list[*]-}" "$changed" <<<"$REPORT"
 }
 
 REPORT='
 import collections, pathlib, re, sys
-logs, rounds, begins, ends, tests, scenarios = sys.argv[1:]
-logs, tests, scenarios = pathlib.Path(logs), tests.split(), scenarios.split()
+logs, rounds, begins, ends, tests, scenarios, changed = sys.argv[1:]
+logs, tests, scenarios, changed = pathlib.Path(logs), tests.split(), scenarios.split(), changed == "true"
 MOST = 60
 red, told, seconds, ran = collections.Counter(), set(), collections.defaultdict(list), {}
 out = [begins]
@@ -144,11 +145,15 @@ def of_tests(text):
     results = RAN.findall(text)
     for name in dict.fromkeys([name for name, end in results if end == "FAILED"] + list(said)):
         yield name, said.get(name, [])
-    scripts = re.findall(r"^\[test\] (scripts/tests/\S+) took ", text, re.M)
+    # Each test of a script ends with the time that it took, the red ones too.
+    scripts = re.split(r"^\[test\] (scripts/tests/\S+) took .*$", text, flags=re.M)
+    scripts = dict(zip(scripts[1::2], scripts[0::2]))
     ran["tests"] = len(results) + len(scripts)
+    for name in " ".join(re.findall(r"^\[test\] FAILED: (.*)$", text, re.M)).split():
+        yield name, scripts.get(name, "").strip().splitlines()[-MOST:]
     ignored = re.findall(r"^test (\S+) \.\.\. (ignored.*)$", text, re.M)
     for name in tests:
-        if not ran["tests"] if name == "all" else not any(name in one for one, _ in results):
+        if not ran["tests"] and not changed if name == "all" else not any(name in one for one, _ in results):
             why = [f"{one}: {reason}" for one, reason in ignored if name in one]
             yield name, why or ["no test ran" if name == "all" else "no test of these crates with this name ran"]
 
@@ -174,7 +179,9 @@ for line in (logs / "ended").read_text().splitlines():
     else:
         seconds[kind].append(int(took))
     found = list({"tests": of_tests, "scenarios": of_scenarios}.get(kind, lambda _: [])(text))
-    if status != "0" and not re.search(r" \.\.\. FAILED$|^\[e2e\] (FAIL|FIXED\?) ", text, re.M):
+    # A script test can print such a line of its own, so it counts only when it
+    # gave a name.
+    if status != "0" and not (found and re.search(r" \.\.\. FAILED$|^\[(e2e|test)\] (FAIL|FIXED\?|FAILED:) ", text, re.M)):
         # A crash or the limit of time: the end of the log has it. Of the
         # compiler the first error counts, because the later ones can follow it.
         lines = text.splitlines()
@@ -182,6 +189,10 @@ for line in (logs / "ended").read_text().splitlines():
         if round_ != "0" or first is None:
             first = -MOST
         found.append(({"compile": "the compiler", "clippy": "clippy"}.get(kind, f"the {kind}"), lines[first:]))
+    if round_ == "1" and kind == "tests":
+        # What `--changed` chose, because a crate that only uses a changed one
+        # compiles and does not run.
+        out.extend(re.findall(r"^\[test\] this checks .*", text, re.M))
     if found:
         if round_ != "0":
             out.append(f"round {round_}, {kind}: red")
@@ -197,7 +208,7 @@ for kind, asked in (("tests", tests), ("scenarios", scenarios)):
         red[f"the rounds of the {kind}"] = int(rounds) - len(seconds[kind])
 for name, count in red.most_common():
     out.append(f"red: {name}" if name in ("clippy", "the compiler") else f"red {count} of {rounds}: {name}")
-out.append("RED" if red else "GREEN")
+out.append("RED" if red else "GREEN" if sum(ran.values()) else "NOTHING RAN")
 print("\n".join(out + [ends]))
 sys.exit(1 if red else 0)
 '
@@ -206,7 +217,7 @@ sys.exit(1 if red else 0)
 
 start() {
   tests="" crates="vapor-daemon" scenarios="" rounds=1 changed=false
-  local on="" systems system list="" named=false branch="" commit mark run="" try_again look answer="" log
+  local on="" systems system list="" named=false branch="" commit mark run="" try_again look answer="" log said status
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --changed) changed=true; shift ;;
@@ -272,23 +283,31 @@ start() {
     [[ "$answer" != completed* ]] || break
   done
   [[ "$answer" == completed* ]] || stop "run $run did not end within 90 minutes, or GitHub does not answer" 1
-  log="$(gh run view "$run" --log)" || log=""
-  if [[ -z "$log" ]]; then
-    # It can come some seconds after the end of the run.
-    sleep 20
+  # The log of a machine can come some seconds after the end of the run.
+  for try_again in 1 2; do
     log="$(gh run view "$run" --log)" || log=""
-  fi
-  python3 -I -c "$FILTER" "$REPORT_BEGINS" "$REPORT_ENDS" "${systems[@]}" <<<"$log" ||
-    stop "the run ended as ${answer#completed } with no report: gh run view $run --log" 1
+    status=0
+    said="$(python3 -I -c "$FILTER" "$REPORT_BEGINS" "$REPORT_ENDS" "${systems[@]}" <<<"$log")" || status=$?
+    [[ "$status" == 3 && "$try_again" == 1 ]] || break
+    sleep 20
+  done
+  echo "$said"
+  case "$status" in
+    0) ;;
+    4) stop "no test ran on any system" 1 ;;
+    *) stop "the run ended as ${answer#completed } with no report: gh run view $run --log" 1 ;;
+  esac
   [[ "$answer" == "completed success" ]] || exit 1
 }
 
 # `gh` puts the job, the step, and the time before each line. A machine with no
 # report still has what the script and the workflow said.
+# The whole log of a red part comes before the report, and a test of this script
+# can print a report there. So the last one counts.
 FILTER='
 import collections, re, sys
 begins, ends, *systems = sys.argv[1:]
-said, missing = collections.defaultdict(list), False
+said, missing, last = collections.defaultdict(list), False, []
 for line in sys.stdin:
     job, _, text = (line.rstrip("\r\n").split("\t", 2) + ["", ""])[:3]
     said[job].append(re.sub(r"^\ufeff?\S+Z ", "", text))
@@ -296,13 +315,15 @@ for system in systems:
     lines = said[f"try ({system})"]
     if len(systems) > 1:
         print(f"-- {system}")
-    if begins in lines and ends in lines:
-        lines = lines[lines.index(begins) + 1 : lines.index(ends)]
+    start = max((at for at, line in enumerate(lines) if line == begins), default=None)
+    if start is not None and ends in lines[start:]:
+        lines = lines[start + 1 : lines.index(ends, start)]
+        last += lines[-1:]
     else:
         lines = [line for line in lines if line.startswith("[try] ")] + [f"[try] no report of {system}"]
         missing = True
     print("\n".join(lines))
-sys.exit(1 if missing else 0)
+sys.exit(3 if missing else 4 if set(last) == {"NOTHING RAN"} else 0)
 '
 
 if [[ "${1:-}" == job ]]; then job; else start "$@"; fi
