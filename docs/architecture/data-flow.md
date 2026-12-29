@@ -1928,11 +1928,23 @@ name, and removes the first one. So after a `git gc` the watcher tells of the ne
 pack and not of the old files. When a file came in `objects/pack/` or
 `objects/info/` of a `.git`, the daemon looks which synced files of that
 `objects/` are gone (`core/daemon/src/unreported_removals.rs`), 500 rows for each
-tick, with no question to the cloud. It reports each as the watcher would, so the
-quiet window, the ignore rules, and the checks of a deletion hold for it too. A
-look counts only when that `objects/` is still a folder and the local root is
-the adopted one after the look. Other files have nothing that starts a look, and
-wait for the scan (`docs/product/what-syncs.md`).
+tick, with no question to the cloud and no scan. Each of them is a settled
+removal like one that the watcher reported, so the ignore rules and the checks of
+a deletion hold for it too.
+
+- The look begins when each `pack-*` file that is in `objects/pack/` has its index
+  row and no upload is owed there. The old packs hold the history in the cloud
+  until the new one came. What keeps a new pack here keeps the old ones there: a
+  report that did not settle, a scan that has still to list the folder, an ignore
+  rule, or an upload that failed for good. The daily scan finds the removals in
+  any case.
+- The local root is the adopted one before the look and after it, and that
+  `objects/` is still a folder. While a disk is away, every file seems gone.
+- Repositories take turns. A pack that comes during a look starts one more look
+  after it. There is no look in `Suspended`.
+- Other files have nothing that starts a look, and wait for the scan. So does a
+  bare repository, whose folder is not named `.git`
+  (`docs/product/what-syncs.md`).
 
 ## Another file with the same size and time
 

@@ -56,8 +56,9 @@ reasons in engine terms, are in
   cloud until the next scan of everything: one runs at each start and
   one each day. `vapor reconcile` (Sync Now in the app) does it at once.
   Edits, renames, and all other deletions sync as always. git makes its
-  files this way too, and Vapor looks for the ones that git removed when
-  git writes a new pack.
+  files this way too, and Vapor looks in each `.git` for the ones that
+  git removed when the new pack is in the cloud. A bare repository, with
+  no `.git`, waits for the scan.
 - After you take away a disk that was mounted inside a synced folder
   or inside a cloud folder, run `vapor reconcile` (Sync Now in the
   app). Nothing tells Vapor that a disk left, so the files under that

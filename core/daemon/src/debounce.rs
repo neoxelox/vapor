@@ -138,6 +138,26 @@ pub struct StabilizedEvent {
     pub quiet_window: Duration,
 }
 
+impl StabilizedEvent {
+    /// A removal that the daemon found by itself, with no quiet window: the
+    /// plan of the deletion looks for the file again.
+    pub(crate) fn of_a_removal(path: PathBuf, now: SystemTime) -> Self {
+        let mut flags = PendingEventFlags::default();
+        flags.include(FsEventKind::Removed);
+        let (debounce_class, _) = DebounceWindows::default().classify_path(&path);
+        Self {
+            path,
+            first_observed_at: now,
+            last_observed_at: now,
+            last_event_kind: FsEventKind::Removed,
+            flags,
+            burst_count: 1,
+            debounce_class,
+            quiet_window: Duration::ZERO,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DebounceLoop {
     tick_interval: Duration,

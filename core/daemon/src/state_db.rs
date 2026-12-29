@@ -5344,6 +5344,28 @@ impl DurableStateDb {
         )?)
     }
 
+    /// Whether an upload of a file under `folder` is in the queue or in work, or
+    /// failed for good.
+    pub(crate) fn an_upload_is_owed_under(&self, folder: &Path) -> Result<bool, StateDbError> {
+        let (lower, upper) = rows_under_bounds(folder)?;
+        let [upload, rename, compare] = [
+            PendingIntentKind::Upload,
+            PendingIntentKind::Rename,
+            PendingIntentKind::CompareContent,
+        ]
+        .map(intent_kind_label);
+        for table in ["queue_intents", "failed_intents"] {
+            let mut owed = self.connection.prepare_cached(&format!(
+                "SELECT 1 FROM {table}
+                 WHERE path_text >= ?1 AND path_text < ?2 AND kind IN (?3, ?4, ?5) LIMIT 1"
+            ))?;
+            if owed.exists(params![lower, upper, upload, rename, compare])? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The next synced files under `folder` after the path `after`, at most
     /// `limit`. A row that a rule hid is no evidence that its file is here.
     pub(crate) fn synced_paths_under(
