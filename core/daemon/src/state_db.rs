@@ -9317,6 +9317,14 @@ fn configure_every_connection(connection: &mut Connection) -> Result<(), StateDb
     // again, after a crash or when the last connection to it ended.
     connection.busy_handler(Some(wait_for_the_lock))?;
     connection.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
+    // Without this, SQLite compiles a cached statement again at each new
+    // value that its plan could depend on. An index of a part of the queue,
+    // such as `WHERE kind = 'delete'`, makes that every query with a
+    // `kind = ?`, for every intent.
+    connection.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,
+        true,
+    )?;
     Ok(())
 }
 
@@ -16663,6 +16671,33 @@ mod tests {
                 joined.contains(&format!("USING COVERING INDEX {index}")),
                 "the count must stay a partial-index read, not a table scan: {joined}"
             );
+        }
+    }
+
+    #[test]
+    fn a_cached_statement_compiles_one_time_whatever_its_values() {
+        let temp = TempDir::new().expect("tempdir");
+        let path = temp.path().join("vapor.sqlite");
+        let daemon = DurableStateDb::open(&path).expect("open");
+        let command = DurableStateDb::read_only(&path, CURRENT_SCHEMA_VERSION)
+            .expect("open to read")
+            .expect("a database");
+        for (who, database) in [("the daemon", &daemon), ("a command", &command)] {
+            for query in [
+                // The queue has an index of its deletions alone.
+                "SELECT 1 FROM queue_intents WHERE path_text = ?1 AND kind = ?2",
+                "SELECT path_text FROM sync_index WHERE path_text > ?1 AND path_text < ?2",
+            ] {
+                let mut statement = database.connection.prepare_cached(query).expect("prepare");
+                for value in ["upload", "delete", "rename"] {
+                    assert!(!statement.exists([value, value]).expect("read"));
+                }
+                assert_eq!(
+                    statement.get_status(rusqlite::StatementStatus::RePrepare),
+                    0,
+                    "{who} compiled `{query}` again"
+                );
+            }
         }
     }
 
