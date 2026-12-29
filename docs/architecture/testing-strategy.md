@@ -669,10 +669,9 @@ by its accessibility identifier, compares a text of the app with the
 English catalog, and keeps screenshots under `.vapor/vm/`.
 
 The tier proves how the installed app behaves. It does not judge how a
-screen looks: the project owner does that from the screenshots. It also
-runs the launchd round trip of Tier E2E in a guest, and with
-`./scripts/vm.sh --e2e` each scenario of Tier E2E that attaches a disk
-image. A contributor's Mac must never run either. With
+screen looks: the project owner does that from the screenshots. With
+`./scripts/vm.sh --e2e` it also runs the launchd round trip of Tier E2E and
+each scenario of Tier E2E that attaches a disk image. A contributor's Mac must never run either. With
 `./scripts/vm.sh --drive` it runs the app against the real Google Drive,
 with the dedicated test account and never in a normal run. Full process
 and scenario catalog:

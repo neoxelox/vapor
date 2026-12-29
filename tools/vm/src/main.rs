@@ -35,6 +35,10 @@ enum Cmd {
         /// Scenario ids or names to run (repeatable, comma-separated).
         #[arg(long, value_delimiter = ',')]
         only: Vec<String>,
+        /// Run the few scenarios that show what the app looks like, for
+        /// a change that touches the look and nothing else.
+        #[arg(long, conflicts_with_all = ["only", "drive"])]
+        look: bool,
         /// Keep the guest of a failed scenario, stopped, for a look.
         #[arg(long)]
         keep: bool,
@@ -129,6 +133,7 @@ fn main() -> ExitCode {
     let outcome = match args.command {
         Cmd::Run {
             only,
+            look,
             keep,
             video,
             json,
@@ -137,7 +142,11 @@ fn main() -> ExitCode {
             drive,
         } => runner::run(&RunOptions {
             repo_root,
-            only,
+            only: if look {
+                scenarios::LOOK.map(str::to_string).to_vec()
+            } else {
+                only
+            },
             keep,
             video,
             json,

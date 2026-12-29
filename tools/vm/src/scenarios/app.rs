@@ -1,5 +1,5 @@
 //! The surfaces of the installed app: the menu bar item, the main
-//! window, Settings, and Quit. These scenarios share one guest; each
+//! window, Settings, and Quit. These scenarios share a guest; each
 //! starts from a state the harness sets, so their order does not
 //! matter.
 

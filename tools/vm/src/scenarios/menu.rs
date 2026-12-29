@@ -1,6 +1,6 @@
 //! The menu, which is the small window of the menu bar item: what it says
 //! in each state, the one action that the state needs, and what a click on
-//! a control does. The scenarios share one guest, and each reads a control
+//! a control does. The scenarios share a guest, and each reads a control
 //! by the identifier that the app gives it.
 
 use std::time::Duration;

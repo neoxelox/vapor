@@ -1191,11 +1191,31 @@ Write the record of this pass"
     [[ "$part" == total ]] || grep -Fxq "      - name: $names_the_tree" <<<"$job" ||
       fail "no step of the job $part of $workflow.yml names the tree that it works on"
     listed="$(vapor_work_of "$part" "$os" | sort)"
-    in_the_file="$(awk -v os="$os" '
-      /^      - / { name = "" }
+    # A step whose condition never holds is left out, and the job is green. So
+    # each step that runs something has the one condition that fits it, also
+    # those that are no work.
+    in_the_file="$(awk -v os="$os" -v workflow="$workflow" '
+      function fits(name, when) {
+        if (name == "Add up the parts" || name == "Read what this job runs") return when == ""
+        if (name == "Stop with no mode") return when == MODE "\047\047"
+        if (name == "Run the text checks") return when == MODE "\047docs\047"
+        if (name == "Compile the Swift tests") return when == MODE "\047passed\047"
+        if (name == "Say that the report is missing") return when == "always() && steps.report.outcome == \047failure\047"
+        if (name == "Write the record of this pass") return when ~ /mode == \047full\047 && [a-z.-]+record != \047\047$/
+        if (name ~ /\(Linux\)$/) return when == MODE "\047full\047 && matrix.os == \047ubuntu-latest\047"
+        if (name ~ /\(macOS\)$/) return when == MODE "\047full\047 && matrix.scope == \047full\047"
+        return when == MODE "\047full\047"
+      }
+      BEGIN { MODE = "steps.scope.outputs.mode == " }
+      /^      - / { name = ""; when = "" }
       /^      - name: / { name = $0; sub(/^      - name: /, "", name) }
+      /^        if: / {
+        when = $0
+        gsub(/^        if: (\$\{\{ (!cancelled\(\) && )?)?| \}\}$/, "", when)
+      }
       /^        run: / {
-        only = name ~ /\(macOS\)$/ ? "macos" : name ~ /\(Linux\)$/ ? "linux" : name ~ /\(Windows\)$/ ? "windows" : os
+        if (!fits(name, when)) name = name " [if: " when "]"
+        only = name ~ /\(macOS\)/ ? "macos" : name ~ /\(Linux\)/ ? "linux" : name ~ /\(Windows\)/ ? "windows" : os
         if (only == os) print (name == "" ? "a step with no name" : name)
       }' <<<"$job" | grep -Fxv -e "$no_work" | sort)"
     [[ -n "$listed" && "$listed" == "$in_the_file" ]] ||

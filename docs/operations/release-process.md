@@ -373,9 +373,9 @@ tests is the tree that merges, and the tag step checks it.
      by hand on the release commit first.
      Then the gate runs the format check (it changes no file), `lint`,
      `test`, and the e2e suite with a cloud folder on the disk.
-     Then the scenarios that attach a disk image run in a macOS guest
-     (`./scripts/vm.sh --e2e`), because the e2e legs before it skip them
-     on a contributor's Mac. A scenario that is skipped in the guest
+     Then the scenarios that attach a disk image and the round trip of
+     the service run in a macOS guest (`./scripts/vm.sh --e2e`), because
+     the e2e legs before it skip them on a contributor's Mac. A scenario that is skipped in the guest
      fails the gate.
      The gate runs the latency cases and both soak legs with
      `--no-skip`: a host that cannot run one of them fails the gate,

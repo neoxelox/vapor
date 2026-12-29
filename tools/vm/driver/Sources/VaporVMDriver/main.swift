@@ -84,7 +84,7 @@ func frame(_ element: AXUIElement) -> CGRect? {
   // The type check above makes both casts safe.
   AXValueGetValue(position as! AXValue, .cgPoint, &point)
   AXValueGetValue(size as! AXValue, .cgSize, &extent)
-  return CGRect(origin: point, size: extent)
+  return frame(at: point, size: extent)
 }
 
 /// Gives a window another place or another size.
@@ -436,7 +436,12 @@ func freePoint(of control: AXUIElement, limit: UInt32, closed: inout [String]) -
   var lastFrame: CGRect?
   while true {
     guard let rect = frame(control), rect.width > 0, rect.height > 0 else {
-      fail(.actionFailed, "the control has no area on the screen")
+      // A control that comes at this moment has its area a little later.
+      guard milliseconds(since: start) < limit else {
+        fail(.actionFailed, "the control has no area on the screen")
+      }
+      usleep(80_000)
+      continue
     }
     if rect != lastFrame, milliseconds(since: start) < limit {
       lastFrame = rect

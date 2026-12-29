@@ -123,7 +123,9 @@ The one sanctioned exception is `--full`, which adds the service
 round-trip (`R01`): it installs a real LaunchAgent, so it is meant for
 disposable CI runners (`test.yml` passes it on macOS), refuses when a
 `sh.arn.vapor.daemon` LaunchAgent already exists, and removes the
-LaunchAgent on every exit path.
+LaunchAgent on every exit path. `./scripts/vm.sh --e2e` runs it in a guest
+with the other scenarios that no contributor's Mac runs, and `--only R01`
+runs it alone.
 
 ## When an agent must run it
 

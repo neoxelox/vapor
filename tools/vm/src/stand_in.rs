@@ -108,6 +108,7 @@ struct State {
     ends_recordings: bool,
     recorder_status: u8,
     hangs: Option<&'static str>,
+    panics: Option<&'static str>,
     calls: Vec<Call>,
     /// Each look at the store: whether a process of the tier had the
     /// lock during it. And whether the store cannot be read.
@@ -167,6 +168,11 @@ impl Mac {
     /// argument.
     pub fn hang(&self, call: Option<&'static str>) {
         self.state().hangs = call;
+    }
+
+    /// Lets the harness panic at each call that holds this text.
+    pub fn panic_at(&self, text: &'static str) {
+        self.state().panics = Some(text);
     }
 
     /// How the next starts go, in turn. Each one after them works.
@@ -487,15 +493,19 @@ impl Host for Mac {
         limit: Duration,
     ) -> io::Result<Option<Output>> {
         let locked = self.is_locked();
-        let hangs = {
+        let (hangs, panics) = {
             let mut state = self.state();
             state.calls.push(Call {
                 arguments: arguments.iter().map(ToString::to_string).collect(),
                 input: input.to_string(),
                 locked,
             });
-            state.hangs == Some(arguments[0])
+            let panics = state
+                .panics
+                .is_some_and(|text| arguments.iter().any(|argument| argument.contains(text)));
+            (state.hangs == Some(arguments[0]), panics)
         };
+        assert!(!panics, "at a call");
         if hangs {
             self.pass(limit);
             return Ok(None);

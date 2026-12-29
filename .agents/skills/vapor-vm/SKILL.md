@@ -14,8 +14,10 @@ installed `vapor` CLI. The harness is the `vapor-vm` crate in
 the driver, and forwards arguments. Three modes:
 
 1. **Scenario suite** (`./scripts/vm.sh`): every scenario. The
-   scenarios of the installed app share one guest, and the scenarios
+   scenarios of the installed app share a guest, and the scenarios
    of the install each get a fresh one; two guests run side by side.
+   After the last fresh guest, a second shared guest helps with the
+   scenarios of the installed app.
 2. **One scenario** (`./scripts/vm.sh --only V11`): the loop while
    building or fixing something.
 3. **Manual guest** (`./scripts/vm.sh --guest`): a guest with the
@@ -29,11 +31,12 @@ Full process doc: `docs/development/vm-verification.md`. Policy:
 
 - Before reporting a change under `apps/macos`, or to how the app is
   packaged or installed, as done. The tests of the change come first,
-  and its Tier E2E scenarios when it has some.
+  and its Tier E2E scenarios when it has some. For a change of the look and
+  of nothing else, `./scripts/vm.sh --look` is enough.
 - While building a UI change: run the one scenario that covers it, or
   look at a manual guest.
-- For a scenario of Tier E2E that attaches a disk image
-  (`./scripts/vm.sh --e2e`), which a contributor's Mac never runs.
+- For a scenario of Tier E2E that attaches a disk image or installs a real
+  job (`./scripts/vm.sh --e2e`), which a contributor's Mac never runs.
 - Not needed for a change that the app and the install do not show.
 
 ## Safety rules (absolute)
@@ -76,6 +79,7 @@ Full process doc: `docs/development/vm-verification.md`. Policy:
 ./scripts/vm.sh                    # build + all
 ./scripts/vm.sh --skip-build       # reuse dist/ and the debug binaries
 ./scripts/vm.sh --only V02,V11     # by id or name
+./scripts/vm.sh --look             # the few that show what the app looks like
 ./scripts/vm.sh --keep             # leave the guest of a failure running
 ./scripts/vm.sh --only V11 --video # also record a video of each scenario
 ./scripts/vm.sh --json out.json    # the report somewhere else

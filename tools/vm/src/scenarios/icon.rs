@@ -1,7 +1,8 @@
 //! The menu bar item: what it says of the state to assistive tools, and
-//! pictures of its mark in each of the four kinds of state. The app
-//! takes the text and the mark from the same state. How the mark looks
-//! is for the reader of the pictures.
+//! pictures of its mark in three of the four kinds of state. The fourth,
+//! a sync that goes on, is in the scenario of that state (`states.rs`):
+//! its work takes a minute. The app takes the text and the mark from the
+//! same state. How the mark looks is for the reader of the pictures.
 //!
 //! With no image of the mark the app shows its name, and the item says the
 //! same text. The app writes a WARNING line then, so each
@@ -10,7 +11,7 @@
 use vapor_e2e::wait::wait_until;
 use vapor_e2e::{Failure, ensure};
 
-use super::states::{STEADY_FILE_MEGABYTES, make_work, wait_converged, wait_run_state, with_pace};
+use super::states::wait_run_state;
 use crate::scenario::{
     Ctx, GuestKind, MENU_BAR_ITEM, PROCESS_TIMEOUT, STATUS_TIMEOUT, Scenario, Start,
 };
@@ -23,13 +24,6 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "with a profile and nothing to do the menu bar item says Vapor, Up to date to assistive tools",
             guest: GuestKind::Shared(Start::Profile),
             run: all_in_sync,
-        },
-        Scenario {
-            id: "V94",
-            name: "icon-sync-in-progress",
-            proves: "while files go to the cloud folder the menu bar item says Vapor, Syncing, and Vapor, Up to date again when they are there",
-            guest: GuestKind::Shared(Start::Profile),
-            run: sync_in_progress,
         },
         Scenario {
             id: "V95",
@@ -51,7 +45,7 @@ pub fn scenarios() -> Vec<Scenario> {
 /// Waits for the menu bar item to say the app and the state of `key`,
 /// and takes two pictures with the menu closed: the screen, and the
 /// menu bar around the item.
-fn expect_item(ctx: &mut Ctx, key: &str, step: &str) -> Result<(), Failure> {
+pub(super) fn expect_item(ctx: &mut Ctx, key: &str, step: &str) -> Result<(), Failure> {
     let said = ctx
         .copy
         .get("menubar_item_title_format")?
@@ -83,7 +77,7 @@ fn faults(log: &str) -> Vec<&str> {
 
 /// The log of the app holds its start, and no line at the WARNING or the
 /// ERROR level.
-fn expect_no_fault_in_app_log(ctx: &mut Ctx) -> Result<(), Failure> {
+pub(super) fn expect_no_fault_in_app_log(ctx: &mut Ctx) -> Result<(), Failure> {
     let log = ctx.app_log()?;
     ensure!(
         !log.trim().is_empty(),
@@ -106,24 +100,6 @@ fn all_in_sync(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_run_state(ctx, "running")?;
     expect_item(ctx, "sync_state_idle_label", "all-in-sync")?;
     expect_no_fault_in_app_log(ctx)
-}
-
-fn sync_in_progress(ctx: &mut Ctx) -> Result<(), Failure> {
-    wait_run_state(ctx, "running")?;
-    // The scenario starts the daemon again below, and a read of the app
-    // during that start can write a WARNING line. So the log is read
-    // here, with the start of the app in it.
-    expect_no_fault_in_app_log(ctx)?;
-    // On neutral inputs the daemon works at one pace on every host, so
-    // the state is Syncing and never Throttled.
-    ctx.restart_daemon_on_neutral_inputs()?;
-    wait_run_state(ctx, "running")?;
-    make_work(ctx, STEADY_FILE_MEGABYTES)?;
-    expect_item(ctx, "sync_state_syncing_label", "sync-in-progress")
-        .map_err(|failure| with_pace(ctx, failure))?;
-
-    wait_converged(ctx)?;
-    expect_item(ctx, "sync_state_idle_label", "all-in-sync-again")
 }
 
 fn sync_does_not_run(ctx: &mut Ctx) -> Result<(), Failure> {

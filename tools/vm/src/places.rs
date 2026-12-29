@@ -90,10 +90,11 @@ const LIST_FILE: &str = "vapor-vm.places.json";
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Place {
-    /// The guest that the scenarios of the installed app share, and
+    /// A guest that the scenarios of the installed app share, and
     /// the manual guest unless it asks for the other place.
     Shared,
-    /// The fresh guests, one after the other.
+    /// The fresh guests, one after the other, and after them a second
+    /// guest that the scenarios of the installed app share.
     Fresh,
 }
 
@@ -534,6 +535,7 @@ impl<S: Store, P: Processes> Places<S, P> {
             place,
             asked,
             stays: false,
+            wanted: None,
         })
     }
 
@@ -933,11 +935,25 @@ pub struct Claim<'a, S: Store, P: Processes> {
     place: Place,
     asked: u64,
     stays: bool,
+    wanted: Option<&'a (dyn Fn() -> bool + Sync)>,
 }
 
-impl<S: Store, P: Processes> Claim<'_, S, P> {
+impl<'a, S: Store, P: Processes> Claim<'a, S, P> {
     pub fn place(&self) -> Place {
         self.place
+    }
+
+    /// Ends a wait for the place as soon as `wanted` says no. The other
+    /// place of this process can do the work that the wait is for, and a
+    /// wait behind a run of another process has no limit.
+    pub fn while_wanted(mut self, wanted: &'a (dyn Fn() -> bool + Sync)) -> Self {
+        self.wanted = Some(wanted);
+        self
+    }
+
+    /// Whether a guest in the place still has something to do.
+    pub fn is_wanted(&self) -> bool {
+        self.wanted.is_none_or(|wanted| wanted())
     }
 
     pub fn places(&self) -> &Places<S, P> {
@@ -959,6 +975,11 @@ impl<S: Store, P: Processes> Claim<'_, S, P> {
             if stop_requested() {
                 return Err(Failure::new(format!(
                     "{NO_PLACE} `{name}`: the run was stopped while it waited"
+                )));
+            }
+            if !self.is_wanted() {
+                return Err(Failure::new(format!(
+                    "{NO_PLACE} `{name}`: nothing is left for it to do"
                 )));
             }
             let blocker = match self.places.look(self.place, self.asked)? {
@@ -1122,12 +1143,22 @@ mod tests {
 
     /// The processes that run, by pid, with their start times.
     #[derive(Default)]
-    struct Running(RefCell<BTreeMap<u32, String>>);
+    struct Running {
+        born: RefCell<BTreeMap<u32, String>>,
+        /// A process that ends when it was looked for this often.
+        last_looks: Cell<Option<(u32, usize)>>,
+    }
 
     impl Processes for Running {
         fn born(&self, pids: &[u32]) -> Option<BTreeMap<u32, String>> {
+            if let Some((pid, left)) = self.last_looks.get() {
+                self.last_looks.set(Some((pid, left.saturating_sub(1))));
+                if left == 0 {
+                    self.born.borrow_mut().remove(&pid);
+                }
+            }
             Some(
-                self.0
+                self.born
                     .borrow()
                     .iter()
                     .filter(|(pid, _)| pids.contains(pid))
@@ -1170,7 +1201,7 @@ mod tests {
         /// The same, with its own limit for a wait.
         fn process_that_waits(&self, pid: u32, checkout: &str, wait: Duration) -> TestPlaces<'_> {
             self.running
-                .0
+                .born
                 .borrow_mut()
                 .insert(pid, format!("start of {pid}"));
             Places::new(
@@ -1185,7 +1216,7 @@ mod tests {
         }
 
         fn ends(&self, pid: u32) {
-            self.running.0.borrow_mut().remove(&pid);
+            self.running.born.borrow_mut().remove(&pid);
         }
     }
 
@@ -1415,7 +1446,7 @@ mod tests {
         let list = read_list(&mac.files().list).expect("the list parses");
         assert!(list.entries.iter().all(|entry| entry.owner.pid == 2));
         mac.running
-            .0
+            .born
             .borrow_mut()
             .insert(1, "a later start".to_string());
         let list = List {
@@ -1511,6 +1542,33 @@ mod tests {
             b"",
             "the lock file stays empty"
         );
+    }
+
+    #[test]
+    fn a_wait_behind_a_run_ends_when_nothing_is_left_to_do() {
+        let mac = Mac::new();
+        let (a, b) = (mac.process(1, "/work/a"), mac.process(2, "/work/b"));
+        let holder = a.ask_at(Place::Shared, 10).expect("asks");
+        holder
+            .hold("vapor-vm-aaaaaaaa-run-1-1-shared")
+            .expect("the place is free");
+
+        // A run ends on its own, so nothing else ends this wait.
+        let claim = b.ask_at(Place::Shared, 20).expect("asks");
+        let waiting = look(&claim, "vapor-vm-bbbbbbbb-run-1-2-shared");
+        assert_eq!(waits(&waiting).ends, Ends::Alone);
+        assert!(claim.is_wanted());
+
+        // A wait that does not ask goes on until the other run ends, and then
+        // it gets the place: a red test, and none that hangs.
+        mac.running.last_looks.set(Some((1, 3)));
+        let claim = claim.while_wanted(&|| false);
+        assert!(!claim.is_wanted());
+        let failure = claim
+            .hold("vapor-vm-bbbbbbbb-run-1-2-shared")
+            .expect_err("nothing is left");
+        assert!(is_no_place(&failure), "{failure}");
+        assert!(failure.message.contains("nothing is left"), "{failure}");
     }
 
     #[test]

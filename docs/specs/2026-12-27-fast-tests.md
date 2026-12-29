@@ -82,8 +82,8 @@ Measured on 2026-12-27, unless a line says estimate.
    as long as most. The other tests go with Tier E2E (coordinator,
    2026-12-29). Two jobs of the same length were tried on the same day and
    taken back (below).
-3. **Tier VM.** Both guest places take shared scenarios (47 min,
-   estimate). Then the installed app on GitHub runners, when the trial
+3. **Tier VM.** Both guest places take shared scenarios (40.9 min,
+   measured). Then the installed app on GitHub runners, when the trial
    holds.
 4. **The long runs.** One build for each system. Short Mac jobs first.
    Soak cells of 15 min with new seeds, and one long cell. The tables and
@@ -128,8 +128,18 @@ Measured on 2026-12-27, unless a line says estimate.
   load. The scenarios with a disk image took 1.07 to 2.38 times as long, and
   single calls of macOS for a disk image took 21 to 124 s. None of 23 runs with
   the tests of the app before the scenarios was red by load, with the same 10
-  images at one time. By luck that happens in about one of 1,600 cases. Why
-  the tests of the app help is not known yet.
+  images at one time. By luck that happens in about one of 1,600 cases. The
+  change also made a volume in memory in that job and removed it before the
+  scenarios: five of the six runs had it. Which of the two is the cause is
+  not known yet.
+
+- **Tier VM in both guests to the end, 2026-12-29.** After the last fresh
+  guest a second shared guest starts in that place, and both take the next
+  scenario from one list. A full run took 40.9 minutes, 72.1 before, and 56.3
+  with this change alone. The rest is the message of the daemon (D8), with
+  which the scenarios no longer wait for the timer of the app. The two shared
+  guests ended within 12 seconds of each other. `./scripts/vm.sh --look` runs
+  the scenarios for a change of the look alone, in about 6 minutes.
 
 ### From push to green
 
@@ -140,13 +150,15 @@ Minutes, each for the last push of the pull request:
 | #370, before these changes | 29.9 | 29.7 | 0.2 | 39.3 |
 | #371, more scenarios at a time | 27.5 | 18.4 | 9.0 | 27.5 |
 | #378, two macOS test jobs | 21.7 | 14.2 | 7.3 | 30.6 |
+| #380, the app and a part of the daemon tests moved | 28.8 | 12.9 | 15.4 | 30.9 |
+| #391, both back | 14.6 | 13.3 | 0.8 | 30.7 |
 
-With a free Mac at once, #378 would be green after about 15 minutes. The
-account has five Macs for all pull requests.
+#391 found a free Mac almost at once. The account has five Macs for all pull
+requests, and on a busy day the wait for one of them is the longest part.
 
-`build` and `lint` stay two macOS jobs. Together they take 10.7 minutes,
-which is as long as the longest job is meant to be, and one job would save
-only its start of about 25 s. The Macs run out by minutes, not by jobs.
+`build` and `lint` stay two macOS jobs. Together they take 10.7 minutes, and
+one job would save only its start of about 25 s. The Macs run out by minutes,
+not by jobs.
 
 ## Verification
 
@@ -160,8 +172,9 @@ only its start of about 25 s. The Macs run out by minutes, not by jobs.
 
 ## Open points
 
-- Why the tests of the Mac app before the scenarios keep the disk images fast
-  on a Mac runner. With the answer the two macOS jobs can take the same time,
-  and a pull request about 11 minutes and not 14.
+- What makes the disk images of the scenarios slow on a Mac runner: the
+  missing tests of the Mac app before them, or the volume in memory. With the
+  answer the two macOS jobs can take the same time, and a pull request about 11
+  minutes and not 14.
 
 The goal for a release is about 95 minutes (estimate).
