@@ -174,6 +174,11 @@ impl DiskImage {
         let hdiutil_name = fs
             .hdiutil_name()
             .ok_or_else(|| Failure::new(format!("hdiutil makes no {fs:?}")))?;
+        // The spelling that `hdiutil info` has for it.
+        let image_path = match (image_path.parent(), image_path.file_name()) {
+            (Some(folder), Some(name)) => vapor_shared::paths::canonicalize(folder)?.join(name),
+            _ => image_path,
+        };
         // Another program of macOS can hold the disk of the new image for a
         // moment, as for a detach. Any other refusal is an error at once.
         for attempt in 1.. {
@@ -195,6 +200,9 @@ impl DiskImage {
                 break;
             }
             let refusal = String::from_utf8_lossy(&create.stderr).into_owned();
+            // The refused try can leave its disk attached, and the image of
+            // the next one has the same path.
+            Self::take_away(&image_path);
             if attempt == CREATE_TRIES || !refusal.contains("Resource busy") {
                 return Err(Failure::new(format!("hdiutil create failed: {refusal}")));
             }
@@ -209,8 +217,7 @@ impl DiskImage {
             return Err(failure);
         }
         let mut image = Self {
-            // The spelling that `hdiutil info` has for it.
-            image_path: vapor_shared::paths::canonicalize(&image_path)?,
+            image_path,
             mount_point,
             attached: false,
         };
@@ -306,7 +313,7 @@ impl DiskImage {
         // another spelling there, it would find no device, say nothing,
         // and leave the disk attached. The mount point is still the one
         // of this attach, so it takes the disk away here.
-        if self.device()?.is_none() {
+        if Self::device(&self.image_path)?.is_none() {
             run(Command::new("hdiutil")
                 .args(["detach", "-quiet", "-force"])
                 .arg(&self.mount_point))?;
@@ -331,10 +338,17 @@ impl DiskImage {
         if !self.attached {
             return;
         }
+        Self::take_away(&self.image_path);
+        self.attached = false;
+        let _ = vapor_platform::fs_ops::remove_empty_folder(&self.mount_point);
+    }
+
+    /// Detaches each disk that has the image `image`.
+    fn take_away(image: &Path) {
         // A daemon may still hold a file open for a moment; retry.
         for attempt in 0..=10 {
             let force = attempt == 10;
-            match self.try_detach(force) {
+            match Self::try_detach(image, force) {
                 Ok(true) => break,
                 Ok(false) => {}
                 Err(error) => println!("[e2e]   {error}"),
@@ -343,17 +357,15 @@ impl DiskImage {
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
         }
-        self.attached = false;
-        let _ = vapor_platform::fs_ops::remove_empty_folder(&self.mount_point);
     }
 
-    /// Detaches the image one time, and says whether it is detached now.
+    /// Detaches one disk of the image, and says whether none is left.
     /// Between two tries another scenario can attach a disk, so each one
     /// looks up the device. The mount point would not do: a scenario that
     /// fails can leave it under another path.
-    fn try_detach(&self, force: bool) -> Result<bool, Failure> {
+    fn try_detach(image: &Path, force: bool) -> Result<bool, Failure> {
         let _turn = one_at_a_time();
-        let Some(device) = self.device()? else {
+        let Some(device) = Self::device(image)? else {
             return Ok(true);
         };
         if cfg!(target_os = "linux") {
@@ -367,16 +379,16 @@ impl DiskImage {
             .args(force.then_some("-force"))
             .arg(device)
             .status()?;
-        Ok(detach.success())
+        Ok(detach.success() && Self::device(image)?.is_none())
     }
 
     /// The device that the image has now (`/dev/disk8`, `/dev/loop8`), or
     /// `None` when it is not attached.
-    fn device(&self) -> Result<Option<String>, Failure> {
+    fn device(image: &Path) -> Result<Option<String>, Failure> {
         if cfg!(target_os = "linux") {
             let devices = run(Command::new("losetup")
                 .args(["--noheadings", "--output", "NAME", "--associated"])
-                .arg(&self.image_path))?;
+                .arg(image))?;
             return Ok(devices.lines().next().map(|name| name.trim().to_owned()));
         }
         let info = Command::new("hdiutil").arg("info").output_in_turn()?;
@@ -387,7 +399,7 @@ impl DiskImage {
             )));
         }
         let info = String::from_utf8_lossy(&info.stdout);
-        Ok(device_of(&info, &self.image_path))
+        Ok(device_of(&info, image))
     }
 }
 
@@ -564,7 +576,7 @@ image-alias     : /sandbox/S96/disk.dmg
         };
         let pair = |round: u32| {
             let first = disk(&format!("first-{round}"));
-            let number = first.device().expect("a lookup");
+            let number = device(&first);
             assert!(number.is_some(), "the first disk is attached");
             // Something else takes the first disk away.
             let gone = Command::new("hdiutil")
@@ -574,7 +586,7 @@ image-alias     : /sandbox/S96/disk.dmg
                 .expect("hdiutil");
             assert!(gone.success(), "the first disk is detached");
             let second = disk(&format!("second-{round}"));
-            let same = second.device().expect("a lookup") == number;
+            let same = device(&second) == number;
             same.then_some((first, second, number))
         };
         // macOS attaches images of its own, and one of them can take the
@@ -583,7 +595,40 @@ image-alias     : /sandbox/S96/disk.dmg
             .find_map(pair)
             .expect("a disk with the number of the one before it");
         first.disconnect();
-        assert_eq!(second.device().expect("a lookup"), number);
+        assert_eq!(device(&second), number);
+    }
+
+    /// A try to make an image that macOS refused can leave its disk attached,
+    /// and the next image has the same path.
+    #[test]
+    fn a_detach_takes_every_disk_of_the_image() {
+        if DiskImage::blocker().is_some() {
+            return;
+        }
+        let program = std::env::current_exe().expect("this program");
+        let on_a_disk = program.parent().expect("its folder");
+        let directory = tempfile::tempdir_in(on_a_disk).expect("a temporary directory");
+        let make = || {
+            DiskImage::create(directory.path(), "card", 16, ImageFs::ExFat).expect("a disk image")
+        };
+        let mut refused = make();
+        refused.disconnect();
+        let left = Command::new("hdiutil")
+            .args(["attach", "-nomount", "-quiet"])
+            .arg(&refused.image_path)
+            .status()
+            .expect("hdiutil");
+        assert!(left.success(), "the disk of the refused try is attached");
+        std::fs::remove_file(&refused.image_path).expect("the image goes");
+        assert!(device(&refused).is_some(), "its disk stays");
+
+        let mut image = make();
+        image.disconnect();
+        assert_eq!(device(&image), None);
+    }
+
+    fn device(image: &DiskImage) -> Option<String> {
+        DiskImage::device(&image.image_path).expect("a lookup")
     }
 
     /// `true` and `false` stand in for a `sudo` that gives the rights and
