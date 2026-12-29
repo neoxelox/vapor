@@ -130,8 +130,24 @@ Measured on 2026-12-27, unless a line says estimate.
   the tests of the app before the scenarios was red by load, with the same 10
   images at one time. By luck that happens in about one of 1,600 cases. The
   change also made a volume in memory in that job and removed it before the
-  scenarios: five of the six runs had it. Which of the two is the cause is
-  not known yet.
+  scenarios: five of the six runs had it.
+
+  Then four starts of the scenarios were compared, one run each:
+
+  | Before the scenarios | Slowest `create` | Slowest `attach` | Calls over 5 s | Time of the run | Red by load |
+  |---|---|---|---|---|---|
+  | A volume in memory | 25.9 s | 7.3 s | 10 | 427 s | no |
+  | The tests of the app | 7.6 s | 13.7 s | 6 | 641 s | no |
+  | Nothing | 6.6 s | 4.6 s | 2 | 374 s | no |
+  | A pause of 135 s | 11.3 s | 10.5 s | 10 | 650 s | 5 scenarios |
+
+  Together with the runs before: five of nine runs without the tests of the app
+  were red by load, and none of 24 with them. So the order stays. It is not the
+  time that passes and not the volume in memory: the run with the pause had no
+  such volume. It is not the slow calls for disk images alone, because the
+  slowest call of these four runs was in a green one. So the harness gets no
+  limit for images. Why the tests of the app help is not known, and nobody
+  looks further.
 
 - **Tier VM in both guests to the end, 2026-12-29.** After the last fresh
   guest a second shared guest starts in that place, and both take the next
@@ -172,9 +188,7 @@ not by jobs.
 
 ## Open points
 
-- What makes the disk images of the scenarios slow on a Mac runner: the
-  missing tests of the Mac app before them, or the volume in memory. With the
-  answer the two macOS jobs can take the same time, and a pull request about 11
-  minutes and not 14.
+- Why the tests of the Mac app help the scenarios that follow them. Without an
+  answer the order stays, and a pull request takes about 14 minutes.
 
 The goal for a release is about 95 minutes (estimate).
