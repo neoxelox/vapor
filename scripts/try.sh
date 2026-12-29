@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
-# Runs a few tests or scenarios of a branch on a Linux machine of GitHub, and
-# prints only what is red. The branch needs no pull request, only a push.
+# Runs tests or scenarios of a branch on Linux and Windows machines of GitHub,
+# and prints only what is red. The branch needs no pull request, only a push.
 #
-#   ./scripts/try.sh --tests "waits:: the_end_of_the_pool"
+#   ./scripts/try.sh --changed --scenarios S137
+#   ./scripts/try.sh --tests "waits:: the_end_of_the_pool" --on windows
 #   ./scripts/try.sh --tests all --crates vapor-providers
 #   ./scripts/try.sh --scenarios S137,S208 --rounds 5 [<branch>]
 #
+#   --changed            clippy, and every test of what the branch changes, on
+#                        both systems: before the pull request opens
 #   --tests <names>      parts of the names of tests, or `all`
 #   --crates <names>     the crates of these tests (vapor-daemon)
-#   --scenarios <ids>    scenarios of Tier E2E
+#   --scenarios <ids>    scenarios of Tier E2E. They run on Linux only
+#   --on <system>        linux (without --changed), windows, or both
 #   --rounds <1 to 20>   how many times (1)
 #   <branch>             a branch on GitHub (the one of this checkout)
 #
@@ -42,7 +46,8 @@ check_what_runs() {
   read -r -a tests_list <<<"${tests//,/ }"
   read -r -a crates_list <<<"${crates//,/ }"
   read -r -a scenarios_list <<<"$(tr 'a-z,' 'A-Z ' <<<"$scenarios")"
-  [[ -n "${tests_list[*]-}${scenarios_list[*]-}" ]] || stop "name tests or scenarios: --tests, --scenarios"
+  [[ "$changed" == true || -n "${tests_list[*]-}${scenarios_list[*]-}" ]] ||
+    stop "say what to run: --changed, --tests, --scenarios"
   [[ -z "${tests_list[*]-}" || -n "${crates_list[*]-}" ]] || stop "--crates names no crate"
   [[ " ${tests_list[*]-} " != *" all "* || ${#tests_list[@]} -eq 1 ]] || stop "\`all\` stands alone"
   for name in ${scenarios_list[@]+"${scenarios_list[@]}"}; do
@@ -74,32 +79,43 @@ part() { # <round> <kind> <command>...
 
 job() {
   tests="${TRY_TESTS:-}" crates="${TRY_CRATES:-vapor-daemon}"
-  scenarios="${TRY_SCENARIOS:-}" rounds="${TRY_ROUNDS:-1}"
+  scenarios="${TRY_SCENARIOS:-}" rounds="${TRY_ROUNDS:-1}" changed="${TRY_CHANGED:-false}"
   check_what_runs
   logs="$(mktemp -d)"
   : >"$logs/ended"
   local round name known names=() ids=""
   # `run <crate>` runs nothing and is green for a crate that is not there.
-  known="$(grep -hm1 '^name = ' core/*/Cargo.toml tools/*/Cargo.toml)"
+  # The files of a Windows checkout have other line ends.
+  known="$(grep -hm1 '^name = ' core/*/Cargo.toml tools/*/Cargo.toml | tr -d '\r')"
   for name in "${crates_list[@]}"; do
     grep -qxF "name = \"$name\"" <<<"$known" || stop "no crate has the name $name"
   done
   [[ "${tests_list[*]-}" == all ]] || names=(-- ${tests_list[@]+"${tests_list[@]}"})
+  local run_tests=(./scripts/rust/test.sh run "${crates_list[@]}" ${names[@]+"${names[@]}"})
   # So the time of a round is the time of the tests.
-  if [[ -n "${tests_list[*]-}" ]]; then part 0 compile ./scripts/rust/test.sh build; fi
+  if [[ "$changed" == true ]]; then
+    tests_list=(all)
+    run_tests=(./scripts/test.sh --branch)
+    part 0 clippy ./scripts/rust/lint.sh clippy
+    part 0 compile ./scripts/test.sh --branch --no-run
+  elif [[ -n "${tests_list[*]-}" ]]; then
+    part 0 compile ./scripts/rust/test.sh build
+  fi
   ids="$(IFS=,; echo "${scenarios_list[*]-}")"
   for ((round = 1; round <= rounds; round++)); do
     # A program that does not compile has nothing to run.
     ! grep -qE $'^0\tcompile\t[^0]' "$logs/ended" || break
     if [[ -n "${tests_list[*]-}" ]]; then
-      part "$round" tests ./scripts/rust/test.sh run "${crates_list[@]}" ${names[@]+"${names[@]}"}
+      part "$round" tests "${run_tests[@]}"
     fi
     if [[ -n "$ids" ]]; then
       part "$round" scenarios ./scripts/e2e.sh --jobs 32 --only "$ids"
     fi
   done
-  python3 -I -c "$REPORT" "$logs" "$rounds" "$REPORT_BEGINS" "$REPORT_ENDS" \
-    "${tests_list[*]-}" "${scenarios_list[*]-}"
+  # From standard input: Git for Windows changes what looks like a path in the
+  # arguments of a program, and here only the first one is a path.
+  python3 -I -X utf8 - "$logs" "$rounds" "$REPORT_BEGINS" "$REPORT_ENDS" \
+    "${tests_list[*]-}" "${scenarios_list[*]-}" <<<"$REPORT"
 }
 
 REPORT='
@@ -128,12 +144,13 @@ def of_tests(text):
     results = RAN.findall(text)
     for name in dict.fromkeys([name for name, end in results if end == "FAILED"] + list(said)):
         yield name, said.get(name, [])
-    ran["tests"] = len(results)
+    scripts = re.findall(r"^\[test\] (scripts/tests/\S+) took ", text, re.M)
+    ran["tests"] = len(results) + len(scripts)
     ignored = re.findall(r"^test (\S+) \.\.\. (ignored.*)$", text, re.M)
     for name in tests:
-        if not results if name == "all" else not any(name in one for one, _ in results):
+        if not ran["tests"] if name == "all" else not any(name in one for one, _ in results):
             why = [f"{one}: {reason}" for one, reason in ignored if name in one]
-            yield name, why or ["no test of these crates with this name ran"]
+            yield name, why or ["no test ran" if name == "all" else "no test of these crates with this name ran"]
 
 def of_scenarios(text):
     ran["scenarios"] = len(re.findall(r"^\[e2e\] (?:PASS|KNOWN-GAP|FAIL|FIXED\?) ", text, re.M))
@@ -152,14 +169,22 @@ for line in (logs / "ended").read_text().splitlines():
     round_, kind, status, took = line.split("\t")
     text = (logs / f"{round_}-{kind}.log").read_text(errors="replace")
     text = re.sub(r"\x1b\[[0-9;]*m", "", text)
-    if kind != "compile":
+    if round_ == "0":
+        out.append(f"{kind}: {took} s")
+    else:
         seconds[kind].append(int(took))
     found = list({"tests": of_tests, "scenarios": of_scenarios}.get(kind, lambda _: [])(text))
     if status != "0" and not re.search(r" \.\.\. FAILED$|^\[e2e\] (FAIL|FIXED\?) ", text, re.M):
-        # The compiler, a crash, or the limit of time: the end of the log has it.
-        found.append((f"the {kind}" if kind != "compile" else "the compiler", text.splitlines()[-MOST:]))
+        # A crash or the limit of time: the end of the log has it. Of the
+        # compiler the first error counts, because the later ones can follow it.
+        lines = text.splitlines()
+        first = next((at for at, line in enumerate(lines) if line.startswith("error")), None)
+        if round_ != "0" or first is None:
+            first = -MOST
+        found.append(({"compile": "the compiler", "clippy": "clippy"}.get(kind, f"the {kind}"), lines[first:]))
     if found:
-        out.append(f"round {round_}, {kind}: red")
+        if round_ != "0":
+            out.append(f"round {round_}, {kind}: red")
     for name, lines in found:
         tell(name, lines)
 
@@ -171,7 +196,7 @@ for kind, asked in (("tests", tests), ("scenarios", scenarios)):
         out.append(f"RED: only {len(seconds[kind])} of {rounds} rounds of the {kind} ran")
         red[f"the rounds of the {kind}"] = int(rounds) - len(seconds[kind])
 for name, count in red.most_common():
-    out.append(f"red {count} of {rounds}: {name}")
+    out.append(f"red: {name}" if name in ("clippy", "the compiler") else f"red {count} of {rounds}: {name}")
 out.append("RED" if red else "GREEN")
 print("\n".join(out + [ends]))
 sys.exit(1 if red else 0)
@@ -180,12 +205,14 @@ sys.exit(1 if red else 0)
 # -- On the machine of the contributor --------------------------------------
 
 start() {
-  tests="" crates="vapor-daemon" scenarios="" rounds=1
-  local branch="" commit mark run="" try_again look answer="" log
+  tests="" crates="vapor-daemon" scenarios="" rounds=1 changed=false
+  local on="" systems system list="" named=false branch="" commit mark run="" try_again look answer="" log
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --tests | --crates | --scenarios | --rounds)
+      --changed) changed=true; shift ;;
+      --tests | --crates | --scenarios | --rounds | --on)
         [[ $# -gt 1 ]] || stop "$1 needs a value"
+        case "$1" in --tests | --crates) named=true ;; esac
         printf -v "${1#--}" '%s' "$2"
         shift 2
         ;;
@@ -199,6 +226,16 @@ start() {
     esac
   done
   check_what_runs
+  [[ "$changed" == false || "$named" == false ]] || stop "--changed finds the tests by itself"
+  case "${on:-$changed}" in
+    linux | false) systems=(ubuntu-latest) ;;
+    windows) systems=(windows-latest) ;;
+    both | true) systems=(ubuntu-latest windows-latest) ;;
+    *) stop "--on is linux, windows, or both" ;;
+  esac
+  [[ "$on" != windows || -z "${scenarios_list[*]-}" ]] || stop "the scenarios run on Linux only"
+  [[ "$on" != both || "$changed" == true || -n "${tests_list[*]-}" ]] || stop "the scenarios run on Linux only"
+  for system in "${systems[@]}"; do list+="${list:+,}\"$system\""; done
   cd "$ROOT_DIR"
   [[ -n "$branch" ]] || branch="$(git symbolic-ref --quiet --short HEAD)" ||
     stop "this checkout is on no branch: name the one on GitHub"
@@ -217,7 +254,7 @@ start() {
 
   mark="$(date +%s)-$RANDOM"
   gh workflow run try.yml --ref main -f commit="$commit" -f tests="$tests" -f crates="$crates" \
-    -f scenarios="$scenarios" -f rounds="$rounds" -f mark="$mark" >/dev/null
+    -f scenarios="$scenarios" -f rounds="$rounds" -f changed="$changed" -f systems="[$list]" -f mark="$mark" >/dev/null
   for try_again in 1 2 3 4 5 6; do
     sleep 5
     run="$(gh run list --workflow try.yml --limit 30 --json databaseId,displayTitle \
@@ -241,21 +278,31 @@ start() {
     sleep 20
     log="$(gh run view "$run" --log)" || log=""
   fi
-  python3 -I -c "$FILTER" "$REPORT_BEGINS" "$REPORT_ENDS" <<<"$log" ||
+  python3 -I -c "$FILTER" "$REPORT_BEGINS" "$REPORT_ENDS" "${systems[@]}" <<<"$log" ||
     stop "the run ended as ${answer#completed } with no report: gh run view $run --log" 1
   [[ "$answer" == "completed success" ]] || exit 1
 }
 
-# `gh` puts the job, the step, and the time before each line. A run with no
+# `gh` puts the job, the step, and the time before each line. A machine with no
 # report still has what the script and the workflow said.
 FILTER='
-import re, sys
-begins, ends = sys.argv[1:]
-lines = [re.sub(r"^\ufeff?\S+Z ", "", line.rstrip("\r\n").split("\t", 2)[-1]) for line in sys.stdin]
-if begins not in lines or ends not in lines:
-    print("\n".join(line for line in lines if line.startswith("[try] ")))
-    sys.exit(1)
-print("\n".join(lines[lines.index(begins) + 1 : lines.index(ends)]))
+import collections, re, sys
+begins, ends, *systems = sys.argv[1:]
+said, missing = collections.defaultdict(list), False
+for line in sys.stdin:
+    job, _, text = (line.rstrip("\r\n").split("\t", 2) + ["", ""])[:3]
+    said[job].append(re.sub(r"^\ufeff?\S+Z ", "", text))
+for system in systems:
+    lines = said[f"try ({system})"]
+    if len(systems) > 1:
+        print(f"-- {system}")
+    if begins in lines and ends in lines:
+        lines = lines[lines.index(begins) + 1 : lines.index(ends)]
+    else:
+        lines = [line for line in lines if line.startswith("[try] ")] + [f"[try] no report of {system}"]
+        missing = True
+    print("\n".join(lines))
+sys.exit(1 if missing else 0)
 '
 
 if [[ "${1:-}" == job ]]; then job; else start "$@"; fi
