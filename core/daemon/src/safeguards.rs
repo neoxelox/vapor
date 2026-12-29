@@ -38,11 +38,10 @@ pub enum IntentSource {
     ReconcileBacklog,
 }
 
-/// Rank for `ReconcileSubtree` control intents: first. Leasing one is
-/// cheap (it only hands the walk to the reconcile controller, which
-/// itself defers until Idle) and the startup reconstruction
-/// barrier depends on the whole-scope reconcile leasing ahead of any
-/// recovered file intents.
+/// Rank for `ReconcileSubtree` control intents: first, and theirs alone.
+/// Scans have a lease of their own, which finds them by this rank
+/// (`DurableStateDb::lease_scan`): a scan with another one would stay in
+/// the queue for ever.
 pub const RECONCILE_INTENT_PRIORITY_RANK: u8 = 0;
 
 /// Fresh file intents rank `1 + class` (1..=5), preserving the

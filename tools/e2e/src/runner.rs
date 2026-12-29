@@ -437,10 +437,10 @@ pub fn run(options: &RunOptions) -> Result<RunReport, Failure> {
 /// with no record of an earlier one, as on a CI runner, starts with them,
 /// so that none of them starts last and keeps the run open alone. The first
 /// five need Google Drive.
-const LONGEST: [&str; 31] = [
+const LONGEST: [&str; 32] = [
     "S303", "S308", "S281", "S148", "S149", "S276", "S298", "S275", "S283", "S271", "S225", "S272",
     "S244", "S218", "S95", "S250", "S290", "S268", "S270", "S249", "S252", "S305", "S123", "S98",
-    "S224", "S192", "S274", "S122", "S234", "S150", "S245",
+    "S224", "S192", "S274", "S122", "S234", "S321", "S150", "S245",
 ];
 
 /// How many seconds make a scenario one of [`LONGEST`].

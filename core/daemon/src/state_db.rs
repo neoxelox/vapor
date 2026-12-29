@@ -1250,7 +1250,7 @@ impl DurableStateDb {
         now: SystemTime,
     ) -> Result<Option<DurableIntentRecord>, StateDbError> {
         Ok(self
-            .lease_ready_batch(now, 1, SystemTime::UNIX_EPOCH)?
+            .lease_due(now, 1, SystemTime::UNIX_EPOCH, true)?
             .into_iter()
             .next())
     }
@@ -1278,7 +1278,76 @@ impl DurableStateDb {
             .transpose()
     }
 
-    /// Leases up to `limit` due intents in lease order: rank, then
+    /// Leases the scan that is due first. With `of_the_walk`, only that
+    /// row: a walk is in memory, and every other scan waits for its end.
+    pub fn lease_scan(
+        &mut self,
+        now: SystemTime,
+        of_the_walk: Option<i64>,
+    ) -> Result<Option<DurableIntentRecord>, StateDbError> {
+        // The rank is that of every scan. With it, the index finds the
+        // scans among the many rows that can be due.
+        let row = self
+            .connection
+            .prepare_cached(&format!(
+                "UPDATE queue_intents SET state = ?1, leased_at_ms = ?2
+                 WHERE id = (SELECT id FROM queue_intents
+                             WHERE state = ?3 AND priority_rank = ?4 AND kind = ?5
+                               AND available_at_ms <= ?2 AND (?6 IS NULL OR id = ?6)
+                             ORDER BY available_at_ms ASC, id ASC
+                             LIMIT 1)
+                 RETURNING {INTENT_COLUMNS}"
+            ))?
+            .query_row(
+                params![
+                    STATE_LEASED,
+                    system_time_to_millis(now)?,
+                    STATE_PENDING,
+                    i64::from(crate::safeguards::RECONCILE_INTENT_PRIORITY_RANK),
+                    intent_kind_label(PendingIntentKind::ReconcileSubtree),
+                    of_the_walk,
+                ],
+                intent_from_row,
+            )
+            .optional()?;
+        row.map(raw_intent_to_record).transpose()
+    }
+
+    /// Ends the scans that wait in the queue and that `goes` names.
+    /// Returns how many.
+    pub fn end_waiting_scans(
+        &mut self,
+        goes: impl Fn(&Path) -> bool,
+    ) -> Result<usize, StateDbError> {
+        let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
+        let waiting: Vec<(i64, String)> = transaction
+            .prepare_cached(
+                "SELECT id, path_text FROM queue_intents
+                 WHERE state = ?1 AND priority_rank = ?2 AND kind = ?3",
+            )?
+            .query_map(
+                params![
+                    STATE_PENDING,
+                    i64::from(crate::safeguards::RECONCILE_INTENT_PRIORITY_RANK),
+                    intent_kind_label(PendingIntentKind::ReconcileSubtree),
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .collect::<Result<_, _>>()?;
+        let mut ended = 0;
+        for (id, path_text) in waiting {
+            if goes(&path_from_text(path_text)) {
+                ended += transaction
+                    .prepare_cached("DELETE FROM queue_intents WHERE id = ?1")?
+                    .execute(params![id])?;
+            }
+        }
+        transaction.commit()?;
+        Ok(ended)
+    }
+
+    /// Leases up to `limit` due intents that are no scan
+    /// ([`Self::lease_scan`]) in lease order: rank, then
     /// readiness, then id. A deletion that waits for a transfer of its
     /// size, or for a walk that runs, takes only the places that the
     /// other due intents leave, until its wait ends. Each planning of it holds it again, and with
@@ -1299,6 +1368,16 @@ impl DurableStateDb {
         now: SystemTime,
         limit: usize,
         syncing_since: SystemTime,
+    ) -> Result<Vec<DurableIntentRecord>, StateDbError> {
+        self.lease_due(now, limit, syncing_since, false)
+    }
+
+    fn lease_due(
+        &mut self,
+        now: SystemTime,
+        limit: usize,
+        syncing_since: SystemTime,
+        scans_too: bool,
     ) -> Result<Vec<DurableIntentRecord>, StateDbError> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -1321,7 +1400,7 @@ impl DurableStateDb {
                          AND MAX(enqueued_at_ms, ?6) > ?7)
                         OR (COALESCE(last_error, '') IN (?9, ?10, ?11) AND available_at_ms > ?7)
                  FROM queue_intents
-                 WHERE state = ?1 AND available_at_ms <= ?2
+                 WHERE state = ?1 AND available_at_ms <= ?2 AND (?12 OR kind <> ?13)
                  ORDER BY priority_rank ASC, available_at_ms ASC, id ASC",
             )?;
             let mut rows = statement.query(params![
@@ -1336,6 +1415,8 @@ impl DurableStateDb {
                 sanitize_persisted_error(constants::engine::DOWNLOAD_FOLDER_WAIT_REASON),
                 sanitize_persisted_error(constants::engine::FOLDER_NEWS_WAIT_REASON),
                 sanitize_persisted_error(constants::engine::FOLDER_RENAME_WAIT_REASON),
+                scans_too,
+                intent_kind_label(PendingIntentKind::ReconcileSubtree),
             ])?;
             while ids.len() < limit
                 && let Some(row) = rows.next()?
@@ -10039,6 +10120,51 @@ mod tests {
                 "the wait counts from the start of the sync when that is later"
             );
         }
+    }
+
+    #[test]
+    fn the_lease_of_scans_finds_each_scan_whatever_wrote_its_row() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut db = DurableStateDb::open(temp_dir.path().join("vapor.sqlite")).expect("open");
+        let scan = PendingIntentKind::ReconcileSubtree;
+        let now = timestamp_ms(1_000);
+        let root = Path::new("/watch");
+        use crate::safeguards::IntentSource::{Fresh, ReconcileBacklog};
+        // The names of the folders have other ranks as names of files.
+        for name in ["src", "Cargo.lock", "package.json", "main.rs"] {
+            let row = |place: &str| (root.join(place).join(name), scan, now);
+            for (place, first, second) in [
+                ("fresh", Fresh, None),
+                ("backlog", ReconcileBacklog, None),
+                ("fresh-then-backlog", Fresh, Some(ReconcileBacklog)),
+                ("backlog-then-fresh", ReconcileBacklog, Some(Fresh)),
+            ] {
+                for source in [Some(first), second].into_iter().flatten() {
+                    db.enqueue_intents_coalesced(&[row(place)], source)
+                        .expect("queue");
+                }
+            }
+            db.enqueue_intent(&row("alone").0, scan, now)
+                .expect("queue");
+            db.enqueue_startup_reconcile_intent(&row("start").0, now)
+                .expect("queue");
+            db.queue_walk_that_waits(&row("waits").0, "a reason", now)
+                .expect("queue");
+        }
+        // One that failed, and one that gave way to a new request.
+        let leased = db.lease_scan(now, None).expect("lease").expect("a scan");
+        db.schedule_retry(leased.id, RetryFailureKind::Transient, "no answer", now)
+            .expect("retry");
+        let leased = db.lease_scan(now, None).expect("lease").expect("a scan");
+        db.enqueue_intents_coalesced(&[(leased.path, scan, now)], ReconcileBacklog)
+            .expect("queue");
+        assert!(db.hand_over_leased_to_queued(leased.id).expect("hand over"));
+
+        let queued = db.queue_depth().expect("depth");
+        assert_eq!(queued, 4 * 7);
+        let later = timestamp_ms(60_000);
+        let leased = std::iter::from_fn(|| db.lease_scan(later, None).expect("lease")).count();
+        assert_eq!(leased, queued);
     }
 
     #[test]

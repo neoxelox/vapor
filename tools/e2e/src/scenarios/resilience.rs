@@ -18,7 +18,7 @@ use crate::scenario::{
     CONVERGE_TIMEOUT, Ctx, Expect, SETTLE_QUIET, Scenario, conflict_copy_exists, read_string,
     write_file,
 };
-use crate::scenarios::cli::{answer_with_its_mark, refusal_code};
+use crate::scenarios::cli::{answer_with_its_mark, refusal_code, write_throttle_inputs};
 use crate::scenarios::sync::{set_mode, start_primary};
 use crate::wait;
 use crate::{Failure, ensure};
@@ -321,6 +321,19 @@ pub fn scenarios() -> Vec<Scenario> {
             ],
             expect: Expect::Pass,
             run: scan_goes_on_past_a_cloud_folder,
+        },
+        Scenario {
+            id: "S321",
+            name: "uploads-go-on-behind-scans",
+            proves: "with a user at the device, a long scan of everything runs and a hundred scans of single folders wait for it: each file that is saved meanwhile still goes up at once, and each scan ends once its folder can be listed",
+            needs: &[
+                Need::NativeWatcher,
+                Need::Filesystem,
+                Need::Unix,
+                Need::PosixMode,
+            ],
+            expect: Expect::Pass,
+            run: uploads_go_on_behind_scans,
         },
         Scenario {
             id: "S35",
@@ -2909,6 +2922,84 @@ fn scan_goes_on_past_a_cloud_folder(ctx: &mut Ctx) -> Result<(), Failure> {
         "the log does not say that the folder is back"
     );
     Ok(())
+}
+
+fn uploads_go_on_behind_scans(ctx: &mut Ctx) -> Result<(), Failure> {
+    const LOCKED: usize = 100;
+    const SCANS: &str = "SELECT COUNT(*) FROM queue_intents WHERE kind = 'reconcile_subtree'";
+    let inputs_path = ctx.sandbox.root.join("throttle-inputs.json");
+    ctx.primary.extra_env.insert(
+        constants::env::VAPOR_THROTTLE_INPUTS.to_string(),
+        format!(
+            "{}{}",
+            constants::engine::THROTTLE_INPUTS_FILE_PREFIX,
+            inputs_path.display()
+        ),
+    );
+    let home = ctx.primary.clone();
+    ctx.register_home(home.clone());
+
+    // The walk goes through the names in order. A folder that can be
+    // listed follows each one that cannot: two faults in a row stop it.
+    let locked: Vec<String> = (0..LOCKED).map(|n| format!("a{n:03}")).collect();
+    let open = locked.iter().map(|name| format!("{name}-open"));
+    let tree = (0..1_500).map(|n| format!("t/{:02}/{:02}", n / 50, n % 50));
+    for folder in locked.iter().cloned().chain(open).chain(tree) {
+        fs::create_dir_all(home.local.join(&folder))?;
+        fs::create_dir_all(home.cloud.join(&folder))?;
+    }
+    start_primary(ctx)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let mut locks = Vec::new();
+    for name in &locked {
+        let folder = home.cloud.join(name);
+        set_mode(&folder, 0o000)?;
+        locks.push(LockedFolder(folder));
+    }
+    if fs::read_dir(&locks[0].0).is_ok() {
+        ctx.note("permissions do not stop this user: each folder can be listed");
+        drop(locks);
+        ctx.cli().reconcile()?;
+        return ctx.settle(CONVERGE_TIMEOUT);
+    }
+
+    let at_the_device = vapor_shared::ThrottleInputs {
+        user_active: true,
+        ..vapor_shared::ThrottleInputs::default()
+    };
+    write_throttle_inputs(&inputs_path, at_the_device)?;
+    let cli = ctx.cli();
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the state of a user at the device",
+        || {
+            cli.status()
+                .is_some_and(|status| status.throttle.state == "throttled")
+        },
+    )?;
+    cli.reconcile()?;
+    let waiting = || ctx.db().scalar_i64(SCANS).unwrap_or(0);
+    let many = LOCKED as i64 * 9 / 10;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the scans of the folders to wait", || {
+        waiting() >= many
+    })?;
+    for number in 0..5 {
+        let name = format!("saved-{number}.txt");
+        write_file(&home.local.join(&name), "saved while scans wait\n")?;
+        ctx.wait_same_content(
+            &home.local.join(&name),
+            &home.cloud.join(&name),
+            Duration::from_secs(15),
+        )?;
+        let left = waiting();
+        ensure!(left >= many, "only {left} scans still wait for {name}");
+    }
+
+    drop(locks);
+    write_throttle_inputs(&inputs_path, vapor_shared::ThrottleInputs::default())?;
+    cli.reconcile()?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "each scan to end", || waiting() == 0)?;
+    ctx.settle(CONVERGE_TIMEOUT)
 }
 
 fn vapord_binary(ctx: &mut Ctx) -> Result<(), Failure> {
