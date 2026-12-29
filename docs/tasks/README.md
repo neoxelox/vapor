@@ -93,8 +93,7 @@ to develop and to release. Updates from inside Vapor (`core.md` P-345) come in
 `1.0.0-alpha.4` (owner, 2026-12-29).
 
 0. The tests, the pull requests, and the releases take too long: `core.md`
-   TR-38. It starts with a design together with the owner, as soon as
-   possible.
+   TR-38. The owner decided its first round on 2026-12-29.
 1. Before the next release: `core.md` P-341 (an update keeps everything).
    With the same weight: git repositories stay whole, on the device and in
    the cloud (P-346, its proof TR-39, and P-347).
@@ -109,7 +108,7 @@ to develop and to release. Updates from inside Vapor (`core.md` P-345) come in
 5. For the owner to decide before a build: `core.md` P-337.
 6. For the owner to do: `core.md` D-3, the review of the root `README.md`.
 
-P-343 is small and goes with any of them.
+P-343 and P-348 are small and go with any of them.
 P-345 is the main work of the version after.
 
 ### Before the next wave: follow-ups of the 2026-11-14 review
