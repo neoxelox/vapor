@@ -272,11 +272,14 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   - `bytesLeft` counts the files whose size is known and whose last try did
     not fail. A transfer that runs counts with what it has left.
   - `secondsLeft` is the time at the speed of the last 5 minutes. It is
-    absent while `counting`, in the first minute, and while nothing moves.
+    absent while `counting`, in the first minute, while nothing moves, and
+    while a full cloud or a full device holds files back.
   - `stillSinceMs` and `stillReason` come when files wait and no file ended
     and no byte moved for 3 minutes (`SYNC_STANDS_STILL_SECONDS`): since
     when, and what holds the profile, or else the error that most of the
-    waiting files have. They go with the next byte.
+    waiting files have. They go with the next byte. They come too when no
+    file waits and a scan stands still, because somebody stopped it or it
+    waits for its next try.
   - `first: true` is the first sync of the profile, from its first contact
     until nothing waits that goes on by itself, after a whole scan. Then
     `done` is each file in the sync index, and `files` is these and the

@@ -784,7 +784,7 @@ extension ProfileStatusSnapshot {
     unreadRules: UInt64? = 0, cloudIsUnreachable: Bool? = false,
     firstBlockedFile: BlockedFile? = nil, decisions: UInt64 = 0,
     decisionsRevision: UInt64 = 0,
-    signInRequired: Bool = false, mirror: MirrorCounts = .none
+    signInRequired: Bool = false, mirror: MirrorCounts = .none, round: SyncRound? = nil
   ) -> ProfileStatusSnapshot {
     ProfileStatusSnapshot(
       id: id, name: name, provider: provider, runState: runState, runReason: runReason,
@@ -792,6 +792,7 @@ extension ProfileStatusSnapshot {
       failed: failed, blocked: blocked, unreadRules: unreadRules,
       cloudIsUnreachable: cloudIsUnreachable,
       firstBlockedFile: firstBlockedFile, decisions: decisions,
-      decisionsRevision: decisionsRevision, signInRequired: signInRequired, mirror: mirror)
+      decisionsRevision: decisionsRevision, signInRequired: signInRequired, mirror: mirror,
+      round: round)
   }
 }

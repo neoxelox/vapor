@@ -289,6 +289,19 @@ public enum VaporConstants {
     public static let enabled = "enabled"
   }
 
+  /// How the reason of a wait starts that only more room ends. Mirrors
+  /// `DEVICE_FULL_WAIT_PREFIX` and `DEVICE_FULL_WRITE_WAIT_PREFIX` of
+  /// `core/shared/src/constants.rs` per AGENTS.md §8.6.
+  public enum WaitReason {
+    /// How the reason of a profile starts that waits for room which the user
+    /// has to make. Mirrors `UPLOADS_WAIT_PREFIX` and `DOWNLOADS_WAIT_PREFIX`.
+    public static let uploads = "uploads wait: "
+    public static let downloads = "downloads wait: "
+    public static let deviceFull = [
+      "waits for room on this device: ", "found no room on this device as it wrote: ",
+    ]
+  }
+
   /// Values `vapor … --json` prints. Every value is kebab-case and every
   /// key camelCase. Mirrors the `run_state`, `throttle_state`,
   /// `reconcile_state`, `decision`, and `service` modules of

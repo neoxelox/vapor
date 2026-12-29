@@ -22,6 +22,9 @@ struct MenuPanelView: View {
 
   /// The control under the arrow keys.
   @State private var marked: MenuPanelControl?
+  /// Files synced while the window is open. The list then has room for all of
+  /// its rows, so that no button moves under the pointer.
+  @State private var keepsRoom = false
   @FocusState private var hasFocus: Bool
 
   static let width: CGFloat = 330
@@ -71,6 +74,10 @@ struct MenuPanelView: View {
     .onChange(of: isOpen, initial: true) {
       marked = nil
       hasFocus = isOpen
+      keepsRoom = isOpen && viewModel.menuState.filesMove
+    }
+    .onChange(of: viewModel.menuState.filesMove) { _, move in
+      keepsRoom = isOpen && (keepsRoom || move)
     }
     .accessibilityElement(children: .contain)
     .accessibilityLabel(viewModel.localized("app_title"))
@@ -192,7 +199,9 @@ struct MenuPanelView: View {
   /// button on it the whole card does.
   @ViewBuilder private func state(_ content: MenuContent) -> some View {
     let status = content.items[.status]
-    if let action = content.items[.stateAction] {
+    if let round = content.round {
+      runningSync(round, status, content)
+    } else if let action = content.items[.stateAction] {
       VStack(spacing: Design.Space.medium) {
         headline(status) { $0.contentShape(Rectangle()) }
           .buttonStyle(.plain)
@@ -217,6 +226,42 @@ struct MenuPanelView: View {
     }
   }
 
+  /// The numbers of a sync, and under them what waits next to it.
+  @ViewBuilder private func runningSync(
+    _ round: SyncRound, _ status: MenuContent.Item?, _ content: MenuContent
+  ) -> some View {
+    if let waiting = content.waiting {
+      VStack(spacing: Design.Space.medium) {
+        headline(status) { $0.contentShape(Rectangle()) }
+          .buttonStyle(.plain)
+        if let share = round.share {
+          GlassProgressBar(share: share, isSeen: isOpen)
+        }
+        GlassLine(
+          text: waiting.text, isTinted: waiting.isQuestion, identifier: AccessibilityID.menuWaiting
+        ) {
+          Button(waiting.button) { choose(.stateAction) }
+            .disabled(content.items[.stateAction]?.isEnabled != true)
+            .keyMark(marked == .item(.stateAction), radius: Design.Size.button / 2)
+            .accessibilityIdentifier(AccessibilityID.MenuItem.stateAction.rawValue)
+        }
+      }
+      .padding(Design.Space.medium)
+      .tile()
+    } else {
+      headline(status) { words in
+        VStack(spacing: Design.Space.medium) {
+          words
+          if let share = round.share {
+            GlassProgressBar(share: share, isSeen: isOpen)
+          }
+        }
+        .padding(Design.Space.medium)
+      }
+      .buttonStyle(.card)
+    }
+  }
+
   /// The state in one sentence.
   private func spoken(_ status: MenuContent.Item?) -> String {
     Headline(title: status?.title ?? "", detail: status?.detail).spoken
@@ -235,11 +280,13 @@ struct MenuPanelView: View {
               mood: viewModel.markMood(of: viewModel.menuState), width: Self.mark,
               isOnScreen: isOpen
             )
+            .standsNextToWords()
             .allowsHitTesting(false)
             VStack(alignment: .leading, spacing: 1) {
               Text(status?.title ?? "")
                 .font(.system(size: 17, weight: .semibold))
                 .tracking(-0.3)
+                .monospacedDigit()
               if let detail = status?.detail {
                 Text(detail)
                   .font(Design.Font.tileDetail)
@@ -282,7 +329,7 @@ struct MenuPanelView: View {
 
   @ViewBuilder private var files: some View {
     let recent = viewModel.menuFiles
-    if !recent.isEmpty {
+    if !recent.isEmpty || keepsRoom {
       VStack(alignment: .leading, spacing: 0) {
         Text(viewModel.localized("home_recent"))
           .font(Design.Font.tileTitle)
@@ -308,12 +355,34 @@ struct MenuPanelView: View {
             .accessibilityElement(children: .combine)
           }
         }
+        if keepsRoom {
+          room(after: recent.count)
+        }
       }
+      .frame(maxWidth: .infinity, alignment: .leading)
       .padding(.horizontal, Design.Space.medium)
       .padding(.top, Design.Space.medium)
       .padding(.bottom, Design.Space.tight)
       .tile()
     }
+  }
+
+  /// The rows that are still free. While files are on their way, they have the
+  /// shape of a file.
+  private func room(after count: Int) -> some View {
+    VStack(spacing: 0) {
+      ForEach(Array(count..<max(count, AppShellViewModel.menuFileCount)), id: \.self) { index in
+        ZStack {
+          if viewModel.menuState.expectsFiles {
+            WaitingFileRow(index: index)
+          }
+        }
+        .frame(height: Design.Size.row)
+        .frame(maxWidth: .infinity, alignment: .leading)
+      }
+    }
+    .breathes(isOpen && viewModel.menuState.expectsFiles)
+    .accessibilityHidden(true)
   }
 
   private func footer(_ content: MenuContent) -> some View {
@@ -333,7 +402,7 @@ struct MenuPanelView: View {
       .accessibilityLabel(title)
       .accessibilityIdentifier(AccessibilityID.MenuItem.openVapor.rawValue)
       Group {
-        if content.items[.stateAction] == nil {
+        if content.items[.stateAction] == nil || content.waiting != nil {
           open.buttonStyle(.vaporProminent)
         } else {
           open.buttonStyle(.vapor)
@@ -395,7 +464,8 @@ struct MenuPanelView: View {
         choose(id)
       }
     case nil:
-      choose(content.items[.stateAction] == nil ? .openVapor : .stateAction)
+      choose(
+        content.items[.stateAction] == nil || content.waiting != nil ? .openVapor : .stateAction)
     }
     return .handled
   }
@@ -412,19 +482,14 @@ private struct WaitingCard: View {
   let form: Form
   /// Somebody looks.
   let moves: Bool
-  @Environment(\.accessibilityReduceMotion) private var reducesMotion
-  @State private var isFaint = false
-
-  /// It stands out from the glass by the same step in both themes.
-  private static let ink = Color.vaporIcon.opacity(0.16)
 
   var body: some View {
-    let breathes = moves && !reducesMotion
     Group {
       switch form {
       case .state:
         HStack(spacing: Design.Space.medium) {
           VaporMark(mood: .off, width: MenuPanelView.mark, isOnScreen: false)
+            .standsNextToWords()
           words(130, 170, height: 13)
         }
       case .files:
@@ -436,11 +501,7 @@ private struct WaitingCard: View {
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
-    .opacity(isFaint ? 0.4 : 1)
-    .animation(
-      breathes ? .easeInOut(duration: 1.1).repeatForever(autoreverses: true) : nil, value: isFaint
-    )
-    .onChange(of: breathes, initial: true) { isFaint = breathes }
+    .breathes(moves)
     .padding(Design.Space.medium)
     .tile()
   }
@@ -448,7 +509,7 @@ private struct WaitingCard: View {
   private func row(_ name: CGFloat, _ detail: CGFloat) -> some View {
     HStack(spacing: Design.Space.medium) {
       squircle(Design.Radius.small)
-        .fill(Self.ink)
+        .fill(Color.vaporWaiting)
         .frame(width: 22, height: 27)
       words(name, detail, height: 10)
     }
@@ -463,7 +524,7 @@ private struct WaitingCard: View {
 
   private func bar(_ width: CGFloat, height: CGFloat = 9) -> some View {
     Capsule(style: .continuous)
-      .fill(Self.ink)
+      .fill(Color.vaporWaiting)
       .frame(width: width, height: height)
   }
 }

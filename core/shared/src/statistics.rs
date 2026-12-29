@@ -999,7 +999,7 @@ impl Period {
                 (
                     match files {
                         1 => "One file cannot be synced.".to_string(),
-                        _ => format!("{files} files cannot be synced."),
+                        _ => format!("{} files cannot be synced.", crate::count_text(files)),
                     },
                     Some(words::ACTION_OPEN_FILES),
                 )

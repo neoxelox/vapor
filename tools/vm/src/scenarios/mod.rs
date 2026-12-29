@@ -18,6 +18,7 @@ pub mod icon;
 pub mod install;
 pub mod keychain;
 pub mod login_item;
+pub mod long_sync;
 pub mod menu;
 pub mod messages;
 pub mod notifications;
@@ -70,6 +71,7 @@ pub fn all() -> Vec<Scenario> {
     list.extend(analytics::scenarios());
     list.extend(click::scenarios());
     list.extend(states::scenarios());
+    list.extend(long_sync::scenarios());
     list.extend(menu::scenarios());
     list.extend(messages::scenarios());
     list.extend(notifications::scenarios());

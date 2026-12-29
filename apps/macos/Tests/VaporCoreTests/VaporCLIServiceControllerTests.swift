@@ -399,7 +399,10 @@ func daemonStatusDecodesEachProfileWithItsFirstBlockedFile() throws {
            "queued": 3, "failed": 1, "blocked": 0, "decisions": 2,
            "decisionsRevision": 1795364849500, "suspended": false},
           {"id": "work", "name": "Work", "provider": "gdrive",
-           "run": {"state": "running", "reason": ""}, "blocked": 2, "signInRequired": true},
+           "run": {"state": "running", "reason": ""}, "blocked": 2, "signInRequired": true,
+           "round": {"first": true, "files": 31310, "done": 1204, "counting": false,
+                     "bytesLeft": 9126805504, "secondsLeft": 5400,
+                     "stillSinceMs": 1795364849500, "stillReason": "the cloud is away"}},
           {"id": "held", "name": "Held", "provider": "gdrive",
            "run": {"state": "running", "reason": ""}, "blocked": 2, "unreadRules": 1,
            "cloudUnreachable": true}
@@ -419,7 +422,11 @@ func daemonStatusDecodesEachProfileWithItsFirstBlockedFile() throws {
       ProfileStatusSnapshot(
         id: "work", name: "Work", provider: "gdrive", runState: "running", blocked: 2,
         firstBlockedFile: BlockedFile(path: "/w/a.md", reason: "permission denied"),
-        signInRequired: true),
+        signInRequired: true,
+        round: SyncRound(
+          files: 31_310, done: 1_204, bytesLeft: 9_126_805_504, secondsLeft: 5_400,
+          stillSince: Date(timeIntervalSince1970: 1_795_364_849.5),
+          stillReason: "the cloud is away")),
       ProfileStatusSnapshot(
         id: "held", name: "Held", provider: "gdrive", runState: "running", blocked: 2,
         unreadRules: 1, cloudIsUnreachable: true,

@@ -30,6 +30,8 @@ struct HomeView: View {
   private var page: some View {
     let recent = viewModel.recentFiles(limit: RecentTile.shownFiles)
     let today = viewModel.today
+    // Nothing synced yet, and the first files are on their way.
+    let waits = recent.isEmpty && viewModel.homeState.expectsFiles
     // With no profile the large tile is alone.
     let hasLowerRow = viewModel.selectedProfile != nil
     return VStack(spacing: 0) {
@@ -42,14 +44,18 @@ struct HomeView: View {
         }
         if let today {
           TodayTile(viewModel: viewModel, files: today)
-            .cell(column: 0, row: 1, columns: recent.isEmpty ? 3 : 1)
+            .cell(column: 0, row: 1, columns: recent.isEmpty && !waits ? 3 : 1)
+        } else if waits {
+          WaitingTodayTile(viewModel: viewModel, isOnScreen: isOnScreen)
+            .cell(column: 0, row: 1, columns: 1)
         }
-        if !recent.isEmpty {
-          RecentTile(viewModel: viewModel, files: recent)
-            .cell(column: today == nil ? 0 : 1, row: 1, columns: today == nil ? 3 : 2)
+        if !recent.isEmpty || waits {
+          let isAlone = today == nil && !waits
+          RecentTile(viewModel: viewModel, files: recent, isOnScreen: isOnScreen)
+            .cell(column: isAlone ? 0 : 1, row: 1, columns: isAlone ? 3 : 2)
         }
         // Right after a start the daemon has no file to list.
-        if recent.isEmpty, today == nil, let profile = viewModel.selectedProfile {
+        if recent.isEmpty, today == nil, !waits, let profile = viewModel.selectedProfile {
           FirstFileTile(viewModel: viewModel, profile: profile)
             .cell(column: 0, row: 1, columns: 3)
         }

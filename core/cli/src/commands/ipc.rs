@@ -239,10 +239,12 @@ fn round_words(round: &vapor_ipc::SyncRoundStatus, now_ms: u64) -> String {
             vapor_shared::size_text(round.bytes_left)
         ));
     }
+    // Nobody knows it to a second.
     if let Some(seconds) = round.seconds_left {
+        let minutes = ((seconds + 30) / 60).max(1);
         words.push_str(&format!(
             ", about {}",
-            vapor_shared::duration_text(Duration::from_secs(seconds))
+            vapor_shared::duration_text(Duration::from_secs(minutes * 60))
         ));
     }
     if let Some(since_ms) = round.still_since_ms {
@@ -1274,6 +1276,8 @@ mod tests {
         let words = round_words(&round, 0);
         assert_eq!(words, "1,204 file(s) done, 31,310 found so far");
         round.counting = false;
+        round.seconds_left = Some(20 * 60 + 28);
+        assert!(round_words(&round, 0).ends_with(" left, about 20 min"));
         round.seconds_left = Some(7_200);
         let words = round_words(&round, 0);
         assert_eq!(

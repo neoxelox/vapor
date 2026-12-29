@@ -338,6 +338,41 @@ public struct AppShellState: Equatable, Codable, Sendable {
     return counts.contains(nil) ? nil : counts.compactMap { $0 }.reduce(0, +)
   }
 
+  /// The numbers of the sync that goes on in the profile that gives the
+  /// state, when they say more than the state alone. An error comes first.
+  public var round: SyncRound? {
+    switch syncState {
+    case .syncing, .throttled, .needsYou, .filesCannotSync: running.flatMap { $0.isLong ? $0 : nil }
+    case .error, .folderNotFound, .paused, .suspended, .checking, .idle, .notSetUp, .turnedOff,
+      .stopped:
+      nil
+    }
+  }
+
+  /// Files move between the two folders, also next to a question.
+  public var filesMove: Bool {
+    switch syncState {
+    case .syncing, .throttled: cause != .cloudIsAway && running?.stillSince == nil
+    case .needsYou, .filesCannotSync: running.map { $0.stillSince == nil } ?? false
+    case .error, .folderNotFound, .paused, .suspended, .checking, .idle, .notSetUp, .turnedOff,
+      .stopped:
+      false
+    }
+  }
+
+  /// Files are on their way that no list has yet. Not so in a folder with no
+  /// file, which is scanned too.
+  public var expectsFiles: Bool {
+    filesMove && running.map { $0.done < $0.files } ?? false
+  }
+
+  /// The pause after repeated crashes is about the install, also when a daemon
+  /// that somebody started by hand answers.
+  private var running: SyncRound? {
+    crashLoopPaused
+      ? nil : worstProfile.flatMap { $0.syncState == syncState ? $0.round : nil }
+  }
+
   /// There is a daemon to ask and a profile to sync.
   public var canSync: Bool {
     daemonIsReachable && !profiles.isEmpty

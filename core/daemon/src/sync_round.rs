@@ -52,6 +52,12 @@ pub struct Work {
     pub moved: u64,
     /// How far the first sync of the profile is, while it is not over.
     pub first: Option<FirstSyncCount>,
+    /// The scan of [`Self::scans`] does not run: it was stopped, or it waits
+    /// outside the queue. It finds nothing before it goes on.
+    pub scan_stands: bool,
+    /// Uploads or downloads wait for room that somebody has to make, so
+    /// nobody knows when the sync ends.
+    pub waits_for_room: bool,
 }
 
 impl Work {
@@ -206,8 +212,9 @@ impl SyncRound {
             self.advanced_at = Some(now);
         }
         let moved = last.is_none_or(|last| last.done != done || last.moved != work.moved);
-        // A scan with no file to sync does not stand still.
-        if moved || work.goes_on() == 0 {
+        // A scan that runs does not stand still, also with no file to sync.
+        let waits = work.goes_on() > 0 || work.scan_stands;
+        if moved || !waits {
             round.moved_at = (now, at);
         }
         round.sample(Sample {
@@ -215,13 +222,12 @@ impl SyncRound {
             done,
             moved: work.moved,
         });
-        let seconds_left = if work.scans {
+        let seconds_left = if work.scans || work.waits_for_room {
             None
         } else {
             round.seconds_left(work.goes_on(), work.bytes_left)
         };
-        let stands_still =
-            work.goes_on() > 0 && now.saturating_duration_since(round.moved_at.0) >= STANDS_STILL;
+        let stands_still = waits && now.saturating_duration_since(round.moved_at.0) >= STANDS_STILL;
         // The first sync has numbers from its first moment.
         (files > 0 || work.first.is_some()).then(|| vapor_ipc::SyncRoundStatus {
             first: work.first.is_some(),
@@ -431,6 +437,46 @@ mod tests {
         assert_eq!(status.bytes_left, 300_000_000);
         assert_eq!(status.seconds_left, Some(300));
         assert_eq!(status.still_since_ms, None, "its bytes move");
+    }
+
+    /// The files that are left cannot sync, and the scan was stopped.
+    #[test]
+    fn a_scan_that_does_not_run_stands_still_and_one_that_runs_does_not() {
+        for scan_stands in [false, true] {
+            let mut fixture = Fixture::new();
+            fixture.comes(60, 1);
+            fixture.ends(20, 1);
+            fixture.work.queue.blocked = 40;
+            fixture.work.scans = true;
+            fixture.work.scan_stands = scan_stands;
+            fixture.after(0);
+            assert!(
+                fixture
+                    .after(179)
+                    .is_some_and(|status| status.still_since_ms.is_none())
+            );
+            let status = fixture.after(1).expect("a round");
+            assert_eq!(status.still_since_ms.is_some(), scan_stands);
+            assert!(status.counting);
+        }
+    }
+
+    #[test]
+    fn there_is_no_time_left_while_files_wait_for_room() {
+        let mut fixture = Fixture::new();
+        fixture.comes(2_000, 1);
+        fixture.after(0);
+        for _ in 0..100 {
+            fixture.ends(10, 1);
+            fixture.after(1);
+        }
+        fixture.work.waits_for_room = true;
+        let full = fixture.after(1).expect("a round");
+        assert_eq!((full.seconds_left, full.bytes_left), (None, 1_000));
+        // Somebody made room.
+        fixture.work.waits_for_room = false;
+        let status = fixture.after(1).expect("a round");
+        assert!(status.seconds_left.is_some());
     }
 
     /// An hour of a slow speed is not the speed of now.

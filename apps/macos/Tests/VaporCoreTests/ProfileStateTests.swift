@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 import VaporTestSupport
 
@@ -61,6 +62,105 @@ func aChangeThatFailedIsAnErrorThatDoesNotBorrowTheReasonOfAHealthyRun() {
   let failed = state(.sample(runReason: "watching /v", queued: 1, failed: 2))
   #expect(failed.syncState == .error)
   #expect(failed.reason?.hasPrefix("2 changes failed") == true)
+}
+
+/// The state of an install with this one profile.
+private func shown(
+  _ row: ProfileStatusSnapshot, throttle: String = "idle", questions: [OpenQuestion]? = [],
+  health: ServiceHealthOutcome = .running
+) -> AppShellState {
+  var state = AppShellState.initial
+  state.crashLoopPaused = health == .crashLoopPaused
+  state.showStates(
+    of: DaemonReading(
+      service: ServiceStatusSnapshot(health: health, autoLaunchEnabled: true),
+      status: .sample(throttleState: throttle, profiles: [row]),
+      questions: questions.map { OpenQuestionList(questions: $0) }),
+    copy: shippedCatalog)
+  return state
+}
+
+@Test
+func aSyncGoesOnNextToAQuestionAboutAFile() {
+  let long = SyncRound(files: 121_599, done: 78_204)
+  let file = question("conflict", scope: "path", "Which one stays?")
+  let asked = shown(.sample(queued: 40_000, decisions: 2, round: long), questions: [file, file])
+  #expect(asked.syncState == .needsYou)
+  #expect(asked.round == long)
+  #expect(asked.filesMove)
+  #expect(asked.worstProfile?.questionCount == 2)
+  #expect(shown(.sample(queued: 9, blocked: 3, round: long)).round == long)
+  #expect(shown(.sample(queued: 9, round: long), throttle: "throttled").round == long)
+
+  // What holds the whole profile stops its files, whatever the numbers say.
+  let folder = question("root-missing", scope: "profile", "Create it again?")
+  for held in [
+    shown(.sample(queued: 9, decisions: 1, round: long), questions: [folder]),
+    shown(.sample(runState: "paused", decisions: 1, round: long), questions: [file]),
+    shown(.sample(decisions: 1, round: long), throttle: "suspended", questions: [file]),
+    shown(.sample(cloudIsUnreachable: true, decisions: 1, round: long), questions: [file]),
+    shown(.sample(queued: 9, cloudIsUnreachable: true, round: long)),
+    shown(.sample(queued: 9, cloudIsUnreachable: true, round: long), throttle: "throttled"),
+    shown(.sample(signInRequired: true, round: long)),
+    shown(
+      .sample(queued: 9, decisions: 1, round: long), questions: [file], health: .crashLoopPaused),
+    shown(.sample(queued: 9, failed: 1, round: long)),
+  ] {
+    #expect(held.round == nil && !held.filesMove, "\(held.syncState)")
+  }
+}
+
+/// Only the files of the other direction make a profile with a full place look
+/// busy. The user has to make room all the same, so the switcher has its dot.
+@Test
+func aFullPlaceIsAnErrorAsSoonAsNothingMoves() {
+  let long = SyncRound(files: 900, done: 300)
+  let still = SyncRound(files: 900, done: 300, stillSince: Date(timeIntervalSince1970: 1))
+  func full(
+    _ round: SyncRound?, away: Bool = false, decisions: UInt64 = 0, throttle: String = "idle",
+    questions: [OpenQuestion]? = []
+  ) -> AppShellState {
+    shown(
+      .sample(
+        runState: "error", runReason: "uploads wait: the quota is used up", queued: 9,
+        cloudIsUnreachable: away, decisions: decisions, round: round),
+      throttle: throttle, questions: questions)
+  }
+  let busy = full(long)
+  #expect(busy.syncState == .syncing && busy.round == long && busy.filesMove)
+  #expect(busy.worstProfile?.needsUser == true)
+  for held in [
+    full(nil), full(still), full(SyncRound(files: 3, done: 1)), full(long, away: true),
+    full(long, throttle: "suspended"), full(still, decisions: 1, questions: nil),
+  ] {
+    #expect(held.syncState == .error && held.cause == .noRoom(inCloud: true))
+    #expect(held.round == nil && !held.filesMove)
+  }
+}
+
+@Test
+func aShortSyncMovesTheFoldersAndHasNoNumbers() {
+  let file = question("conflict", scope: "path", "Which one stays?")
+  let short = shown(
+    .sample(queued: 2, decisions: 1, round: SyncRound(files: 3, done: 1)), questions: [file])
+  #expect(short.round == nil, "it is over before a person read the numbers")
+  #expect(short.filesMove)
+  // A few large files take long, and after a minute the daemon knows it.
+  #expect(SyncRound(files: 3, secondsLeft: 900).isLong)
+  #expect(!SyncRound(files: 49).isLong && SyncRound(files: 50).isLong)
+
+  let still = SyncRound(files: 3, stillSince: Date(timeIntervalSince1970: 0))
+  let stands = shown(.sample(queued: 2, round: still))
+  #expect(stands.round == still)
+  #expect(!stands.filesMove, "nothing moves, so nothing on the screen does")
+}
+
+@Test
+func theShareOfASyncIsKnownOnlyWithItsTotal() {
+  #expect(SyncRound(files: 200, done: 50).share == 0.25)
+  #expect(SyncRound(files: 200, done: 50, isCounting: true).share == nil)
+  #expect(SyncRound(files: 0).share == nil)
+  #expect(SyncRound(files: 10, done: 11).share == 1)
 }
 
 @Test

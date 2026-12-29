@@ -12,6 +12,16 @@ enum MarkImage {
   /// The sculpture on its canvas of 1024 points, without the empty margin.
   static let canvas = CGRect(x: 72, y: 243, width: 876, height: 520)
   static let aspectRatio = canvas.width / canvas.height
+  /// How far the sculpture lies under the middle of its frame, toward its
+  /// shadow, at each width.
+  static let drop: CGFloat = 2
+  /// What stands at the middle of the words next to the mark, as a part of the
+  /// height of the sculpture. The tails are thin and go up to the top, so the
+  /// weight of the form lies under the middle of its outline (at 54 % of the
+  /// height, measured over all points). The eye takes a place between the two,
+  /// nearer to the weight. Letters lie half a point under the middle of their
+  /// own frame, which is in this number too.
+  static let middle: CGFloat = 0.513
 
   /// `nil` in a checkout where the resource sync has not run.
   static let shared = load()

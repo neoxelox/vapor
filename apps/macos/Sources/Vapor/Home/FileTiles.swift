@@ -37,10 +37,44 @@ struct TodayTile: View {
   }
 }
 
-/// The last files that synced, and the way to all of them.
+/// The place of that tile while the first files are on their way.
+struct WaitingTodayTile: View {
+  @ObservedObject var viewModel: AppShellViewModel
+  let isOnScreen: Bool
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      Text(viewModel.localized("home_today"))
+        .font(Design.Font.tileTitle)
+        .foregroundStyle(Color.vaporSecondary)
+      VStack(alignment: .leading, spacing: 9) {
+        form(width: 104, height: 18)
+        form(width: 62, height: 8)
+      }
+      .padding(.top, 9)
+      .breathes(isOnScreen)
+      Spacer(minLength: 0)
+    }
+    .padding(.top, 14)
+    .padding(.horizontal, Design.Space.large)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    .tile()
+    .accessibilityHidden(true)
+  }
+
+  private func form(width: CGFloat, height: CGFloat) -> some View {
+    Capsule(style: .continuous)
+      .fill(Color.vaporWaiting)
+      .frame(width: width, height: height)
+  }
+}
+
+/// The last files that synced, and the way to all of them. With no file it has
+/// the shapes of the ones that are on their way.
 struct RecentTile: View {
   @ObservedObject var viewModel: AppShellViewModel
   let files: [TimelineEvent]
+  let isOnScreen: Bool
 
   static let shownFiles = 3
 
@@ -60,6 +94,16 @@ struct RecentTile: View {
       }
       .foregroundStyle(Color.vaporSecondary)
       .padding(.bottom, 2)
+      if files.isEmpty {
+        VStack(spacing: 0) {
+          ForEach(0..<Self.shownFiles, id: \.self) { index in
+            WaitingFileRow(index: index)
+              .frame(maxHeight: 60)
+          }
+        }
+        .breathes(isOnScreen)
+        .accessibilityHidden(true)
+      }
       ForEach(files) { event in
         if let file = event.file {
           FileRow(

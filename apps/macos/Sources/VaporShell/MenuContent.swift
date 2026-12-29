@@ -15,6 +15,10 @@ public struct MenuContent: Equatable, Sendable {
   }
 
   public var items: [AccessibilityID.MenuItem: Item]
+  /// The sync that goes on, when its numbers are the title.
+  public var round: SyncRound?
+  /// What waits next to it. Its button is `stateAction`.
+  public var waiting: WaitingLine?
 
   /// Two lines at the width that macOS gives the second line of an
   /// item.
@@ -56,7 +60,7 @@ extension AppShellViewModel {
       ?? (shown.syncState == .idle ? menuLastChangeText : nil)
     // The words of the daemon are in the tooltip.
     let reason = failure ?? shown.syncDetail ?? detail
-    let hint = [words.exact, detail == reason ? nil : reason].compactMap { $0 }
+    let hint = [words.hint, detail == reason ? nil : reason].compactMap { $0 }
     var items: [AccessibilityID.MenuItem: MenuContent.Item] = [
       .status: .init(
         title: shownMenuProfileID == nil ? statusLine : words.title, detail: detail,
@@ -64,7 +68,10 @@ extension AppShellViewModel {
       .openVapor: .init(title: localized("menubar_open_vapor")),
       .quit: .init(title: localized("menubar_quit_vapor")),
     ]
-    if let action {
+    let waiting = waitingLine(of: shown)
+    if let waiting {
+      items[.stateAction] = .init(title: waiting.button)
+    } else if let action {
       items[.stateAction] = .init(
         title: title(of: action, in: shown, inMenu: true), detail: self.failure(of: action))
     }
@@ -75,7 +82,7 @@ extension AppShellViewModel {
         items[id]?.isEnabled = false
       }
     }
-    return MenuContent(items: items)
+    return MenuContent(items: items, round: shown.round, waiting: waiting)
   }
 
   /// The items that only open a window. The others act, and without
@@ -120,7 +127,14 @@ extension AppShellViewModel {
         onProfile: shownMenuProfileID ?? state.profileOfTheState?.id,
         pane: AccessibilityID.Sidebar.overview)
     case .stateAction:
-      menuState.stateAction.map { act(on: $0, of: menuState) }
+      if waitingLine(of: menuState)?.action == .showHelp {
+        settingsPath = [.help]
+        openMainWindow(
+          onProfile: shownMenuProfileID ?? state.profileOfTheState?.id,
+          pane: AccessibilityID.Sidebar.settings)
+      } else {
+        menuState.stateAction.map { act(on: $0, of: menuState) }
+      }
     case .notice:
       state.menuNotice.map(act)
     case .pause:

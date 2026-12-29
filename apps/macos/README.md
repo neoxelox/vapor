@@ -91,6 +91,15 @@ Inside one profile the first line that holds gives the state:
 While the cloud is out of reach, the app says that in place of the last
 three.
 
+A long sync (`SyncRound.isLong`) has its numbers as the large words, with
+a bar: the files that are done and all of them, the bytes and the time
+that are left (`RunningSync.swift`). They come from `round` in `vapor
+status --json`. In `needsYou` for a question about files, and in
+`filesCannotSync`, the sync of the other files goes on. The numbers then
+stay, and what waits stands under them in one line with one button
+(`GlassLine`). A question that holds the whole profile, a pause, and a
+cloud out of reach stop the files, so the state has the large words alone.
+
 The install shows the worst state of its profiles. From the worst to
 the best: `error`, `folderNotFound`, `needsYou`, `paused`, `suspended`,
 `checking`, `filesCannotSync`, `throttled`, `syncing`, `idle`. A state in

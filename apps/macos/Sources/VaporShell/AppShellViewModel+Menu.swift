@@ -36,7 +36,7 @@ public enum MenuPanelControl: Equatable, Sendable {
 /// them, which is not always the one of the main window: what needs the
 /// user comes first.
 extension AppShellViewModel {
-  static let menuFileCount = 4
+  public static let menuFileCount = 4
 
   public var menuProfiles: [SyncProfile] {
     profileSelection.profiles ?? []

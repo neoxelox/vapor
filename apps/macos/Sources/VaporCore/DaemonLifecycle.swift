@@ -139,6 +139,8 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
   /// What a one-way mirror changed since the daemon last started the
   /// profile.
   public var mirror: MirrorCounts
+  /// The numbers of the sync that goes on. `nil` for a profile at rest.
+  public var round: SyncRound?
 
   public init(
     id: String,
@@ -160,7 +162,8 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
     throttle: Throttle? = nil,
     ignoredPaths: UInt64? = nil,
     filesStillWritten: UInt64 = 0,
-    mirror: MirrorCounts = .none
+    mirror: MirrorCounts = .none,
+    round: SyncRound? = nil
   ) {
     self.id = id
     self.name = name
@@ -182,6 +185,7 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
     self.ignoredPaths = ignoredPaths
     self.filesStillWritten = filesStillWritten
     self.mirror = mirror
+    self.round = round
   }
 
   /// How many files cannot sync for now. `nil` when it is not known: no

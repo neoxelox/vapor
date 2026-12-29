@@ -23,6 +23,8 @@ public enum AccessibilityID {
   /// the user next to the state.
   public static let menuFailure = "menu.failure"
   public static let menuNoticeText = "menu.notice-text"
+  /// What waits next to a sync that goes on.
+  public static let menuWaiting = "menu.waiting"
 
   /// The orb of one profile in that window.
   public static func menuProfile(_ id: String) -> String { "menu.profile.\(id)" }
@@ -69,6 +71,10 @@ public enum AccessibilityID {
     /// The one button of the headline, with a title for each state. The
     /// one of a sign-in is `Notice.signInButton`.
     public static let action = "overview.action"
+    /// The bar under the numbers of a sync, and the line with what waits
+    /// next to it. Its button is `action`.
+    public static let progress = "overview.progress"
+    public static let waiting = "overview.waiting"
     public static let syncNow = "overview.sync-now"
     /// Pause and Resume of the profile that Home shows.
     public static let pause = "overview.pause"
