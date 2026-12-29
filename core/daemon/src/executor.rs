@@ -560,6 +560,8 @@ pub struct StagedExecutor {
     /// path that the index rows are under and the path that they go
     /// to: one intent carries each, the others wait.
     respells_running: BTreeMap<PathBuf, PathBuf>,
+    /// No hash takes a read token now ([`Self::let_scans_go_first`]).
+    scans_go_first: bool,
     /// The changes of a spelling that the cloud refused because it holds both
     /// names, each as the old and the new path. The move is asked for one
     /// time, for as long as the index has something under the old name.
@@ -1192,6 +1194,7 @@ impl StagedExecutor {
             clock,
             jobs: crate::provider_jobs::ProviderJobPool::inline(),
             respells_running: BTreeMap::new(),
+            scans_go_first: false,
             refused_spellings: BTreeSet::new(),
             folder_pairs: crate::remote_move::FolderPairs::default(),
             folder_moves_waiting: BTreeMap::new(),
@@ -5153,7 +5156,7 @@ impl StagedExecutor {
         let small = metadata
             .as_ref()
             .is_some_and(|metadata| metadata.len() <= constants::engine::SMALL_TRANSFER_MAX_BYTES);
-        let Ok(permit) = acquire_hash(app, small) else {
+        let Some(permit) = acquire_hash(app, small, !self.scans_go_first) else {
             return Ok(Some(ActiveExecution {
                 intent,
                 stage: ActiveStage::WaitingForHash { plan },
@@ -5243,6 +5246,31 @@ impl StagedExecutor {
             pending: probe.pending,
             asked_at: probe.asked_at,
         }
+    }
+
+    /// While `first` holds, no hash takes a read token, so a token that
+    /// comes free is there for a scan that is due. The runtime sets it for
+    /// the first part of a tick in which no scan runs. Where there is one
+    /// token, the uploads that wait for their hash would else take it in the
+    /// moment in which it comes free, and no scan would start until the last
+    /// upload is done.
+    pub fn let_scans_go_first(&mut self, first: bool) {
+        self.scans_go_first = first;
+    }
+
+    /// [`crate::provider_jobs::ProviderJobPool::finish_the_hashes`].
+    #[cfg(test)]
+    pub fn finish_the_hashes(&mut self) {
+        self.jobs.finish_the_hashes();
+    }
+
+    /// The executions that wait for a place to hash their file.
+    pub fn waiting_for_a_hash(&self) -> Vec<i64> {
+        self.active
+            .iter()
+            .filter(|(_, execution)| matches!(execution.stage, ActiveStage::WaitingForHash { .. }))
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     /// Gives the free planner places to the probes that wait for one,
@@ -7215,18 +7243,23 @@ fn probe_reads_no_content(request: &ProbeRequest) -> bool {
 
 /// A permit for a hash. A small file, where small hashes have a lane
 /// ([`small_hashes_open`]), takes a place in it; when the lane is full
-/// or closed it takes a hash place like any other.
+/// or closed it takes a hash place like any other, which needs a read
+/// token.
 fn acquire_hash(
     app: &mut DaemonApp,
     small: bool,
-) -> Result<crate::workgate::WorkPermit, crate::workgate::WorkPermitDenied> {
+    may_take_a_read_token: bool,
+) -> Option<crate::workgate::WorkPermit> {
     if small
         && small_hashes_open(app)
         && let Ok(permit) = app.try_acquire_work(WorkClass::SmallHash)
     {
-        return Ok(permit);
+        return Some(permit);
     }
-    app.try_acquire_work(WorkClass::Hash)
+    if !may_take_a_read_token {
+        return None;
+    }
+    app.try_acquire_work(WorkClass::Hash).ok()
 }
 
 /// A permit for a transfer. A small one, where small work has lanes
@@ -18452,7 +18485,9 @@ mod tests {
             "the lane is open"
         );
         assert_eq!(
-            acquire_hash(&mut app, true).expect("a hash place").class,
+            acquire_hash(&mut app, true, true)
+                .expect("a hash place")
+                .class,
             WorkClass::Hash,
             "a hash sends no request"
         );

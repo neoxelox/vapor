@@ -2400,6 +2400,8 @@ impl DaemonRuntime {
             };
             self.staged_executor.let_owed_transfers_start(!paused);
             self.staged_executor
+                .let_scans_go_first(self.running_reconcile_intent_id.is_none());
+            self.staged_executor
                 .advance(&mut self.app, &mut self.state_db, &mut env, now)?
         };
         self.take_executor_report(staged_report, &mut report, now)?;
@@ -2866,11 +2868,13 @@ impl DaemonRuntime {
             }
         }
 
-        let started_intent_ids = if paused {
+        let mut in_their_first_steps = if paused {
             Vec::new()
         } else {
             self.process_ready_queue(a_scan_ran, now, &mut report)?
         };
+        self.staged_executor.let_scans_go_first(false);
+        in_their_first_steps.extend(self.staged_executor.waiting_for_a_hash());
         let mut admission_report = crate::executor::StagedExecutorReport::default();
         {
             let mut env = ExecutionEnv {
@@ -2907,16 +2911,17 @@ impl DaemonRuntime {
                 volumes: self.volumes.as_ref(),
                 synced_files: &mut self.synced_files,
             };
-            if !started_intent_ids.is_empty() {
+            if !in_their_first_steps.is_empty() {
                 // Freshly-leased intents start planning in their lease
                 // tick: without this pass every file would pay one full
                 // tick of dead latency between admission and its planner.
+                // So do the hashes that let a scan go first.
                 self.staged_executor.advance_intents(
                     &mut self.app,
                     &mut self.state_db,
                     &mut env,
                     now,
-                    &started_intent_ids,
+                    &in_their_first_steps,
                     &mut admission_report,
                 )?;
             }
@@ -2925,7 +2930,7 @@ impl DaemonRuntime {
             self.staged_executor
                 .send_waiting_probes(&mut self.app, &env);
         }
-        if !started_intent_ids.is_empty() {
+        if !in_their_first_steps.is_empty() {
             self.take_executor_report(admission_report, &mut report, now)?;
         }
         self.with_files_aside(now, crate::files_aside::Passes::tick)?;
@@ -3258,8 +3263,11 @@ impl DaemonRuntime {
         // rebuild that failed lands nothing: the folders keep waiting,
         // and the filter tries again.
         let landed = path_filter.rebuilds_landed();
-        let first_rules = landed != 0 && self.seen_rules_landed == 0;
         if landed != self.seen_rules_landed {
+            if self.seen_rules_landed == 0 {
+                // Every start queues a scan of everything.
+                self.end_scans_of_hidden_folders(&path_filter)?;
+            }
             self.settle_folders_with_unknown_rules(&path_filter, now)?;
             for (folder, observed_at) in std::mem::take(&mut self.folders_waiting_for_rules) {
                 let reported =
@@ -3294,15 +3302,12 @@ impl DaemonRuntime {
             self.seen_rules_landed = landed;
         }
         let generation = path_filter.rules_generation();
-        // Every start queues a scan of everything, as each change does here.
-        if first_rules || generation != self.seen_rules_generation {
-            self.end_scans_of_hidden_folders(&path_filter)?;
-        }
         if generation != self.seen_rules_generation {
             logging::info(
                 "The ignore rules changed; a whole-scope reconcile syncs what they freed",
                 &[],
             );
+            self.end_scans_of_hidden_folders(&path_filter)?;
             self.enqueue_whole_scope_reconcile(now)?;
             self.seen_rules_generation = generation;
         }
@@ -3780,6 +3785,8 @@ impl DaemonRuntime {
             }
         }
         ended += self.state_db.end_waiting_scans(is_hidden)?;
+        self.cloud_dirs_set_aside
+            .retain(|folder| !is_hidden(folder));
         if ended > 0 {
             logging::info(
                 "Ended the scans of folders that an ignore rule hides now",
@@ -13280,7 +13287,8 @@ impl DaemonRuntime {
         let Some(stopped) = &mut self.scan_that_stopped else {
             return Ok(());
         };
-        if stopped.others_told
+        if !stopped.waits
+            || stopped.others_told
             || self.state_db.peek_next_ready_kind(now)? != Some(PendingIntentKind::ReconcileSubtree)
         {
             return Ok(());
@@ -13978,6 +13986,18 @@ mod tests {
             (2, Some(WAITS_FOR_A_PLACE)),
         ] {
             assert_eq!(wait(tries, last), WAITS_FOR_ITS_PATH, "{tries} {last:?}");
+        }
+        // A row that waits for room keeps the mark that ends its wait.
+        for prefix in [
+            constants::engine::CLOUD_FULL_WAIT_PREFIX,
+            constants::engine::DEVICE_FULL_WAIT_PREFIX,
+            constants::engine::DEVICE_FULL_WRITE_WAIT_PREFIX,
+        ] {
+            let mark = format!("{prefix}no room");
+            for tries in [0, 2] {
+                let reason = admission_wait_reason(tries, Some(&mark), WAITS_FOR_ITS_PATH);
+                assert_eq!(reason, mark);
+            }
         }
     }
 
@@ -29690,6 +29710,10 @@ mod tests {
         listings: Arc<Mutex<std::collections::BTreeMap<String, usize>>>,
         /// The looks at one object.
         stats: Arc<Mutex<usize>>,
+        /// The requests count against a limit of the account, as with
+        /// Google Drive: the hashes of small files have no lane of their
+        /// own. Read one time, when the profile starts.
+        paced: bool,
     }
 
     impl ListingFaults {
@@ -29729,7 +29753,13 @@ mod tests {
             self.inner.name()
         }
         fn capabilities(&self) -> vapor_providers::ProviderCapabilities {
-            self.inner.capabilities()
+            let inner = self.inner.capabilities();
+            vapor_providers::ProviderCapabilities {
+                small_transfers_share_a_commit: !self.faults.paced
+                    && inner.small_transfers_share_a_commit,
+                paced_small_lanes: self.faults.paced,
+                ..inner
+            }
         }
         fn content_hash_algorithm(&self) -> vapor_providers::HashAlgorithm {
             self.inner.content_hash_algorithm()
@@ -31275,7 +31305,16 @@ mod tests {
         Arc<crate::runtime_control::RuntimeControl>,
         ListingFaults,
     ) {
-        let faults = ListingFaults::default();
+        a_profile_with(ListingFaults::default())
+    }
+
+    fn a_profile_with(
+        faults: ListingFaults,
+    ) -> (
+        BidirectionalFixture,
+        Arc<crate::runtime_control::RuntimeControl>,
+        ListingFaults,
+    ) {
         let in_the_provider = faults.clone();
         let mut fixture =
             BidirectionalFixture::new_with_provider(vapor_shared::SyncMode::TwoWay, move |inner| {
@@ -31541,6 +31580,40 @@ mod tests {
         );
     }
 
+    /// As with Google Drive: each file needs the one read token for its hash,
+    /// and each hash goes on into the next tick.
+    #[test]
+    fn a_scan_that_is_due_gets_the_read_token_next_to_many_hashes() {
+        let _slices = SmallSlices::from_now_on();
+        let (mut fixture, control, _faults) = a_profile_with(ListingFaults {
+            paced: true,
+            ..ListingFaults::default()
+        });
+        many_folders(&fixture, 20);
+        save_files(&mut fixture, 200);
+        let a_tick = |fixture: &mut BidirectionalFixture| {
+            fixture.runtime.staged_executor.finish_the_hashes();
+            a_second_with(fixture, a_user_at_the_device());
+        };
+        for _ in 0..60 {
+            a_tick(&mut fixture);
+        }
+        let uploaded_before = saved_files_in_the_cloud(&fixture, 200);
+        assert!((10..90).contains(&uploaded_before), "{uploaded_before}");
+        let scanned_before = fixture.runtime.last_whole_scope_scan_at;
+        control.request_reconcile();
+        let mut seconds = 0;
+        while fixture.runtime.last_whole_scope_scan_at == scanned_before && seconds < 300 {
+            a_tick(&mut fixture);
+            seconds += 1;
+        }
+        let uploaded = saved_files_in_the_cloud(&fixture, 200);
+        assert!(
+            uploaded > uploaded_before && uploaded < 150,
+            "the scan ended after {seconds} s, with {uploaded} of 200 files in the cloud"
+        );
+    }
+
     #[test]
     fn a_scan_that_waits_for_another_one_takes_no_turn_says_why_and_runs_after_it() {
         let (mut fixture, control, faults) = a_profile_with_listing_faults();
@@ -31595,6 +31668,27 @@ mod tests {
             "the scan that stopped went on from its place"
         );
         assert_eq!(fixture.runtime.reconcile_status(), ReconcileStatus::Idle);
+    }
+
+    #[test]
+    fn scans_that_wait_for_a_scan_that_went_on_are_not_told_that_it_stopped() {
+        let _slices = SmallSlices::from_now_on();
+        let (mut fixture, control, faults) = a_profile_with_listing_faults();
+        let folders = many_folders(&fixture, 60);
+        a_scan_stops_at_b(&mut fixture, &control, &faults);
+        let stopped = |fixture: &BidirectionalFixture| {
+            let stopped = fixture.runtime.scan_that_stopped.as_ref();
+            stopped.map(|stopped| (stopped.waits, stopped.others_told))
+        };
+        assert!(
+            fixture.tick_until(1_000, |fixture| stopped(fixture) == Some((false, false))),
+            "the scan goes on"
+        );
+        queue_scans_of(&mut fixture, &folders);
+        for _ in 0..4 {
+            fixture.tick(1_000);
+        }
+        assert_eq!(stopped(&fixture), Some((false, false)));
     }
 
     #[test]
@@ -31780,6 +31874,10 @@ mod tests {
                 "{hidden:?}"
             );
             assert_eq!(walks_of(&fixture, &hides).len(), 1, "{hidden:?}");
+            for name in ["w/003", "z"] {
+                let folder = fixture.watch_root.join(name);
+                fixture.runtime.cloud_dirs_set_aside.insert(folder);
+            }
 
             std::fs::write(fixture.watch_root.join(".vaporignore"), "w/\n").expect("rule");
             let filter = fixture.runtime.path_filter.clone().expect("a path filter");
@@ -31787,6 +31885,11 @@ mod tests {
             fixture.tick(1_000);
             assert!(filter.should_ignore(&hides), "the rule is in force");
             assert!(walks_of(&fixture, &hides).is_empty(), "{hidden:?}");
+            assert_eq!(
+                Vec::from_iter(&fixture.runtime.cloud_dirs_set_aside),
+                [&fixture.watch_root.join("z")],
+                "{hidden:?}: only the folder that no rule hides is still set aside"
+            );
             assert_eq!(walks_of(&fixture, &stays).len(), 1, "{hidden:?}");
             let root = fixture.watch_root.clone();
             assert_eq!(

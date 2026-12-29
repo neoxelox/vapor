@@ -1024,6 +1024,10 @@ pub(crate) struct ProviderJobPool {
     /// for the ignore rules first ([`JobContext::rules_are_unknown`]).
     #[cfg(test)]
     pub changes_sent: usize,
+    /// Where a test wants hashes that last longer than a tick: the ones that
+    /// are under way, and the ones that ended and that no harvest took yet.
+    #[cfg(test)]
+    slow_hashes: Option<(Vec<CompletedJob>, Vec<CompletedJob>)>,
 }
 
 impl ProviderJobPool {
@@ -1040,6 +1044,8 @@ impl ProviderJobPool {
             with_no_outcome: Vec::new(),
             #[cfg(test)]
             changes_sent: 0,
+            #[cfg(test)]
+            slow_hashes: None,
         }
     }
 
@@ -1067,6 +1073,8 @@ impl ProviderJobPool {
             with_no_outcome: Vec::new(),
             #[cfg(test)]
             changes_sent: 0,
+            #[cfg(test)]
+            slow_hashes: None,
         }
     }
 
@@ -1109,6 +1117,13 @@ impl ProviderJobPool {
     /// that outlasts the runtime that owns the pool.
     pub fn work_in_flight(&self) -> WorkInFlight {
         WorkInFlight(self.gates.clone())
+    }
+
+    /// From now on, each hash lasts until the next call.
+    #[cfg(test)]
+    pub fn finish_the_hashes(&mut self) {
+        let (under_way, finished) = self.slow_hashes.get_or_insert_default();
+        finished.append(under_way);
     }
 
     /// Jobs dispatched and not yet harvested.
@@ -1263,6 +1278,18 @@ impl ProviderJobPool {
                     completed.push(result);
                 }
                 completed
+            }
+        };
+        #[cfg(test)]
+        let drained = match &mut self.slow_hashes {
+            None => drained,
+            Some((under_way, finished)) => {
+                let (hashes, mut others): (Vec<_>, Vec<_>) = drained
+                    .into_iter()
+                    .partition(|job| matches!(job.outcome, ProviderJobOutcome::Hashed(_)));
+                under_way.extend(hashes);
+                others.append(finished);
+                others
             }
         };
         let mut live = Vec::with_capacity(drained.len());

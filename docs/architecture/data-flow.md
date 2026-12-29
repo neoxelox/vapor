@@ -4612,10 +4612,12 @@ scan of the walk in memory is the only one that is looked at, so it goes
 on when it is due, however many wait behind it. Scans have a turn of
 their own in each tick and take no place in the batch of the other work
 (`start_a_scan` in `core/daemon/src/runtime.rs`), so transfers and the
-rest of the work go on in every state but `Suspended`. Where one planner
-place is open, a scan and the other work take it in turns: a scan that is
-due takes it when it comes free, and the tick in which a scan gave it
-back belongs to the other work.
+rest of the work go on in every state but `Suspended`. A scan needs a
+planner place and a read token. Where one of each is open, the scans of a
+profile and its other work take them in turns: a scan that is due takes
+them when they come free, and the tick in which a scan gave them back
+belongs to the other work. So a hash takes a read token only after the
+scans had their chance in the tick.
 
 When new ignore rules hide a folder, its waiting scan ends in the step
 that queues the scan of everything, which has the rest to compare. A walk
