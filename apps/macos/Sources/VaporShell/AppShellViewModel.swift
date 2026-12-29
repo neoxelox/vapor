@@ -267,7 +267,7 @@ public final class AppShellViewModel: ObservableObject {
   /// the CLI, or what the state means when they give none. For the
   /// page Help and for a tooltip.
   public var statusReason: String {
-    state.syncDetail ?? headline.detail ?? headline.title
+    state.syncDetail?.asSubtitle ?? headline.detail ?? headline.title
   }
 
   /// What the page Help says under the state. A state that is well has a
@@ -343,6 +343,11 @@ public final class AppShellViewModel: ObservableObject {
 
   public func localized(_ key: String, _ arguments: CVarArg...) -> String {
     localization.formatted(key, arguments)
+  }
+
+  /// A count alone, as a person reads it: "31,310" or "122k".
+  public func count(_ count: some BinaryInteger) -> String {
+    localization.count(Int64(clamping: count))
   }
 
   /// The tooltip of a text with a short count: the whole number. A text with

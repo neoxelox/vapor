@@ -486,7 +486,7 @@ func aNameThatIsTakenIsNoNameThatCannotSync() throws {
   #expect(
     words(["side": .string("local")])
       == QuestionWords(
-        title: "“photos” can’t sync with this name", detail: "Rename it, or leave it out."))
+        title: "“photos” can’t sync with this name", detail: "Rename it, or leave it out"))
   #expect(
     words(["side": .string("cloud"), "sharedBy": .string("two folders")])
       == QuestionWords(
@@ -496,7 +496,7 @@ func aNameThatIsTakenIsNoNameThatCannotSync() throws {
     words(["side": .string("local"), "takenBy": .string("Photos")])
       == QuestionWords(
         title: "The cloud already has “Photos”",
-        detail: "Give “photos” another name, or leave it out."))
+        detail: "Give “photos” another name, or leave it out"))
 }
 
 /// The daemon speaks for every system and every provider. The app names this

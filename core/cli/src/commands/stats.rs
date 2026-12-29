@@ -824,7 +824,10 @@ fn told(answer: &Answer, detail: &Detail) -> (&'static str, String) {
             ]
             .into_iter()
             .filter(|(count, ..)| *count > 0)
-            .map(|(count, one, many)| format!("{count} {}", if count == 1 { one } else { many }))
+            .map(|(count, one, many)| {
+                let what = if count == 1 { one } else { many };
+                format!("{} {what}", count_text(count))
+            })
             .collect();
             if told.is_empty() {
                 "none".to_string()
@@ -840,9 +843,10 @@ fn told(answer: &Answer, detail: &Detail) -> (&'static str, String) {
                         detail.requests.iter().map(of).sum()
                     };
                     format!(
-                        "{sent}, {} refused, {} failed",
-                        sum(|kind| kind.refused),
-                        sum(|kind| kind.failed)
+                        "{}, {} refused, {} failed",
+                        count_text(sent as u64),
+                        count_text(sum(|kind| kind.refused)),
+                        count_text(sum(|kind| kind.failed))
                     )
                 }
                 None => "none".to_string(),
@@ -1165,6 +1169,8 @@ mod tests {
             told_of(&reading),
             "4 failed tries, 1 file fails now, 1 restart that nobody asked for"
         );
+        reading.rows[0].counts.failed_tries = 41_200;
+        assert!(told_of(&reading).starts_with("41,200 failed tries, "));
     }
 
     #[test]

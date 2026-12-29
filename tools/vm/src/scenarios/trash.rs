@@ -15,7 +15,7 @@ use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 
 use crate::scenario::{
     CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, NOTICE_ACTION_FAILURE, PROCESS_TIMEOUT,
-    READ_TIMEOUT, STATUS_TIMEOUT, Scenario, Start,
+    READ_TIMEOUT, STATUS_TIMEOUT, Scenario, Start, as_paragraph,
 };
 use crate::scenarios::window::{select_profile, wait_a_profile};
 
@@ -274,7 +274,7 @@ fn wait_question(ctx: &Ctx, location: &str, count: usize) -> Result<(), Failure>
         (_, 1) => "trash_confirm_cloud_one",
         _ => "trash_confirm_cloud",
     })?;
-    let text = format!("{place}\n{}", ctx.copy.get("cannot_undo")?);
+    let text = as_paragraph(&[place, ctx.copy.get("cannot_undo")?], "\n");
     wait_until(
         READ_TIMEOUT,
         &format!("the question \"{title}\" \"{text}\""),

@@ -80,10 +80,12 @@ struct ProviderIcon: View {
         IconImage(icon, size: size * Self.pictogramScale)
           .foregroundStyle(isSelected ? Color.vaporAccent : Color.vaporIcon)
       case .logo(let logo):
-        Image(nsImage: logo)
-          .resizable()
-          .interpolation(.high)
-          .aspectRatio(contentMode: .fit)
+        SizedPicture(width: size) { columns in
+          SizedPictures.picture("logo-\(kind)", columns: columns) {
+            logo.cgImage(forProposedRect: nil, context: nil, hints: nil)
+              .flatMap { SizedPictures.shrunk($0, columns: columns) }
+          }
+        }
       }
     }
     .frame(width: size, height: size)

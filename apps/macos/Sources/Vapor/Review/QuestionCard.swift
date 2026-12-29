@@ -24,7 +24,7 @@ struct QuestionCard: View {
         .fixedSize(horizontal: false, vertical: true)
         .accessibilityAddTraits(.isHeader)
         .accessibilityIdentifier(AccessibilityID.Decisions.title(question.number))
-      Text(words.detail ?? question.text)
+      Text(words.detail ?? question.text.asSubtitle)
         .foregroundStyle(Color.vaporSecondary)
         .fixedSize(horizontal: false, vertical: true)
         .textSelection(.enabled)

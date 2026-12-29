@@ -8,6 +8,9 @@ set -euo pipefail
 # or a sentence in title case, the title of a sheet, a kind of control
 # that CONTROL below does not name, or a text that the catalog does not
 # hold.
+#
+# It also checks that a text of one sentence has no full stop at its end.
+# A text of more than one sentence has them all.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -133,6 +136,17 @@ for path, source in sources.items():
         for key in used:
             titles.setdefault(key, f"{path.relative_to(root).as_posix()}:{line}")
 
+SENTENCE_END = re.compile(r'[.?!][”"’)]?\s|\n')
+dotted = [
+    key for key, text in catalog.items() if text.endswith(".") and not SENTENCE_END.search(text[:-1])
+]
+
+unended = [
+    key
+    for key, text in catalog.items()
+    if SENTENCE_END.search(text) and not re.search(r'[.?!:…][”"’)]?$', text)
+]
+
 if not controls:
     sys.exit("[lint] scripts/titles.sh found no control in apps/macos/Sources: bring CONTROL up to date.")
 wrong = {
@@ -142,6 +156,12 @@ wrong = {
 }
 for key, where in wrong.items():
     print(f'[lint] {where}: the title "{catalog[key]}" ({key}) must be "{title(catalog[key])}"')
+for key in dotted:
+    print(f'[lint] assets/locales/en.json: "{catalog[key]}" ({key}) is one sentence, so it has no "." at its end')
+for key in unended:
+    print(f'[lint] assets/locales/en.json: "{catalog[key]}" ({key}) has more than one sentence, so the last one ends with a sign too')
+if dotted or unended:
+    sys.exit("[lint] A text of one sentence has no full stop in the app, and a longer one has them all (AGENTS.md §8.7).")
 if wrong:
     print("[lint] A title of the Mac app takes title case (AGENTS.md §8.7).")
     sys.exit("[lint] Is a short word a part of a new verb, as in \"Sign In\"? Add it to PHRASAL_VERBS in scripts/titles.sh.")

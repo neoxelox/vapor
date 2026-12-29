@@ -123,7 +123,7 @@ func aMirrorSaysWhichFolderIsReplacedAndWhyItAsksAgain() throws {
   // A reason of a later build is not hidden either.
   #expect(
     words("push-only", "something-new").detail?
-      .hasPrefix("Vapor can’t tell if the folder on this Mac is the right one.") == true)
+      .hasPrefix("Vapor can’t tell if the folder on this Mac is the right one. It becomes") == true)
 }
 
 /// Nothing runs before the button, so the card may propose the version that

@@ -262,8 +262,8 @@ func theQuestionBringsTheWindowToTheFrontAndNamesOnlyWhatIsUnusual() async throw
   ]
   #expect(
     app.viewModel.whatStays(of: unusual) == [
-      "The deleted files in /Volumes/Disk/t stay, because Vapor can’t read them.",
-      "/Users/ana/.vapor/mine.txt stays, because it is not a part of Vapor.",
+      "The deleted files in /Volumes/Disk/t stay, because Vapor can’t read them",
+      "/Users/ana/.vapor/mine.txt stays, because it is not a part of Vapor",
     ])
 }
 

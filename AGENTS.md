@@ -603,6 +603,14 @@ variable turns the rule off, and none is to be added.
   daemon checks the answers. Lint does not see a label or a sentence in
   title case, the title of a sheet, a control that is made in a new way,
   or a text that the catalog does not hold.
+- In the Mac app a text of one sentence has no "." at its end: the line
+  under a title, on a card, in a row, in the window of the menu bar, and
+  a hint. "Still finding files", not "Still finding files." An
+  explanation of two or more sentences keeps its punctuation, and a short
+  one is worded as one phrase where that reads well (owner, 2026-12-29).
+  So the catalog has no full stop at the end of one sentence, and the app
+  puts it between sentences that it joins (`asParagraph`).
+  `./scripts/lint.sh` checks the catalog.
 - If a translation key is missing in a non-English catalog, fallback behavior must remain deterministic and resolve to English.
 
 ## 8.8) Brand assets policy

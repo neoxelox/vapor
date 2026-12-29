@@ -30,7 +30,10 @@ struct PaceSection: View {
         }
         row("diagnostics_open_questions") {
           HStack(spacing: 8) {
-            value("\(pace.openQuestions)", id: AccessibilityID.Diagnostics.openQuestions)
+            value(
+              viewModel.count(pace.openQuestions), id: AccessibilityID.Diagnostics.openQuestions
+            )
+            .help(viewModel.exact(pace.openQuestions))
             if pace.openQuestions > 0 {
               // The conflicts are questions too.
               Button(viewModel.localized("diagnostics_show_questions")) {

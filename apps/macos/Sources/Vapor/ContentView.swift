@@ -95,7 +95,8 @@ private struct Sidebar: View {
         if let item = items.first(where: { $0.id == id }) {
           SidebarRow(
             title: viewModel.localized(item.titleKey), icon: item.icon,
-            count: item.count(viewModel), isSelected: isSelected, identifier: item.id)
+            count: item.count(viewModel), countText: viewModel.count(item.count(viewModel)),
+            isSelected: isSelected, identifier: item.id)
         }
       }
       .background(alignment: .top) { selection(among: items) }
@@ -125,6 +126,7 @@ private struct SidebarRow: View {
   let title: String
   let icon: Pictogram
   let count: Int
+  let countText: String
   let isSelected: Bool
   let identifier: String
 
@@ -139,7 +141,7 @@ private struct SidebarRow: View {
         .lineLimit(1)
       Spacer(minLength: 0)
       if count > 0 {
-        Text("\(count)")
+        Text(countText)
           .font(.system(size: 11, weight: .semibold))
           .monospacedDigit()
           .foregroundStyle(Color.vaporOnAccent)

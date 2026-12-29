@@ -154,7 +154,7 @@ extension AppShellViewModel {
     guard !file.waitsForItsRules else {
       return selectedStatusRow?.throttle == nil ? nil : localized("diagnostics_waits_for_rules")
     }
-    var sentences = [localized("diagnostics_action_sentence_format", actionLabel(file.action))]
+    var sentences = [actionLabel(file.action)]
     switch file.attempts {
     case 0: break
     case 1: sentences.append(localized("diagnostics_tried_once"))
@@ -180,7 +180,7 @@ extension AppShellViewModel {
             "diagnostics_next_try_format", formatter.localizedString(for: next, relativeTo: now)))
       }
     }
-    return sentences.joined(separator: " ")
+    return sentences.asParagraph()
   }
 
   /// "3 files cannot sync." `nil` is a count that nobody knows.

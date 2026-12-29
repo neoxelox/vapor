@@ -206,7 +206,7 @@ func aFolderWithUnreadRulesGivesNoCountOfFiles() {
   var others = Reads()
   let several = others.plan(reading([held, profile("work", signIn: true)]))
   #expect(
-    several.posts.first?.body == "Open Vapor to see 1 sign-in and files that can’t sync.")
+    several.posts.first?.body == "Open Vapor to see 1 sign-in and files that can’t sync")
 }
 
 @Test
@@ -224,7 +224,7 @@ func severalThingsInOneReadGiveOneNotification() {
   #expect(notice?.identifier == "several")
   #expect(notice?.title == "Vapor Needs You")
   #expect(
-    notice?.body == "Open Vapor to see 3 questions, 1 sign-in, and 3 files that can’t sync.")
+    notice?.body == "Open Vapor to see 3 questions, 1 sign-in, and 3 files that can’t sync")
   #expect(notice?.showsBanner == true)
 
   // Each group counts as told, and has had its banner. A group with
@@ -240,7 +240,7 @@ func severalThingsInOneReadGiveOneNotification() {
   #expect(more.posts.first?.title == "3 Questions for You")
   #expect(
     more.posts.last?.body
-      == "Open Vapor to see 1 question, 1 sign-in, and 3 files that can’t sync.")
+      == "Open Vapor to see 1 question, 1 sign-in, and 3 files that can’t sync")
 
   let ended = reads.plan(reading([profile("home"), profile("work")]), at: minutes(6))
   #expect(
@@ -294,14 +294,14 @@ func aNoticeNamesAFileAndNeverTheFoldersAboveIt() {
     reading([profile("home"), profile("work")], questions: [rootMissing(of: "home")]))
   let notice = plan.posts.first
   #expect(notice?.title == "Vapor Needs You")
-  #expect(notice?.body == "Sync waits for your answer.", "a sync root is no file of the folder")
+  #expect(notice?.body == "Sync waits for your answer", "a sync root is no file of the folder")
 
   let conflicts = reads.plan(
     reading(
       [profile("home"), profile("work")],
       questions: [rootMissing(of: "home"), conflict(2, createdAtMs: 9)]),
     at: minutes(11))
-  #expect(conflicts.posts.first?.body == "The newest is about “report.pdf”.")
+  #expect(conflicts.posts.first?.body == "The newest is about “report.pdf”")
   for text in (plan.posts + conflicts.posts).flatMap({ [$0.title, $0.subtitle, $0.body] }) {
     #expect(!text.contains("/"), "\(text)")
   }
@@ -390,14 +390,14 @@ func theEntryForSeveralThingsChangesWithWhatItNames() {
   #expect(rise.posts.first?.showsBanner == false)
   #expect(
     rise.posts.first?.body
-      == "Open Vapor to see 1 question, 1 sign-in, and 5 files that can’t sync.")
+      == "Open Vapor to see 1 question, 1 sign-in, and 5 files that can’t sync")
 
   let signedIn = reads.plan(
     reading([profile("home", blocked: 5), profile("work")], questions: [conflict(1)]),
     at: minutes(21))
   #expect(signedIn.removals == ["sign-in/work"])
   #expect(
-    signedIn.posts.first?.body == "Open Vapor to see 1 question and 5 files that can’t sync.")
+    signedIn.posts.first?.body == "Open Vapor to see 1 question and 5 files that can’t sync")
 
   // With one thing left, that thing has an entry of its own.
   let answered = reads.plan(

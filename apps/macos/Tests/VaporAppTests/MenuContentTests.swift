@@ -155,7 +155,7 @@ func theMenuNamesEachCauseOfTheMarkThatTheStateDoesNotSpeakOf() throws {
   #expect(notice("deviceId changed")?.detail == "Restart needed: deviceId changed")
   let login = notice(nil, loginItemIsBlocked: true)
   #expect(login?.title == "Open Login Items…")
-  #expect(login?.detail == "macOS doesn’t let Vapor start at login.")
+  #expect(login?.detail == "macOS doesn’t let Vapor start at login")
   app.viewModel.state.actionFailure = ActionFailure(action: .restart, reason: "launchd said no")
   #expect(notice("deviceId changed")?.detail == "Sync didn’t restart: launchd said no")
   app.viewModel.state.actionFailure = nil
@@ -210,7 +210,7 @@ func theMenuKeepsTheWholeReasonInTheTooltipOfTheState() throws {
   }
 
   let long = "The folder is missing. " + String(repeating: "Vapor waits. ", count: 12)
-  #expect(status(asking: long)?.detail == "Sync waits for it.", "the short words of the app")
+  #expect(status(asking: long)?.detail == "Sync waits for it", "the short words of the app")
   #expect(status(asking: long)?.hint == long, "all the words of the daemon")
   #expect(status(asking: long)?.isEnabled == true, "macOS dims the text of an item that is off")
 
@@ -220,7 +220,7 @@ func theMenuKeepsTheWholeReasonInTheTooltipOfTheState() throws {
       service: ServiceStatusSnapshot(health: .stoppedExpected, autoLaunchEnabled: true),
       status: nil))
   let stopped = try #require(app.viewModel.menuContent.items[.status])
-  #expect(stopped.detail == "Turn it on to keep your files the same.")
+  #expect(stopped.detail == "Turn it on to keep your files the same")
   #expect(stopped.hint == nil, "nothing is left to say")
 
   // The action of the menu turns that setting on, so the menu says it.
@@ -230,7 +230,7 @@ func theMenuKeepsTheWholeReasonInTheTooltipOfTheState() throws {
       status: nil))
   #expect(
     app.viewModel.menuContent.items[.status]?.detail
-      == "Sync runs only while Start at Login is on.")
+      == "Sync runs only while Start at Login is on")
 }
 
 @Test
@@ -246,7 +246,7 @@ func theMenuShortensALongReasonAtASentenceOrAtAWord() {
     MenuContent.short(
       "The local root /Users/mary/Drive is missing. Vapor waits for it and makes no folder there "
         + "on its own, so nothing is deleted anywhere.")
-      == "The local root /Users/mary/Drive is missing.")
+      == "The local root /Users/mary/Drive is missing")
   // The first sentence is too long itself.
   let cut = MenuContent.short(sentence(limit + 20) + " Then another one.")
   #expect(cut.hasSuffix("word…") && cut.count <= limit)
@@ -260,7 +260,7 @@ func theMenuShortensALongReasonAtASentenceOrAtAWord() {
   let name = "photo.of.mary.jpg: " + sentence(limit)
   #expect(MenuContent.short(name).hasPrefix("photo.of.mary.jpg: word"))
   let path = "The local root /Users/mary/Dr. Smith is missing. "
-  #expect(MenuContent.short(path + sentence(limit)) == path.dropLast())
+  #expect(MenuContent.short(path + sentence(limit)) == path.dropLast(2))
   #expect(
     MenuContent.short("The local root /Users/mary/Dr. " + sentence(limit)).hasSuffix("word…"),
     "a path that is cut says so")

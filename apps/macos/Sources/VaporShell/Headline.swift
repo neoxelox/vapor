@@ -12,13 +12,13 @@ public struct Headline: Equatable, Sendable {
 
   public init(title: String, detail: String? = nil, hint: String? = nil) {
     self.title = title
-    self.detail = detail
+    self.detail = detail?.asSubtitle
     self.hint = hint
   }
 
-  /// One sentence for assistive tools.
+  /// One text for assistive tools.
   public var spoken: String {
-    detail.map { "\(title). \($0)" } ?? title
+    [title, detail].compactMap { $0 }.asParagraph()
   }
 }
 

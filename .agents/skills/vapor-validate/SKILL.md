@@ -239,6 +239,8 @@ account) can start when the draft is open, next to CI and the review
 - A title found by lint: write it as the message says. When a short
   word is a part of a new verb, as in "Sign In", add the verb to the
   list in `scripts/titles.sh` that the message names.
+- A full stop found by lint: a text of one sentence in the catalog has
+  none at its end. The app puts it between sentences that it joins.
 - An em dash found by lint: rewrite the sentence with a comma, a
   colon, or two sentences.
 - Clippy: fix the lint, do not `allow` it; `#[allow]` needs a comment

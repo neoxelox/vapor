@@ -445,19 +445,19 @@ func aFolderWithUnreadRulesIsNamedAndNoTextSaysThatAllIsWell() async throws {
       == .paths([], unread: [row], isCut: false, daemonAnswered: true, notListed: 0))
   #expect(
     app.viewModel.unreadRulesText(row).hasPrefix(
-      "Vapor can’t read the ignore file of this folder, so nothing in it syncs."))
-  #expect(app.viewModel.ignoredCountText == "Vapor doesn’t know every rule.")
+      "Vapor can’t read the ignore file of this folder, so nothing in it syncs. "))
+  #expect(app.viewModel.ignoredCountText == "Vapor doesn’t know every rule")
 
   // Nobody knows how many files the folder holds, and no try is due.
   #expect(
     app.viewModel.cannotSyncContent
       == .files(
         held: [heldFolder], waiting: [], stopped: [], count: nil, isCut: false, unread: []))
-  #expect(app.viewModel.cannotSyncCountText(nil) == "Some files can’t sync.")
-  #expect(app.viewModel.triesText(of: heldFolder) == "Vapor looks again each minute.")
+  #expect(app.viewModel.cannotSyncCountText(nil) == "Some files can’t sync")
+  #expect(app.viewModel.triesText(of: heldFolder) == "Vapor looks again each minute")
   #expect(app.viewModel.profileHold == nil, "the other files sync")
   #expect(app.workIds == [])
-  #expect(app.viewModel.noWorkText == "Nothing else waits.")
+  #expect(app.viewModel.noWorkText == "Nothing else waits")
 
   // The list is in the state database, and with no daemon nobody looks
   // at the rules again.
@@ -534,7 +534,7 @@ func theIgnoredPathsAreWalkedAgainWhenAWaitForRulesBeginsAndEnds() async throws 
   await app.readDaemon(status())
   #expect(walks() == ["ignored(home)"])
   #expect(app.unreadPaths == [])
-  #expect(app.viewModel.noFileText == "Every file can sync.")
+  #expect(app.viewModel.noFileText == "Every file can sync")
 
   // The rules of the top folder hold the whole profile, with no file
   // that waits. A daemon that stops then says nothing new, and neither
@@ -633,7 +633,7 @@ func theListFromBeforeAChangeOfTheWaitsDoesNotComeBack() async throws {
 func onlyAProfileThatSyncsHasFilesThatCanAllSync() async throws {
   let app = try await DiagnosticsApp()
   #expect(app.viewModel.profileHold == nil)
-  #expect(app.viewModel.noFileText == "Every file can sync.")
+  #expect(app.viewModel.noFileText == "Every file can sync")
 
   let reason = "cannot read the ignore file \(homeRoot)/.vaporignore: permission denied"
   let watches = "watching \(homeRoot); the cloud cannot be reached now (no route)"
@@ -653,7 +653,7 @@ func onlyAProfileThatSyncsHasFilesThatCanAllSync() async throws {
     ),
     (
       status(homeState: VaporConstants.RunState.starting), .doesNotSync(reason: nil),
-      "This profile doesn’t sync now."
+      "This profile doesn’t sync now"
     ),
     (
       away, .cloudIsAway(reason: watches),
@@ -668,7 +668,7 @@ func onlyAProfileThatSyncsHasFilesThatCanAllSync() async throws {
     await app.readDaemon(snapshot)
     #expect(app.viewModel.profileHold == hold)
     #expect(app.viewModel.holdText(hold) == text)
-    #expect(app.viewModel.noFileText == "No single file is held back.")
+    #expect(app.viewModel.noFileText == "No single file is held back")
   }
 
   // A daemon of an older build, in the minute after an update, does not
@@ -698,7 +698,7 @@ func onlyAProfileThatSyncsHasFilesThatCanAllSync() async throws {
   app.controller.healths = [.stoppedExpected]
   await app.readDaemon()
   #expect(app.viewModel.profileHold == .unknown)
-  #expect(app.viewModel.noFileText == "No single file is held back.")
+  #expect(app.viewModel.noFileText == "No single file is held back")
 }
 
 @MainActor
@@ -794,7 +794,7 @@ func thePaceIsOfTheSelectedProfileAndTheLimitsOfAll() async throws {
   app.viewModel.selectProfile("work")
   #expect(app.viewModel.paceContent?.throttle == nil)
   #expect(app.viewModel.paceContent?.resources?.cpuLimitPercent == 15)
-  #expect(app.viewModel.ignoredCountText == "The count shows after the first full check.")
+  #expect(app.viewModel.ignoredCountText == "The count shows after the first full check")
 }
 
 @MainActor
@@ -815,10 +815,10 @@ func theTextsOfThePaceAndTheLimitsAreThoseOfTheCatalog() async throws {
   #expect(viewModel.idleBoostLabel(VaporConstants.IdleBoostState.active) == "On")
   #expect(viewModel.idleBoostDetail(VaporConstants.IdleBoostState.active) == nil)
   #expect(
-    viewModel.idleBoostDetail(VaporConstants.IdleBoostState.off) == "Starts when you’re away.")
+    viewModel.idleBoostDetail(VaporConstants.IdleBoostState.off) == "Starts when you’re away")
   #expect(viewModel.paceDetail(Throttle(state: "idle", reason: "")) == nil)
   #expect(
-    viewModel.paceDetail(Throttle(state: "light", reason: "")) == "Vapor goes easy on this Mac.")
+    viewModel.paceDetail(Throttle(state: "light", reason: "")) == "Vapor goes easy on this Mac")
   #expect(viewModel.itemsText(1) == "1 item")
   #expect(viewModel.itemsText(3) == "3 items")
   #expect(viewModel.stageLabel("waiting-to-upload") == "Waiting to upload")

@@ -180,7 +180,9 @@ decisions to the owner, who judges them with the pictures.
 
 ## The words
 
-- A title has two to four words. One short sentence can follow it.
+- A title has two to four words. One short sentence can follow it, with no
+  "." at its end. Two sentences or more keep their punctuation (owner,
+  2026-12-29).
 - No path, no word of the engine, and no command where a person did not
   ask for it.
 - A sentence is true in each case that shows it. Where the app cannot tell

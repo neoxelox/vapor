@@ -517,7 +517,7 @@ struct ProviderChangeScreen: View {
         viewModel.localized(
           "setup_change_signs_out_format", viewModel.providerName(forKind: before.provider)))
     }
-    return sentences.joined(separator: " ")
+    return sentences.asParagraph()
   }
 }
 

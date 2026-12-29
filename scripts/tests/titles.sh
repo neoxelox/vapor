@@ -98,7 +98,7 @@ labels_and_sentences_are_no_titles() {
     Button(action: { say(localized("a_text")) }) { icon }
     Section(footer: Text(localized("a_text"))) { content }
     Button(answer.option.label) { act() }' \
-    '{"a_button": "Sync Now", "a_text": "Keep items for", "notification_question_body": "Sync waits."}' \
+    '{"a_button": "Sync Now", "a_text": "Keep items for", "notification_question_body": "Sync waits"}' \
     'Message(title: viewModel.localized("a_text"), symbolName: "tray")
     Item(title: localized("a_text"))
     var label: String { localized("a_text") }
@@ -126,6 +126,26 @@ each_word_follows_the_rule() {
   done
 }
 
+a_text_ends_as_its_sentences_say() {
+  local button='Button(localized("a_button")) { }' index=0 text output
+  local good=("Nothing waits" "Taking a break…" "Is it gone?" "Nothing waits. Sync goes on."
+    "Look for “a.b” there" "Vapor keeps “%@.” It stays." "Nothing goes.\\nSync stops.")
+  local bad=("Nothing waits." "Nothing waits. Sync goes on" "“%@” is gone.")
+  for text in "${good[@]}"; do
+    index=$((index + 1))
+    check "ends_well_$index" "$button" "{\"a_button\": \"Sync Now\", \"a_text\": \"$text\"}"
+  done
+  for text in "${bad[@]}"; do
+    index=$((index + 1))
+    if output="$(check "ends_badly_$index" "$button" \
+      "{\"a_button\": \"Sync Now\", \"a_text\": \"$text\"}" 2>&1)"; then
+      fail "\"$text\" has the wrong end"
+    fi
+    [[ "$output" == *"(a_text)"* && "$output" == *"AGENTS.md §8.7"* ]] ||
+      fail "the message names the text and the rule: $output"
+  done
+}
+
 sources_with_no_control_fail() {
   if check none 'struct Empty {}' '{"key": "Sync Now"}'; then
     fail "a check that finds no control checks nothing, and must say so"
@@ -136,6 +156,7 @@ run_cases titles-test "$fixtures/logs" \
   each_kind_of_title_is_checked \
   labels_and_sentences_are_no_titles \
   each_word_follows_the_rule \
+  a_text_ends_as_its_sentences_say \
   sources_with_no_control_fail
 
 echo "[titles-test] all checks passed"

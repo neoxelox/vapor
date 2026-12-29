@@ -66,7 +66,8 @@ private struct UninstallSheets: ViewModifier {
       case .partly(let reason):
         tell(
           "uninstall_partly_title",
-          viewModel.localized("uninstall_partly_detail_format", reason),
+          [reason, viewModel.localized("uninstall_partly_detail")]
+            .asParagraph(separator: "\n\n"),
           QuestionSheet.Answer(
             title: viewModel.localized("uninstall_partly_quit"),
             identifier: AccessibilityID.Settings.uninstallQuit

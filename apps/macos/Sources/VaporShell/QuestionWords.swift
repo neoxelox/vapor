@@ -109,7 +109,7 @@ extension AppShellViewModel {
   }
 
   private func sentences(_ first: String, _ second: String?) -> String {
-    [first, second].compactMap { $0 }.joined(separator: " ")
+    [first, second].compactMap { $0 }.asParagraph()
   }
 
   /// The question before a mirror. A folder with no file in it makes the
@@ -307,7 +307,7 @@ extension AppShellViewModel {
 
   /// The second look at an answer that has no undo.
   public func confirmation(of question: OpenQuestion) -> String {
-    [lossText(of: question), localized("cannot_undo")].compactMap { $0 }.joined(separator: " ")
+    [lossText(of: question), localized("cannot_undo")].compactMap { $0 }.asParagraph()
   }
 
   /// Its button.

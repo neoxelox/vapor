@@ -11,7 +11,7 @@ extension AppShellViewModel {
     case Codes.unusable: localized("setup_folder_unusable")
     case Codes.overlap: localized("setup_folder_overlap")
     case Codes.shared: localized("setup_folder_taken")
-    default: problem.message
+    default: problem.message.asSubtitle
     }
   }
 
@@ -22,12 +22,12 @@ extension AppShellViewModel {
     guard problem.code == VaporConstants.FolderProblems.overlap,
       let local = pair.local?.path.lowercased(), let cloud = pair.cloud?.path.lowercased()
     else {
-      return problem.message
+      return problem.message.asSubtitle
     }
     if local == cloud {
       return localized("folder_change_same")
     }
     return local.hasPrefix(cloud + "/") || cloud.hasPrefix(local + "/")
-      ? localized("folder_change_inside") : problem.message
+      ? localized("folder_change_inside") : problem.message.asSubtitle
   }
 }
