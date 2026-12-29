@@ -4666,7 +4666,7 @@ impl DaemonRuntime {
                 constants::engine::STARTUP_RECONSTRUCTION_BARRIER_DEADLINE_MILLIS,
             ),
             tags: OpIdTagStore::new(Arc::new(NativeFilesystemCapabilities::for_current_host())),
-            local_echoes: SelfWriteCache::new(),
+            local_echoes: SelfWriteCache::of_this_device(),
             remote_echoes: SelfWriteCache::new(),
             remote_poller: RemotePoller::new(DEFAULT_PROFILE_ID),
             provider_call_mode: crate::provider_jobs::ProviderCallMode::Inline,
@@ -9284,7 +9284,17 @@ impl DaemonRuntime {
                 continue;
             }
             match own_rename_echo(&mut self.local_echoes, &self.state_db, &event, now) {
-                OwnRenameEcho::No => {}
+                OwnRenameEcho::No => {
+                    if is_a_late_report(&self.local_echoes, &self.state_db, &event.path) {
+                        self.local_echoes.note_suppressed();
+                        suppressed += 1;
+                        logging::debug(
+                            "Suppressed stabilized event as the late report of an own removal",
+                            &[("path", event.path.display().to_string())],
+                        );
+                        continue;
+                    }
+                }
                 OwnRenameEcho::Yes => {
                     suppressed += 1;
                     logging::debug(
@@ -13892,6 +13902,19 @@ fn is_local_self_write_echo(
         return false;
     }
     local_echoes.suppresses_a_report(&key, &metadata, event.flags.modified, now)
+}
+
+/// Whether the event is the late report of a removal that the daemon made on this
+/// device. Nothing is at the path, and nothing synced there since, or under it. As a
+/// removal by the user it would take an empty folder of that name out of the cloud. An
+/// index that cannot be read says nothing.
+fn is_a_late_report(local_echoes: &SelfWriteCache, state_db: &DurableStateDb, path: &Path) -> bool {
+    local_echoes.can_be_a_late_report(path)
+        && !crate::name_collision::exactly_present(path)
+        && matches!(
+            state_db.sync_index_knows_nothing_at_or_under(path),
+            Ok(true)
+        )
 }
 
 /// Whether an event is the watcher's report of a rename that the

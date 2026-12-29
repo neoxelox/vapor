@@ -5351,6 +5351,14 @@ impl DurableStateDb {
         Ok(gone)
     }
 
+    /// Forgets the record of the folder `path` and nothing else, as a first sync can leave it.
+    #[cfg(test)]
+    pub(crate) fn forget_the_record_of(&mut self, path: &Path) {
+        let path = path_to_text(path).expect("a path");
+        let forget = "DELETE FROM sync_folders WHERE path_text = ?";
+        (self.connection.execute(forget, params![path])).expect("no record");
+    }
+
     /// What the index holds to tell the folder at `path` from another one.
     pub(crate) fn folder_mark(&self, path: &Path) -> Result<Option<String>, StateDbError> {
         let known: Option<Option<String>> = self
@@ -5741,6 +5749,23 @@ impl DurableStateDb {
             .query_row(params![lower, upper], |_| Ok(()))
             .optional()?
             .is_some())
+    }
+
+    /// Whether the index knows nothing at `path` or under it: no file, and no folder by
+    /// its id or by what tells it from another one.
+    pub fn sync_index_knows_nothing_at_or_under(&self, path: &Path) -> Result<bool, StateDbError> {
+        let (lower, upper) = rows_under_bounds(path)?;
+        let knows_something: bool = self
+            .connection
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM sync_index
+                                WHERE path_text = ?1 OR (path_text >= ?2 AND path_text < ?3))
+                     OR EXISTS (SELECT 1 FROM sync_folders
+                                WHERE (path_text = ?1 OR (path_text >= ?2 AND path_text < ?3))
+                                  AND (remote_id IS NOT NULL OR folder_here IS NOT NULL))",
+            )?
+            .query_row(params![path_to_text(path)?, lower, upper], |row| row.get(0))?;
+        Ok(!knows_something)
     }
 
     /// Whether a synced file lies under the folder `directory` whose
