@@ -1330,6 +1330,10 @@ impl StagedExecutor {
         self.jobs.wait_for_compared_deletions(deadline)
     }
 
+    pub(crate) fn transfer_meter(&self) -> &crate::provider_jobs::TransferMeter {
+        self.jobs.meter()
+    }
+
     /// The compared deletions and the jobs of the workers, for a wait
     /// that outlasts this executor.
     pub(crate) fn work_in_flight(&self) -> crate::provider_jobs::WorkInFlight {
@@ -7120,6 +7124,7 @@ impl StagedExecutor {
             }
             None => {}
         }
+        self.jobs.meter().nothing_runs();
         let active = std::mem::take(&mut self.active);
         self.active_paths.clear();
         self.respells_running.clear();
@@ -17592,6 +17597,7 @@ fn job_context(
     root_identity: &Arc<crate::provider_jobs::RootIdentityReads>,
 ) -> JobContext {
     JobContext {
+        intent_id: 0,
         provider: app.provider_arc(),
         bandwidth: env.bandwidth.clone(),
         clock: clock.clone(),
@@ -35262,6 +35268,7 @@ mod tests {
     fn keep_the_worker_busy(fixture: &mut Fixture) -> std::sync::mpsc::Sender<()> {
         let (open, gate) = std::sync::mpsc::channel::<()>();
         let context = JobContext {
+            intent_id: 0,
             provider: fixture.app.provider_arc(),
             bandwidth: fixture.bandwidth.clone(),
             clock: fixture.clock.clone(),
@@ -35460,6 +35467,7 @@ mod tests {
             drop(gate);
             fixture.executor.jobs = crate::provider_jobs::ProviderJobPool::inline();
             let context = JobContext {
+                intent_id: 0,
                 provider: fixture.app.provider_arc(),
                 bandwidth: fixture.bandwidth.clone(),
                 clock: fixture.clock.clone(),

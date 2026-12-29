@@ -74,6 +74,14 @@ pub enum ReconcileStatus {
     Running { root: String },
 }
 
+/// A count of the first sync, and until when it is good.
+#[derive(Clone, Copy, Debug)]
+struct FirstSyncCounted {
+    count: crate::queue_tally::FirstSyncCount,
+    first_contacts: u64,
+    next_at: Instant,
+}
+
 impl ReconcileStatus {
     /// Wire label for the status payload.
     pub fn label(&self) -> &'static str {
@@ -1399,6 +1407,8 @@ pub struct DaemonRuntime {
     /// not. Every start queues a whole-scope scan, so this starts at
     /// the start.
     last_whole_scope_scan_at: Option<SystemTime>,
+    /// The last count of the first sync, and when the next one may come.
+    first_sync_counted: Option<FirstSyncCounted>,
     /// The names that cannot be synced which the whole-scope walk
     /// under way has met so far, over all of its slices.
     unsyncable_seen_by_walk: Vec<crate::unsyncable::UnsyncableName>,
@@ -2786,6 +2796,7 @@ impl DaemonRuntime {
                                     self.end_failures_the_scan_settled(began, &not_compared)?;
                                 }
                                 self.last_whole_scope_scan_at = Some(now);
+                                self.state_db.a_whole_scan_ended(now)?;
                                 self.ignored_paths = ignored;
                                 // A whole-scope walk that ended without
                                 // reporting the root unreadable read it.
@@ -4637,6 +4648,7 @@ impl DaemonRuntime {
             last_throttle_sample_inst: None,
             last_stale_lease_sweep_inst: None,
             last_whole_scope_scan_at: None,
+            first_sync_counted: None,
             unsyncable_seen_by_walk: Vec::new(),
             walk_in_doubt: None,
             names_taken: std::collections::BTreeMap::new(),
@@ -5112,6 +5124,110 @@ impl DaemonRuntime {
             .as_ref()
             .map(|recorder| recorder.dropped_incoming_event_count() as u64)
             .unwrap_or(0)
+    }
+
+    /// What the numbers of the sync are made of. `status` is the row that
+    /// the status has for this profile.
+    pub fn sync_work(
+        &mut self,
+        status: &vapor_ipc::ProfileStatus,
+        now: SystemTime,
+    ) -> Result<crate::sync_round::Work, StateDbError> {
+        let depth = status.queued + status.blocked;
+        // A scan that is due later than a sync rests is no part of it.
+        let soon = now + Duration::from_secs(constants::engine::SYNC_ROUND_REST_SECONDS);
+        let queue = self.state_db.queue_count(depth, status.blocked, soon)?;
+        // The queue has the scan that runs. These wait outside it, or are due
+        // later and hold the rest of the tree.
+        let scan_waits = matches!(
+            self.reconcile_status(),
+            ReconcileStatus::Waiting { .. } | ReconcileStatus::Stopped { .. }
+        );
+        let state_db = &self.state_db;
+        let running = self
+            .staged_executor
+            .transfer_meter()
+            .left(|id| state_db.intent_record(id).is_ok_and(|row| row.is_some()));
+        // A transfer that runs knows best what it has left, also of a file
+        // whose size nobody knew before.
+        let bytes_left = running.iter().fold(queue.bytes, |bytes, (id, left)| {
+            bytes.saturating_sub(state_db.queued_size(*id)) + left
+        });
+        Ok(crate::sync_round::Work {
+            queue,
+            failed: status.failed,
+            first_contacts: self.state_db.first_contacts(),
+            scans: queue.scans > 0 || scan_waits,
+            bytes_left,
+            moved: self.staged_executor.transfer_meter().moved(),
+            first: self.first_sync_count(queue.waiting <= queue.blocked, now)?,
+        })
+    }
+
+    /// How far the first sync is, while it goes on. The count looks at each
+    /// queued file and at each row of the index, so it takes at most a
+    /// fiftieth of the time, and what it gives is some seconds old. When
+    /// nothing goes on any more it is of now: no other status comes for some
+    /// seconds, and this one has to say that all is done.
+    fn first_sync_count(
+        &mut self,
+        nothing_goes_on: bool,
+        now: SystemTime,
+    ) -> Result<Option<crate::queue_tally::FirstSyncCount>, StateDbError> {
+        const EVERY: Duration = Duration::from_secs(1);
+        if !self.state_db.first_sync_goes_on(now)? {
+            self.first_sync_counted = None;
+            return Ok(None);
+        }
+        let began = self.clock.now();
+        let first_contacts = self.state_db.first_contacts();
+        if let Some(counted) = &self.first_sync_counted
+            && !nothing_goes_on
+            && began < counted.next_at
+            && counted.first_contacts == first_contacts
+        {
+            return Ok(Some(counted.count));
+        }
+        let count = self.state_db.first_sync_count()?;
+        let ended = self.clock.now();
+        let took = ended.saturating_duration_since(began);
+        self.first_sync_counted = Some(FirstSyncCounted {
+            count,
+            first_contacts,
+            next_at: ended + EVERY.max(took * 50),
+        });
+        Ok(Some(count))
+    }
+
+    /// The profile rests, whatever still waits for the user.
+    pub fn sync_rests(&mut self) -> Result<(), StateDbError> {
+        self.state_db.nothing_goes_on()
+    }
+
+    /// Why the files of the queue do not move: what holds the whole profile,
+    /// or else the error that most of the waiting files have.
+    pub fn why_nothing_moves(&self, now: SystemTime) -> String {
+        let held = self.app.snapshot();
+        if held.run_state != RunState::Running {
+            return held.reason.clone();
+        }
+        if let Some(decision) = self.app.throttle_decision()
+            && decision.state == vapor_shared::ThrottleState::Suspended
+        {
+            return decision.reason.clone();
+        }
+        if let ReconcileStatus::Stopped { .. } = self.reconcile_status() {
+            return self.reconcile_status().detail(now);
+        }
+        // The error of a try says more than the time of the next one.
+        if let Ok(Some(error)) = self.state_db.most_common_error() {
+            return error;
+        }
+        self.work_items("", 1, now)
+            .into_iter()
+            .map(|item| item.reason)
+            .find(|reason| !reason.is_empty())
+            .unwrap_or_else(|| held.reason.clone())
     }
 
     /// Per-intent "why stuck" rows: active executor stages plus

@@ -119,6 +119,7 @@ impl Seen {
                 other_volume_folders,
                 waiting_for_writer,
                 throttle,
+                round,
                 requests: _,
                 small_lanes: _,
             } = profile;
@@ -136,6 +137,20 @@ impl Seen {
             (mirror.reverts, mirror.deletes, ignored_paths).hash(&mut progress);
             (other_volume_folder_count, other_volume_folders).hash(&mut progress);
             (waiting_for_writer.local, waiting_for_writer.cloud).hash(&mut progress);
+            if let Some(round) = round {
+                let vapor_ipc::SyncRoundStatus {
+                    first,
+                    files,
+                    done,
+                    counting,
+                    still_since_ms,
+                    still_reason,
+                    bytes_left: _,
+                    seconds_left: _,
+                } = round;
+                (first, files, done, counting, still_since_ms).hash(&mut progress);
+                still_reason.as_deref().map(words).hash(&mut progress);
+            }
         }
         Self {
             state: state.finish(),
@@ -424,6 +439,19 @@ mod tests {
             ("a try", |s| {
                 s.blocked_files.push(vapor_ipc::BlockedFile::default())
             }),
+            ("a sync", |s| s.profiles[0].round = Some(Default::default())),
+            ("a file that is done", |s| {
+                s.profiles[0].round = Some(vapor_ipc::SyncRoundStatus {
+                    done: 1,
+                    ..Default::default()
+                })
+            }),
+            ("a sync that stands still", |s| {
+                s.profiles[0].round = Some(vapor_ipc::SyncRoundStatus {
+                    still_since_ms: Some(1),
+                    ..Default::default()
+                })
+            }),
         ];
         let of_nothing: &[(&str, Change)] = &[
             ("load", |s| s.throttle_reason = "load 71%".to_string()),
@@ -553,7 +581,7 @@ mod tests {
         let left = |second: u64| vapor_shared::duration_text(Duration::from_secs(600 - second));
         let free = |second: u64| vapor_shared::size_text(900_000_000 + second * 7_000_000);
         type Texts<'a> = &'a dyn Fn(u64, &mut DaemonStatusSnapshot);
-        let texts: [(&str, Texts); 4] = [
+        let texts: [(&str, Texts); 5] = [
             ("a scan that stopped", &|second, status| {
                 status.profiles[0].reconcile.detail = format!(
                     "waiting: Drive rate limit exceeded (429); goes on in {}",
@@ -565,6 +593,14 @@ mod tests {
                     "waiting: the CPU load outside Vapor was {}%, at or above 60%",
                     60 + second % 40
                 );
+            }),
+            ("a large file that moves", &|second, status| {
+                status.profiles[0].round = Some(vapor_ipc::SyncRoundStatus {
+                    files: 1,
+                    bytes_left: 1_000_000 - second,
+                    seconds_left: Some(600 - second.min(600)),
+                    ..Default::default()
+                });
             }),
             ("downloads that wait for room", &|second, status| {
                 let reason = format!(

@@ -39,8 +39,8 @@ pub use protocol::{
     AckResponse, BandwidthCeiling, BlockedFile, Ceiling, DiagnosticsResponse, ErrorBody, Hello,
     HelloAck, IncompatibleVersion, Method, MirrorCounts, ProfileStatus, ReconcileStatus, Request,
     RequestCount, ResourcesStatus, Response, ResponseBody, SmallLanes, StateReason, StatsResponse,
-    StatsRow, StatusResponse, TimelineEntry, TimelineResponse, WorkItem, WriterWait,
-    daemon_supported_versions,
+    StatsRow, StatusResponse, SyncRoundStatus, TimelineEntry, TimelineResponse, WorkItem,
+    WriterWait, daemon_supported_versions,
 };
 pub use server::{ServeError, Service, serve_connection};
 pub use transport::{ListenerHandle, TransportError};

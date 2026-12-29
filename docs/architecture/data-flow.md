@@ -4459,7 +4459,9 @@ blocked: `vapor status` takes it out of the queued count and names it
 with the reason of the last try (a file that cannot be read, a target
 that is locked), so a file that no retry will fix does not show as
 work in progress for good. A wait for a free place, or for other work
-on the same file, does not replace that reason. A blocked file gets
+on the same file, does not replace that reason. Work that has not failed
+and only waits for other work, as the removal of a folder waits for its
+files to leave, counts as blocked once it waits 2 minutes. A blocked file gets
 one comparison of its folder, with both listings, which finds what the
 intent alone cannot see. Three things make the next try due at once: a
 new event for the path (the cause may be gone; an event within ten

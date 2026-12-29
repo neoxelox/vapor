@@ -98,7 +98,7 @@ to develop and to release. Updates from inside Vapor (`core.md` P-345) come in
    With the same weight: git repositories stay whole, on the device and in
    the cloud (P-346, its proof TR-39, and P-337, which holds this version).
    Then a sync that moves: P-331 (fewer questions to Google Drive for
-   each file), and P-340 (the numbers of a long sync).
+   each file).
 2. The first sync ends soon: `core.md` P-333 (no sleep), P-334 with
    `macos.md` M3-43 (higher limits), P-344, P-338.
 3. Fewer and better questions: `core.md` P-335, P-336, P-342, `macos.md`
@@ -107,7 +107,7 @@ to develop and to release. Updates from inside Vapor (`core.md` P-345) come in
 5. For the owner to decide before a build: `core.md` P-337.
 6. For the owner to do: `core.md` D-3, the review of the root `README.md`.
 
-P-343 and P-348 are small and go with any of them.
+P-343, P-348, and P-351 are small and go with any of them.
 P-345 is the main work of the version after.
 
 ### Before the next wave: follow-ups of the 2026-11-14 review

@@ -298,6 +298,27 @@ fn each_state_database_opens_with_every_row_and_with_the_tables_of_this_build() 
     }
 }
 
+/// A profile that synced before the update is not in its first sync, however
+/// much still waits in its queue. One with no synced file is.
+#[test]
+fn a_profile_that_synced_does_not_begin_a_first_sync_with_the_update() {
+    for published in Published::all() {
+        for (profile, goes_on) in [("home", false), ("camera", false), ("inbox", true)] {
+            let database = &published.databases()[profile];
+            let has_synced = !rows(database)["sync_index"].is_empty();
+            let case = format!("{} {profile}", published.version);
+            assert_eq!(has_synced, !goes_on, "{case}: the recorded index");
+            let mut opened =
+                DurableStateDb::open_with_corruption_recovery(database, an_hour_later())
+                    .expect("the database");
+            for _ in 0..2 {
+                let answer = opened.first_sync_goes_on(an_hour_later()).expect("a read");
+                assert_eq!(answer, goes_on, "{case}");
+            }
+        }
+    }
+}
+
 /// The recorded files are worth something only with something in each table.
 #[test]
 fn the_recorded_databases_hold_every_kind_of_state() {

@@ -539,6 +539,47 @@ pub struct ProfileStatus {
     /// `resources` at the top. Absent for a profile that does not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub throttle: Option<StateReason>,
+    /// The numbers of the sync that goes on. Absent at rest, for a profile
+    /// that does not run, and from a daemon of an older build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<SyncRoundStatus>,
+}
+
+/// How far a sync is. It counts from the moment when the profile had work
+/// until it rests, so its numbers do not go back while a scan still finds
+/// files.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncRoundStatus {
+    /// It is the first sync of the profile. Its numbers are those of the
+    /// whole folder and go on after a restart of the daemon.
+    #[serde(default)]
+    pub first: bool,
+    /// The files that the sync has, as far as they are known. A file that
+    /// changes again counts again.
+    #[serde(default)]
+    pub files: u64,
+    /// The files of them that are done. The rest waits, runs, or cannot
+    /// sync.
+    #[serde(default)]
+    pub done: u64,
+    /// A scan still finds files, so `files` is not all of them.
+    #[serde(default)]
+    pub counting: bool,
+    /// The bytes that are left of the files whose size is known.
+    #[serde(default)]
+    pub bytes_left: u64,
+    /// The time that is left at the speed of the last minutes. Absent while
+    /// `counting`, in the first minute, and while nothing moves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds_left: Option<u64>,
+    /// Since when no file ended and no byte moved, with files that wait.
+    /// Absent until that lasts for some minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub still_since_ms: Option<u64>,
+    /// Why nothing moves, with `stillSinceMs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub still_reason: Option<String>,
 }
 
 /// The width of each lane of small work of a profile, in places: the
