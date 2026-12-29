@@ -8,7 +8,7 @@ export VAPOR_ENV="${VAPOR_ENV:-dev}"
 mkdir -p "$VAPOR_DIR/logs" "$VAPOR_DIR/state"
 
 # usage: test.sh [--changed | --branch] [--no-run]
-#        test.sh --suites | --daemon | --others | --app [--no-run]
+#        test.sh --suites | --daemon | --daemon-rest | --others | --app [--no-run]
 #        test.sh --scripts
 #   (none)     Tier 1
 #   --changed  the tests of what the next commit changes: the staged
@@ -20,12 +20,11 @@ mkdir -p "$VAPOR_DIR/logs" "$VAPOR_DIR/state"
 #   --no-run   compile the tests and run none. The pre-commit hook does
 #              this for what the commit changes, and CI runs all of Tier 1.
 #   --suites   Tier 1 without the script tests: the `test` jobs of CI
-#   --daemon, --others, --app
-#              the three parts of --suites: most tests of the daemon, those
-#              of every other crate with the rest of the daemon's
-#              (scripts/rust/test.sh has the list), and those of the Mac app.
-#              The macOS jobs of CI run them apart, and each part has the time
-#              budget for itself.
+#   --daemon, --daemon-rest, --others, --app
+#              the four parts of --suites: most tests of the daemon, the rest
+#              of them (scripts/rust/test.sh has the list), those of every
+#              other crate, and those of the Mac app. The macOS jobs of CI run
+#              them apart, and each part has the time budget for itself.
 #   --scripts  the script tests alone: the `lint` jobs of CI. There they
 #              share no cores with the suites, which have a time budget.
 MODE=all
@@ -33,13 +32,13 @@ no_run=false
 for option in "$@"; do
   case "$MODE $option" in
     "$MODE --no-run") no_run=true ;;
-    "all --changed" | "all --branch" | "all --suites" | "all --daemon" | "all --others" | "all --app" | "all --scripts") MODE="$option" ;;
+    "all --changed" | "all --branch" | "all --suites" | "all --daemon" | "all --daemon-rest" | "all --others" | "all --app" | "all --scripts") MODE="$option" ;;
     *) MODE=unknown ;;
   esac
 done
 case "$MODE $no_run" in
   unknown* | "--scripts true")
-    echo "usage: $0 [--changed | --branch | --suites | --daemon | --others | --app] [--no-run] | --scripts" >&2
+    echo "usage: $0 [--changed | --branch | --suites | --daemon | --daemon-rest | --others | --app] [--no-run] | --scripts" >&2
     exit 2
     ;;
 esac
@@ -91,7 +90,7 @@ done
 half=()
 if [[ "$MODE" == "--suites" ]]; then
   script_tests=()
-elif [[ "$MODE" == "--daemon" || "$MODE" == "--others" ]]; then
+elif [[ "$MODE" == "--daemon" || "$MODE" == "--daemon-rest" || "$MODE" == "--others" ]]; then
   script_tests=() swift=false
   half=("$MODE")
 elif [[ "$MODE" == "--app" ]]; then

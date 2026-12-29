@@ -42,7 +42,7 @@ jobs:
       macos-latest-mode: ${{ steps.scope.outputs.macos-latest-mode }}
       macos-latest-record: ${{ steps.scope.outputs.macos-latest-record }}
       macos-latest-runner: ${{ steps.scope.outputs.macos-latest-runner }}
-      macos-latest-others-runner: ${{ steps.scope.outputs.macos-latest-others-runner }}
+      macos-latest-daemon-runner: ${{ steps.scope.outputs.macos-latest-daemon-runner }}
       ubuntu-latest-mode: ${{ steps.scope.outputs.ubuntu-latest-mode }}
       ubuntu-latest-record: ${{ steps.scope.outputs.ubuntu-latest-record }}
       ubuntu-latest-runner: ${{ steps.scope.outputs.ubuntu-latest-runner }}
@@ -67,7 +67,7 @@ jobs:
           # begin of the key has to do.
           VAPOR_SCOPE_CACHES: |
             macOS-cargo-test-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
-            macOS-cargo-daemon-app-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
+            macOS-cargo-daemon-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
             macOS-spm-test-${{ hashFiles('apps/macos/Package.swift') }}
             Linux-cargo-test-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
             Windows-cargo-test-
@@ -282,14 +282,134 @@ jobs:
           overwrite: true
           if-no-files-found: error
 
-  # macOS runs its tests in two jobs next to each other. The first has the tests of the daemon and the Mac app. The
-  # second has the other crates, the tests with real cards, the end-to-end
-  # tests, and a part of the tests of the daemon: all of them in one step come
-  # too near the limit of 300 s on a slow runner (scripts/rust/test.sh).
+  # macOS runs its tests in two jobs next to each other. The tests of the
+  # daemon are the ones that come near the limit of 300 s, so they have a job
+  # alone, and two steps with a limit each. Everything else, the end-to-end
+  # tests too, is in the other one.
   # Each job starts whatever `scope` says, and has nothing to do in some
   # modes: `test (macos-latest)` below takes only a part that is green.
   daemon:
     name: daemon (macos-latest)
+    needs: scope
+    if: ${{ !cancelled() }}
+    runs-on: ${{ github.run_attempt == 1 && needs.scope.outputs.macos-latest-daemon-runner || 'macos-latest' }}
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Read what this job runs
+        id: scope
+        shell: bash
+        env:
+          MODE: ${{ needs.scope.outputs.macos-latest-mode }}
+        run: |
+          mode="${MODE:-full}"
+          # Who runs a job again asks for the tests.
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+            case "$mode" in passed | tested) mode=full ;; esac
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+
+      - name: Stop with no mode
+        if: steps.scope.outputs.mode == ''
+        shell: bash
+        run: |
+          echo "The step before this one wrote no mode. Run the job again." >&2
+          exit 1
+
+      - name: Work on the tree ${{ steps.scope.outputs.tree }}
+        if: steps.scope.outputs.mode == 'full'
+        shell: bash
+        env:
+          TREE: ${{ steps.scope.outputs.tree }}
+        run: '[[ "$TREE" =~ ^[0-9a-f]{40}$ ]]'
+
+      - name: Select Xcode
+        if: steps.scope.outputs.mode == 'full'
+        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
+        with:
+          xcode-version: latest-stable
+
+      - name: Set up Rust toolchain
+        if: steps.scope.outputs.mode == 'full'
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with:
+          cache: false
+
+      - name: Cache Rust dependencies
+        if: steps.scope.outputs.mode == 'full' && !inputs.fresh
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-daemon-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-daemon-
+
+      # A step of its own, so the limit of "Run tests" counts the tests alone.
+      - name: Compile the tests
+        if: steps.scope.outputs.mode == 'full'
+        shell: bash
+        run: ./scripts/test.sh --daemon --no-run
+
+      # The tests make and remove thousands of small files, and most of
+      # their time was the disk of the runner (docs/ci/overview.md). With
+      # no volume in memory they use that disk.
+      - name: Make a volume in memory for the tests
+        id: memory
+        if: steps.scope.outputs.mode == 'full'
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          sectors=4194304 # 2 GiB
+          name=vapor-tests
+          if device="$(hdiutil attach -nomount "ram://$sectors")" \
+            && diskutil erasevolume APFS "$name" "${device%%[[:space:]]*}" \
+            && touch "/Volumes/$name/.metadata_never_index"; then
+            echo "folder=/Volumes/$name" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No volume in memory. The tests use the disk of the runner."
+          fi
+
+      # A test that never ends fails this step after 10 minutes. The script
+      # tests run in the `lint` job (lint.yml).
+      - name: Run tests
+        if: steps.scope.outputs.mode == 'full'
+        shell: bash
+        timeout-minutes: 10
+        env:
+          VAPOR_TEST_MAX_SECONDS: "300"
+          IN_MEMORY: ${{ steps.memory.outputs.folder }}
+        run: |
+          if [[ -n "$IN_MEMORY" ]]; then
+            export TMPDIR="$IN_MEMORY"
+          fi
+          ./scripts/test.sh --daemon
+
+      # Also after a red step, so one run shows every fault.
+      - name: Run the rest of the tests of the daemon
+        if: ${{ !cancelled() && steps.scope.outputs.mode == 'full' }}
+        shell: bash
+        timeout-minutes: 10
+        env:
+          VAPOR_TEST_MAX_SECONDS: "300"
+          IN_MEMORY: ${{ steps.memory.outputs.folder }}
+        run: |
+          if [[ -n "$IN_MEMORY" ]]; then
+            export TMPDIR="$IN_MEMORY"
+          fi
+          ./scripts/test.sh --daemon-rest
+
+  others:
+    name: others (macos-latest)
     needs: scope
     if: ${{ !cancelled() }}
     runs-on: ${{ github.run_attempt == 1 && needs.scope.outputs.macos-latest-runner || 'macos-latest' }}
@@ -349,10 +469,9 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-cargo-daemon-app-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
+          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-daemon-app-
-            ${{ runner.os }}-cargo-daemon-
+            ${{ runner.os }}-cargo-test-
 
       - name: Cache SwiftPM dependencies
         if: (steps.scope.outputs.mode == 'full' || steps.scope.outputs.mode == 'passed') && !inputs.fresh
@@ -370,61 +489,22 @@ jobs:
         shell: bash
         run: ./scripts/swift/test.sh build
 
-      # A step of its own, so the limit of "Run tests" counts the tests alone.
       - name: Compile the tests
         if: steps.scope.outputs.mode == 'full'
         shell: bash
-        run: ./scripts/test.sh --daemon --no-run
+        run: ./scripts/test.sh --others --no-run
 
-      # The tests make and remove thousands of small files, and most of
-      # their time was the disk of the runner (docs/ci/overview.md). With
-      # no volume in memory they use that disk.
-      - name: Make a volume in memory for the tests
-        id: memory
-        if: steps.scope.outputs.mode == 'full'
-        continue-on-error: true
-        timeout-minutes: 2
-        shell: bash
-        run: |
-          sectors=4194304 # 2 GiB
-          name=vapor-tests
-          if device="$(hdiutil attach -nomount "ram://$sectors")" \
-            && diskutil erasevolume APFS "$name" "${device%%[[:space:]]*}" \
-            && touch "/Volumes/$name/.metadata_never_index"; then
-            echo "folder=/Volumes/$name" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::No volume in memory. The tests use the disk of the runner."
-          fi
-
-      # A test that never ends fails this step after 10 minutes. The script
-      # tests run in the `lint` job (lint.yml).
       - name: Run tests
         if: steps.scope.outputs.mode == 'full'
         shell: bash
         timeout-minutes: 10
         env:
           VAPOR_TEST_MAX_SECONDS: "300"
-          IN_MEMORY: ${{ steps.memory.outputs.folder }}
-        run: |
-          if [[ -n "$IN_MEMORY" ]]; then
-            export TMPDIR="$IN_MEMORY"
-          fi
-          ./scripts/test.sh --daemon
+        run: ./scripts/test.sh --others
 
-      # The volume keeps the memory of what the tests wrote, also of what
-      # they removed. The next steps compile, and attach disk images.
-      - name: Take the volume in memory away
-        if: always() && steps.memory.outputs.folder != ''
-        continue-on-error: true
-        timeout-minutes: 2
-        shell: bash
-        env:
-          IN_MEMORY: ${{ steps.memory.outputs.folder }}
-        run: hdiutil detach -force "$IN_MEMORY"
-
-      # This step also runs after a red one, so one run shows every fault. The
-      # app compiles here, so that an error of the Swift compiler hides no test
-      # of the daemon.
+      # These come before the end-to-end tests, in this job. Of 23 runs with
+      # them here none was red by load, and of six without them four were: the
+      # disk images of the scenarios took up to twice as long. Why is not known.
       - name: Run the tests of the app
         if: ${{ !cancelled() && steps.scope.outputs.mode == 'full' }}
         shell: bash
@@ -433,121 +513,6 @@ jobs:
           VAPOR_TEST_MAX_SECONDS: "300"
         run: ./scripts/test.sh --app
 
-  others:
-    name: others (macos-latest)
-    needs: scope
-    if: ${{ !cancelled() }}
-    runs-on: ${{ github.run_attempt == 1 && needs.scope.outputs.macos-latest-others-runner || 'macos-latest' }}
-    timeout-minutes: 45
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Read what this job runs
-        id: scope
-        shell: bash
-        env:
-          MODE: ${{ needs.scope.outputs.macos-latest-mode }}
-        run: |
-          mode="${MODE:-full}"
-          # Who runs a job again asks for the tests.
-          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
-            case "$mode" in passed | tested) mode=full ;; esac
-          fi
-          echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
-
-      - name: Stop with no mode
-        if: steps.scope.outputs.mode == ''
-        shell: bash
-        run: |
-          echo "The step before this one wrote no mode. Run the job again." >&2
-          exit 1
-
-      - name: Work on the tree ${{ steps.scope.outputs.tree }}
-        if: steps.scope.outputs.mode == 'full'
-        shell: bash
-        env:
-          TREE: ${{ steps.scope.outputs.tree }}
-        run: '[[ "$TREE" =~ ^[0-9a-f]{40}$ ]]'
-
-      - name: Select Xcode
-        if: steps.scope.outputs.mode == 'full'
-        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
-        with:
-          xcode-version: latest-stable
-
-      - name: Set up Rust toolchain
-        if: steps.scope.outputs.mode == 'full'
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
-        with:
-          cache: false
-
-      - name: Cache Rust dependencies
-        if: steps.scope.outputs.mode == 'full' && !inputs.fresh
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-test-
-
-      - name: Compile the tests
-        if: steps.scope.outputs.mode == 'full'
-        shell: bash
-        run: ./scripts/test.sh --others --no-run
-
-      # As in the job of the daemon.
-      - name: Make a volume in memory for the tests
-        id: memory
-        if: steps.scope.outputs.mode == 'full'
-        continue-on-error: true
-        timeout-minutes: 2
-        shell: bash
-        run: |
-          sectors=4194304 # 2 GiB
-          name=vapor-tests
-          if device="$(hdiutil attach -nomount "ram://$sectors")" \
-            && diskutil erasevolume APFS "$name" "${device%%[[:space:]]*}" \
-            && touch "/Volumes/$name/.metadata_never_index"; then
-            echo "folder=/Volumes/$name" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::No volume in memory. The tests use the disk of the runner."
-          fi
-
-      - name: Run tests
-        if: steps.scope.outputs.mode == 'full'
-        shell: bash
-        timeout-minutes: 10
-        env:
-          VAPOR_TEST_MAX_SECONDS: "300"
-          IN_MEMORY: ${{ steps.memory.outputs.folder }}
-        run: |
-          if [[ -n "$IN_MEMORY" ]]; then
-            export TMPDIR="$IN_MEMORY"
-          fi
-          ./scripts/test.sh --others
-
-      # The end-to-end tests need the memory.
-      - name: Take the volume in memory away
-        if: always() && steps.memory.outputs.folder != ''
-        continue-on-error: true
-        timeout-minutes: 2
-        shell: bash
-        env:
-          IN_MEMORY: ${{ steps.memory.outputs.folder }}
-        run: hdiutil detach -force "$IN_MEMORY"
-
-      # Before the end-to-end tests, and not next to them in the other job. So it
-      # was in 12 green runs of 12. In the two runs with the other order the disk
-      # images of the scenarios took two times as long, and scenarios failed.
-      # Those two also had no cache, so the order may not be the cause.
       - name: Run the tests with real cards
         if: steps.scope.outputs.mode == 'full'
         shell: bash

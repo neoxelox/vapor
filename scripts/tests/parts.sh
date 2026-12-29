@@ -339,18 +339,11 @@ case_with_no_option_everything_runs() {
 
 # The runner that cargo starts for each test program.
 case_the_runner_starts_the_programs_of_the_named_crates() {
-  local runner="$ROOT_DIR/scripts/rust/only.sh" status=0 crate
+  local runner="$ROOT_DIR/scripts/rust/only.sh" status=0
   [[ "$(CARGO_PKG_NAME=b bash "$runner" a b -- echo "two words" x)" == "two words x" ]] || fail "b did not run"
   [[ -z "$(CARGO_PKG_NAME=c bash "$runner" a b -- echo ran)" ]] || fail "c ran"
   CARGO_PKG_NAME=a bash "$runner" a -- /bin/sh -c 'exit 7' || status=$?
   [[ "$status" == 7 ]] || fail "status $status"
-  # The runner of the other half: a red test stays red.
-  runner="$ROOT_DIR/scripts/rust/others.sh"
-  for crate in vapor-daemon vapor-cli; do
-    status=0
-    CARGO_PKG_NAME="$crate" bash "$runner" a_name -- /bin/sh -c 'exit 7' || status=$?
-    [[ "$status" == 7 ]] || fail "a red test of $crate gives $status"
-  done
 }
 
 # The tests of a change by their names: cargo gets the crates as the list
@@ -379,11 +372,11 @@ case_a_test_runs_by_its_name() {
   [[ "$cargo_got" == *"'vapor-cli', '--']>"*"<--no-fail-fast>" ]] || fail "$cargo_got"
 }
 
-# The three parts of the suites, which the macOS jobs of CI run apart.
+# The four parts of the suites, which the macOS jobs of CI run apart.
 case_the_parts_of_the_suites_are_the_whole() {
-  local mode half cargo_got want
+  local mode part cargo_got want
   prepare halves
-  for mode in --daemon --others --app; do
+  for mode in --daemon --daemon-rest --others --app; do
     : >log
     scripts/test.sh "$mode" >test.out 2>&1 || fail "$(cat test.out)"
     want="rust/test build $mode,rust/test run $mode,"
@@ -401,42 +394,42 @@ case_the_parts_of_the_suites_are_the_whole() {
   printf '#!/bin/sh\n' >scripts/version.sh
   printf '#!/bin/sh\nprintf "<%%s>" "$@" >"%s/cargo.out"\n' "$here" >bin/cargo
   chmod +x scripts/version.sh bin/cargo
-  for half in "--daemon <--package><vapor-daemon>" "--others <--workspace>"; do
-    bash scripts/rust/test.sh build "${half%% *}" >test.out 2>&1 || fail "$(cat test.out)"
+  for part in "--daemon <--package><vapor-daemon>" "--daemon-rest <--package><vapor-daemon>" \
+    "--others <--workspace><--exclude><vapor-daemon>"; do
+    bash scripts/rust/test.sh build "${part%% *}" >test.out 2>&1 || fail "$(cat test.out)"
     cargo_got="$(cat cargo.out)"
-    [[ "$cargo_got" == *"Cargo.toml>${half#* }<--all-targets><--all-features><--no-run>" ]] || fail "build ${half%% *}: $cargo_got"
+    [[ "$cargo_got" == *"Cargo.toml>${part#* }<--all-targets><--all-features><--no-run>" ]] || fail "build ${part%% *}: $cargo_got"
     # The run takes what the build made: the same targets and features.
-    bash scripts/rust/test.sh run "${half%% *}" >test.out 2>&1 || fail "$(cat test.out)"
-    cargo_got="$(sed -E 's/<--config><[^>]*>//; s/<--><--skip>.*//' cargo.out)"
-    [[ "$cargo_got" == *"Cargo.toml>${half#* }<--all-targets><--all-features><--no-fail-fast>" ]] || fail "run ${half%% *}: $cargo_got"
-    # A half with a name or a crate would be green with a part of its tests.
-    ! bash scripts/rust/test.sh run "${half%% *}" -- a_name >test.out 2>&1 || fail "${half%% *} takes a name"
-    ! bash scripts/rust/test.sh run vapor-cli "${half%% *}" >test.out 2>&1 || fail "${half%% *} takes a crate"
+    bash scripts/rust/test.sh run "${part%% *}" >test.out 2>&1 || fail "$(cat test.out)"
+    cargo_got="$(sed -E 's/<-->.*//' cargo.out)"
+    [[ "$cargo_got" == *"Cargo.toml>${part#* }<--all-targets><--all-features><--no-fail-fast>" ]] || fail "run ${part%% *}: $cargo_got"
+    # A part with a name or a crate would be green with some of its tests.
+    ! bash scripts/rust/test.sh run "${part%% *}" -- a_name >test.out 2>&1 || fail "${part%% *} takes a name"
+    ! bash scripts/rust/test.sh run vapor-cli "${part%% *}" >test.out 2>&1 || fail "${part%% *} takes a crate"
   done
 }
 
-# The two halves of the Rust tests, with a cargo that starts the runner for
-# each test program, and a test program that chooses its tests as a real one
-# does. Each test runs in one half, also one with a name of the list in a
-# program that the list does not think of, and also when the list has one name
-# or none.
-case_each_rust_test_runs_in_one_half() {
-  each_test_runs_in_one_half as-it-is "$(sed -n '/^DAEMON_TESTS_OF_THE_OTHERS=(/,/^)/p' "$ROOT_DIR/scripts/rust/test.sh")"
-  each_test_runs_in_one_half one 'DAEMON_TESTS_OF_THE_OTHERS=(executor::)'
-  each_test_runs_in_one_half none 'DAEMON_TESTS_OF_THE_OTHERS=()'
+# The three parts of the Rust tests, with a cargo that chooses the crates, and
+# a test program that chooses its tests as a real one does. Each test runs in
+# one part, also one with a name of the list in a program that the list does
+# not think of, and also when the list has one name or none.
+case_each_rust_test_runs_in_one_part() {
+  each_test_runs_in_one_part as-it-is "$(sed -n '/^REST_OF_THE_DAEMON=(/,/^)/p' "$ROOT_DIR/scripts/rust/test.sh")"
+  each_test_runs_in_one_part one 'REST_OF_THE_DAEMON=(executor::)'
+  each_test_runs_in_one_part none 'REST_OF_THE_DAEMON=()'
 }
 
-each_test_runs_in_one_half() {
-  local half name list="$2"
-  here="$TEST_ROOT/one-half-$1"
+each_test_runs_in_one_part() {
+  local part name list="$2"
+  here="$TEST_ROOT/one-part-$1"
   mkdir -p "$here/scripts/rust" "$here/bin" "$here/tests"
-  cp "$ROOT_DIR/scripts/rust/test.sh" "$ROOT_DIR/scripts/rust/others.sh" "$here/scripts/rust/"
+  cp "$ROOT_DIR/scripts/rust/test.sh" "$here/scripts/rust/"
   echo 'vapor_heavy_script() { :; }' >"$here/scripts/heavy.sh"
   printf '#!/bin/sh\n' >"$here/scripts/version.sh"
   {
     # What the list names, and names that are nearly the same.
     bash -c "$list"'
-      for name in ${DAEMON_TESTS_OF_THE_OTHERS[@]+"${DAEMON_TESTS_OF_THE_OTHERS[@]}"}; do echo "${name}test"; echo "${name%?}"; done'
+      for name in ${REST_OF_THE_DAEMON[@]+"${REST_OF_THE_DAEMON[@]}"}; do echo "${name}test"; echo "${name%?}"; done'
     printf '%s\n' runtime::tests::a_test executor::tests::put_back
   } >"$here/tests/vapor-daemon.lib"
   cp "$here/tests/vapor-daemon.lib" "$here/tests/vapor-daemon.integration"
@@ -444,27 +437,24 @@ each_test_runs_in_one_half() {
   LIST="$list" python3 - "$here/scripts/rust/test.sh" <<'EDIT'
 import os, re, sys
 path = sys.argv[1]
-text, found = re.subn(r"(?ms)^DAEMON_TESTS_OF_THE_OTHERS=\(.*?^\)", lambda _: os.environ["LIST"], open(path).read())
+text, found = re.subn(r"(?ms)^REST_OF_THE_DAEMON=\(.*?^\)", lambda _: os.environ["LIST"], open(path).read())
 assert found == 1, "the list is not where the test looks for it"
 open(path, "w").write(text)
 EDIT
   cat >"$here/bin/cargo" <<'CARGO'
 #!/usr/bin/env python3
-import os, pathlib, re, subprocess, sys
+import pathlib, subprocess, sys
 args, to_the_tests = sys.argv[1:], []
 if "--" in args:
     at = args.index("--")
     args, to_the_tests = args[:at], args[at + 1:]
-runner = []
-for arg in args:
-    if arg.startswith("target."):
-        runner = re.findall(r"'((?!cfg)[^']*)'", arg.split("runner=", 1)[1])
+def named(option):
+    return [args[i + 1] for i, arg in enumerate(args) if arg == option]
 here = pathlib.Path(__file__).parent.parent
 for tests in sorted((here / "tests").iterdir()):
     crate = tests.name.split(".")[0]
-    if "--workspace" in args or crate in args:
-        subprocess.run([*runner, here / "bin/a-test-program", tests, *to_the_tests],
-                       env={**os.environ, "CARGO_PKG_NAME": crate}, check=True)
+    if crate in named("--package") or "--workspace" in args and crate not in named("--exclude"):
+        subprocess.run([here / "bin/a-test-program", tests, *to_the_tests], check=True)
 CARGO
   cat >"$here/bin/a-test-program" <<'PROGRAM'
 #!/usr/bin/env python3
@@ -479,15 +469,13 @@ for name in tests.read_text().split():
 PROGRAM
   chmod +x "$here/bin/cargo" "$here/bin/a-test-program" "$here/scripts/version.sh"
   export PATH="$here/bin:$PATH" VAPOR_DIR="$here/.vapor"
-  for half in --daemon --others; do
-    bash "$here/scripts/rust/test.sh" run "$half" >"$here/said" 2>&1 || fail "$(cat "$here/said")"
-    grep '^ran' "$here/said" >"$here/ran$half" || fail "$half ran nothing"
+  for part in --daemon --daemon-rest --others; do
+    bash "$here/scripts/rust/test.sh" run "$part" >"$here/said" 2>&1 || fail "$(cat "$here/said")"
+    grep '^ran' "$here/said" >"$here/ran$part" || [[ "$part $1" == "--daemon-rest none" ]] || fail "$part ran nothing"
   done
-  [[ "$1" == none ]] || grep -q '^ran vapor-daemon' "$here/ran--others" || fail "--others runs no test of the daemon"
-  ! grep -q '^ran vapor-cli' "$here/ran--daemon" || fail "--daemon runs the tests of another crate"
   for name in "$here"/tests/*; do sed "s|^|ran ${name##*/} |" "$name"; done | LC_ALL=C sort >"$here/all"
-  cat "$here/ran--daemon" "$here/ran--others" | LC_ALL=C sort >"$here/both"
-  diff "$here/all" "$here/both" >"$here/said" || fail "a test runs in no half, or in both: $(cat "$here/said")"
+  cat "$here"/ran--* | LC_ALL=C sort >"$here/both"
+  diff "$here/all" "$here/both" >"$here/said" || fail "a test runs in no part, or in two: $(cat "$here/said")"
 }
 
 # The job of CI that runs them says at its end which one failed, and the
@@ -742,7 +730,7 @@ cases=(
   case_the_runner_starts_the_programs_of_the_named_crates
   case_a_test_runs_by_its_name
   case_the_parts_of_the_suites_are_the_whole
-  case_each_rust_test_runs_in_one_half
+  case_each_rust_test_runs_in_one_part
   case_a_commit_compiles_and_runs_no_test
   case_a_commit_that_does_not_compile_is_refused
   case_a_commit_with_nothing_to_compile_takes_no_lane

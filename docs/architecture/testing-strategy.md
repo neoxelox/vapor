@@ -889,10 +889,10 @@ its log before you change the test. These differences come back:
   platform-trait contract + property + shape-lock tests and the script
   tests under `scripts/tests/`. On CI the script tests run in the `lint`
   jobs (`./scripts/test.sh --scripts`) and the rest in the `test` jobs
-  (`--suites`). macOS runs that rest in two jobs and three parts: most tests
-  of the daemon (`--daemon`), those of the other crates with the rest of the
-  daemon's (`--others`), and those of the Mac app (`--app`). Runs on every PR that changes what it
-  covers (`docs/ci/overview.md`). Required check on
+  (`--suites`). macOS runs that rest in two jobs and four parts: the tests
+  of the daemon in two steps (`--daemon`, `--daemon-rest`), those of the other
+  crates (`--others`), and those of the Mac app (`--app`). Runs on every PR
+  that changes what it covers (`docs/ci/overview.md`). Required check on
   `main`. Budget: under **5 minutes** per OS in the matrix for the run
   itself. The script builds the tests first and times only the run, so
   a cold cache cannot fail the budget and a warm one cannot hide a slow

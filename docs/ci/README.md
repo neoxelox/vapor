@@ -35,7 +35,7 @@ Testing runs in five tiers. Authoritative definition:
 `docs/architecture/testing-strategy.md §CI tier execution`.
 
 - **Tier 1**: `./scripts/test.sh`, as `--suites` in `test.yml` (on macOS as
-  its three parts, `--daemon`, `--others`, and `--app`) and, for
+  its four parts, `--daemon`, `--daemon-rest`, `--others`, and `--app`) and, for
   the script tests, as `--scripts` in `lint.yml` (runs on every PR that
   changes what it covers, see `overview.md`; a
   required check on `main` via the `main` ruleset, next to `lint.yml`

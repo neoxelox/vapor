@@ -772,19 +772,19 @@ case_the_runner_of_each_job() {
     skip:ubuntu-latest skip:ubuntu-latest full:windows-latest
   expect_runners "test of the core" "$(answers_for test Cargo.lock)" \
     full:macos-latest full:ubuntu-latest full:windows-latest
-  # The second macOS job has a runner of its own.
-  [[ "$(output_of macos-latest-others-runner "$(answers_for test Cargo.lock)")" == macos-latest ]] || fail "the second job in the test of the core"
-  [[ "$(output_of macos-latest-others-runner "$(answers_for test "$windows_only")")" == ubuntu-latest ]] || fail "the second job in the test of the Windows app"
-  [[ -z "$(output_of macos-latest-others-runner "$(answers_for build Cargo.lock)")" ]] || fail "a second job in the build"
+  # The tests of the daemon have a runner of their own on macOS.
+  [[ "$(output_of macos-latest-daemon-runner "$(answers_for test Cargo.lock)")" == macos-latest ]] || fail "the daemon in the test of the core"
+  [[ "$(output_of macos-latest-daemon-runner "$(answers_for test "$windows_only")")" == ubuntu-latest ]] || fail "the daemon in the test of the Windows app"
+  [[ -z "$(output_of macos-latest-daemon-runner "$(answers_for build Cargo.lock)")" ]] || fail "the daemon in the build"
 
-  # A pass of the same code. The first macOS job still compiles the
+  # A pass of the same code. The job `others` of macOS still compiles the
   # Swift tests, so that job alone needs its own system.
   records_repo runners
   export SYSTEMS="macos-latest ubuntu-latest windows-latest"
   out="$(with_runs test "$pass")"
   expect_runners "test of code that passed" "$out" \
     passed:macos-latest passed:ubuntu-latest passed:ubuntu-latest
-  [[ "$(output_of macos-latest-others-runner "$out")" == ubuntu-latest ]] || fail "the second job in the test of code that passed: $out"
+  [[ "$(output_of macos-latest-daemon-runner "$out")" == ubuntu-latest ]] || fail "the daemon in the test of code that passed: $out"
   [[ "$(output_of windows-latest-record "$out")" == vapor-test-passed-windows-* ]] ||
     fail "want the record of each system, got $out"
   expect_runners "build of code that passed" "$(with_runs build "$pass")" \
@@ -1046,7 +1046,7 @@ case_no_job_chooses_among_the_tests() {
   calls="$(cat "$ROOT_DIR"/.github/workflows/{lint,test}.yml | grep -oE '^[^#]*\./scripts/(test|e2e|cards)\.sh.*' |
     sed -E 's/^(        run:)? +//' | sort)"
   [[ "$calls" == "$(printf '%s\n' './scripts/cards.sh' './scripts/e2e.sh' './scripts/e2e.sh --full' './scripts/e2e.sh --jobs 32' \
-    './scripts/test.sh --app' './scripts/test.sh --daemon' './scripts/test.sh --daemon --no-run' './scripts/test.sh --others' \
+    './scripts/test.sh --app' './scripts/test.sh --daemon' './scripts/test.sh --daemon --no-run' './scripts/test.sh --daemon-rest' './scripts/test.sh --others' \
     './scripts/test.sh --others --no-run' './scripts/test.sh --scripts' './scripts/test.sh --suites' | sort)" ]] ||
     fail "the workflows call the tests in another way: $calls"
 }
@@ -1068,7 +1068,7 @@ case_only_an_upload_may_fail() {
   # The volume in memory has its fallback in the step after it.
   got="$(awk '/^      - name: / { name = $0; sub(/^      - name: /, "", name) } /^        continue-on-error: true$/ { print name }' \
     "$ROOT_DIR"/.github/workflows/{test,build}.yml | sort -u)"
-  [[ "$got" == "$(printf '%s\n' "Make a volume in memory for the tests" "Take the volume in memory away" "Upload e2e report" "Upload the record of this pass" | sort)" ]] ||
+  [[ "$got" == "$(printf '%s\n' "Make a volume in memory for the tests" "Upload e2e report" "Upload the record of this pass" | sort)" ]] ||
     fail "another step goes on after an error: $got"
   [[ "$(grep -c "steps.report.outcome == 'failure'" "$ROOT_DIR/.github/workflows/test.yml")" == \
     "$(grep -c '^        id: report$' "$ROOT_DIR/.github/workflows/test.yml")" ]] || fail "a missing report says nothing"
@@ -1181,7 +1181,6 @@ Install cargo-deny
 Run the text checks
 Compile the Swift tests
 Make a volume in memory for the tests
-Take the volume in memory away
 Say that the report is missing
 Write the record of this pass"
   # Each job of the file is one that somebody asks about.

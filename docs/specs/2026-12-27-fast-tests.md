@@ -75,15 +75,13 @@ Measured on 2026-12-27, unless a line says estimate.
    hours old, and with no cache. With no such run, everything runs. The
    first release runs it next to the old way. The same rule ends the
    second test of `main` after a merge.
-2. **A pull request in about 11 min** (estimate). macOS runs its tests in
-   two jobs, and the required check adds the parts up. The tests of the
-   daemon have a job alone, because they are at the limit of Tier 1. The
-   other tests go with Tier E2E (coordinator, 2026-12-29). Changed on the
-   same day, for two jobs of the same length: the tests of the Mac app follow the tests of the daemon in the same job. A
-   part of the tests of the daemon runs with the other crates, because a slow
-   Mac runner of GitHub takes 1.6 times as long as most. Each half has a limit
-   of 300 s, and is meant to take 150 s at most on an ordinary runner
-   (coordinator, 2026-12-29).
+2. **A pull request in about 14 min** (measured, without the wait for a
+   Mac). macOS runs its tests in two jobs, and the required check adds the
+   parts up. The tests of the daemon have a job alone, in two steps with a
+   limit of 300 s each, because a slow Mac runner of GitHub takes 1.6 times
+   as long as most. The other tests go with Tier E2E (coordinator,
+   2026-12-29). Two jobs of the same length were tried on the same day and
+   taken back (below).
 3. **Tier VM.** Both guest places take shared scenarios (47 min,
    estimate). Then the installed app on GitHub runners, when the trial
    holds.
@@ -121,17 +119,17 @@ Measured on 2026-12-27, unless a line says estimate.
   scenarios with network shares no longer take turns.
 - **The macOS tests in two jobs, 2026-12-29.** The tests of the daemon were
   over their limit of 300 s on two pull requests of that day, 303 and 317 s,
-  with every test green. In a job of their own they took 208 s, and 328 s
-  on a slow runner. So a part of them, chosen by name, runs with the tests of
-  the other crates, which took 51 to 69 s. The test program of the daemon
-  compiles in both jobs, about 55 s more. The first job could hand it over,
-  but the second one can start minutes before the first.
-- **The tests with real cards stay before the end-to-end tests, 2026-12-29.**
-  Two runs had them in the other job. There the end-to-end tests took 628 and
-  666 s, and not 345 to 387 s as in 12 other runs, their disk images took two
-  times as long, and scenarios failed. Both runs also began with no compiler
-  cache. So the order or the cache can be the cause, and the job has both back
-  as they were.
+  with every test green. In a job of their own they took about 205 s in most
+  runs, and 328 s on a slow runner. So they run in two steps there, chosen by
+  name.
+- **Tried and taken back: two jobs of the same length, 2026-12-29 (#380).**
+  The tests of the Mac app moved to the job of the daemon, and the longer job
+  took 12.9 minutes and not 14.3. But four of the six runs with it were red by
+  load. The scenarios with a disk image took 1.07 to 2.38 times as long, and
+  single calls of macOS for a disk image took 21 to 124 s. None of 23 runs with
+  the tests of the app before the scenarios was red by load, with the same 10
+  images at one time. By luck that happens in about one of 1,600 cases. Why
+  the tests of the app help is not known yet.
 
 ### From push to green
 
@@ -162,5 +160,8 @@ only its start of about 25 s. The Macs run out by minutes, not by jobs.
 
 ## Open points
 
-None. The goal for a release is about 95 minutes (estimate), and for a
-pull request about 11.
+- Why the tests of the Mac app before the scenarios keep the disk images fast
+  on a Mac runner. With the answer the two macOS jobs can take the same time,
+  and a pull request about 11 minutes and not 14.
+
+The goal for a release is about 95 minutes (estimate).
