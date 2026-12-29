@@ -1,7 +1,8 @@
 # An update keeps what a user has
 
-Status: decided. The rules are written down. The migrations and the tests
-of an update are `docs/tasks/core.md` P-341.
+Status: decided, and built for the state: the migrations of the state
+database, and the tests against what `1.0.0-alpha.2` stored. The proof of
+the install, in Tier VM, is `docs/tasks/core.md` P-341.
 
 ## Goal
 

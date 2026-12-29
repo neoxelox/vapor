@@ -63,6 +63,8 @@ assets/source/tools/node_modules/
 
 # SQLite sidecar files (allow explicit DB files if needed)
 *.sqlite-wal
+# What a published version stored, with the log of its databases.
+!core/daemon/tests/published/**/*.sqlite-wal
 *.sqlite-shm
 
 # AI tooling

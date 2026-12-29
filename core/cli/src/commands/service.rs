@@ -2531,6 +2531,35 @@ mod tests {
         );
     }
 
+    /// The first start after an update can carry a large state database over,
+    /// and the daemon answers on its socket after that. The process runs the
+    /// whole time, so nothing ends it and nothing counts a crash.
+    #[test]
+    fn the_check_loop_leaves_a_daemon_alone_that_is_long_in_its_start() {
+        let installer = fake_installer();
+        installer.install_and_enable().expect("install");
+        let watch = SupervisorWatch {
+            interval: Duration::from_millis(5),
+            look: Duration::from_millis(1),
+            silence_limit: Duration::from_millis(1),
+            start_limit: Duration::from_secs(600),
+        };
+        let looks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (asked, seen) = (looks.clone(), looks.clone());
+        run_loop_until(
+            &installer,
+            Arc::new(InMemoryAutoLaunchSettingStore::seeded(Some(true))),
+            watch,
+            move || asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 20,
+            move |_| seen.load(std::sync::atomic::Ordering::SeqCst) >= 25,
+        );
+        assert!(looks.load(std::sync::atomic::Ordering::SeqCst) >= 25);
+        let operations = installer.operations();
+        assert!(!operations.contains(&"kill"), "{operations:?}");
+        let starts = operations.iter().filter(|op| **op == "start").count();
+        assert_eq!(starts, 1, "{operations:?}");
+    }
+
     #[test]
     fn a_start_whose_daemon_gives_no_answer_ends_with_an_error() {
         use DaemonLifecycleActionResult::{Started, Stopped, Unchanged};

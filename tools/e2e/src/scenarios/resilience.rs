@@ -84,11 +84,11 @@ pub fn scenarios() -> Vec<Scenario> {
         },
         Scenario {
             id: "S84",
-            name: "state-db-of-another-build",
-            proves: "a state database that a build with another schema wrote is set aside next to itself at the start, the index is built again from both folders, and a file that left this device while the daemon was down comes back from the cloud: with no index row nothing is deleted on either side",
+            name: "state-db-of-a-newer-build",
+            proves: "a state database that a newer build wrote, as after the install of an older one, is set aside next to itself at the start, the index is built again from both folders, and a file that left this device while the daemon was down comes back from the cloud: with no index row nothing is deleted on either side",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
-            run: state_db_of_another_build,
+            run: state_db_of_a_newer_build,
         },
         Scenario {
             id: "S116",
@@ -914,7 +914,7 @@ fn state_db_lost(ctx: &mut Ctx) -> Result<(), Failure> {
     Ok(())
 }
 
-fn state_db_of_another_build(ctx: &mut Ctx) -> Result<(), Failure> {
+fn state_db_of_a_newer_build(ctx: &mut Ctx) -> Result<(), Failure> {
     let home = ctx.primary.clone();
     let first = start_primary(ctx)?;
     let mark = ctx.mark();
@@ -924,16 +924,16 @@ fn state_db_of_another_build(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.settle(CONVERGE_TIMEOUT)?;
     ctx.stop_daemon(first)?;
 
-    // The database as an older build left it: the same file, with the
-    // schema number of that build. The harness writes it; the daemon
-    // only reads it.
+    // The database as a newer build left it: the same file, with a
+    // schema number that this build does not know. The harness writes
+    // it; the daemon only reads it.
     let database = home.state_db();
     {
         let connection = rusqlite::Connection::open(&database)
             .map_err(|error| Failure::new(format!("open the state DB: {error}")))?;
         connection
             .execute(
-                "UPDATE schema_meta SET schema_version = schema_version - 1",
+                "UPDATE schema_meta SET schema_version = schema_version + 1",
                 [],
             )
             .map_err(|error| Failure::new(format!("rewrite the schema version: {error}")))?;
@@ -961,7 +961,7 @@ fn state_db_of_another_build(ctx: &mut Ctx) -> Result<(), Failure> {
         .collect();
     ensure!(
         set_aside.len() == 1,
-        "the database of the other build is kept next to the new one: {set_aside:?}"
+        "the database of the newer build is kept next to the new one: {set_aside:?}"
     );
     let db = ctx.db();
     ensure!(

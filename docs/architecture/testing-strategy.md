@@ -48,6 +48,11 @@ Target modules with heavy coverage expected in `core/daemon`:
   (including wrap-around); reconfigure semantics.
 - `retry.rs`: backoff math; jitter bounds; rate-limit floor honoring.
 - `storm.rs`: threshold detection; defer window; compaction.
+- `state_migrations.rs`: a way over two made-up versions that keeps every
+  row; a kill in the middle; a step that fails; no room for the copy; what
+  goes aside. `tests/published.rs` opens what each published version stored
+  (`tests/published/`), and is red when a stored format changes with no way
+  from it.
 - `state_db.rs`: schema versioning; lease recovery; retry-slowdown
   persistence; corruption guards; bounded durable fields.
 - `reconcile.rs`: idle-bias; slice yielding; boundary clearing.

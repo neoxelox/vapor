@@ -23,9 +23,10 @@ Vapor counted about its own work (`data-flow.md` §Statistics), for every
 profile, and losing it loses numbers and nothing else.
 
 - Its version is `PRAGMA user_version`. An update has to keep the numbers
-  (`AGENTS.md` §1.1; `docs/tasks/core.md`). Today a file of another
-  version, and one that is damaged, is renamed to `statistics.sqlite.old`, over an
-  earlier one, with one INFO line, and the count begins again.
+  (`AGENTS.md` §1.1), so a new version comes with the way from each older
+  one. A damaged file, and one of a version that the build does not know,
+  is renamed to `statistics.sqlite.old`, over an earlier one, with one
+  INFO line, and the count begins again.
 - It uses a rollback journal and no write-ahead log: one write a minute at
   most gains nothing from a log, and between two writes there is no file
   next to it.
@@ -41,22 +42,60 @@ People sync real files with Vapor since `1.0.0-alpha.2`, whose schema is
 §5; `docs/specs/2026-12-29-updates-keep-state.md`):
 
 - The daemon migrates a database of an older version at its first start,
-  before it leases any work, and in one transaction. A stop in the middle
+  after SQLite's page check and before it leases any work. All steps and
+  the new version number are one transaction. A stop in the middle
   leaves the old database as it was, and the next start begins again.
+- There is one step for each schema version (`Schema::SHIPPED` in
+  `core/daemon/src/state_migrations.rs`), and an older database takes
+  each step from its version on. A step changes what is there: a column,
+  a word, the shape of a table. The tables and the indexes that are new
+  are made after the last step. A step that was released never changes.
+- A step that fails sets nothing aside. The profile says that its state
+  database cannot be opened, and it is tried again.
+- At its start the daemon also carries over the database of a profile that
+  is switched off, and of one whose removal is not over. No runtime opens
+  these.
+- No command migrates. A `vapor` command of the new version can run while
+  the daemon of the old one still uses the database, so it leaves the
+  database as it is and says that it cannot read it. So a profile that a
+  command removes before the first start of the new daemon goes with an
+  older database that nothing read: a file that a stopped deletion took out
+  of a cloud folder to compare stays in the comparing area of its trash.
 - It keeps every row that still has a meaning: the sync index with the ids
   and the marks, the queue, the open questions and their answers, the
   adopted roots, and the place in the changes feed. A value that the new
   version needs and the old one did not have is marked as unknown, never
   guessed, and an unknown value is no evidence for a deletion.
-- The old file stays next to the new one, as a file that was set aside
-  does, for 30 days.
-- The tests open a database that each published version since
-  `1.0.0-alpha.2` wrote, with waiting work in it, and one where the
-  migration was killed.
+- A copy of the old database stays next to the new one for 30 days, as
+  `vapor.sqlite.schema-v<n>-<ms>`. SQLite writes it (`VACUUM INTO`), with
+  what the write-ahead log holds, and it takes as much room as the
+  database, 120 MB with 120 000 index rows. With that many rows, two steps
+  took 0.5 s on a Mac with Apple silicon, the copy and the page check
+  included; an open with no migration took 0.07 s. The transaction protects
+  the state and the copy does not, so no room for the copy stops nothing:
+  the log says that there is none.
+- The daemon opens its socket after the databases are open. The
+  supervisor gives a daemon that has not answered since its start 5
+  minutes, so it does not take a migration for a hang
+  (`docs/operations/macos/launchagent-policy.md`).
 
-`main` still has schema 18 and no migration, so the code sets a database
-of every other version aside today. The first schema change brings the
-migration with it (`docs/tasks/core.md`).
+`core/daemon/tests/published/` holds what each published version stored:
+its databases with work in hand and questions that wait, its other files,
+and what the synced folders held. Two tests hold it against this build:
+
+- `core/daemon/tests/published.rs` opens each database as the daemon
+  does. It is red when a row or a value goes, and when the tables are not
+  those of a new database, which is what a change with no step gives. It
+  reads the settings, the trash, the statistics, and a removal that was
+  not over too. The files of the supervisor and of the app have a test in
+  their own packages.
+- Scenario S329 of Tier E2E starts the real daemon on that state and lets
+  it finish the work.
+
+To change the schema: change the tables in `create_missing_tables`, raise
+the version, and add the step from the version before. The files under
+`tests/published/` never change. A step that gives a value another form
+also changes what `published.rs` compares the row with.
 
 ## A database that cannot be carried over
 
@@ -64,7 +103,8 @@ A damaged database, and one that a newer version wrote, is set aside:
 
 1. At each start the daemon opens the profile's database and runs
    SQLite's page check (`PRAGMA quick_check`).
-2. A database of a newer schema version is renamed next to itself to
+2. A database of a newer schema version, and one from before
+   `1.0.0-alpha.2`, is renamed next to itself to
    `vapor.sqlite.schema-v<n>-<ms>`. A file that is not a readable
    SQLite database, or that fails the page check, is renamed to
    `vapor.sqlite.corrupt-<ms>`. Both are logged with the two paths.
@@ -133,9 +173,11 @@ file is gone.
 
 ## What a person sees
 
-- The daemon log names a database that was set aside, with both paths:
-  an ERROR line for a damaged file, an INFO line for another schema
-  version (`vapor logs`).
+- The daemon log names a database that was carried over, with the two
+  versions, the time that it took, and the path of the copy (`vapor
+  logs`).
+- It names a database that was set aside, with both paths: an ERROR line
+  for a damaged file, an INFO line for another schema version.
 - `vapor status` shows the whole-scope reconcile that follows.
 - To look inside a copy: `sqlite3 -readonly <path>`. The `vapor-debug`
   skill has the queries.

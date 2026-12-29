@@ -303,8 +303,8 @@ fn unknown_method_name(frame: &[u8]) -> Option<String> {
 }
 
 /// Returns `Some(violation)` if the peer's announced version is
-/// outside the local support window. Pre-GA we enforce
-/// `|peer - local| <= 1`, matching the contracts doc.
+/// outside the local support window: `|peer - local| <= 1`, as the
+/// contracts doc says.
 fn check_skew(hello: Hello, local_current: u32, local_min: u32) -> Option<IncompatibleVersion> {
     let peer = hello.schema_version;
     let peer_min = hello.supported_min_version;
@@ -590,7 +590,7 @@ mod tests {
 
     #[test]
     fn handshake_accepts_peer_one_version_ahead() {
-        // Pre-GA tolerance is `|N - M| <= 1`: a peer one version ahead
+        // The tolerance is `|N - M| <= 1`: a peer one version ahead
         // whose floor is the daemon's version is allowed.
         let service = StaticService {
             status: fixture_status(),

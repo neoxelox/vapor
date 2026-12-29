@@ -374,7 +374,7 @@ pub mod config {
     pub const KEY_POST_IGNORE_RULES: &str = "postIgnoreRules";
     pub const KEY_LANGUAGE: &str = "language";
     pub const KEY_TIMELINE_LIMIT: &str = "timelineLimit";
-    /// Provider selection: `filesystem` (default pre-GA) or
+    /// Provider selection: `filesystem` (the default) or
     /// `gdrive`. See `provider::*` for the accepted values.
     pub const KEY_PROVIDER: &str = "provider";
     /// Sync direction selector: `two-way` (default),
@@ -476,7 +476,7 @@ pub mod provider {
     /// own chunk size. The engine checks the throttle gates and the
     /// bandwidth bucket between two steps.
     pub const TRANSFER_STEP_BYTES: u64 = 8 * 1024 * 1024;
-    /// Accepted `provider` config values. `filesystem` is the pre-GA
+    /// Accepted `provider` config values. `filesystem` is the
     /// default; when selected, `cloudRoot` is
     /// reinterpreted as an absolute local directory that plays the role
     /// of the cloud side. `gdrive` selects the real cloud provider.
@@ -1189,8 +1189,9 @@ pub mod timeline {
 /// What Vapor counts about its own work (`vapor stats`): how it is kept,
 /// the words that it is told in, and the limits of the verdict.
 pub mod statistics {
-    /// The version of the file. A file of another version is set aside,
-    /// and the count begins again.
+    /// The version of the file. A file of a newer version is set aside,
+    /// and the count begins again. A new number needs the way from each
+    /// older one with it, so that an update keeps the counts.
     pub const FILE_VERSION: i64 = 1;
     /// What a file that cannot be used is renamed to, over an earlier one.
     pub const SET_ASIDE_SUFFIX: &str = ".old";
@@ -1684,7 +1685,7 @@ pub mod ipc {
     /// Current schema version emitted by every Vapor surface that
     /// participates in the IPC handshake (`vapor` CLI, future macOS /
     /// Windows / Linux apps, the daemon). Bump on any backwards-
-    /// incompatible payload shape change. Pre-GA the sliding tolerance
+    /// incompatible payload shape change. The sliding tolerance
     /// is `|N - M| <= 1`; see `docs/architecture/ipc-contracts.md`.
     pub const SCHEMA_VERSION_CURRENT: u32 = 6;
     /// Minimum peer schema version this build can interoperate with.

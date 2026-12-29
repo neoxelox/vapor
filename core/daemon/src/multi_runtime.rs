@@ -655,6 +655,11 @@ impl MultiProfileRuntime {
             .collect();
         let local_roots = local_roots_of(&profiles);
         let cloud_folders = cloud_folders_to_purge(&profiles);
+        crate::state_migrations::carry_over_every_database(
+            &composer.state_directory(),
+            now,
+            &crate::state_migrations::Schema::SHIPPED,
+        );
         // A profile whose id is the one of a removal that is not over
         // must not start on what the removal still deletes.
         let removals: BTreeMap<String, OpenRemoval> =

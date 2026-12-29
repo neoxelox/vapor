@@ -205,26 +205,18 @@ says "design first" has more than one good answer: it goes through the
       removal of a folder whose files leave first. Done when `vapor status --json` has these
       numbers, says after some minutes without one finished file that nothing moves and why, and
       the app can show both (`macos.md` M3-37). 2026-12-28.
-- [ ] P-341 (gap) Prove that an update keeps everything, and build the first migration before the
-      format of the state database changes. Decided on 2026-12-29
-      (`docs/specs/2026-12-29-updates-keep-state.md`): an update from `1.0.0-alpha.2` or later
-      loses no file, no state, and no part of the sync. `main` has the schema of that version,
-      18, so an update to it keeps the database today, and nothing tests that with a queue and an
-      index in it. A database of another version is still set aside (`CURRENT_SCHEMA_VERSION` in
-      `core/daemon/src/state_db.rs`, whose comment still says that there is no migration), and
-      S84 of Tier E2E proves that. In a sandbox, a git repository that had moved on since the
-      last sync got 35 `~conflict-` copies that way. Four parts: a state database written by
-      `1.0.0-alpha.2` as a test file, with a queue, an index, and open questions; a Tier 1 test
-      that is red when the schema changes with no migration from it; a scenario of Tier VM that
-      installs this build over the last published one in the middle of a sync with some thousand
-      files, and counts conflict copies, deletions, and files sent two times; the same look at
-      `vapor.json`, `app.json`, `lifecycle.json`, the trash, and `statistics.sqlite`, whose other
-      version starts the count anew today. With the first migration, S84 and V143
-      (`tools/vm/src/scenarios/update.rs`) change too, because both expect that an older database
-      is set aside, and so do the comments that say "pre-GA" in `state_db.rs`, `statistics.rs`,
-      `core/lifecycle/src/durable.rs`, `core/ipc`, and `constants.rs`. Done when the four are
-      there, and the gate of a release runs the scenario for each published version since
-      `1.0.0-alpha.2`. It comes before the next release. 2026-12-29.
+- [ ] P-341 (gap) Prove that the install of an update keeps everything. The state has its proof:
+      the recorded state of `1.0.0-alpha.2`, the frame of the migrations, and scenario S329
+      (`docs/architecture/state-schema-migrations.md`). What is left is the installer, in Tier VM:
+      this build over each published version since `1.0.0-alpha.2`, in the middle of a sync with
+      some thousand files, at rest, and with a restart of the Mac between. It counts conflict
+      copies, deletions, files sent two times, and the questions, and it looks at the settings and
+      the trash. A Google Drive profile whose build asks for a new sign-in keeps its index, its
+      queue, and its questions, and goes on from the same place. V143
+      (`tools/vm/src/scenarios/update.rs`) still expects that an update with another schema sets
+      the database aside. Done when these scenarios run in the gate of a release for each
+      published version, and a release is refused while the state of the last published version is
+      not recorded. It comes before the next release. 2026-12-29.
 - [ ] P-342 (fault) Offer another name, and not a removal, for two files whose names differ only
       in capitals. Google Drive held `start.S` and `start.s`, a source and what a compiler made
       of it. A Mac cannot hold both names, so one came down as a `~conflict-` copy. The question

@@ -10,10 +10,9 @@ use crate::decision_loss::Loss;
 use crate::event_intents::PendingIntentKind;
 use crate::local_version::LocalVersion;
 use crate::retry::{RetryDecision, RetryFailureKind, RetryPolicy};
+use crate::state_migrations::{self, Schema};
 
-/// Before GA there is no migration: a database of any other version is
-/// set aside by the daemon and rebuilt from a whole-scope reconcile.
-const CURRENT_SCHEMA_VERSION: i64 = 18;
+const CURRENT_SCHEMA_VERSION: i64 = Schema::SHIPPED.version;
 
 /// The newest queued deletions, each with its path when the path has no
 /// sync index row (the deletion of a folder) and with none when it has
@@ -76,6 +75,8 @@ pub enum StateDbError {
     },
     MissingSchemaVersion,
     InvalidSchemaVersion(i64),
+    /// The page check of SQLite found damage: its first finding.
+    Damaged(String),
     InvalidTimestampMillis(i64),
     InvalidAttemptCount(i64),
     InvalidStateValue(String),
@@ -99,9 +100,15 @@ impl fmt::Display for StateDbError {
         match self {
             Self::Io(error) => write!(f, "I/O error: {error}"),
             Self::Sql(error) => write!(f, "SQLite error: {error}"),
+            Self::SchemaVersionMismatch { found, expected } if found < expected => write!(
+                f,
+                "the database is of an older version of Vapor (schema {found}, and this one has \
+                 {expected}); the daemon carries it over when it starts"
+            ),
             Self::SchemaVersionMismatch { found, expected } => {
                 write!(f, "unsupported schema version {found}; expected {expected}")
             }
+            Self::Damaged(finding) => write!(f, "the database is damaged: {finding}"),
             Self::MissingSchemaVersion => write!(f, "missing schema version row"),
             Self::InvalidSchemaVersion(version) => {
                 write!(f, "invalid schema version value {version}")
@@ -409,11 +416,14 @@ impl DurableStateDb {
         Self::open(runtime_paths::sqlite_database_path())
     }
 
-    /// The daemon's open. A file that cannot serve as the state
-    /// database is set aside next to itself and a fresh database takes
-    /// its place: a file that is not a readable SQLite database or
-    /// fails the page check (`vapor.sqlite.corrupt-<ms>`), and a
-    /// database of another schema version
+    /// The daemon's open. A database of an older version of Vapor is
+    /// carried over to the schema of this one, with everything in it.
+    ///
+    /// A file that cannot serve as the state database is set aside next
+    /// to itself and a fresh database takes its place: a file that is
+    /// not a readable SQLite database or fails the page check
+    /// (`vapor.sqlite.corrupt-<ms>`), and a database that a newer
+    /// version wrote, or one from before the first published version
     /// (`vapor.sqlite.schema-v<n>-<ms>`). The startup whole-scope
     /// reconcile rebuilds the index, and with no index row nothing is
     /// deleted on either side. Files set aside stay for the retention
@@ -422,15 +432,24 @@ impl DurableStateDb {
         path: impl AsRef<Path>,
         now: SystemTime,
     ) -> Result<Self, StateDbError> {
-        let path = path.as_ref().to_path_buf();
+        Self::open_for_the_daemon(path.as_ref(), now, &Schema::SHIPPED)
+    }
+
+    pub(crate) fn open_for_the_daemon(
+        path: &Path,
+        now: SystemTime,
+        schema: &Schema,
+    ) -> Result<Self, StateDbError> {
+        let path = path.to_path_buf();
         prune_quarantined(&path, now);
+        state_migrations::remove_unfinished_copy(&path);
         // Only a file that can never serve may be set aside. Transient
         // failures (disk full, I/O errors, busy locks, permissions)
         // must not replace a healthy database full of pending intent
         // state; they surface as ordinary startup failures so the
         // crash-loop guard retries instead.
-        let reason = match Self::open(&path) {
-            Ok(database) => match database.damaged_pages() {
+        let reason = match Self::open_carried_over(&path, now, schema) {
+            Ok(database) => match finding_of_the_page_check(&database.connection) {
                 Ok(None) => return Ok(database),
                 Ok(Some(finding)) => QuarantineReason::Corrupt(finding),
                 Err(StateDbError::Sql(error)) if is_corruption_error(&error) => {
@@ -441,6 +460,7 @@ impl DurableStateDb {
             Err(StateDbError::Sql(error)) if is_corruption_error(&error) => {
                 QuarantineReason::Corrupt(error.to_string())
             }
+            Err(StateDbError::Damaged(finding)) => QuarantineReason::Corrupt(finding),
             Err(StateDbError::SchemaVersionMismatch { found, .. }) => {
                 QuarantineReason::OtherSchema(found)
             }
@@ -472,7 +492,7 @@ impl DurableStateDb {
                     metadata[0].clone(),
                     metadata[1].clone(),
                     ("found", found.to_string()),
-                    ("expected", CURRENT_SCHEMA_VERSION.to_string()),
+                    ("expected", schema.version.to_string()),
                 ],
             ),
         }
@@ -483,29 +503,57 @@ impl DurableStateDb {
             sibling.push(suffix);
             let _ = std::fs::remove_file(std::path::PathBuf::from(sibling));
         }
-        Self::open(&path)
+        Self::open_as(&path, schema.version)
     }
 
-    /// The first finding of SQLite's page check, or `None` for a sound
-    /// file. Run once per daemon start: a damaged page inside a table
-    /// otherwise fails later, at run time, on every start.
-    fn damaged_pages(&self) -> Result<Option<String>, StateDbError> {
-        let finding: String = self
-            .connection
-            .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
-        Ok((finding != "ok").then_some(finding))
+    /// Opens the database at the version of `schema`. One of an older
+    /// version is carried over first, when `schema` has a way from it.
+    pub(crate) fn open_carried_over(
+        path: &Path,
+        now: SystemTime,
+        schema: &Schema,
+    ) -> Result<Self, StateDbError> {
+        let (found, steps) = match Self::open_as(path, schema.version) {
+            Err(StateDbError::SchemaVersionMismatch { found, expected }) => {
+                match schema.way_from(found) {
+                    Some(steps) => (found, steps),
+                    None => return Err(StateDbError::SchemaVersionMismatch { found, expected }),
+                }
+            }
+            opened => return opened,
+        };
+        let began = Instant::now();
+        let copy = state_migrations::carry_over(path, found, steps, schema, now)?;
+        crate::logging::info(
+            "Carried the durable state DB of an older version over to this one",
+            &[
+                ("database_path", path.display().to_string()),
+                ("found", found.to_string()),
+                ("now", schema.version.to_string()),
+                (
+                    "copy_of_the_old_one",
+                    copy.map_or("none".to_string(), |copy| copy.display().to_string()),
+                ),
+                ("milliseconds", began.elapsed().as_millis().to_string()),
+            ],
+        );
+        Self::open_as(path, schema.version)
     }
 
     /// Opens the database for a caller that does not own it (the CLI).
-    /// A database of another schema version is an error here, never
-    /// set aside.
+    /// A database of another schema version is an error here: only the
+    /// daemon carries it over or sets it aside, since the daemon of the
+    /// version before can still use it.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StateDbError> {
-        let path = path.as_ref().to_path_buf();
-        runtime_paths::ensure_private_file(&path)?;
+        Self::open_as(path.as_ref(), CURRENT_SCHEMA_VERSION)
+    }
 
-        let connection = Connection::open(&path)?;
-        runtime_paths::ensure_private_file(&path)?;
-        Self::over(path, connection)
+    pub(crate) fn open_as(path: &Path, version: i64) -> Result<Self, StateDbError> {
+        runtime_paths::ensure_private_file(path)?;
+
+        let connection = Connection::open(path)?;
+        runtime_paths::ensure_private_file(path)?;
+        Self::over(path.to_path_buf(), connection, version)
     }
 
     /// [`Self::open`] for a caller that writes in the database of a
@@ -516,7 +564,7 @@ impl DurableStateDb {
         let flags = OpenFlags::default().difference(OpenFlags::SQLITE_OPEN_CREATE);
         let opened = Connection::open_with_flags(&path, flags)
             .map_err(StateDbError::from)
-            .and_then(|connection| Self::over(path.clone(), connection));
+            .and_then(|connection| Self::over(path.clone(), connection, CURRENT_SCHEMA_VERSION));
         match opened {
             Ok(database) => Ok(Some(database)),
             Err(_) if matches!(path.try_exists(), Ok(false)) => Ok(None),
@@ -556,13 +604,25 @@ impl DurableStateDb {
     /// the writer committed, which is safe.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Option<Self>, StateDbError> {
         let path = path.as_ref();
-        match Self::read_only(path) {
+        match Self::read_only(path, CURRENT_SCHEMA_VERSION) {
             Err(_) if matches!(path.try_exists(), Ok(false)) => Ok(None),
             answer => answer,
         }
     }
 
-    fn read_only(path: &Path) -> Result<Option<Self>, StateDbError> {
+    /// Whether an older version than `version` wrote the database at `path`: the
+    /// number that it has then. The look changes no row and makes no database.
+    /// `None` also for one that cannot be read now.
+    pub(crate) fn older_version_at(path: &Path, version: i64) -> Option<i64> {
+        match Self::read_only(path, version) {
+            Err(StateDbError::SchemaVersionMismatch { found, .. }) if found < version => {
+                Some(found)
+            }
+            _ => None,
+        }
+    }
+
+    fn read_only(path: &Path, version: i64) -> Result<Option<Self>, StateDbError> {
         let mut journal = path.as_os_str().to_owned();
         journal.push("-journal");
         if PathBuf::from(journal).try_exists()? {
@@ -584,10 +644,10 @@ impl DurableStateDb {
         }
         match read_schema_version(&database.connection)? {
             None => return Ok(None),
-            Some(found) if found != CURRENT_SCHEMA_VERSION => {
+            Some(found) if found != version => {
                 return Err(StateDbError::SchemaVersionMismatch {
                     found,
-                    expected: CURRENT_SCHEMA_VERSION,
+                    expected: version,
                 });
             }
             Some(_) => {}
@@ -595,9 +655,9 @@ impl DurableStateDb {
         Ok(Some(database))
     }
 
-    fn over(path: PathBuf, mut connection: Connection) -> Result<Self, StateDbError> {
+    fn over(path: PathBuf, mut connection: Connection, version: i64) -> Result<Self, StateDbError> {
         configure_connection(&mut connection)?;
-        ensure_schema(&mut connection)?;
+        ensure_schema(&mut connection, version)?;
         Self::with_connection(path, connection)
     }
 
@@ -634,7 +694,7 @@ impl DurableStateDb {
     pub fn open_in_memory() -> Result<Self, StateDbError> {
         let mut connection = Connection::open_in_memory()?;
         configure_connection(&mut connection)?;
-        ensure_schema(&mut connection)?;
+        ensure_schema(&mut connection, CURRENT_SCHEMA_VERSION)?;
         Self::with_connection(PathBuf::from(":memory:"), connection)
     }
 
@@ -8462,7 +8522,7 @@ fn configure_every_connection(connection: &mut Connection) -> Result<(), StateDb
     Ok(())
 }
 
-fn configure_connection(connection: &mut Connection) -> Result<(), StateDbError> {
+pub(crate) fn configure_connection(connection: &mut Connection) -> Result<(), StateDbError> {
     configure_every_connection(connection)?;
     // A unit test lives through no loss of power, and a process that ends
     // loses nothing that it wrote. Thousands of these files paid for flushes
@@ -8562,7 +8622,7 @@ fn lock_wait_goes_on(tries: i32, now: Instant) -> bool {
     })
 }
 
-fn ensure_schema(connection: &mut Connection) -> Result<(), StateDbError> {
+fn ensure_schema(connection: &mut Connection, version: i64) -> Result<(), StateDbError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     // Validate the recorded schema version BEFORE running any DDL: a
@@ -8571,15 +8631,31 @@ fn ensure_schema(connection: &mut Connection) -> Result<(), StateDbError> {
     // error a conflicting `CREATE TABLE / INDEX` would produce first.
     if has_schema_meta(&transaction)?
         && let Some(found) = read_schema_version(&transaction)?
-        && found != CURRENT_SCHEMA_VERSION
+        && found != version
     {
         return Err(StateDbError::SchemaVersionMismatch {
             found,
-            expected: CURRENT_SCHEMA_VERSION,
+            expected: version,
         });
     }
 
-    transaction.execute_batch(
+    create_missing_tables(&transaction)?;
+    if read_schema_version(&transaction)?.is_none() {
+        transaction.execute(
+            "INSERT INTO schema_meta (singleton, schema_version) VALUES (1, ?)",
+            params![version],
+        )?;
+    }
+
+    transaction.commit()?;
+    Ok(())
+}
+
+/// The tables and the indexes of the schema, each made where it is missing. A
+/// change to a table that a released version made needs a step in
+/// [`Schema::SHIPPED`] too: this leaves a table that is there as it is.
+pub(crate) fn create_missing_tables(connection: &Connection) -> Result<(), StateDbError> {
+    connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_meta (
              singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
              schema_version INTEGER NOT NULL CHECK(schema_version > 0)
@@ -8766,16 +8842,17 @@ fn ensure_schema(connection: &mut Connection) -> Result<(), StateDbError> {
          CREATE INDEX IF NOT EXISTS idx_queue_intents_answer_deletions
              ON queue_intents(path_text) WHERE kind = 'delete' AND approved != 0;",
     )?;
-
-    if read_schema_version(&transaction)?.is_none() {
-        transaction.execute(
-            "INSERT INTO schema_meta (singleton, schema_version) VALUES (1, ?)",
-            params![CURRENT_SCHEMA_VERSION],
-        )?;
-    }
-
-    transaction.commit()?;
     Ok(())
+}
+
+/// The first finding of SQLite's page check, or `None` for a sound file. Run
+/// once per daemon start: a damaged page inside a table otherwise fails
+/// later, at run time, on every start.
+pub(crate) fn finding_of_the_page_check(
+    connection: &Connection,
+) -> Result<Option<String>, StateDbError> {
+    let finding: String = connection.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+    Ok((finding != "ok").then_some(finding))
 }
 
 enum QuarantineReason {
@@ -9108,7 +9185,7 @@ fn path_from_text(text: String) -> PathBuf {
     PathBuf::from(text)
 }
 
-fn system_time_to_millis(time: SystemTime) -> Result<i64, StateDbError> {
+pub(crate) fn system_time_to_millis(time: SystemTime) -> Result<i64, StateDbError> {
     let duration = time
         .duration_since(UNIX_EPOCH)
         .map_err(|_| StateDbError::TimeBeforeUnixEpoch)?;
@@ -11754,7 +11831,7 @@ mod tests {
 
     #[test]
     fn non_utf8_paths_are_rejected_when_enqueued() {
-        // Pre-GA we standardize on UTF-8 path storage so the durable schema
+        // Paths are stored as UTF-8, so the durable schema
         // is portable across macOS / Linux / Windows. Non-UTF-8 paths are
         // rejected at the enqueue boundary instead of silently corrupting
         // either the wire format or the consumer side.

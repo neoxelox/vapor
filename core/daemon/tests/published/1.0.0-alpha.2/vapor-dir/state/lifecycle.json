@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "daemonShouldBeRunning": true,
+  "consecutiveCrashes": 0,
+  "lastCrashAtMs": null,
+  "pausedIndefinitely": false,
+  "awaitingRestart": false,
+  "stopRequestedAtMs": null
+}
