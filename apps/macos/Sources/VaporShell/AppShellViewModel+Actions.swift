@@ -46,6 +46,27 @@ extension AppShellViewModel {
     }
   }
 
+  /// Gives `open` the page of the cloud folder of a profile. The app keeps
+  /// no link: the CLI says it at each click.
+  /// A second click while the first one is on its way opens nothing more.
+  public func openInBrowser(_ profile: SyncProfile, _ open: @escaping @MainActor (URL) -> Void) {
+    let id = profile.id
+    guard mayUseTheRuntimeDirectory, pagesOnTheirWay.insert(id).inserted else {
+      return
+    }
+    perform(.openInBrowser, profile: id, on: Self.linkQueue) {
+      try $0.webPage(ofProfile: id)
+    } completion: { [weak self] result in
+      self?.pagesOnTheirWay.remove(id)
+      if case .success(let page) = result {
+        open(page)
+      }
+    }
+  }
+
+  /// A click never waits for a start of the daemon.
+  static let linkQueue = DispatchQueue(label: "sh.arn.vapor.link", qos: .userInitiated)
+
   func report(_ error: any Error, of action: ShellAction, profile: String? = nil) {
     state.actionFailure = ActionFailure(
       action: action, profileId: profile, reason: localization.reason(for: error))
@@ -64,7 +85,8 @@ extension AppShellViewModel {
     metadata["error"] = String(describing: error)
     switch error {
     case is IgnoreRulesChanged,
-      VaporCLIServiceError.refused(_, VaporConstants.Profile.refusedUnknown?, _):
+      VaporCLIServiceError.refused(_, VaporConstants.Profile.refusedUnknown?, _),
+      VaporCLIServiceError.refused(_, VaporConstants.Profile.refusedNoLink?, _):
       logger.info(message, metadata: metadata)
     case VaporCLIServiceError.refused(_, VaporConstants.Profile.accountSignInRequired?, _),
       VaporCLIServiceError.refused(_, VaporConstants.Profile.accountUnreachable?, _),

@@ -10,7 +10,7 @@ Tasks: `docs/tasks/cli.md`.
 ## Commands
 
 `init`, `status`, `pause`, `resume`, `reconcile`,
-`profiles list|add|check|enable|disable|rename|set|remove`, `folders list`, `decisions list|show|resolve`, `ignored`, `blocked`,
+`profiles list|add|check|link|enable|disable|rename|set|remove`, `folders list`, `decisions list|show|resolve`, `ignored`, `blocked`,
 `trash list|restore|empty`, `config get|set`,
 `providers`, `auth login|logout|status|account`, `service bootstrap|install|uninstall|start|stop|restart|status|check|acknowledge`,
 `timeline`, `stats`, `diagnostics`, `logs`, `doctor`, `report`, `uninstall`, `run`, `version`.
@@ -331,6 +331,12 @@ still holds files of its trash, and `unreadTrash` has a row for each
 place that could not be read, with the fields of `unread` in `trash
 list`. `profiles list --json` has every removal that is not over in
 `removals`, with its `id`, `name`, and `waitsFor`.
+`profiles link --json` gives `id` and `link`: the web page of the cloud
+folder that the profile adopted. It reads the state of this device and
+asks no cloud. The link holds the id of the folder, so `vapor status`
+does not have it. A folder on a disk has no page,
+and before the first contact Vapor does not know the folder: both are
+`profile-no-link`.
 `profiles enable|disable|rename|set --json` give `profile`, the row of
 `profiles list`, and `changed`, which is false when the profile was
 already so and nothing was written. `enable` and `set` add `question`,
@@ -348,8 +354,9 @@ A refusal is `{"code", "message"}` with `--json`:
 | `code` | Meaning |
 |---|---|
 | `removal-unconfirmed` | `profiles remove`: no `--yes`, and no terminal to ask on. |
-| `profile-unknown` | `profiles remove`: no profile has this id, and Vapor keeps nothing about one. `enable`, `disable`, `rename`, `set`: no profile has this id. |
-| `configuration-unreadable` | `profiles remove`, `profiles add`, `enable`, `disable`, `rename`, `set`: `vapor.json` cannot be read, so nobody knows which profiles it names. `add` refuses it before it asks for a folder or looks at one. An empty file stops `remove` too; `add` repairs it. |
+| `profile-unknown` | `profiles remove`: no profile has this id, and Vapor keeps nothing about one. `enable`, `disable`, `rename`, `set`, `link`: no profile has this id. |
+| `profile-no-link` | `profiles link`: the cloud folder is a folder on a disk, or Vapor did not reach it yet. |
+| `configuration-unreadable` | `profiles remove`, `profiles add`, `enable`, `disable`, `rename`, `set`, `link`: `vapor.json` cannot be read, so nobody knows which profiles it names. `add` refuses it before it asks for a folder or looks at one. An empty file stops `remove` too; `add` repairs it. |
 | `removal-not-written` | `profiles remove`: the removal could not be written, or `vapor.json` changed while the question was open. The profile stays. |
 | `removal-open` | `profiles add`, `init`, and `auth login` (above): a profile with this id was removed, and the removal is not over. |
 | `invalid-request` | `profiles add`, `profiles check`, `enable`, `disable`, `rename`, `set`: the provider, the mode, the id, the name, or a limit does not fit, or the profile cannot run as it would be written. |

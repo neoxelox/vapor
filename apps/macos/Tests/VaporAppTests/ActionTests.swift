@@ -179,6 +179,37 @@ func theBackgroundServiceOffAndOnShowsEachStateAtOnce() async throws {
 
 @MainActor
 @Test
+func aClickOnACloudFolderOpensItsPageOrSaysWhyNot() async throws {
+  let app = try AppFixture()
+  let work = SyncProfile(id: "work", name: "Work", providerKind: "gdrive", cloudRoot: "/Work")
+  app.controller.profileList = [work]
+  var opened: [String] = []
+  let open: @MainActor (URL) -> Void = { opened.append($0.absoluteString) }
+
+  app.viewModel.openInBrowser(work, open)
+  app.viewModel.openInBrowser(work, open)
+  await app.settle(AppShellViewModel.linkQueue)
+  #expect(opened == ["https://cloud.test/work"], "a second click opens nothing more")
+  app.viewModel.openInBrowser(work, open)
+  await app.settle(AppShellViewModel.linkQueue)
+  #expect(opened.count == 2, "the next one does")
+  opened.removeLast()
+  #expect(app.viewModel.state.actionFailure == nil)
+
+  app.controller.failures["link(work)"] = VaporCLIServiceError.refused(
+    arguments: [], code: "profile-no-link", reason: "Vapor did not reach the folder yet")
+  app.viewModel.openInBrowser(work, open)
+  await app.settle(AppShellViewModel.linkQueue)
+  #expect(opened.count == 1)
+  #expect(
+    app.viewModel.state.actionFailure
+      == ActionFailure(
+        action: .openInBrowser, profileId: "work",
+        reason: app.viewModel.localized("failure_reason_no_link")))
+}
+
+@MainActor
+@Test
 func aReadThatStartedBeforeAToggleDoesNotPutItBack() async throws {
   let app = try AppFixture()
   let before = DaemonReading(

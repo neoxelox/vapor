@@ -845,6 +845,9 @@ macro_rules! file_fields {
 }
 
 const FILE_FIELDS: &str = file_fields!();
+/// The page of a folder is this and its id. A person opens it in a browser,
+/// and Vapor never asks for it.
+pub(crate) const FOLDER_PAGE: &str = "https://drive.google.com/drive/folders/";
 /// The alias of the top of My Drive in a request. An answer names that
 /// folder by its id.
 const MY_DRIVE: &str = "root";

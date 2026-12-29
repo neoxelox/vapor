@@ -1267,6 +1267,20 @@ private let changedRow = """
   """
 
 @Test
+func theLinkOfAProfileIsAWebPageAndNothingElse() throws {
+  let page = "https://drive.google.com/drive/folders/1AbC"
+  let runner = ScriptedCLIRunner(standardOutput: #"{"id": "work", "link": "\#(page)"}"#)
+  let controller = VaporCLIServiceController(runner: runner)
+
+  #expect(try controller.webPage(ofProfile: "work").absoluteString == page)
+  #expect(runner.invocations == [["profiles", "link", "work", "--json"]])
+
+  // `open` starts the app of any other kind of address.
+  runner.standardOutput = #"{"id": "work", "link": "file:///Applications"}"#
+  #expect(throws: VaporCLIServiceError.self) { try controller.webPage(ofProfile: "work") }
+}
+
+@Test
 func aChangeOfAProfileSendsWhatTheUserTypedOnItsInput() throws {
   let runner = ScriptedCLIRunner(standardOutput: #"{"profile": \#(changedRow), "changed": true}"#)
   let controller = VaporCLIServiceController(runner: runner)

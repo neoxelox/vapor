@@ -606,6 +606,11 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     return removals
   }
 
+  public func webPage(ofProfile profile: String) throws -> URL {
+    try record("link(\(profile))")
+    return URL(string: "https://cloud.test/\(profile)")!
+  }
+
   public func rename(profile: String, to name: String) throws -> ProfileChange {
     try record("rename(\(profile) \(name))")
     return change(profile) { $0.name = name }

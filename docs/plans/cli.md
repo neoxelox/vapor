@@ -48,7 +48,7 @@ vapor init [--name --provider --local --cloud --mode --token - --auto-launch on|
 vapor status [--json]                   # what the daemon does and why
 vapor pause|resume [--json]
 vapor reconcile [--json]                # scan now: any throttle state but suspended, plus the boost
-vapor profiles list|add|check|enable|disable|rename|set|remove   # the folders Vapor syncs; `init` runs the first add
+vapor profiles list|add|check|link|enable|disable|rename|set|remove   # the folders Vapor syncs; `init` runs the first add
 vapor folders list [--provider <provider>] [--profile <id>] [--path <path>] [--stdin] [--json]
                                         # one level of folders, in the cloud or on this device; changes nothing
 vapor decisions list|show|resolve       # conflicts and parked questions (resolve --choose <option>)

@@ -453,6 +453,12 @@ failure. A change to a one-way mode comes back with the question of the
 daemon, and the app shows it at once. After Cancel the profile waits,
 and its page offers the mode again or two-way.
 
+A click on the card of a folder on Home shows it: in the Finder for a
+folder on a disk, and in the browser for one in a cloud. For the second
+the app runs `vapor profiles link <id> --json` at the click, opens the
+page, and keeps no link. The browser uses the account that it is signed
+in to, which can be another one than that of the profile.
+
 Change… of a folder takes the folder panel of macOS for a folder on
 the device, and the folder list of the setup in a sheet for a cloud
 that is not on the device. The app then runs `vapor profiles check`

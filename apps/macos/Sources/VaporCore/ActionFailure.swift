@@ -28,6 +28,8 @@ public enum ShellAction: String, CaseIterable, Codable, Sendable {
   case changeMode
   /// The folder on this device or in the cloud of a profile.
   case changeFolder
+  /// The page of the cloud folder of a profile.
+  case openInBrowser
   case signOut
   case removeProfile
   case exportStats
@@ -70,6 +72,8 @@ public enum ShellAction: String, CaseIterable, Codable, Sendable {
       return "action_failed_change_mode_format"
     case .changeFolder:
       return "action_failed_change_folder_format"
+    case .openInBrowser:
+      return "action_failed_open_in_browser_format"
     case .signOut:
       return "action_failed_sign_out_format"
     case .removeProfile:
@@ -137,6 +141,8 @@ extension VaporLocalizedCatalog {
       return (error as? VaporConfigurationStoreError)?.description ?? error.localizedDescription
     }
     switch error {
+    case .refused(_, VaporConstants.Profile.refusedNoLink, _):
+      return text("failure_reason_no_link")
     case .refused(_, _, let reason) where !reason.isEmpty:
       return reason
     case .commandFailed(_, let exitCode, let standardError):

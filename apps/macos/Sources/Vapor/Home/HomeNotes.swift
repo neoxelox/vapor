@@ -38,7 +38,8 @@ struct HomeNotes: View {
           ])
         if let profile = viewModel.selectedProfile {
           ActionFailureNotice(
-            viewModel: viewModel, actions: [.syncNow, .pause, .resume], profile: profile.id)
+            viewModel: viewModel, actions: [.syncNow, .pause, .resume, .openInBrowser],
+            profile: profile.id)
         }
       }
       .padding(.top, Design.Space.medium)

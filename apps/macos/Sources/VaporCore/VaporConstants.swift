@@ -594,6 +594,9 @@ public enum VaporConstants {
   public enum Profile {
     /// No profile has the id.
     public static let refusedUnknown = "profile-unknown"
+    /// The cloud folder of the profile has no page on the web, or Vapor did
+    /// not reach it yet.
+    public static let refusedNoLink = "profile-no-link"
     /// A profile with this id was removed, and the removal is not over.
     public static let refusedRemovalOpen = "removal-open"
     /// The order of a removal, or `vapor.json`, could not be written.

@@ -27,6 +27,7 @@ use super::setup::{
     open_from_the_menu, profiles, set_folder, start, text, wait_shows, wait_step,
     wait_step_of_drive,
 };
+use super::sign_in::{SAFARI, wait_for_the_front};
 use super::window::wait_profile_state;
 use crate::account::TestAccount;
 use crate::scenario::{
@@ -79,6 +80,13 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "a sign-in that Google refuses comes as a banner and shows as Sign in to Google Drive in the menu and with the button for it in the window, with no file gone on either side; a good sign-in ends all of that with no restart, and sends the file that waited",
             guest: GuestKind::Drive,
             run: sign_in_refused,
+        },
+        Scenario {
+            id: "V188",
+            name: "drive-open-in-browser",
+            proves: "a click on the Google Drive card of Home opens a page in the browser, and `vapor profiles link` gives the page of the folder that the profile syncs, by its id",
+            guest: GuestKind::Drive,
+            run: open_in_browser,
         },
     ]
 }
@@ -574,6 +582,31 @@ fn sign_in_refused(ctx: &mut Ctx) -> Result<(), Failure> {
         "the daemon is another process than before the good sign-in"
     );
     Ok(())
+}
+
+/// The page itself asks for a sign-in, because nobody is signed in to Google
+/// in the browser of a guest. No message has the link, which holds the id of
+/// a folder of the account.
+fn open_in_browser(ctx: &mut Ctx) -> Result<(), Failure> {
+    const SCENARIO: &str = "V188";
+    let account = account(ctx)?;
+    let cloud = drive_profile(ctx, SCENARIO)?;
+    reaches_drive(ctx, &cloud, "synced.txt")?;
+    let id = account.folder_id(&account.cloud_root(SCENARIO))?;
+    let link = ctx.vapor_ok(&format!("profiles link {DEFAULT}"))?;
+    ensure!(
+        link.trim() == format!("https://drive.google.com/drive/folders/{id}"),
+        "the link is not the page of the folder that the profile syncs"
+    );
+
+    ctx.open_main_window()?;
+    ctx.shot("home")?;
+    ctx.app().click(
+        &format!("id=overview.profile-cloud-folder.{DEFAULT}"),
+        Some(MAIN_WINDOW),
+    )?;
+    wait_for_the_front(ctx, SAFARI)?;
+    ctx.shot("the-browser")
 }
 
 #[cfg(test)]

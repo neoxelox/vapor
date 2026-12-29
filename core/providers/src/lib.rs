@@ -1594,6 +1594,17 @@ pub fn keeps_removed_files(kind: &str, trash_enabled: bool) -> bool {
     }
 }
 
+/// The web page of the folder that a provider knows by `identity`
+/// ([`Provider::root_identity`]). `None` where the provider has no pages, as
+/// a folder on a disk, and for an identity that is no id of a folder.
+pub fn web_link(kind: &str, identity: &str) -> Option<String> {
+    let is_an_id = |letter: char| letter.is_ascii_alphanumeric() || matches!(letter, '-' | '_');
+    (kind.trim() == vapor_shared::constants::provider::GDRIVE
+        && !identity.is_empty()
+        && identity.chars().all(is_an_id))
+    .then(|| format!("{}{identity}", gdrive::FOLDER_PAGE))
+}
+
 /// Resolves the configured `provider` value onto a provider instance
 ///. Unknown values are a configuration error the caller must
 /// surface, never a silent fallback, because a wrong provider guess
