@@ -123,8 +123,8 @@ Three things about when a run exists, and what it tests:
   which ends as `cancelled`. A run looks only at what its own merge
   changed, so code of a cancelled run is tested by the next merge that
   touches code, and a red run can come from an earlier pull request.
-- A run of a pull request tests the merge with the `main` of the moment
-  that the run started. A run starts when the pull request is opened or
+- A run of a pull request tests the merge with the `main` of the last push,
+  or of the moment that the pull request was opened or reopened. A run starts when the pull request is opened or
   reopened, at each push, and when it becomes ready for review or a draft
   again. A later merge that makes a job shorter or
   repairs a test reaches the pull request with a new run only: the next
@@ -299,10 +299,13 @@ Macs.
 | macOS, every workflow | the mode `later`: some seconds on Ubuntu, also in a run again | `full`, and `tested` at a second "ready" on the same tree |
 | Linux and Windows, every workflow | `full` | `tested`, when a green run of this head did all of its work on exactly this tree, and `full` otherwise |
 
-- **The tree is the merge into the newest `main`.** With the same head and
-  another `main` it is another tree, and Linux and Windows run in full. The record
-  of the same code (below) does not count at "ready", because it says nothing about
-  what `main` changed. That costs no time: they run next to the Macs.
+- **The tree is the merge into `main` that GitHub made at the last push.** GitHub
+  makes no new one at "ready". On 2026-12-29 a draft became ready after its base
+  had moved, and its jobs still worked on the tree with the old base. So when
+  `main` moved, the branch is rebased and pushed directly before "ready". That is
+  another tree, and Linux and Windows run in full, next to the Macs. The record of
+  the same code (below) does not count at "ready", because it says nothing about
+  what `main` changed.
 - **A Mac that waits is no pass.** Its job has another name, such as `test
   (macOS waits for "ready")`, which is green. The check `test (macos-latest)`,
   which the ruleset of `main` requires, is not there, and a check that is not

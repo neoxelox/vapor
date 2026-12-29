@@ -109,9 +109,10 @@ set -euo pipefail
 # that waits another name, so the check that `main` requires is missing and not
 # green. "Ready for review" starts the workflows again: macOS runs in full, and
 # another system repeats nothing when a run of this head did its work on exactly
-# this tree. The tree is the merge into the newest `main`, so with another `main`
-# it runs in full. A record of the same code is not enough here: it says nothing
-# about what `main` changed, and these machines wait for nobody.
+# this tree, the merge into `main`. With another `main` it is another tree, and it
+# runs in full. GitHub makes that merge at a push, and not at "ready". A record of
+# the same code is not enough here: it says nothing about what `main` changed, and
+# these machines wait for nobody.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TAB=$'\t'

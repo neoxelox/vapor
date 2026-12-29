@@ -279,15 +279,17 @@ hold:
 - each finding of the review is fixed or declined, and the short review of
   a fix, when step 5 asks for one, is done;
 - every check of Linux and Windows is green on the head;
-- the branch was rebased one time onto the newest `main`, directly before
-  this step, when `main` moved since the draft opened. So the Macs test what
-  `main` gets. When `main` moves after that, do nothing: "Conflicts and base"
-  below holds.
+- `main` did not move since the last push of the draft. When it did, rebase,
+  push, and run `gh pr ready` at once, without a wait for Linux and Windows:
+  all systems then run at the same time on the new tree. GitHub makes the merge
+  with `main` at a push and never at "ready", so without the push the Macs test
+  an old `main`. When `main` moves after "ready", do nothing: "Conflicts and
+  base" below holds.
 
 It starts the three workflows again. The Mac jobs run in full. Linux and
-Windows repeat nothing when the draft was tested on exactly the tree that the
-newest `main` gives, and are green in seconds. In each other case, also after a
-rebase that changed no code, they run in full, next to the Macs.
+Windows repeat nothing when a run of the draft tested exactly this tree, and
+are green in seconds. In each other case, also after a rebase that changed no
+code, they run in full, next to the Macs.
 
 "Ready" a second time with no push leaves the old green checks of the head
 there until the new ones report, `test (macos-latest)` last of all. So nine
