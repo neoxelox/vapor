@@ -1064,6 +1064,10 @@ it is (`rule_pattern.rs`), with no automaton: an automaton needs a working
 copy for each thread that asks it, and with the rules of some hundred
 projects each copy took about 28 MiB.
 
+The time of one rule can grow with the length of the rule times the depth of
+the path. The worst case that was built, a rule of 255 times `?/` and a path
+511 folders deep, which is the deepest one of macOS, takes 0.6 ms on a Mac.
+
 The rules are read off the tick thread, the first time included. A
 profile starts with the rules `vapor.json` gives, and the walk of the
 tree for its ignore files runs on a worker. It goes from the top down
