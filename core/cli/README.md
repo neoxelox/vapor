@@ -333,8 +333,8 @@ list`. `profiles list --json` has every removal that is not over in
 `removals`, with its `id`, `name`, and `waitsFor`.
 `profiles link --json` gives `id` and `link`: the web page of the cloud
 folder that the profile adopted. It reads the state of this device and
-asks no cloud. The link holds the id of the folder, so no other command
-says it, and no log and no report has it. A folder on a disk has no page,
+asks no cloud. The link holds the id of the folder, so `vapor status`
+does not have it. A folder on a disk has no page,
 and before the first contact Vapor does not know the folder: both are
 `profile-no-link`.
 `profiles enable|disable|rename|set --json` give `profile`, the row of

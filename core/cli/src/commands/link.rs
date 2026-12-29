@@ -1,6 +1,6 @@
 //! `vapor profiles link`: the web page of the cloud folder of a profile. The
-//! link holds the id of the folder, so no other command says it, and no log
-//! and no report has it.
+//! link holds the id of the folder, so it is an answer to a person and goes
+//! into no status.
 
 use std::path::Path;
 
@@ -47,7 +47,10 @@ pub fn link(
     }
     let database = vapor_shared::runtime_paths::profile_database_path_in(&storage.state, id);
     stored_cloud_identity_at(&database, kind, &profile.scope.cloud_root)
-        .map_err(no_link)?
+        .map_err(|message| Refusal {
+            code: constants::profile::REFUSED_FAILED,
+            message,
+        })?
         .and_then(|identity| vapor_providers::web_link(kind, &identity))
         .map(|link| ProfileLink {
             id: id.to_string(),
@@ -55,7 +58,7 @@ pub fn link(
         })
         .ok_or_else(|| {
             no_link(format!(
-                "Vapor did not reach the cloud folder of profile '{id}' yet, so it has no link"
+                "Vapor does not know the cloud folder of profile '{id}' yet, so it has no link"
             ))
         })
 }
@@ -125,7 +128,7 @@ mod tests {
         let refused = |id: &str| link(&path, &storage, id).expect_err("no link");
         let not_yet = refused("drive");
         assert_eq!(not_yet.code, constants::profile::REFUSED_NO_LINK);
-        assert!(not_yet.message.contains("did not reach"), "{not_yet:?}");
+        assert!(not_yet.message.contains("does not know"), "{not_yet:?}");
         let disk = refused("disk");
         assert_eq!(disk.code, constants::profile::REFUSED_NO_LINK);
         assert!(disk.message.contains("on a disk"), "{disk:?}");
@@ -138,5 +141,51 @@ mod tests {
         // What is no id makes no link.
         adopt(&storage, "/Vapor", "1/../x?y");
         assert!(!refused("drive").message.contains("1/.."));
+    }
+
+    #[test]
+    fn there_is_no_link_while_a_question_asks_about_the_cloud_folder() {
+        use vapor_daemon::root_identity::{FoundFolder, RootSide};
+        use vapor_daemon::state_db::DecisionScope;
+        let (_temp, path, storage) = install();
+        adopt(&storage, "/Vapor", "1AbC-d_9");
+        let database =
+            vapor_shared::runtime_paths::profile_database_path_in(&storage.state, "drive");
+        let ask = |side: RootSide| {
+            let found = FoundFolder::with_identity(Some("1Other".to_string()));
+            DurableStateDb::open(&database)
+                .expect("the database")
+                .create_decision(
+                    constants::decision::KIND_ROOT_REPLACED,
+                    DecisionScope::Profile,
+                    None,
+                    "Another folder is there. Use it?",
+                    &[],
+                    &found.evidence(side, "/Vapor"),
+                    SystemTime::now(),
+                )
+                .expect("the question")
+        };
+        ask(RootSide::Local);
+        link(&path, &storage, "drive").expect("a question about the other folder");
+        ask(RootSide::Cloud);
+        let refused = link(&path, &storage, "drive").expect_err("no link");
+        assert_eq!(refused.code, constants::profile::REFUSED_NO_LINK);
+        assert!(!refused.message.contains('1'), "{refused:?}");
+    }
+
+    #[test]
+    fn a_database_that_cannot_be_read_is_not_a_folder_that_nobody_reached() {
+        let (_temp, path, storage) = install();
+        let database =
+            vapor_shared::runtime_paths::profile_database_path_in(&storage.state, "drive");
+        std::fs::create_dir_all(database.parent().expect("a folder")).expect("folder");
+        std::fs::write(&database, b"no database, and longer than its header is").expect("file");
+        let refused = link(&path, &storage, "drive").expect_err("no link");
+        assert_eq!(
+            refused.code,
+            constants::profile::REFUSED_FAILED,
+            "{refused:?}"
+        );
     }
 }

@@ -83,6 +83,9 @@ public final class AppShellViewModel: ObservableObject {
   /// neither the lifecycle queue nor the sign-in of another profile.
   let signInQueue = DispatchQueue(
     label: "sh.arn.vapor.sign-in", qos: .userInitiated, attributes: .concurrent)
+  /// The profiles whose page in the browser is on its way.
+  var pagesOnTheirWay: Set<SyncProfile.ID> = []
+
   /// What ends the sign-in that waits, by the id of its profile.
   var signInCancellations: [String: VaporCLICancellation] = [:] {
     didSet { goOnWithUpdate() }

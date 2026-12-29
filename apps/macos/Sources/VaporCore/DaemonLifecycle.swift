@@ -423,7 +423,7 @@ public protocol LaunchAgentControlling {
   /// profiles list --json`). Throws when the file cannot be read.
   func profileRemovals() throws -> [OpenRemoval]
   /// The web page of the cloud folder of a profile (`vapor profiles link
-  /// <id> --json`). It holds the id of the folder, so it goes to no log.
+  /// <id> --json`). It holds the id of the folder, so the app logs none.
   func webPage(ofProfile profile: String) throws -> URL
   /// Gives a profile another name (`vapor profiles rename <id> --stdin
   /// --json`). Throws the refusal of the CLI, with its code.

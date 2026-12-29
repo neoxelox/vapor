@@ -187,8 +187,13 @@ func aClickOnACloudFolderOpensItsPageOrSaysWhyNot() async throws {
   let open: @MainActor (URL) -> Void = { opened.append($0.absoluteString) }
 
   app.viewModel.openInBrowser(work, open)
+  app.viewModel.openInBrowser(work, open)
   await app.settle(AppShellViewModel.linkQueue)
-  #expect(opened == ["https://cloud.test/work"])
+  #expect(opened == ["https://cloud.test/work"], "a second click opens nothing more")
+  app.viewModel.openInBrowser(work, open)
+  await app.settle(AppShellViewModel.linkQueue)
+  #expect(opened.count == 2, "the next one does")
+  opened.removeLast()
   #expect(app.viewModel.state.actionFailure == nil)
 
   app.controller.failures["link(work)"] = VaporCLIServiceError.refused(

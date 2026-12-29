@@ -175,13 +175,21 @@ pub fn stored_identity(database: &Path, side: RootSide) -> Result<Option<String>
 
 /// The identity of the cloud folder that the profile adopted at `cloud_root`
 /// of `provider`, as [`stored_identity`]. `None` also when the profile has
-/// another place now that it did not adopt yet.
+/// another place now that it did not adopt yet, and while a question asks
+/// whether another folder is there.
 pub fn stored_cloud_identity_at(
     database: &Path,
     provider: &str,
     cloud_root: &str,
 ) -> Result<Option<String>, String> {
     let adopted = read_stored(database, |state_db| {
+        let is_in_question = state_db.decisions(false)?.iter().any(|asked| {
+            asked.kind == constants::decision::KIND_ROOT_REPLACED
+                && asked.evidence["side"] == RootSide::Cloud.label()
+        });
+        if is_in_question {
+            return Ok(None);
+        }
         adopted_cloud_root(state_db, provider, cloud_root, SystemTime::now())
     })?;
     Ok(adopted
