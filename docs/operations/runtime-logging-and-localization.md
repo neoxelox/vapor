@@ -38,6 +38,10 @@ Runtime directory is not a `vapor.json` option and is resolved by precedence:
 - Runtime log level override: `VAPOR_LOG_LEVEL` (`debug`, `info`, `warning`, `error`).
 - Log line format: `{timestamp} [{level}] ({component}): {message}. key=value ...`
 - Logging must redact sensitive metadata keys and common inline auth/token patterns.
+- No line holds the id of a folder or a file in Google Drive: an id opens
+  what is shared by a link. In a test program the logger ends the program
+  at the first line with an id that the Drive of a test gave out (the
+  feature `id-guard` of `vapor-shared`).
 - The components of one process share one open file and one count of
   bytes for each log path. So when one of them sets the file aside, the
   lines of all of them go on in the new file, in their order.

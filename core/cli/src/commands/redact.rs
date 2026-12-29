@@ -18,6 +18,7 @@
 //! - the whole path in the reason of a folder whose ignore rules Vapor
 //!   cannot read, which says where its path ends, the same way;
 //! - each word with a path separator in it, the same way;
+//! - the id of a folder or a file in a cloud, by `<id>`;
 //! - each learned name where it stands alone in a sentence (a question
 //!   that names a file, an error that names it without its folder);
 //! - each ignore rule that is not one of the rules Vapor ships with.
@@ -235,7 +236,9 @@ impl Redactor {
             let key = &line[start + 1..value_start - 1];
             let value = &line[value_start..end];
             out.push_str(&line[start..value_start]);
-            if holds_a_path(key) {
+            if holds_an_id(key) {
+                out.push_str(ID);
+            } else if holds_a_path(key) {
                 out.push_str(&redact_path(value));
             } else {
                 out.push_str(&self.sentence(value));
@@ -477,6 +480,25 @@ fn holds_a_path(key: &str) -> bool {
         )
 }
 
+/// What stands for an id of a cloud, which can open a shared folder.
+const ID: &str = "<id>";
+
+/// Whether a log of `1.0.0-alpha.1` or `1.0.0-alpha.2` has an id of a cloud
+/// under this key. No later one has any.
+fn holds_an_id(key: &str) -> bool {
+    matches!(key, "id" | "identity" | "synced_file_id" | "left_file_id")
+}
+
+/// The line of a log with no id of a cloud, and with all of its paths. An id
+/// has no space in it.
+pub fn without_ids(line: &str) -> String {
+    let word = |word: &str| match word.split_once('=') {
+        Some((key, _)) if holds_an_id(key) => format!("{key}={ID}"),
+        _ => word.to_string(),
+    };
+    line.split(' ').map(word).collect::<Vec<_>>().join(" ")
+}
+
 /// Whether a `vapor.json` key holds ignore rules. A rule the user wrote
 /// names their files; a rule Vapor ships with says nothing about them.
 fn holds_ignore_rules(key: &str) -> bool {
@@ -713,6 +735,21 @@ mod tests {
             .expect("value");
         let file_code = local_code.rsplit('/').next().expect("file");
         assert!(redacted.matches(file_code).count() >= 2, "{redacted}");
+    }
+
+    #[test]
+    fn an_id_of_a_cloud_is_in_no_report() {
+        let redactor = redactor();
+        // Earlier versions wrote these two lines.
+        for line in [
+            "1 [INFO] (vapord): Adopted the cloud root. cloud_root=/Vapor identity=1AbC-d_9",
+            "1 [INFO] (providers): Took an object back out of the trash. id=1AbC-d_9",
+        ] {
+            let redacted = redactor.log_line(line);
+            assert!(redacted.ends_with("=<id>"), "{redacted}");
+            // The user can ask for a report with the paths, and with no id.
+            assert_eq!(without_ids(line), line.replace("1AbC-d_9", "<id>"));
+        }
     }
 
     #[test]

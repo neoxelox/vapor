@@ -2454,7 +2454,7 @@ impl GoogleDriveProvider {
             Ok(_) => {
                 logging::info(
                     "Took an object back out of the trash of Google Drive: it is not the later one of two under its name any more",
-                    &[("id", id.to_string())],
+                    &[],
                 );
             }
             // Gone for good: nothing is left to put back.

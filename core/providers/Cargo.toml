@@ -23,12 +23,14 @@ vapor-shared = { path = "../shared" }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# No line of the log holds an id of Google Drive.
+vapor-shared = { path = "../shared", features = ["id-guard"] }
 
 [features]
 # The scripted HTTP transport, a test double, for the tests of another
 # crate. A crate turns it on under `[dev-dependencies]` only, so no
 # build that ships has it.
-scripted-transport = []
+scripted-transport = ["vapor-shared/id-guard"]
 
 [lib]
 path = "src/lib.rs"

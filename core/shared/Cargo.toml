@@ -8,6 +8,12 @@ publish.workspace = true
 [lib]
 path = "src/lib.rs"
 
+[features]
+# The logger ends the program at a line with an id that a Google Drive of a
+# test gave out. A crate turns it on under `[dev-dependencies]` only, so no
+# build that ships has it.
+id-guard = []
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }

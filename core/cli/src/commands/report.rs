@@ -195,7 +195,12 @@ pub fn write_support_report(
                     fs::write(report_logs.join(name), redact_lines(redactor, &contents))?;
                 }
                 None => {
-                    fs::copy(log, report_logs.join(name))?;
+                    let contents = String::from_utf8_lossy(&fs::read(log)?).into_owned();
+                    let lines: Vec<String> = contents
+                        .split('\n')
+                        .map(super::redact::without_ids)
+                        .collect();
+                    fs::write(report_logs.join(name), lines.join("\n"))?;
                 }
             }
             artifacts.push(format!(

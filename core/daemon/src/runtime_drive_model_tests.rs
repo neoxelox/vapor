@@ -1092,6 +1092,7 @@ impl Book {
     ) -> String {
         self.next_id += 1;
         let id = format!("id-{:04}", self.next_id);
+        vapor_shared::logging::given_out::note(&id);
         let now = self.time_of_a_change();
         self.objects.insert(
             id.clone(),
@@ -1361,6 +1362,7 @@ fn json_answer(status: u16, body: &Value) -> HttpResponse {
 
 impl Drive {
     pub(super) fn new(began_ms: u64, lag_ms: u64, seed: u64) -> Arc<Self> {
+        vapor_shared::logging::given_out::note(ROOT);
         let folder = |id: &str, name: &str, parent: &str| Object {
             id: id.to_string(),
             name: name.to_string(),
@@ -13076,4 +13078,55 @@ fn what_the_user_does_in_a_folder_while_google_drive_moves_it_stands() {
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The first start of a profile. The logger of the tests ends the program at the first line
+/// with an id of the Drive, and the id of the folder that the daemon adopts is one.
+#[test]
+fn a_daemon_that_adopts_its_folder_in_the_cloud_writes_no_id_to_the_log() {
+    let run = Run::in_sync();
+    run.drive.gate.set_open(true);
+    let mut now_ms = run.device.now_ms;
+    let temp = TempDir::new().expect("temp");
+    let watch_root = temp.path().join("local");
+    std::fs::create_dir(&watch_root).expect("local folder");
+    let database = temp.path().join("state/vapor.sqlite");
+    let clock = Arc::new(crate::clock::ManualClock::new(
+        std::time::Instant::now(),
+        timestamp_ms(now_ms),
+    ));
+    let mut runtime = DaemonRuntime::build_with_app(
+        SyncScope {
+            local_root: Some(watch_root),
+            cloud_root: "/Vapor".to_string(),
+            sync_mode: SyncMode::TwoWay,
+        },
+        EventPathFilterOptions::default(),
+        DurableStateDb::open(&database).expect("open"),
+        DaemonApp::new_with_clock(Box::new(run.drive.provider()), clock.clone()),
+        Arc::new(StaticMetricsSampler::default()),
+        clock.clone(),
+        Startup::DaemonProfile {
+            neighbour_mirror: None,
+        },
+    )
+    .expect("runtime");
+    for _ in 0..20 {
+        clock.advance(Duration::from_secs(1));
+        now_ms += 1_000;
+        runtime
+            .tick_with_inputs(timestamp_ms(now_ms), ThrottleInputs::default())
+            .expect("a tick");
+    }
+    assert!(runtime.cloud_root_ready);
+    drop(runtime);
+    let side = crate::root_identity::RootSide::Cloud;
+    let adopted = crate::root_identity::stored_identity(&database, side)
+        .expect("a read")
+        .expect("an identity");
+    assert_eq!(adopted, ROOT);
+    assert_eq!(
+        vapor_shared::logging::given_out::find(&format!("identity={adopted}")),
+        Some(adopted)
+    );
 }

@@ -26,6 +26,8 @@ tempfile = { workspace = true }
 # provider with no network. A dev-dependency turns the feature on for
 # test builds only.
 vapor-providers = { path = "../providers", features = ["scripted-transport"] }
+# No line of the log holds an id of Google Drive.
+vapor-shared = { path = "../shared", features = ["id-guard"] }
 # A hook between two entries of a copy on a volume, so a test here
 # changes the destination while a copy runs.
 vapor-platform = { path = "../platform", features = ["copy-hook"] }

@@ -50,6 +50,16 @@ if [[ -f "$ROOT_DIR/Cargo.toml" ]]; then
     exit 1
   fi
 
+  # The logger that ends the program at an id of Google Drive is for tests.
+  shipped_shared="$(cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-cli -p vapor-daemon \
+    -e no-dev --prefix none -f '{p} [{f}]' | grep '^vapor-shared ' | sort -u || true)"
+  if [[ -z "$shipped_shared" || "$shipped_shared" == *"[id-guard"* || "$shipped_shared" == *",id-guard"* ]]; then
+    echo "[rust-build] The build that ships has the feature id-guard of vapor-shared, or none of its features could be read:" >&2
+    echo "$shipped_shared" >&2
+    echo "[rust-build] Turn it on under [dev-dependencies] only." >&2
+    exit 1
+  fi
+
   # The crate that tells a virtual Mac from the Mac of a person is for
   # tests and harnesses. `vapor` and `vapord` must not link it.
   shipped_crates="$(cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-cli -p vapor-daemon \
