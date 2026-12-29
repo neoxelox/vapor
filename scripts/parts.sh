@@ -124,7 +124,7 @@ vapor_parts_of() {
   case "$file" in
     # What the checks of a commit are made of.
     scripts/hooks.sh | scripts/lint.sh | scripts/test.sh | scripts/parts.sh | scripts/chains.sh | \
-      scripts/rust/lint.sh | scripts/rust/test.sh | scripts/rust/only.sh | scripts/rust/format.sh | \
+      scripts/rust/lint.sh | scripts/rust/test.sh | scripts/rust/only.sh | scripts/rust/others.sh | scripts/rust/format.sh | \
       scripts/swift/lint.sh | scripts/swift/test.sh | scripts/swift/resources.sh | \
       scripts/version.sh | scripts/tests/cases.sh) ;;
     scripts/tests/*.sh) name="${file##*/}"; echo "script ${name%.sh}"; known=true ;;
@@ -136,7 +136,7 @@ vapor_parts_of() {
       ;;
     scripts/ran.sh) echo "script scope"; known=true ;;
     # The test of the lock is the only one that they have.
-    scripts/build.sh | scripts/clean.sh | scripts/e2e.sh | scripts/format.sh | scripts/fuzz.sh | \
+    scripts/build.sh | scripts/cards.sh | scripts/clean.sh | scripts/e2e.sh | scripts/format.sh | scripts/fuzz.sh | \
       scripts/perf.sh | scripts/resources.sh | scripts/service-contract.sh | scripts/soak.sh | \
       scripts/vm.sh | scripts/rust/build.sh | scripts/rust/shipping.sh | scripts/swift/build.sh | \
       scripts/swift/format.sh)

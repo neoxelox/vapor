@@ -35,6 +35,7 @@
 - Fuzz targets of the parsers: `./scripts/fuzz.sh --stable` on any host (`proptest` edits the corpus, 4 000 cases for each target; `--cases <n>`, `--target <name>`); `./scripts/fuzz.sh` runs `cargo-fuzz` (`--seconds <n>`), which needs a pinned nightly toolchain that the script installs only on a GitHub-hosted runner (`--install`), so the perf gate runs it; see `docs/architecture/testing-strategy.md` (Fuzz tests)
 - Soak verification (Tier S): `./scripts/soak.sh` (`--duration`, `--seed`, `--mode`, `--load`, `--faults`, `--throttle`, `--release`, `--provider gdrive` with `--drive-prefix` for the Google Drive test account, `--status`, `--verify`; see `docs/development/soak-testing.md`)
 - Verification of the installed Mac app in a macOS virtual machine (Tier VM): `./scripts/vm.sh` (`--only Vxx`, `--keep`, `--video`, `--skip-build`, `--json`, `--build-only`, `--list`, `--guest`, `--guest-stop`, `--setup`, `--clean`; needs Tart; see `docs/development/vm-verification.md`)
+- Tests with real exFAT and FAT32 cards, as disk images on a virtual Mac (the macOS `others` job runs them): `./scripts/cards.sh`
 - Contract of the login service against the systemd of the user, on a virtual Linux machine (the Linux `test` job runs it): `./scripts/service-contract.sh`
 - End-to-end verification of the real binaries in disposable sandboxes: `./scripts/e2e.sh` (`--only Sxx`, `--keep`, `--skip-build`, `--json`, `--list`, `--sandbox`, `--sandbox-stop`; see `docs/development/e2e-verification.md`). On a contributor's Mac the scenarios that attach a disk image skip: `./scripts/vm.sh --e2e` runs them in a macOS guest
 
@@ -317,7 +318,7 @@ Fast facts for local dev:
   took.
 - **On CI** the script tests run in the `lint` jobs
   (`./scripts/test.sh --scripts`), and the rest of Tier 1 in the `test`
-  jobs (`--suites`, or its halves `--daemon` and `--others` on macOS). Here
+  jobs (`--suites`, or its parts `--daemon`, `--others`, and `--app` on macOS). Here
   `./scripts/test.sh` runs all of it. No commit
   and no pull request asks for that run.
 - **Stack-specific:** `./scripts/rust/test.sh` or

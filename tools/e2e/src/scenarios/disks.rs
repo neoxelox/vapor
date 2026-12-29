@@ -1745,6 +1745,9 @@ fn upload_under_a_new_disk(ctx: &mut Ctx) -> Result<(), Failure> {
     // so the 4 MiB upload below is in flight for many seconds.
     let cli = ctx.cli();
     cli.config_set("resourceLimits", r#"{"bandwidthPercent": 2}"#)?;
+    // To make a disk can take longer than the whole upload.
+    let mut image = DiskImage::create(&ctx.sandbox.root, "over-docs", 16, ImageFs::Plain)?;
+    image.disconnect();
     ctx.start_daemon()?;
     let cloud_docs = home.cloud.join("docs");
     ctx.wait_exists(&cloud_docs.join("keep.txt"), CONVERGE_TIMEOUT)?;
@@ -1761,13 +1764,8 @@ fn upload_under_a_new_disk(ctx: &mut Ctx) -> Result<(), Failure> {
 
     // The disk comes over the folder of the staged file while the
     // bytes are sent.
-    let mut image = DiskImage::create_at(
-        &ctx.sandbox.root.join("over-docs.dmg"),
-        &cloud_docs,
-        "overdocs",
-        16,
-        ImageFs::Plain,
-    )?;
+    image.mount_point = cloud_docs.clone();
+    image.connect()?;
     let db = ctx.db();
     ctx.wait_until(
         Duration::from_secs(90),

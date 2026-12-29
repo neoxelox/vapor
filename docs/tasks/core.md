@@ -79,7 +79,9 @@ says "design first" has more than one good answer: it goes through the
       fixed step between releases. The Google Drive tests stay off GitHub, because its logs are
       public, and a check looks for private words before each upload. The decisions and what is
       built are in `docs/specs/2026-12-27-fast-tests.md`: a commit runs no test, and no full
-      local run comes before a pull request. Done when a pull request is green in about 12
+      local run comes before a pull request. A pull request was green after 21.7 minutes on
+      2026-12-29, 7.3 of them the wait for a Mac, and after 29.9 before. Left for a pull
+      request: the wait for a Mac, and the compile. Done when a pull request is green in about 12
       minutes, a release takes about 95 minutes, and the list of all tests is the same before
       and after. 2026-12-29.
 - [ ] P-345 (improvement) Design with the owner, and build, updates from inside Vapor (owner,

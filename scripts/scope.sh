@@ -14,8 +14,8 @@ set -euo pipefail
 # with it (`macos-latest-mode=skip`), and a third line for each says
 # which runner the job takes (`macos-latest-runner=ubuntu-latest`): a job
 # with nothing to do on its own system takes the runner that waits the
-# least. The tests of the daemon are a job of their own on macOS, and
-# `macos-latest-daemon-runner` is its runner.
+# least. macOS runs its tests in two jobs, and `macos-latest-others-runner`
+# is the runner of the second one.
 #
 #   full    run every step of the job
 #   docs    run the text checks only (`scripts/lint.sh docs`)
@@ -144,7 +144,7 @@ if [[ $# -gt 2 ]]; then
     if [[ "$WORKFLOW:$name" == test:macos-* ]]; then
       # It compiles nothing for a pass of the same code.
       [[ "$mode" != passed ]] || mode=skip
-      echo "$name-daemon-runner=$(runner_for "$name" "$mode")"
+      echo "$name-others-runner=$(runner_for "$name" "$mode")"
     fi
   done
   exit 0

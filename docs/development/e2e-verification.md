@@ -192,7 +192,8 @@ by a list in `tools/e2e/src/runner.rs`. A long scenario that is missing in
 that list starts late and keeps the run open alone, so the run names it at
 its end: add it to the list. The Linux job of CI runs 32 at a time, because
 no person works on that machine: measured on 2026-12-27, all 204 scenarios
-took 137 seconds there, and 877 with one for each core.
+took 137 seconds there, and 877 with one for each core. The macOS job has 6 for each core, which is 18: 12 runs of 2026-12-29 took 345
+to 387 seconds that way.
 The default suite takes about as long as its slowest scenario, a
 little over a minute on a twelve-core laptop and under two in a
 container, against nine and a half in sequence; the summary line

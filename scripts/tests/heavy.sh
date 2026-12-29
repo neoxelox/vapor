@@ -1061,6 +1061,15 @@ STAND_IN
   entry scripts/swift/build.sh package; is_a_job build "<package>"
   entry scripts/swift/test.sh build; is_a_job build "<build>"
   entry apps/macos/scripts/package.sh; is_a_job build ""
+  # The tests with real cards start on a virtual Mac only.
+  mkdir -p "$here/a-mac"
+  printf '#!/bin/sh\necho Darwin\n' >"$here/a-mac/uname"
+  printf '#!/bin/sh\necho 1\n' >"$here/a-mac/sysctl"
+  chmod +x "$here"/a-mac/*
+  PATH="$here/a-mac:$PATH" entry scripts/cards.sh; is_a_job build ""
+  printf '#!/bin/sh\necho 0\n' >"$here/a-mac/sysctl"
+  PATH="$here/a-mac:$PATH" entry scripts/cards.sh
+  [[ "$said" == "[cards] "*"virtual Mac only"* && "$said" != *job* ]] || fail "cards.sh on the Mac of a person: $said"
   entry scripts/fuzz.sh --stable --cases 5; is_a_job build "<--stable><--cases><5>"
   entry scripts/perf.sh --rounds 2 --only changes; is_a_job "guest build" "<--rounds><2><--only><changes>"
   entry scripts/release.sh --previous "$here/the last.pkg"

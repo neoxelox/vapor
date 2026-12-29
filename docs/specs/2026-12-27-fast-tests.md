@@ -78,7 +78,12 @@ Measured on 2026-12-27, unless a line says estimate.
 2. **A pull request in about 11 min** (estimate). macOS runs its tests in
    two jobs, and the required check adds the parts up. The tests of the
    daemon have a job alone, because they are at the limit of Tier 1. The
-   other tests go with Tier E2E (coordinator, 2026-12-29).
+   other tests go with Tier E2E (coordinator, 2026-12-29). Changed on the
+   same day, for two jobs of the same length: the tests of the Mac app follow the tests of the daemon in the same job. A
+   part of the tests of the daemon runs with the other crates, because a slow
+   Mac runner of GitHub takes 1.6 times as long as most. Each half has a limit
+   of 300 s, and is meant to take 150 s at most on an ordinary runner
+   (coordinator, 2026-12-29).
 3. **Tier VM.** Both guest places take shared scenarios (47 min,
    estimate). Then the installed app on GitHub runners, when the trial
    holds.
@@ -107,6 +112,43 @@ Measured on 2026-12-27, unless a line says estimate.
   `./scripts/words.sh file` does the same for a text, such as the one of a
   pull request. It does not read the text in a picture yet, which the app
   tests on GitHub (D5) need.
+
+- **More end-to-end scenarios at a time, 2026-12-29.** Ubuntu runs 32 and not
+  4, and a virtual Mac runs 6 for each core and not 3. On Ubuntu they take
+  153 s and not 907. On macOS they took 365 s and not 1,037. The Mac runner
+  has 3 cores, so it runs 18. Nobody knows yet whether it takes more: a trial
+  with 24 met slow disk images, and so did the next run with 18 (below). The
+  scenarios with network shares no longer take turns.
+- **The macOS tests in two jobs, 2026-12-29.** The tests of the daemon were
+  over their limit of 300 s on two pull requests of that day, 303 and 317 s,
+  with every test green. In a job of their own they took 208 s, and 328 s
+  on a slow runner. So a part of them, chosen by name, runs with the tests of
+  the other crates, which took 51 to 69 s. The test program of the daemon
+  compiles in both jobs, about 55 s more. The first job could hand it over,
+  but the second one can start minutes before the first.
+- **The tests with real cards stay before the end-to-end tests, 2026-12-29.**
+  Two runs had them in the other job. There the end-to-end tests took 628 and
+  666 s, and not 345 to 387 s as in 12 other runs, their disk images took two
+  times as long, and scenarios failed. Both runs also began with no compiler
+  cache. So the order or the cache can be the cause, and the job has both back
+  as they were.
+
+### From push to green
+
+Minutes, each for the last push of the pull request:
+
+| Pull request | Push to green | Longest macOS test job | It waited for a Mac | Mac minutes in all |
+|---|---|---|---|---|
+| #370, before these changes | 29.9 | 29.7 | 0.2 | 39.3 |
+| #371, more scenarios at a time | 27.5 | 18.4 | 9.0 | 27.5 |
+| #378, two macOS test jobs | 21.7 | 14.2 | 7.3 | 30.6 |
+
+With a free Mac at once, #378 would be green after about 15 minutes. The
+account has five Macs for all pull requests.
+
+`build` and `lint` stay two macOS jobs. Together they take 10.7 minutes,
+which is as long as the longest job is meant to be, and one job would save
+only its start of about 25 s. The Macs run out by minutes, not by jobs.
 
 ## Verification
 

@@ -24,6 +24,9 @@ use crate::process::InTurn;
 /// was looked up is still the one of the same image when it is used.
 static DISKS: Mutex<()> = Mutex::new(());
 
+/// How often [`DiskImage::create_at`] asks macOS that is busy, a second apart.
+const CREATE_TRIES: u32 = 10;
+
 fn one_at_a_time() -> MutexGuard<'static, ()> {
     // It guards no data, so a scenario that panicked spoiled nothing.
     DISKS.lock().unwrap_or_else(PoisonError::into_inner)
@@ -171,25 +174,33 @@ impl DiskImage {
         let hdiutil_name = fs
             .hdiutil_name()
             .ok_or_else(|| Failure::new(format!("hdiutil makes no {fs:?}")))?;
-        let turn = one_at_a_time();
-        let create = Command::new("hdiutil")
-            .args([
-                "create",
-                "-size",
-                &format!("{size_mb}m"),
-                "-fs",
-                hdiutil_name,
-                "-volname",
-                name,
-            ])
-            .arg(&image_path)
-            .output_in_turn()?;
-        drop(turn);
-        if !create.status.success() {
-            return Err(Failure::new(format!(
-                "hdiutil create failed: {}",
-                String::from_utf8_lossy(&create.stderr)
-            )));
+        // Another program of macOS can hold the disk of the new image for a
+        // moment, as for a detach. Any other refusal is an error at once.
+        for attempt in 1.. {
+            let turn = one_at_a_time();
+            let create = Command::new("hdiutil")
+                .args([
+                    "create",
+                    "-size",
+                    &format!("{size_mb}m"),
+                    "-fs",
+                    hdiutil_name,
+                    "-volname",
+                    name,
+                ])
+                .arg(&image_path)
+                .output_in_turn()?;
+            drop(turn);
+            if create.status.success() {
+                break;
+            }
+            let refusal = String::from_utf8_lossy(&create.stderr).into_owned();
+            if attempt == CREATE_TRIES || !refusal.contains("Resource busy") {
+                return Err(Failure::new(format!("hdiutil create failed: {refusal}")));
+            }
+            println!("[e2e]   hdiutil create {name}: resource busy, try {attempt}");
+            let _ = std::fs::remove_file(&image_path);
+            std::thread::sleep(std::time::Duration::from_secs(1));
         }
         if fs == ImageFs::Fat32NoSerial
             && let Err(failure) = clear_fat32_serial(&image_path)

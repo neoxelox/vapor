@@ -189,8 +189,10 @@ to scripts.
 - Test workflow (`.github/workflows/test.yml`)
   - triggers: `pull_request`, `push` to `main`, `workflow_call`
   - `./scripts/test.sh --suites`, Tier 1 without the script tests
-    (on macOS as `--daemon` and `--others`, in a job each)
-  - `./scripts/e2e.sh`, on macOS with `--full` after `--others`
+    (on macOS in its three parts: `--daemon` and `--app` in one job,
+    `--others` in another one)
+  - macOS only: `./scripts/cards.sh`, after `--others`
+  - `./scripts/e2e.sh`, on macOS with `--full`, after the cards
   - a push with the same code as a green run: on macOS only
     `./scripts/swift/test.sh build`, elsewhere nothing
 - Build workflow (`.github/workflows/build.yml`)
