@@ -1925,6 +1925,13 @@ fn no_request_that_makes_an_object_sets_the_time_that_orders_two_objects() {
     assert!(stored.iter().any(|record| record.contains(token)));
 }
 
+/// The trust in a folder just made is over: a look lists it again.
+fn some_seconds_later(provider: &GoogleDriveProvider) {
+    for (_, at) in (provider.folder_confirmed_at.lock().expect("lock")).values_mut() {
+        *at -= super::super::NEW_FOLDER_TRUST + Duration::from_secs(1);
+    }
+}
+
 /// What the folder tests start from: this device made the folder
 /// `docs` (`fx`) for an upload and put `a.txt` and `z.txt` into it.
 /// The answer holds the token of the folder and the records.
@@ -1951,6 +1958,7 @@ fn after_a_new_folder(
         .as_str()
         .expect("a token")
         .to_string();
+    some_seconds_later(&provider);
     make_file(
         &provider,
         transport,
@@ -1963,6 +1971,7 @@ fn after_a_new_folder(
             nothing_listed(),
         ],
     );
+    some_seconds_later(&provider);
     let stored = stored_after(&provider, Vec::new());
     assert_eq!(stored.len(), 3, "the folder and two files");
     (provider, token, stored)
@@ -4173,6 +4182,64 @@ fn a_lookup_during_a_merge_finds_a_child_that_has_not_moved_yet() {
     );
 }
 
+/// Another look read the way to the folder a moment ago. The name stands for the
+/// folder that stays, and only a walk reads the own one that joins it. A look that
+/// starts at the first one would call `z.txt` gone, and a removal of the user would
+/// end with nothing done.
+#[test]
+fn a_look_after_another_one_during_a_merge_reads_the_own_folder_too() {
+    let docs = RemotePath::new("docs").expect("path");
+    for look in ["for the folder", "for the place of a new file"] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let (provider, _stored) = a_merge_that_stops_halfway(&transport);
+        let found = if look == "for the folder" {
+            transport.push_response(200, first_folder());
+            let found = provider.resolve_folder_id(&docs, WalkFrom::Confirmed(FOLDER_ID_TRUST));
+            found.expect("a look").expect("the folder that stays").0
+        } else {
+            transport.push_response(200, two_folders("token-x"));
+            let new_file = docs.join("new.txt").expect("path");
+            provider.ensure_parent_id(&new_file, None).expect("a walk")
+        };
+        assert_eq!(found, "fy", "{look}");
+        transport.push_response(200, two_folders("token-x"));
+        transport.push_response(200, nothing_listed());
+        transport.push_response(200, listed(&[own_z()]));
+        let entry = provider.stat(&docs.join("z.txt").expect("path"));
+        let entry = entry.expect("lookup").expect("the file is in the cloud");
+        assert_eq!(entry.id.as_deref(), Some("xz"), "{look}");
+    }
+}
+
+/// A look begins at the own folder, which is trusted, and its request takes a while. In
+/// that time the merge gives the name to the first folder and moves the file there. The
+/// own folder holds it no more, and it is not gone.
+#[test]
+fn a_look_finds_a_child_that_the_merge_moves_while_its_request_runs() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, token, _) = after_a_new_folder(&transport);
+    let provider = Arc::new(provider);
+    let docs = RemotePath::new("docs").expect("path");
+    transport.push_response(200, folder("fx", "docs", ROOT, &token, &LATER));
+    let found = provider.resolve_folder_id(&docs, WalkFrom::Confirmed(FOLDER_ID_TRUST));
+    assert_eq!(found.expect("a look").expect("the own folder").0, "fx");
+    provider.unbind_path("docs/z.txt");
+    transport.push_response(200, nothing_listed());
+    transport.while_request_runs(1, {
+        let provider = provider.clone();
+        move || {
+            provider.distrust_folders_at("docs");
+            provider.cache_mapping("docs", "fy");
+        }
+    });
+    transport.push_response(200, two_folders(&token));
+    let moved = in_the_first_folder("xz", "z.txt", b"content of z", "dev-x-op2");
+    transport.push_response(200, listed(&[moved]));
+    let entry = provider.stat(&docs.join("z.txt").expect("path"));
+    let entry = entry.expect("lookup").expect("the file is in the cloud");
+    assert_eq!(entry.id.as_deref(), Some("xz"));
+}
+
 #[test]
 fn a_look_for_a_removal_in_a_folder_that_the_merge_has_not_moved_waits_for_the_merge() {
     // `inner` is in the own folder only. A look for a file in it reads
@@ -4611,6 +4678,7 @@ fn after_a_new_folder_in_a_new_folder(
             .to_string()
     };
     let (docs_token, sub_token) = (token_of(&sent[2]), token_of(&sent[4]));
+    some_seconds_later(&provider);
     let stored = stored_after(&provider, Vec::new());
     assert_eq!(stored.len(), 3);
     (provider, docs_token, sub_token, stored)
@@ -5676,6 +5744,7 @@ fn a_file_in_the_second_folder_of_one_name_is_not_the_file_at_the_path() {
             r#"{"id":"fx"}"#.to_string(),
         ],
     );
+    some_seconds_later(&provider);
     transport.push_response(
         200,
         listed(&[folder("fx", "docs", ROOT, "token-x", &FIRST)]),
@@ -6281,4 +6350,80 @@ fn a_check_that_fails_twenty_times_takes_its_object_out_of_the_trash_and_ends() 
     assert!(sent[4].url.contains("/files/x-own?"));
     assert_eq!(body_of(&sent[4])["trashed"], false);
     assert!(stored_after(&provider, stored).is_empty());
+}
+
+/// An upload into a folder that this device just made lands, and the check after it finds
+/// the folder. That makes the few seconds of its trust no longer: only a walk finds a
+/// second folder of the name.
+#[test]
+fn an_upload_that_lands_in_a_new_folder_makes_its_trust_no_longer() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, token, _) = after_a_new_folder(&transport);
+    provider.landings.ask(true);
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let request = an_upload_into(&scratch, "docs/b.txt", None, RemotePrecondition::Absent);
+    let own = folder("fx", "docs", ROOT, &token, &LATER);
+    transport.push_response(200, listed(std::slice::from_ref(&own)));
+    transport.push_response(200, nothing_listed());
+    let mut session = provider.begin_upload(request).expect("the upload begins");
+    let the_time_is = |seconds| {
+        crate::time::run_ahead_by(crate::time::Ahead {
+            by: Duration::from_secs(seconds),
+            asleep: Duration::ZERO,
+        });
+    };
+    the_time_is(4);
+    assert!(
+        provider.trusted_folder_id("docs").is_some(),
+        "the walk found it"
+    );
+    let content = md5_hex_of_bytes(b"payload");
+    transport.push_response(200, format!(r#"{{"id":"xb","md5Checksum":"{content}"}}"#));
+    transport.push_response(200, listed(&[own]));
+    let ended = session.step(u64::MAX).expect("the file landed");
+    assert!(matches!(ended, TransferStep::Completed(_)));
+    the_time_is(6);
+    provider.take_in_what_landings_found();
+    assert_eq!(provider.trusted_folder_id("docs"), None);
+    the_time_is(0);
+}
+
+/// This device made `docs` a moment ago, and its check for a second folder of the
+/// name is owed. That folder has the trust of a few seconds. Another `docs`, in
+/// another folder, has the usual one.
+#[test]
+fn only_the_new_folder_itself_is_trusted_for_a_shorter_time() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, ..) = after_a_new_folder(&transport);
+    let the_time_is = |seconds| {
+        crate::time::run_ahead_by(crate::time::Ahead {
+            by: Duration::from_secs(seconds),
+            asleep: Duration::ZERO,
+        });
+    };
+    let name = "docs";
+    let elsewhere = format!("other/{name}");
+    provider.cache_mapping("other", "id-other");
+    provider.cache_mapping(&elsewhere, "id-elsewhere");
+    let below = format!("{name}/deep");
+    provider.cache_mapping(&below, "id-deep");
+    let now = crate::time::instant();
+    let seen = provider.trust_changes_so_far();
+    let id = provider.id_by_path.lock().expect("lock")[name].clone();
+    for (path, id) in [
+        (name, id.as_str()),
+        ("other", "id-other"),
+        (&elsewhere, "id-elsewhere"),
+        (&below, "id-deep"),
+    ] {
+        assert!(provider.trust_folder(seen, path, id, now), "{path}");
+    }
+    for (seconds, is_new_one_trusted) in [(4, true), (6, false), (59, false)] {
+        the_time_is(seconds);
+        let trusted = |path: &str| provider.trusted_folder_id(path).is_some();
+        assert_eq!(trusted(name), is_new_one_trusted, "after {seconds} s");
+        assert_eq!(trusted(&below), is_new_one_trusted, "after {seconds} s");
+        assert!(trusted(&elsewhere), "after {seconds} s");
+    }
+    the_time_is(0);
 }

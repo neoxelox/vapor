@@ -3974,7 +3974,7 @@ enum SinceLastSync {
 /// time, so the next walk passes on the quick check.
 ///
 /// A row that has no number yet takes the one of this file, and the time of its
-/// last change, which say nothing about it.
+/// last change, which say nothing about it, and the row says so.
 fn file_since_last_sync(
     state_db: &mut DurableStateDb,
     local_path: &Path,
@@ -3993,6 +3993,7 @@ fn file_since_last_sync(
         && state_db.lacks_the_number_of(&row, local.version)
     {
         state_db.set_sync_index_local_version(local_path, version)?;
+        state_db.note_as_not_compared(local_path)?;
     }
     Ok(SinceLastSync::Unchanged)
 }

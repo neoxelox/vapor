@@ -35,10 +35,10 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     API_BASE, DUPLICATE_NAME_PAGE, FILE_FIELDS, FOLDER_ID_TRUST, FOLDER_MIME, GdFile, GdFileList,
-    GoogleDriveProvider, OP_ID_PROPERTY, OP_MOVED_PROPERTY, REPLACED_CHECK_MAX_AGE,
-    REPLACED_WORK_ATTEMPTS, REPLACED_WORK_PER_POLL, WalkFrom, bare_change, epoch_millis_now,
-    escape_query, is_google_native_non_folder, moved_mark, names_the_path_first, oauth,
-    parse_rfc3339_millis,
+    GoogleDriveProvider, NEW_FOLDER_TRUST, OP_ID_PROPERTY, OP_MOVED_PROPERTY,
+    REPLACED_CHECK_MAX_AGE, REPLACED_WORK_ATTEMPTS, REPLACED_WORK_PER_POLL, WalkFrom, bare_change,
+    epoch_millis_now, escape_query, is_google_native_non_folder, moved_mark, names_the_path_first,
+    oauth, parse_rfc3339_millis,
 };
 use crate::{FollowUpChange, ProviderError, RemoteChange, RemoteChangeKind, RemotePath, logging};
 
@@ -1187,20 +1187,50 @@ impl GoogleDriveProvider {
             .collect()
     }
 
-    /// Whether this provider made a folder named `name` whose check is
-    /// owed. The name can then stand for a folder that another device
-    /// made first, which the own one joins
-    /// ([`Self::own_folders_that_join`]), and a walk from the folder
-    /// above it reads which one it stands for. With none, no folder
-    /// joins a folder of that name.
-    pub(super) fn owes_the_check_of_a_folder_named(&self, name: &str) -> bool {
-        self.twin_state()
-            .made
-            .values()
-            .any(|made| match &made.record {
-                TwinRecord::NewFolder(record) => record.name == name && record.id.is_some(),
-                _ => false,
+    /// How long a request that found the folder `path` counts. It is a shorter
+    /// time when this provider made a folder on the way, `path` included, whose
+    /// check is owed: the name can then stand for a folder that another device
+    /// made first, and only a walk from the folder above it reads which one.
+    /// `None`, so not at all, when the name stands for that other one already. The
+    /// own folder joins it then, and only such a walk reads what is still in the
+    /// own one ([`Self::own_folders_that_join`]).
+    pub(super) fn trust_of_a_folder(&self, path: &str) -> Option<Duration> {
+        let owed: Vec<(String, String, String)> = (self.twin_state().made.values())
+            .filter_map(|made| match &made.record {
+                TwinRecord::NewFolder(record)
+                    if path.split('/').any(|name| name == record.name) =>
+                {
+                    let id = record.id.clone()?;
+                    Some((record.parent_id.clone(), record.name.clone(), id))
+                }
+                _ => None,
             })
+            .collect();
+        let mut trust = FOLDER_ID_TRUST;
+        if owed.is_empty() {
+            return Some(trust);
+        }
+        let mut above = Some(self.require_root_id().ok()?);
+        let ids = (self.id_by_path.lock()).unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut walked = String::new();
+        for name in path.split('/') {
+            if !walked.is_empty() {
+                walked.push('/');
+            }
+            walked.push_str(name);
+            let bound = ids.get(&walked).cloned();
+            // With no id for the folder above, the name alone says it.
+            for (_, _, own) in owed.iter().filter(|(parent, made, _)| {
+                made == name && above.as_ref().is_none_or(|above| above == parent)
+            }) {
+                if bound.as_ref() != Some(own) {
+                    return None;
+                }
+                trust = NEW_FOLDER_TRUST;
+            }
+            above = bound;
+        }
+        Some(trust)
     }
 
     /// Whether `file` is the object of a create of a file by this

@@ -69,6 +69,8 @@ mod under_a_file;
 #[cfg(unix)]
 #[path = "runtime_unknown_rules_tests.rs"]
 mod unknown_rules;
+#[path = "runtime_untouched_file_tests.rs"]
+mod untouched_files;
 
 /// A change of the cloud root, at the stat of a path with a count.
 type OnStat = (String, usize, Box<dyn FnOnce(&Path) + Send>);

@@ -4373,6 +4373,8 @@ fn the_whole_table_of_orders_on_google_drive() {
     a_file_that_nobody_removed_counts(Part::All);
     what_goes_into_a_cloud_folder_that_leaves(Part::All);
     two_files_stay_when_a_move_has_no_answer(Part::All);
+    two_devices_make_one_new_folder(Part::All);
+    a_removal_while_two_folders_become_one(Part::All);
     a_write_with_the_old_date_goes_up_when_its_folder_took_a_name(Part::All);
     a_list_and_a_rename_of_this_device(Part::All);
     a_save_with_no_answer_that_lands_in_the_trash(Part::All);
@@ -9094,7 +9096,7 @@ fn a_write_with_the_old_date_goes_up_when_its_folder_took_a_name(part: Part) {
 }
 
 /// A folder gives way to a new one of its name. The save at the new path waits, and so
-/// does the removal at the old one, which has to go first. Gives both requests. `None`
+/// does the removal at the old one, whichever comes first. Gives both requests. `None`
 /// when Vapor takes the new file for a renamed one: then the removal waits for it.
 fn a_removal_next_to_a_save(order: u64) -> Option<(Run, u64, u64)> {
     let path = |name: &str| name.to_string();
@@ -9111,13 +9113,22 @@ fn a_removal_next_to_a_save(order: u64) -> Option<(Run, u64, u64)> {
         run.step(Who::Here, &step);
     }
     let save = format!("PATCH files/{old}");
-    run.reaches(&save, None, 250);
-    let held = run.waiting(&save);
     let removal = format!("PATCH files/{new} into the trash");
-    let comes = run.run_up_to(&removal, Some(held), 250);
-    comes
-        .then(|| run.waiting(&removal))
-        .map(|gone| (run, held, gone))
+    let either = format!("{save}|{removal}");
+    run.reaches(&either, None, 250);
+    let first = run.waiting(&either);
+    let came_first = run.drive.gate.state().waiting[&first].label.clone();
+    let mut both = [first; 2];
+    for (request, ticket) in [&save, &removal].into_iter().zip(&mut both) {
+        if !is_one_of(&came_first, request) {
+            if !run.run_up_to(request, Some(first), 250) {
+                return None;
+            }
+            *ticket = run.waiting(request);
+        }
+    }
+    let [held, gone] = both;
+    Some((run, held, gone))
 }
 
 /// Vapor removes a file at its old path in the cloud, and the answer is lost.
@@ -10100,7 +10111,7 @@ fn a_move_that_lands_right_behind_a_newer_one_takes_no_save_along() {
             run.reaches(&to_the_new_one, None, 1_000);
             run.let_go(run.waiting(&to_the_new_one), Fault::None);
             assert_eq!(run.drive.book().at(to), Some(object));
-            let asks = "mimeType = 'application/vnd.google-apps.folder' and ((";
+            let asks = "trashed = false and ((";
             run.reaches(asks, None, 250);
             let held = run.waiting(asks);
             let saved = match to.ends_with(".js") {
@@ -13131,5 +13142,318 @@ fn a_daemon_that_adopts_its_folder_in_the_cloud_writes_no_id_to_the_log() {
     assert_eq!(
         vapor_shared::logging::given_out::find(&format!("identity={adopted}")),
         Some(adopted)
+    );
+}
+
+/// The files of the cloud folder `from` go into the folder `to` of the same name, as the
+/// other device moves them when its folder is the later one.
+fn the_other_device_gives_way(book: &mut Book, from: &str, to: &str) {
+    let of = |book: &Book, parent: &str| -> Vec<(String, String, bool)> {
+        let children = book.children(parent).into_iter();
+        let live = children.filter(|child| !child.trashed);
+        live.map(|child| (child.id.clone(), child.name.clone(), child.folder))
+            .collect()
+    };
+    for (id, name, is_folder) in of(book, from) {
+        let there = (of(book, to).into_iter())
+            .find(|(_, other, other_is_folder)| *other == name && is_folder && *other_is_folder);
+        match there {
+            Some((there, ..)) => the_other_device_gives_way(book, &id, &there),
+            None => book.objects.get_mut(&id).expect("the child").parent = to.to_string(),
+        }
+        book.note_tree(&id);
+    }
+    book.objects.get_mut(from).expect("the folder").trashed = true;
+    book.note_tree(from);
+}
+
+/// This device and another one make the same new folder, and the first files of both are
+/// on their way. The folder that was made first stays, and the device of the later one
+/// moves its files over. The other device comes in after each number of requests, so
+/// before the first look of this one, between the look and the folder, and long after.
+fn two_devices_make_one_new_folder(part: Part) {
+    let made_by_vapor =
+        || BTreeMap::from([("vaporMade".to_string(), "the-other-device".to_string())]);
+    let (mut wrong, mut ours_stayed, mut theirs_stayed) = (String::new(), 0, 0);
+    for order in (0..100).filter(|order| part.takes(*order, 12)) {
+        let mut run = Run::in_sync_after(order as u64 + 1);
+        let mut expected = run.both_sides().0;
+        for file in 0..6 {
+            let (path, body) = (
+                format!("fresh/deep/own{file}.txt"),
+                format!("own h{file:05}"),
+            );
+            run.step(Who::Here, &write(&path, &body));
+            expected.push((path, body));
+        }
+        let pass = |run: &mut Run, mut requests: usize| {
+            for _ in 0..4_000 {
+                if requests == 0 {
+                    return;
+                }
+                if run.grant(false) {
+                    requests -= 1;
+                } else if !run.waits_for_a_worker(None) {
+                    run.tick(250);
+                }
+            }
+        };
+        pass(&mut run, order % 34);
+        let (theirs, deep) = {
+            let mut book = run.drive.book();
+            let theirs = book.make(ROOT, "fresh", true, Vec::new(), made_by_vapor());
+            let deep = book.make(&theirs, "deep", true, Vec::new(), made_by_vapor());
+            book.note_tree(&theirs);
+            (theirs, deep)
+        };
+        for (file, folder) in [&theirs, &deep, &theirs, &deep].into_iter().enumerate() {
+            let (name, body) = (format!("their{file}.txt"), format!("own c{file:05}"));
+            let mut book = run.drive.book();
+            let id = book.make(
+                folder,
+                &name,
+                false,
+                body.clone().into_bytes(),
+                BTreeMap::new(),
+            );
+            book.note(&id);
+            drop(book);
+            let above = if *folder == deep {
+                "fresh/deep"
+            } else {
+                "fresh"
+            };
+            expected.push((format!("{above}/{name}"), body));
+            pass(&mut run, order % 5);
+        }
+        let folders = |run: &Run| -> Vec<(u64, String)> {
+            let book = run.drive.book();
+            let all = book.children(ROOT).into_iter();
+            let live = all.filter(|one| one.name == "fresh" && !one.trashed);
+            live.map(|one| (one.made_ms, one.id.clone())).collect()
+        };
+        run.run_for(20_000);
+        let mut both = folders(&run);
+        both.sort();
+        if let [(_, first), (_, later)] = &both[..]
+            && *later == theirs
+        {
+            the_other_device_gives_way(&mut run.drive.book(), later, first);
+        }
+        run.run_for(300_000);
+        run.rest("the merge");
+        run.asks_for_a_scan();
+        run.rest("the scan");
+        expected.sort();
+        let ((here, there), left) = (run.both_sides(), folders(&run));
+        match &left[..] {
+            [(_, id)] if *id == theirs => theirs_stayed += 1,
+            [_] => ours_stayed += 1,
+            _ => {}
+        }
+        if here != expected || there != expected || left.len() != 1 {
+            wrong += &format!("\n{order}: {left:?}\nhere {here:?}\nthere {there:?}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+    assert!(
+        ours_stayed > 0 && theirs_stayed > 0,
+        "{ours_stayed} {theirs_stayed}"
+    );
+}
+
+#[test]
+fn two_devices_that_make_one_new_folder_end_with_one_folder_and_every_file() {
+    // With [`ORDERS`] the test runs each order, as the release gate does.
+    two_devices_make_one_new_folder(match std::env::var(ORDERS) {
+        Ok(_) => Part::All,
+        Err(_) => Part::TierOne,
+    });
+}
+
+/// The other device made its folder first, and the files of this device move there over
+/// some polls. The user removes one that has not moved yet, after a file of the other
+/// device came down: that look read the folder that stays, and not the one that the file
+/// is in. The removal reaches the cloud all the same.
+fn a_removal_while_two_folders_become_one(part: Part) {
+    let (mut wrong, mut halfway) = (String::new(), 0);
+    for moment in (0..48).filter(|moment| part.takes(*moment, 6)) {
+        let mut run = Run::in_sync_after(moment as u64 + 1);
+        let mut expected = run.both_sides().0;
+        for file in 0..10 {
+            let (path, body) = (format!("fresh/own{file}.txt"), format!("own h{file:05}"));
+            run.step(Who::Here, &write(&path, &body));
+            expected.push((path, body));
+        }
+        run.reaches("POST files name fresh", None, 250);
+        let mark = BTreeMap::from([("vaporMade".to_string(), "the-other-device".to_string())]);
+        let theirs = run.drive.book().make(ROOT, "fresh", true, Vec::new(), mark);
+        run.drive.book().note_tree(&theirs);
+        let own_files_in = |run: &Run, folder: &str| -> Vec<String> {
+            let book = run.drive.book();
+            let own = (book.children(folder).into_iter())
+                .filter(|one| !one.trashed && one.name.starts_with("own"));
+            own.map(|one| one.name.clone()).collect()
+        };
+        for _ in 0..4_000 {
+            if !own_files_in(&run, &theirs).is_empty() {
+                break;
+            }
+            if !run.grant(false) {
+                run.tick(250);
+            }
+        }
+        {
+            let mut book = run.drive.book();
+            let body = "own c00001".to_string();
+            let content = body.clone().into_bytes();
+            let id = book.make(&theirs, "theirs.txt", false, content, BTreeMap::new());
+            book.note(&id);
+            expected.push(("fresh/theirs.txt".to_string(), body));
+        }
+        for _ in 0..moment {
+            if !run.grant(false) {
+                run.tick(250);
+            }
+        }
+        let moved = own_files_in(&run, &theirs);
+        halfway += usize::from((1..10).contains(&moved.len()));
+        let one_that_waits = (0..10).rev().map(|file| format!("own{file}.txt"));
+        let removed = (one_that_waits.into_iter()).find(|name| !moved.contains(name));
+        let removed = format!("fresh/{}", removed.unwrap_or("own9.txt".to_string()));
+        run.step(Who::Here, &Step::Remove(removed.clone()));
+        expected.retain(|(path, _)| *path != removed);
+        run.run_for(300_000);
+        run.rest("the merge");
+        run.asks_for_a_scan();
+        run.rest("the scan");
+        expected.sort();
+        let (here, there) = run.both_sides();
+        if here != expected || there != expected {
+            wrong += &format!("\n{moment}: {removed}\nhere {here:?}\nthere {there:?}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+    assert!(halfway > 2, "the merge was halfway {halfway} times");
+}
+
+#[test]
+fn a_file_that_the_user_removes_while_two_folders_become_one_stays_removed() {
+    a_removal_while_two_folders_become_one(match std::env::var(ORDERS) {
+        Ok(_) => Part::All,
+        Err(_) => Part::TierOne,
+    });
+}
+
+/// Files went into two folders some seconds ago. Vapor is paused, another device moves
+/// both folders, and the user makes new ones of the old names here. The files of the new
+/// folders stay at their place, and the moved folders keep what they had. The feed tells
+/// of the move some seconds after the pause, and the upload comes before that. In the
+/// second case Vapor is not paused, and the feed is a minute late. The old file and the
+/// new one have one size, so the removal of the old one waits for the upload and does not
+/// look at the folder first.
+#[test]
+fn a_new_folder_at_the_place_of_a_moved_one_keeps_its_files() {
+    let mut wrong = String::new();
+    for is_paused in [true, false] {
+        for seconds in 6..12 {
+            let mut run = Run::in_sync();
+            let kept = run.both_sides().0;
+            let step = |run: &mut Run, who, path: &str, body: &str| {
+                run.step(who, &write(path, body));
+            };
+            step(&mut run, Who::Here, "kept/stays.txt", "own h00001");
+            step(&mut run, Who::Here, "new/a.txt", "own h00002");
+            while !run.cloud_has("new/a.txt", "own h00002") {
+                run.tick(250);
+                run.grant(false);
+            }
+            run.run_for(1_000);
+            let pause = |run: &mut Run, state| {
+                let app = &mut run.device.running().runtime.app;
+                app.set_run_state(state, "the test");
+            };
+            if is_paused {
+                pause(&mut run, RunState::Paused);
+            }
+            run.run_for(seconds * 1_000);
+            let told_before = run.drive.book().log.len();
+            let away = Step::Rename("new".to_string(), "kept/new".to_string());
+            run.step(Who::Cloud, &away);
+            let told_at = run.device.now_ms + if is_paused { 6_000 } else { 60_000 };
+            for (at, _) in &mut run.drive.book().log[told_before..] {
+                *at = told_at;
+            }
+            run.step(Who::Here, &Step::Remove("new".to_string()));
+            step(&mut run, Who::Here, "new/later.txt", "own h00003");
+            if is_paused {
+                pause(&mut run, RunState::Running);
+            }
+            let case = format!("paused {is_paused}, {seconds} s");
+            run.run_for(90_000);
+            run.rest(&case);
+            let mut expected = kept;
+            for (path, body) in [
+                ("kept/new/a.txt", "own h00002"),
+                ("kept/stays.txt", "own h00001"),
+                ("new/later.txt", "own h00003"),
+            ] {
+                expected.push((path.to_string(), body.to_string()));
+            }
+            expected.sort();
+            let (here, there) = run.both_sides();
+            if here != expected || there != expected {
+                let is_new = |(path, _): &&(String, String)| path.contains("new/");
+                let new_here: Vec<_> = here.iter().filter(is_new).collect();
+                let new_there: Vec<_> = there.iter().filter(is_new).collect();
+                wrong += &format!("\n{case}: here {new_here:?}, there {new_there:?}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Many small files in deep folders. Each one costs the planner a list for its name, the
+/// upload another one, and a share of the one that looks after its folders. The way to
+/// the folder costs nothing more, however deep it is.
+#[test]
+fn small_files_in_deep_folders_cost_few_lists() {
+    let mut run = Run::in_sync();
+    let mut lists_for = |batch: usize, files: usize| {
+        run.told.lock().expect("lines").clear();
+        for file in 0..files {
+            let path = format!("deep/a/b/c/d/e{}/f{batch}-{file}.txt", file % 6);
+            run.step(Who::Here, &write(&path, &format!("own h{batch}{file:04}")));
+        }
+        // No long rest: the next files come while the folders are known.
+        while run
+            .device
+            .runtime()
+            .state_db()
+            .queue_depth()
+            .expect("depth")
+            > 0
+            || !run
+                .device
+                .runtime()
+                .staged_executor
+                .active_stages()
+                .is_empty()
+        {
+            run.tick(250);
+            while run.grant(false) {}
+        }
+        let told = run.told.lock().expect("lines");
+        let lists = |line: &&String| line.trim_start().starts_with("GET files ");
+        told.iter().filter(lists).count()
+    };
+    let new = lists_for(1, 48);
+    assert!(new <= 4 * 48, "{new} lists for 48 files in new folders");
+    // One file in each folder, and the others right after it.
+    lists_for(2, 6);
+    let known = lists_for(3, 48);
+    assert!(
+        known <= 3 * 48,
+        "{known} lists for 48 files in known folders"
     );
 }
