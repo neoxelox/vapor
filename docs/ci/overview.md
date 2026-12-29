@@ -95,9 +95,12 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   `windows-latest` one, or both, 1 to 20 times. With `--changed` it runs clippy
   and the tests of what the branch changes (`scripts/parts.sh`), so a fault that
   one system alone shows is known before a pull request opens. With `--all` it
-  runs every test and every scenario, for a tree that no pull request tests, such
-  as one of two branches together. `./scripts/try.sh` starts it, waits, and
-  prints only what is red (`docs/development/runbook.md`). By hand only
+  runs clippy, every test of every crate, and the script tests on both systems,
+  and every scenario on Linux, for a tree that no pull request tests, such as one
+  of two branches together. A pull request also has the Macs, the other checks of
+  `lint`, the release build, the service contract on Linux, the scenario of
+  Windows, and the limit of 300 s for the tests. `./scripts/try.sh` starts it,
+  waits, and prints only what is red (`docs/development/runbook.md`). By hand only
   (`workflow_dispatch`) and no gate. It runs from `main` and gets the commit
   as an input, so a branch from before the workflow can use it. The commit has
   to be the end of a branch of this repository, because its code runs with the

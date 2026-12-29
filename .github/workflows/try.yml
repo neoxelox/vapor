@@ -20,7 +20,7 @@ on:
         description: "Tests: parts of their names, or `all`"
         type: string
       crates:
-        description: "The crates of these tests, or `all`. With `all` tests also clippy and the script tests"
+        description: "The crates of these tests, or `all`. All tests of all crates bring clippy and the script tests"
         type: string
         default: vapor-daemon
       scenarios:
