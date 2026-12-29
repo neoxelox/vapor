@@ -233,6 +233,9 @@ fn round_words(round: &vapor_ipc::SyncRoundStatus, now_ms: u64) -> String {
     } else {
         format!("{done} of {files} file(s) done")
     };
+    if round.full_speed {
+        words.push_str(", at full speed");
+    }
     if !round.counting && round.bytes_left > 0 {
         words.push_str(&format!(
             ", {} left",
@@ -1250,7 +1253,8 @@ mod tests {
         assert_eq!(
             of(Some(round.clone()))["round"],
             serde_json::json!({
-                "first": true, "files": 31_310, "done": 1_204, "counting": true, "bytesLeft": 7
+                "first": true, "files": 31_310, "done": 1_204, "counting": true, "bytesLeft": 7,
+                "fullSpeed": false
             })
         );
         round.seconds_left = Some(60);
@@ -1275,6 +1279,13 @@ mod tests {
         };
         let words = round_words(&round, 0);
         assert_eq!(words, "1,204 file(s) done, 31,310 found so far");
+        round.full_speed = true;
+        let words = round_words(&round, 0);
+        assert_eq!(
+            words,
+            "1,204 file(s) done, 31,310 found so far, at full speed"
+        );
+        round.full_speed = false;
         round.counting = false;
         round.seconds_left = Some(20 * 60 + 28);
         assert!(round_words(&round, 0).ends_with(" left, about 20 min"));

@@ -1753,7 +1753,7 @@ fn upload_under_a_new_disk(ctx: &mut Ctx) -> Result<(), Failure> {
     // upload below is in flight for more than a minute then, because a busy
     // Mac can take half a minute to mount a disk.
     let cli = ctx.cli();
-    cli.config_set("resourceLimits", r#"{"bandwidthPercent": 2}"#)?;
+    cli.slow_link(r#"{"bandwidthPercent": 2}"#)?;
     // To make a disk can take even longer.
     let mut image = DiskImage::create(&ctx.sandbox.root, "over-docs", 16, ImageFs::Plain)?;
     image.disconnect();

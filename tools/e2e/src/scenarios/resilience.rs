@@ -353,6 +353,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: a_long_sync_keeps_the_device_awake,
         },
         Scenario {
+            id: "S355",
+            name: "first-sync-at-full-speed-next-to-a-person",
+            proves: "with a user at the device a first sync runs at the ceilings of the idle boost, also after a kill of the daemon in the middle, with the memory ceiling as it was; the battery and fastFirstSync off each slow it down and it comes back; after it the usual limits hold, also for a later change",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: first_sync_at_full_speed_next_to_a_person,
+        },
+        Scenario {
             id: "S354",
             name: "a-file-that-is-always-written-lets-the-device-sleep",
             proves: "a program changes a large file during each of its uploads, so its bytes go up again and again and the file never arrives: the device stays awake for the other files of the first sync and not for that one, which arrives once the program stops",
@@ -422,9 +430,7 @@ pub(super) fn staged_bytes(directory: &Path) -> u64 {
 }
 
 fn throttle_bandwidth(ctx: &Ctx) -> Result<(), Failure> {
-    ctx.cli()
-        .config_set("resourceLimits", r#"{"bandwidthPercent": 5}"#)
-        .map(|_| ())
+    ctx.cli().slow_link(r#"{"bandwidthPercent": 5}"#)
 }
 
 /// CPU time the process has used so far, in seconds (`ps -o cputime`,
@@ -506,8 +512,7 @@ fn bandwidth_wait_is_quiet(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.configure_scope(&home)?;
     // 2% of the capacity the sandbox pins: about 250 KB each second,
     // so the 4 MiB upload below is held for most of its length.
-    ctx.cli()
-        .config_set("resourceLimits", r#"{"bandwidthPercent": 2}"#)?;
+    ctx.cli().slow_link(r#"{"bandwidthPercent": 2}"#)?;
     let daemon = ctx.start_daemon()?;
     let pid = ctx.daemon(daemon).pid();
     let payload: Vec<u8> = (0..4 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
@@ -747,8 +752,7 @@ fn save_in_place_during_its_upload(ctx: &mut Ctx) -> Result<(), Failure> {
     // 2% of the capacity that the sandbox pins, about 250 KB each
     // second: an upload of the file takes over ten seconds, so the save
     // below is made while the upload reads the file.
-    ctx.cli()
-        .config_set("resourceLimits", r#"{"bandwidthPercent": 2}"#)?;
+    ctx.cli().slow_link(r#"{"bandwidthPercent": 2}"#)?;
     ctx.start_daemon()?;
 
     let source = home.local.join("ledger.bin");
@@ -3213,7 +3217,7 @@ fn a_long_sync_keeps_the_device_awake(ctx: &mut Ctx) -> Result<(), Failure> {
     }
     let cli = ctx.cli();
     // Slow enough for each step of the scenario.
-    cli.config_set("resourceLimits", r#"{"bandwidthPercent": 1}"#)?;
+    cli.slow_link(r#"{"bandwidthPercent": 1}"#)?;
     ctx.start_daemon()?;
 
     // The files that are left, and whether the device stays awake.
@@ -3249,6 +3253,105 @@ fn a_long_sync_keeps_the_device_awake(ctx: &mut Ctx) -> Result<(), Failure> {
         let status = cli.status();
         status.is_some_and(|status| status.profiles[0].round.is_none() && !status.keeps_awake)
     })?;
+    ctx.settle(CONVERGE_TIMEOUT)
+}
+
+fn first_sync_at_full_speed_next_to_a_person(ctx: &mut Ctx) -> Result<(), Failure> {
+    const FILES: usize = 24;
+    const FILE_BYTES: usize = 1024 * 1024;
+    const LATER: &str = "later.bin";
+    let inputs_path = ctx.sandbox.root.join("throttle-inputs.json");
+    let at_the_device = vapor_shared::ThrottleInputs {
+        user_active: true,
+        link_speed_kbps: Some(constants::engine::STATIC_INPUTS_LINK_CAPACITY_KBPS),
+        ..vapor_shared::ThrottleInputs::default()
+    };
+    write_throttle_inputs(&inputs_path, at_the_device)?;
+    ctx.primary.extra_env.insert(
+        constants::env::VAPOR_THROTTLE_INPUTS.to_string(),
+        format!(
+            "{}{}",
+            constants::engine::THROTTLE_INPUTS_FILE_PREFIX,
+            inputs_path.display()
+        ),
+    );
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    for number in 0..FILES {
+        let payload = vec![number as u8 + 1; FILE_BYTES];
+        write_file(&home.local.join(format!("{number:02}.bin")), payload)?;
+    }
+    let cli = ctx.cli();
+    // Slow enough for each step of the scenario, at both paces.
+    cli.config_set("resourceLimits", r#"{"bandwidthPercent": 1}"#)?;
+    cli.config_set("idleBoost", r#"{"bandwidthPercent": 4}"#)?;
+
+    // The state, the limits of the processor, the memory, and the network,
+    // and whether the numbers say that the first sync runs at full speed.
+    let pace = || {
+        let status = cli.status()?;
+        let resources = status.resources?;
+        let round = status.profiles.first()?.round.as_ref();
+        Some((
+            status.throttle.state,
+            [
+                resources.cpu.limit_percent,
+                resources.memory.limit_percent,
+                resources.bandwidth.limit_percent,
+            ],
+            round.is_some_and(|round| round.first && round.full_speed),
+        ))
+    };
+    let fast = Some(("idle".to_string(), [50, 10, 4], true));
+    let slow = Some(("throttled".to_string(), [15, 10, 1], false));
+    let on_battery = Some(("light".to_string(), [15, 10, 1], false));
+    let wait_for = |wanted: &Option<(String, [u8; 3], bool)>, why: &str| {
+        let mut last = None;
+        wait::wait_until(CONVERGE_TIMEOUT, why, || {
+            last = pace();
+            last == *wanted
+        })
+        .map_err(|failure| Failure::new(format!("{failure}; the last pace is {last:?}")))
+    };
+
+    let daemon = ctx.start_daemon()?;
+    wait_for(&fast, "a first sync at full speed")?;
+    ctx.kill_daemon(daemon)?;
+    ctx.start_daemon()?;
+    wait_for(&fast, "full speed after the restart")?;
+    cli.config_set(constants::config::KEY_FAST_FIRST_SYNC, "false")?;
+    wait_for(&slow, "the usual pace with the setting off")?;
+    cli.config_set(constants::config::KEY_FAST_FIRST_SYNC, "true")?;
+    wait_for(&fast, "full speed with the setting on")?;
+    write_throttle_inputs(
+        &inputs_path,
+        vapor_shared::ThrottleInputs {
+            on_battery: true,
+            ..at_the_device
+        },
+    )?;
+    wait_for(&on_battery, "the pace of the battery")?;
+    write_throttle_inputs(&inputs_path, at_the_device)?;
+    wait_for(&fast, "full speed on the charger again")?;
+
+    cli.config_set("idleBoost", r#"{"bandwidthPercent": 80}"#)?;
+    let last = home.cloud.join(format!("{:02}.bin", FILES - 1));
+    ctx.wait_exists(&last, CONVERGE_TIMEOUT)?;
+    wait_for(&slow, "the usual limits after the first sync")?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the first sync to be over", || {
+        let status = cli.status();
+        status.is_some_and(|status| status.profiles[0].round.is_none())
+    })?;
+    write_file(&home.local.join(LATER), vec![b'l'; FILE_BYTES])?;
+    let mut paces = std::collections::BTreeSet::new();
+    ctx.wait_until(CONVERGE_TIMEOUT, "the later file", || {
+        paces.extend(pace());
+        home.cloud.join(LATER).is_file()
+    })?;
+    ensure!(
+        paces.iter().eq(slow.as_ref()),
+        "a later change does not get the speed of a first sync: {paces:?}"
+    );
     ctx.settle(CONVERGE_TIMEOUT)
 }
 

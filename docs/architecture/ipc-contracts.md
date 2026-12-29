@@ -179,7 +179,7 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
       "smallLanes": { "width": 12, "floor": 4, "cap": 24 },
       "round": {
         "first": true, "files": 31310, "done": 1204, "counting": false,
-        "bytesLeft": 9126805504, "secondsLeft": 5400
+        "bytesLeft": 9126805504, "secondsLeft": 5400, "fullSpeed": true
       }
     }
   ]
@@ -287,6 +287,10 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
     number. The state database keeps that it is over (`first_sync` in
     `state_entries`). A first contact that starts anew, with another folder
     or after an answer about a root, is a first sync again.
+
+  - `fullSpeed: true` means that this first sync runs at full speed now
+    (`data-flow.md` §A first sync at full speed). It is `false` while
+    something slows it down: the setting, heat, the battery, a busy device.
 
   Why it counts this way:
   `docs/specs/2026-12-29-numbers-of-a-long-sync.md`.

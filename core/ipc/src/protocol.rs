@@ -584,6 +584,11 @@ pub struct SyncRoundStatus {
     /// Why nothing moves, with `stillSinceMs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub still_reason: Option<String>,
+    /// This first sync runs at full speed now (`fastFirstSync`). It is
+    /// `false` while something slows it down: heat, the battery, Low Power
+    /// Mode, a busy device, or the setting.
+    #[serde(default)]
+    pub full_speed: bool,
 }
 
 /// The width of each lane of small work of a profile, in places: the

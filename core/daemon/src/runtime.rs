@@ -74,6 +74,15 @@ pub enum ReconcileStatus {
     Running { root: String },
 }
 
+/// Which old work is left ([`DurableStateDb::has_old_work`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct OldWork {
+    /// Some that makes a sync a long one.
+    is_left: bool,
+    /// Some that waited when the whole scan of a first sync ended.
+    of_the_first_scan: bool,
+}
+
 /// A count of the first sync, and until when it is good.
 #[derive(Clone, Copy, Debug)]
 struct FirstSyncCounted {
@@ -1426,6 +1435,9 @@ pub struct DaemonRuntime {
     /// aside, so the log names each one time, and once more when it
     /// can be listed again.
     cloud_dirs_set_aside: std::collections::BTreeSet<PathBuf>,
+    /// The ones that the first scan of a first sync set aside, and what their
+    /// own scans set aside, until each is compared.
+    left_out_by_the_first_scan: std::collections::BTreeSet<PathBuf>,
     /// When the whole-scope walk in work began. Its end ends the
     /// failures of the paths that it found settled.
     whole_scan_began: Option<SystemTime>,
@@ -1468,8 +1480,8 @@ pub struct DaemonRuntime {
     last_whole_scope_scan_at: Option<SystemTime>,
     /// The last count of the first sync, and when the next one may come.
     first_sync_counted: Option<FirstSyncCounted>,
-    /// Whether old work was left at the last look, and when to look again.
-    old_work_seen: Option<(bool, Instant)>,
+    /// What old work was left at the last look, and when to look again.
+    old_work_seen: Option<(OldWork, Instant)>,
     /// The names that cannot be synced which the whole-scope walk
     /// under way has met so far, over all of its slices.
     unsyncable_seen_by_walk: Vec<crate::unsyncable::UnsyncableName>,
@@ -2858,6 +2870,7 @@ impl DaemonRuntime {
                             self.settle_other_volume_folders(&completed_root);
                             // The walk of a folder that was set aside
                             // listed it: it ended with no error.
+                            self.a_folder_was_compared(&completed_root, now)?;
                             if self.cloud_dirs_set_aside.remove(&completed_root) {
                                 logging::info(
                                     "A cloud folder that was set aside can be listed again; it syncs",
@@ -2882,6 +2895,7 @@ impl DaemonRuntime {
                                 }
                                 self.last_whole_scope_scan_at = Some(now);
                                 self.state_db.a_whole_scan_ended(now)?;
+                                self.old_work_seen = None;
                                 self.ignored_paths = ignored;
                                 // A whole-scope walk that ended without
                                 // reporting the root unreadable read it.
@@ -3132,6 +3146,16 @@ impl DaemonRuntime {
             || self.local_root_in_doubt.is_some()
             || self.local_root_unknown.is_some()
             || self.local_root_rules_unknown.is_some()
+    }
+
+    /// The state of the device slows this profile down now, or the cloud
+    /// does. The limits of its own that it runs at are no such thing.
+    pub(crate) fn is_slowed(&self, now: SystemTime) -> bool {
+        self.app.snapshot().throttle_state != vapor_shared::ThrottleState::Idle
+            || matches!(
+                self.slowed_by(now),
+                Some(SlowCause::Connection | SlowCause::CloudLimit)
+            )
     }
 
     /// What makes this profile slower on purpose now: the cause that says
@@ -3984,6 +4008,8 @@ impl DaemonRuntime {
         ended += self.state_db.end_waiting_scans(is_hidden)?;
         self.cloud_dirs_set_aside
             .retain(|folder| !is_hidden(folder));
+        self.left_out_by_the_first_scan
+            .retain(|folder| !is_hidden(folder));
         if ended > 0 {
             logging::info(
                 "Ended the scans of folders that an ignore rule hides now",
@@ -4806,6 +4832,7 @@ impl DaemonRuntime {
             other_volume_seen_by_walk: std::collections::BTreeMap::new(),
             other_volume_folders: None,
             cloud_dirs_set_aside: std::collections::BTreeSet::new(),
+            left_out_by_the_first_scan: std::collections::BTreeSet::new(),
             whole_scan_began: None,
             scan_that_stopped: None,
             walk_intent_id: None,
@@ -5339,7 +5366,12 @@ impl DaemonRuntime {
         let bytes_left = running.iter().fold(queue.bytes, |bytes, (id, left)| {
             bytes.saturating_sub(state_db.queued_size(*id)) + left
         });
-        let old_work = queue.waiting > 0 && self.has_old_work(now)?;
+        let first = self.first_sync_count(queue.waiting <= queue.blocked, now)?;
+        let first_scan_ended = self.state_db.first_scan_ended()?;
+        let old_work = match queue.waiting {
+            0 => OldWork::default(),
+            _ => self.old_work(first_scan_ended, now)?,
+        };
         Ok(crate::sync_round::Work {
             queue,
             failed: status.failed,
@@ -5348,30 +5380,43 @@ impl DaemonRuntime {
             scan_stands: scan_waits,
             folders_compared: (self.reconcile_walker.as_ref())
                 .map_or(0, |walker| walker.stats().directories_compared as u64),
-            old_work,
+            old_work: old_work.is_left,
             bytes_left,
             moved: self.staged_executor.transfer_meter().moved(),
-            first: self.first_sync_count(queue.waiting <= queue.blocked, now)?,
+            first,
             waits_for_room: self.room_wait().is_some(),
+            first_goes_on: first.is_some()
+                && (first_scan_ended.is_none()
+                    || old_work.of_the_first_scan
+                    || self.compares_a_folder_of_the_first_scan()),
         })
     }
 
-    /// Whether work is left that makes a sync a long one. It is asked every
-    /// few seconds.
-    fn has_old_work(&mut self, now: SystemTime) -> Result<bool, StateDbError> {
+    /// The old work that is left. It is asked every few seconds.
+    fn old_work(
+        &mut self,
+        first_scan_ended: Option<SystemTime>,
+        now: SystemTime,
+    ) -> Result<OldWork, StateDbError> {
         const EVERY: Duration = Duration::from_secs(5);
         let now_inst = self.clock.now();
-        if let Some((has_some, next_at)) = self.old_work_seen
+        if let Some((old_work, next_at)) = self.old_work_seen
             && now_inst < next_at
         {
-            return Ok(has_some);
+            return Ok(old_work);
         }
         let age = Duration::from_secs(constants::engine::LONG_SYNC_AFTER_SECONDS);
         let epoch = SystemTime::UNIX_EPOCH;
-        let came_in_by = now.checked_sub(age).unwrap_or(epoch).max(epoch);
-        let has_some = self.state_db.has_old_work(came_in_by, now)?;
-        self.old_work_seen = Some((has_some, now_inst + EVERY));
-        Ok(has_some)
+        let long_ago = now.checked_sub(age).unwrap_or(epoch).max(epoch);
+        let old_work = OldWork {
+            is_left: self.state_db.has_old_work(long_ago, now)?,
+            of_the_first_scan: match first_scan_ended {
+                Some(ended_at) => self.state_db.has_old_work_that_can_sync(ended_at, now)?,
+                None => false,
+            },
+        };
+        self.old_work_seen = Some((old_work, now_inst + EVERY));
+        Ok(old_work)
     }
 
     /// How far the first sync is, while it goes on. The count looks at each
@@ -5467,10 +5512,7 @@ impl DaemonRuntime {
             if workgate.small_transfers_per_slot == 0 {
                 return String::new();
             }
-            format!(
-                ", small transfers {active}/{}",
-                slots * workgate.small_transfers_per_slot
-            )
+            format!(", small transfers {active}/{}", workgate.small_lane(slots))
         };
         for (intent_id, path, kind, stage, elapsed_ms, attempt_count, last_error) in
             self.staged_executor.active_stages()
@@ -6073,7 +6115,7 @@ impl DaemonRuntime {
                 "{changes} change(s) in {place} wait for one scan, which starts when sync runs again"
             ));
         }
-        let wait = if self.app.snapshot().throttle_state == vapor_shared::ThrottleState::Idle {
+        let wait = if self.app.pace_of_put_off_scans() == vapor_shared::ThrottleState::Idle {
             constants::engine::DEFERRED_RECONCILE_IDLE_QUIET_RELEASE_MILLIS
         } else {
             constants::engine::DEFERRED_RECONCILE_DELAY_MILLIS
@@ -9328,6 +9370,10 @@ impl DaemonRuntime {
                 u32::try_from(bytes_per_second * 8 / 1_000).unwrap_or(u32::MAX)
             });
             self.app.set_link_capacity_kbps(slower_direction_kbps);
+            let first_sync_runs = (self.resource_budget.lock())
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .first_sync_runs();
+            self.app.set_first_sync_runs(first_sync_runs);
             let decision = self.app.apply_throttle_inputs(inputs);
             self.last_throttle_sample_inst = Some(now_inst);
             // Loop-prevention TTL sweeps share the 1s sampling cadence
@@ -14086,7 +14132,13 @@ impl DaemonRuntime {
             return Ok(());
         }
         let mut walks = Vec::with_capacity(unlisted.len());
+        let is_the_first_scan =
+            self.state_db.first_sync_goes_on(now)? && self.state_db.first_scan_ended()?.is_none();
         for (folder, error) in unlisted {
+            let left_out = &mut self.left_out_by_the_first_scan;
+            if is_the_first_scan || left_out.iter().any(|above| folder.starts_with(above)) {
+                left_out.insert(folder.clone());
+            }
             let retry_at = crate::retry::RetryPolicy::default()
                 .decide(0, 1, error.kind.retry_classification(), now)
                 .available_at
@@ -14273,6 +14325,27 @@ impl DaemonRuntime {
         Ok(())
     }
 
+    /// A scan compared `folder`. When the first scan had left it out, what
+    /// was found in it belongs to the first sync.
+    fn a_folder_was_compared(
+        &mut self,
+        folder: &Path,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        if self.left_out_by_the_first_scan.remove(folder) {
+            self.state_db.first_scan_got_further(now)?;
+            self.old_work_seen = None;
+        }
+        Ok(())
+    }
+
+    fn compares_a_folder_of_the_first_scan(&self) -> bool {
+        self.reconcile_walker.as_ref().is_some_and(|walker| {
+            self.left_out_by_the_first_scan
+                .contains(walker.subtree_root())
+        })
+    }
+
     /// A whole-scope walk ended. A folder that an earlier walk set aside
     /// and this one listed with no error can be listed again: its own
     /// scan is due at once, so the queue holds no wait for it. A folder
@@ -14283,6 +14356,7 @@ impl DaemonRuntime {
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
         for folder in listed {
+            self.a_folder_was_compared(&folder, now)?;
             self.cloud_dirs_set_aside.remove(&folder);
             self.state_db
                 .make_due_now(&folder, PendingIntentKind::ReconcileSubtree, now)?;
@@ -34173,6 +34247,67 @@ mod tests {
             "the walk of the folder does not wait any more"
         );
         assert!(locked.join("later.txt").is_file(), "the folder syncs");
+    }
+
+    /// The first scan could not list a cloud folder. The scan that compares it
+    /// moves the end of the first scan, its own one or one of the whole tree,
+    /// so its files belong to the first sync. A folder that a later scan could
+    /// not list moves nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_the_first_scan_left_out_moves_the_end_of_that_scan() {
+        for by_a_whole_scan in [false, true] {
+            let mut fixture = BidirectionalFixture::new();
+            let folder = fixture.cloud_root.join("locked");
+            std::fs::create_dir_all(&folder).expect("a cloud folder");
+            std::fs::write(folder.join("first.txt"), b"first").expect("a file");
+            let Some(lock) = LockedFolder::lock(&folder) else {
+                return;
+            };
+            let scan = |fixture: &mut BidirectionalFixture| {
+                let before = fixture.runtime.last_whole_scope_scan_at;
+                let now = timestamp_ms(fixture.now_ms);
+                let runtime = &mut fixture.runtime;
+                runtime.enqueue_whole_scope_reconcile(now).expect("scan");
+                let ended = |fixture: &BidirectionalFixture| {
+                    fixture.runtime.last_whole_scope_scan_at != before
+                };
+                assert!(fixture.tick_until(1_000, ended), "the scan ends");
+            };
+            let ended = |fixture: &BidirectionalFixture| {
+                let db = fixture.runtime.state_db();
+                db.first_scan_ended().expect("the end")
+            };
+            let begins = timestamp_ms(fixture.now_ms);
+            let db = &mut fixture.runtime.state_db;
+            assert!(db.first_sync_goes_on(begins).expect("it begins"));
+            // The first tick begins the count to the scan of every day.
+            fixture.tick(1_000);
+            scan(&mut fixture);
+            let first_end = ended(&fixture);
+            assert!(first_end.is_some());
+
+            drop(lock);
+            if by_a_whole_scan {
+                scan(&mut fixture);
+                assert!(ended(&fixture) > first_end, "before its own scan");
+            }
+            let here = fixture.watch_root.join("locked");
+            assert!(fixture.tick_until(1_000, |_| here.join("first.txt").is_file()));
+            fixture.converge(32);
+            let second_end = ended(&fixture);
+            assert!(second_end > first_end, "whole: {by_a_whole_scan}");
+
+            std::fs::write(folder.join("later.txt"), b"later").expect("a file");
+            let Some(lock) = LockedFolder::lock(&folder) else {
+                return;
+            };
+            scan(&mut fixture);
+            drop(lock);
+            assert!(fixture.tick_until(1_000, |_| here.join("later.txt").is_file()));
+            fixture.converge(32);
+            assert_eq!(ended(&fixture), second_end, "whole: {by_a_whole_scan}");
+        }
     }
 
     #[test]

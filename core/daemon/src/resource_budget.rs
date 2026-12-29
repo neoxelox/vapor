@@ -17,6 +17,10 @@
 //!    a return to `Idle` never auto-resumes, the gates re-evaluate
 //!    from scratch.
 //!
+//! 4. A first sync at full speed gets the CPU and the bandwidth of the
+//!    boost at once, with no idle user and no headroom, while the state of
+//!    the host is `Idle`. The memory ceiling stays the base.
+//!
 //! Ceilings are hard caps: they only ever *lower* what the throttle
 //! controller already allows. A `Suspended` decision always wins.
 
@@ -513,6 +517,8 @@ pub struct ResourceBudget {
     current_memory: u8,
     current_bandwidth: u8,
     last_reason: String,
+    /// A first sync of some profile runs at full speed.
+    first_sync_runs: bool,
 }
 
 impl ResourceBudget {
@@ -529,7 +535,17 @@ impl ResourceBudget {
             current_memory: memory,
             current_bandwidth: bandwidth,
             last_reason: "base ceilings in force".to_string(),
+            first_sync_runs: false,
         }
+    }
+
+    /// The next [`Self::tick`] applies it.
+    pub fn set_first_sync_runs(&mut self, runs: bool) {
+        self.first_sync_runs = runs;
+    }
+
+    pub fn first_sync_runs(&self) -> bool {
+        self.first_sync_runs
     }
 
     pub fn config(&self) -> &EffectiveBudgetConfig {
@@ -569,6 +585,16 @@ impl ResourceBudget {
         idle_for: Duration,
         now_inst: Instant,
     ) -> EffectiveCeilings {
+        if self.first_sync_runs && throttle_state == ThrottleState::Idle {
+            self.snap_to_base("the first sync runs at full speed");
+            return EffectiveCeilings {
+                cpu_percent: self.config.boost_cpu_percent,
+                memory_percent: self.config.memory_percent,
+                bandwidth_percent: self.config.boost_bandwidth_percent,
+                boost_state: constants::idle_boost_state::OFF,
+                reason: self.last_reason.clone(),
+            };
+        }
         let gates_pass = self.gates_pass(throttle_state, inputs, idle_for);
 
         match self.state {
@@ -1231,6 +1257,35 @@ mod tests {
             snapped.cpu_percent, 15,
             "post-Idle states never run against boosted caps"
         );
+    }
+
+    #[test]
+    fn a_first_sync_gets_the_boost_at_once_but_for_the_memory_and_only_on_a_calm_host() {
+        // The boost is off, and somebody types.
+        let mut budget = ResourceBudget::new(config_with(false));
+        let now = Instant::now();
+        let at = |budget: &mut ResourceBudget, state| {
+            let ceilings = budget.tick(state, &idle_inputs(), Duration::ZERO, now);
+            (
+                ceilings.cpu_percent,
+                ceilings.memory_percent,
+                ceilings.bandwidth_percent,
+            )
+        };
+        let base = (15, 10, 25);
+        assert_eq!(at(&mut budget, ThrottleState::Idle), base);
+        budget.set_first_sync_runs(true);
+        assert_eq!(at(&mut budget, ThrottleState::Idle), (50, 10, 80));
+        for state in [
+            ThrottleState::Light,
+            ThrottleState::Throttled,
+            ThrottleState::Suspended,
+        ] {
+            assert_eq!(at(&mut budget, state), base, "{state:?}");
+        }
+        assert_eq!(at(&mut budget, ThrottleState::Idle), (50, 10, 80));
+        budget.set_first_sync_runs(false);
+        assert_eq!(at(&mut budget, ThrottleState::Idle), base, "no ramp down");
     }
 
     #[test]

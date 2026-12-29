@@ -87,6 +87,10 @@ pub fn diff(applied: &VaporConfig, fresh: &VaporConfig) -> ConfigChange {
         keys::KEY_USER_ACTIVITY,
     );
     live(applied.keep_awake != fresh.keep_awake, keys::KEY_KEEP_AWAKE);
+    live(
+        applied.fast_first_sync != fresh.fast_first_sync,
+        keys::KEY_FAST_FIRST_SYNC,
+    );
     live(applied.local_root != fresh.local_root, keys::KEY_LOCAL_ROOT);
     live(applied.cloud_root != fresh.cloud_root, keys::KEY_CLOUD_ROOT);
     live(applied.provider != fresh.provider, keys::KEY_PROVIDER);
@@ -276,6 +280,7 @@ mod tests {
         fresh.trash.retention_days = 14;
         fresh.user_activity = vapor_shared::UserActivitySetting::Always;
         fresh.keep_awake = !applied.keep_awake;
+        fresh.fast_first_sync = !applied.fast_first_sync;
         let change = diff(&applied, &fresh);
         assert_eq!(
             change.live,
@@ -285,6 +290,7 @@ mod tests {
                 constants::config::KEY_TRASH,
                 constants::config::KEY_USER_ACTIVITY,
                 constants::config::KEY_KEEP_AWAKE,
+                constants::config::KEY_FAST_FIRST_SYNC,
                 constants::config::KEY_PROVIDER,
             ]
         );

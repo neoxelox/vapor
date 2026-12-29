@@ -416,6 +416,9 @@ pub mod config {
     /// Whether the device stays awake while files move and it is plugged
     /// in. The screen can go off, and a closed lid still means sleep.
     pub const KEY_KEEP_AWAKE: &str = "keepAwake";
+    /// Whether the first sync of a profile runs at the ceilings of the idle
+    /// boost, also while a person uses the device.
+    pub const KEY_FAST_FIRST_SYNC: &str = "fastFirstSync";
 
     /// Keys a running daemon applies at its first tick after the file
     /// changed, without a restart. The CLI tells the user which class a
@@ -431,6 +434,7 @@ pub mod config {
         KEY_TRASH,
         KEY_USER_ACTIVITY,
         KEY_KEEP_AWAKE,
+        KEY_FAST_FIRST_SYNC,
         // The profile set and the scope of each profile: roots,
         // provider, direction. A profile that is added, removed,
         // enabled, disabled, or renamed is started, ended, or renamed.
@@ -469,6 +473,7 @@ pub mod config {
         KEY_TRASH,
         KEY_USER_ACTIVITY,
         KEY_KEEP_AWAKE,
+        KEY_FAST_FIRST_SYNC,
     ];
 
     /// Default values for the config keys whose defaults are not already
@@ -482,6 +487,7 @@ pub mod config {
     pub const DEFAULT_LANGUAGE: &str = "en";
     pub const DEFAULT_TIMELINE_LIMIT: i64 = 1_000;
     pub const DEFAULT_KEEP_AWAKE: bool = true;
+    pub const DEFAULT_FAST_FIRST_SYNC: bool = true;
     /// The most entries that each list of the timeline keeps: the
     /// events, and the synced files of one profile. The timeline
     /// answers `vapor timeline` in one IPC frame, and a frame has a

@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use vapor_ipc::StatusResponse;
+use vapor_shared::constants;
 
 use crate::Failure;
 use crate::process::{daemon_of, stacks_of};
@@ -176,6 +177,14 @@ impl Cli {
 
     pub fn config_set(&self, key: &str, value: &str) -> Result<String, Failure> {
         self.ok(&["config", "set", key, value])
+    }
+
+    /// Slows the link down with `limits`, a value of `resourceLimits`, for
+    /// each sync. A first sync has limits of its own, which would replace
+    /// them, so it runs as any other sync.
+    pub fn slow_link(&self, limits: &str) -> Result<(), Failure> {
+        self.config_set(constants::config::KEY_FAST_FIRST_SYNC, "false")?;
+        self.config_set("resourceLimits", limits).map(|_| ())
     }
 
     pub fn config_get(&self, key: &str) -> Result<String, Failure> {

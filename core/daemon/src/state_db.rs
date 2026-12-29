@@ -1816,6 +1816,25 @@ impl DurableStateDb {
         came_in_by: SystemTime,
         now: SystemTime,
     ) -> Result<bool, StateDbError> {
+        self.has_work_with_fewer_tries(u32::MAX, came_in_by, now)
+    }
+
+    /// The same without the files that cannot sync: each is tried again for
+    /// days.
+    pub fn has_old_work_that_can_sync(
+        &self,
+        came_in_by: SystemTime,
+        now: SystemTime,
+    ) -> Result<bool, StateDbError> {
+        self.has_work_with_fewer_tries(constants::state::BLOCKED_AFTER_ATTEMPTS, came_in_by, now)
+    }
+
+    fn has_work_with_fewer_tries(
+        &self,
+        tries: u32,
+        came_in_by: SystemTime,
+        now: SystemTime,
+    ) -> Result<bool, StateDbError> {
         self.connection
             .prepare_cached(&old_work_query())?
             .query_row(
@@ -1823,6 +1842,7 @@ impl DurableStateDb {
                     intent_kind_label(PendingIntentKind::ReconcileSubtree),
                     system_time_to_millis(came_in_by)?,
                     system_time_to_millis(now)?,
+                    tries,
                 ],
                 |row| row.get(0),
             )
@@ -1855,27 +1875,48 @@ impl DurableStateDb {
     /// A whole scan ended. The first sync has only the files left that wait.
     pub fn a_whole_scan_ended(&mut self, now: SystemTime) -> Result<(), StateDbError> {
         self.first_sync_goes_on(now)?;
-        self.first_sync_comes_to(
-            constants::state::FIRST_SYNC_OPEN,
-            constants::state::FIRST_SYNC_SCANNED,
-        )
+        self.first_scan_ends_at(now, constants::state::FIRST_SYNC_OPEN)
+    }
+
+    /// A folder that the first scan could not list was compared now: what it
+    /// found belongs to the first sync too.
+    pub fn first_scan_got_further(&mut self, now: SystemTime) -> Result<(), StateDbError> {
+        self.first_scan_ends_at(now, constants::state::FIRST_SYNC_SCANNED)
+    }
+
+    fn first_scan_ends_at(&mut self, now: SystemTime, before: &str) -> Result<(), StateDbError> {
+        self.connection.execute(
+            "UPDATE state_entries SET value = ?1, updated_at_ms = ?2
+             WHERE key = ?3 AND value = ?4",
+            params![
+                constants::state::FIRST_SYNC_SCANNED,
+                system_time_to_millis(now)?,
+                constants::state::FIRST_SYNC_KEY,
+                before,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// When the first scan of a first sync that goes on ended. The files that
+    /// waited then are the ones that this sync still has to do. A later scan
+    /// does not move it, and neither does a restart.
+    pub fn first_scan_ended(&self) -> Result<Option<SystemTime>, StateDbError> {
+        let entry = self.state(constants::state::FIRST_SYNC_KEY)?;
+        let entry = entry.filter(|entry| entry.value == constants::state::FIRST_SYNC_SCANNED);
+        Ok(entry.map(|entry| entry.updated_at))
     }
 
     /// Nothing waits that goes on by itself. That is the end of a first sync
     /// whose whole scan ended.
     pub fn nothing_goes_on(&mut self) -> Result<(), StateDbError> {
-        self.first_sync_comes_to(
-            constants::state::FIRST_SYNC_SCANNED,
-            constants::state::FIRST_SYNC_ENDED,
-        )
-    }
-
-    fn first_sync_comes_to(&mut self, before: &str, after: &str) -> Result<(), StateDbError> {
-        let key = constants::state::FIRST_SYNC_KEY;
-        if self.state(key)?.is_some_and(|entry| entry.value == before) {
+        if self.first_scan_ended()?.is_some() {
             self.connection.execute(
                 "UPDATE state_entries SET value = ? WHERE key = ?",
-                params![after, key],
+                params![
+                    constants::state::FIRST_SYNC_ENDED,
+                    constants::state::FIRST_SYNC_KEY
+                ],
             )?;
         }
         Ok(())
@@ -7901,20 +7942,23 @@ fn old_work_query() -> String {
         "SELECT EXISTS (
              SELECT 1 FROM queue_intents
              WHERE state = '{STATE_LEASED}' AND kind <> ?1 AND enqueued_at_ms <= ?2
+               AND attempt_count < ?4
                AND (last_error IS NULL OR {}))
          OR EXISTS (
              SELECT 1 FROM (
-                 SELECT path_text, kind, state, last_error, enqueued_at_ms FROM queue_intents
+                 SELECT path_text, kind, state, last_error, enqueued_at_ms, attempt_count
+                 FROM queue_intents
                  WHERE available_at_ms <= ?3
                  ORDER BY available_at_ms, id LIMIT {ROWS}) AS due
              WHERE state = '{STATE_PENDING}' AND kind <> ?1 AND enqueued_at_ms <= ?2
+               AND attempt_count < ?4
                AND (last_error IS NULL OR ({} AND NOT {}))
                AND NOT EXISTS (
                    SELECT 1 FROM queue_intents AS runs
                    WHERE runs.path_text = due.path_text AND runs.state = '{STATE_LEASED}'))",
         without_prefix(constants::engine::SOURCE_CHANGED_WAIT_PREFIX),
         is_no_wait(),
-        waits_for_unknown_rules()
+        waits_for_unknown_rules(),
     )
 }
 
@@ -11026,6 +11070,41 @@ mod tests {
         }
     }
 
+    /// The end of the first scan says which files the first sync still has to
+    /// do. A scan of every day, a scan that the user asks for, and a restart
+    /// leave it, or a profile that never rests would begin its first sync
+    /// again with each of them.
+    #[test]
+    fn only_a_folder_that_the_first_scan_left_out_moves_the_end_of_that_scan() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let path = temp_dir.path().join("vapor.sqlite");
+        let mut db = DurableStateDb::open(&path).expect("open");
+        let ended = |db: &DurableStateDb| db.first_scan_ended().expect("the end");
+        assert!(db.first_sync_goes_on(timestamp_ms(1)).expect("it begins"));
+        db.first_scan_got_further(timestamp_ms(2))
+            .expect("a folder");
+        assert_eq!(ended(&db), None, "the first scan goes on");
+
+        db.a_whole_scan_ended(timestamp_ms(3)).expect("the scan");
+        db.a_whole_scan_ended(timestamp_ms(4))
+            .expect("a later scan");
+        assert_eq!(ended(&db), Some(timestamp_ms(3)));
+        drop(db);
+        let mut db = DurableStateDb::open(&path).expect("open again");
+        db.a_whole_scan_ended(timestamp_ms(5))
+            .expect("a start scan");
+        assert_eq!(ended(&db), Some(timestamp_ms(3)));
+        db.first_scan_got_further(timestamp_ms(6))
+            .expect("a folder");
+        assert_eq!(ended(&db), Some(timestamp_ms(6)));
+
+        db.nothing_goes_on().expect("the end");
+        assert_eq!(ended(&db), None, "the first sync is over");
+        db.first_scan_got_further(timestamp_ms(7))
+            .expect("a folder");
+        assert!(!db.first_sync_goes_on(timestamp_ms(8)).expect("it is over"));
+    }
+
     #[test]
     fn old_work_came_in_a_while_ago_and_waits_for_nothing() {
         let mut db = DurableStateDb::open_in_memory().expect("open");
@@ -11078,6 +11157,32 @@ mod tests {
             }
             assert!(!has_old(&db, 6_000, 6_999), "the next try is not due yet");
         }
+
+        // A file that failed so often is tried again for days. Its bytes can
+        // still move all night.
+        for (tries, can_sync) in [
+            (constants::state::BLOCKED_AFTER_ATTEMPTS - 1, true),
+            (constants::state::BLOCKED_AFTER_ATTEMPTS, false),
+        ] {
+            for state in [STATE_LEASED, STATE_PENDING] {
+                db.connection
+                    .execute(
+                        "UPDATE queue_intents
+                         SET last_error = 'locked', state = ?1, attempt_count = ?2
+                         WHERE kind = 'upload'",
+                        params![state, tries],
+                    )
+                    .expect("tries that failed");
+                assert!(has_old(&db, 6_000, 7_000), "{tries}, {state}");
+                let without = db
+                    .has_old_work_that_can_sync(timestamp_ms(6_000), timestamp_ms(7_000))
+                    .expect("ask");
+                assert_eq!(without, can_sync, "{tries}, {state}");
+            }
+        }
+        db.connection
+            .execute("UPDATE queue_intents SET attempt_count = 0", [])
+            .expect("no try");
 
         // A file that a program always writes says nothing of the others, and
         // neither does the row that a save during its upload makes.
@@ -11151,7 +11256,7 @@ mod tests {
             .connection
             .prepare(&format!("EXPLAIN QUERY PLAN {}", old_work_query()))
             .expect("prepare")
-            .query_map(params!["reconcile_subtree", 1, 1], |row| row.get(3))
+            .query_map(params!["reconcile_subtree", 1, 1, 5], |row| row.get(3))
             .expect("plan")
             .collect::<Result<_, _>>()
             .expect("rows");

@@ -58,6 +58,9 @@ pub struct Work {
     /// Uploads or downloads wait for room that somebody has to make, so
     /// nobody knows when the sync ends.
     pub waits_for_room: bool,
+    /// The first sync has more to do: its whole scan did not end, or a file
+    /// that waited then had no turn yet.
+    pub first_goes_on: bool,
 }
 
 impl Work {
@@ -104,6 +107,8 @@ pub struct SyncRound {
     advanced_at: Option<Instant>,
     /// The last time that it was a long one.
     long_at: Option<Instant>,
+    /// The first sync had more to do at the last look.
+    first_goes_on: bool,
 }
 
 impl SyncRound {
@@ -142,6 +147,12 @@ impl SyncRound {
         is_long && self.advances(now)
     }
 
+    /// The first sync has more to do, and it gets further. One that stands
+    /// still gets no more of the device than any other sync.
+    pub fn is_a_first_sync_that_advances(&self, now: Instant) -> bool {
+        self.first_goes_on && self.advances(now)
+    }
+
     /// The numbers of now, `None` at rest and for a scan that found nothing
     /// to sync. `reason` says why nothing moves, and it is asked only then.
     pub fn look(
@@ -161,6 +172,7 @@ impl SyncRound {
         {
             self.advanced_at = Some(now);
         }
+        self.first_goes_on = work.first_goes_on;
         if work.old_work || (work.first.is_some() && work.scans) {
             self.long_at = Some(now);
         }
@@ -238,6 +250,8 @@ impl SyncRound {
             seconds_left,
             still_since_ms: stands_still.then(|| epoch_ms(round.moved_at.1)),
             still_reason: stands_still.then(reason),
+            // The caller knows the pace of the daemon.
+            full_speed: false,
         })
     }
 }

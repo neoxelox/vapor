@@ -173,6 +173,13 @@ impl ProfileSlot {
             && self.runtime.work_can_go_on()
     }
 
+    /// The first sync of the profile gets further, and nothing holds it.
+    fn first_sync_runs(&self, now: Instant) -> bool {
+        self.failed.is_none()
+            && self.round.is_a_first_sync_that_advances(now)
+            && self.runtime.work_can_go_on()
+    }
+
     /// The user signed the profile out, or in again. The looks of a held
     /// profile use a provider of their own, with the sign-in in memory.
     fn note_sign_in_change(&mut self, now: Instant) {
@@ -397,6 +404,8 @@ pub struct MultiProfileRuntime {
     /// Keeps the device awake while files move, once the daemon asks for
     /// it.
     awake_for_files: Option<crate::awake_for_files::AwakeForFiles>,
+    /// The `fastFirstSync` setting.
+    fast_first_sync: bool,
 }
 
 /// The removal of a profile that this daemon took up. Its order is
@@ -630,6 +639,23 @@ impl MultiProfileRuntime {
         ));
     }
 
+    /// From now on a first sync runs at full speed, when `is_on` (the
+    /// `fastFirstSync` setting) says so.
+    pub fn run_first_syncs_fast(&mut self, is_on: bool) {
+        self.fast_first_sync = is_on;
+    }
+
+    /// The budget is one for every profile, so the first sync of one gives
+    /// its speed to all of them.
+    fn set_the_speed_of_a_first_sync(&mut self) {
+        let now = self.clock.now();
+        let runs = self.fast_first_sync && self.slots.iter().any(|slot| slot.first_sync_runs(now));
+        self.shared_budget
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_first_sync_runs(runs);
+    }
+
     /// Applies the `trash` config group to every profile's trash.
     pub fn configure_trash(&mut self, settings: crate::trash::TrashSettings) {
         self.composer.trash_settings = settings;
@@ -801,6 +827,7 @@ impl MultiProfileRuntime {
             cloud_folders,
             user_activity: Arc::default(),
             awake_for_files: None,
+            fast_first_sync: false,
         })
     }
 
@@ -2208,6 +2235,9 @@ impl MultiProfileRuntime {
         {
             awake.set_on(config.keep_awake);
         }
+        if change.live.contains(&keys::KEY_FAST_FIRST_SYNC) {
+            self.run_first_syncs_fast(config.fast_first_sync);
+        }
         if !live_keys.is_empty() {
             logging::info(
                 "Applied a live configuration change",
@@ -2428,6 +2458,7 @@ impl MultiProfileRuntime {
         // A profile composed since the last tick is judged before it
         // ticks, from the folders that its last run recorded.
         self.hold_profiles_whose_cloud_roots_hold_each_other(now);
+        self.set_the_speed_of_a_first_sync();
 
         let mut report = MultiTickReport::default();
         let now_inst = self.clock.now();
@@ -2583,8 +2614,21 @@ impl MultiProfileRuntime {
                 || self.config_generation != self.last_published_config_generation;
             if stale {
                 let mut status = self.aggregate_status(now);
+                let runs_fast = self
+                    .shared_budget
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .first_sync_runs();
                 for (slot, row) in self.slots.iter_mut().zip(&mut status.profiles) {
                     row.round = slot.look_at_the_round(row, now_inst, now);
+                    if let Some(round) = &mut row.round {
+                        round.full_speed = runs_fast
+                            && round.first
+                            && slot.failed.is_none()
+                            && slot.round.advances(now_inst)
+                            && slot.runtime.work_can_go_on()
+                            && !slot.runtime.is_slowed(now);
+                    }
                 }
                 if let Some(messages) = &mut self.change_messages {
                     messages.look(&status, self.config_generation, now_inst);
@@ -4752,6 +4796,143 @@ mod tests {
         suspend_profile(&mut fixture.multi.slots[0], fault, &waker);
         fixture.tick(300);
         assert!(!device.is_held(), "the profile stopped");
+    }
+
+    /// Somebody is at the device, and a program saves a new file all the
+    /// time. The speed is for the files that the first scan found.
+    #[test]
+    fn a_first_sync_runs_at_full_speed_until_each_file_of_its_scan_had_its_turn() {
+        const FILES: usize = 150;
+        for is_on in [true, false] {
+            let inputs = Arc::new(ChangingInputs::default());
+            inputs.change(|inputs| inputs.user_active = true);
+            let specs = [("work", SyncMode::TwoWay, false)];
+            let mut fixture = MultiFixture::new_sampling(&specs, inputs.clone(), |temp| {
+                let folder = temp.join("local-work");
+                std::fs::create_dir_all(&folder).expect("the local folder");
+                for file in 0..FILES {
+                    std::fs::write(folder.join(format!("{file}.txt")), b"text").expect("a file");
+                }
+            });
+            let status = Arc::new(LastStatus::default());
+            fixture.multi.attach_status_publisher(status.clone());
+            fixture.multi.run_first_syncs_fast(is_on);
+            let pace = |fixture: &mut MultiFixture| {
+                let runtime = fixture.multi.runtime_for("work").expect("runtime");
+                let limit = runtime
+                    .resources_status()
+                    .map(|resources| resources.cpu.limit_percent);
+                (runtime.app().snapshot().throttle_state, limit)
+            };
+            let fast = (ThrottleState::Idle, Some(50));
+            let slow = (ThrottleState::Throttled, Some(15));
+            let mut saved = 0;
+            let mut save = |fixture: &mut MultiFixture| {
+                let path = fixture.local_roots["work"].join(format!("new-{saved}.txt"));
+                std::fs::write(&path, b"text").expect("a save");
+                fixture.record_local_event("work", &path, WatchEventKind::Created);
+                saved += 1;
+            };
+            let left = |fixture: &MultiFixture| {
+                let cloud = &fixture.cloud_roots["work"];
+                (0..FILES).any(|file| !cloud.join(format!("{file}.txt")).is_file())
+            };
+            let (mut ticks_at_full_speed, mut ticks_after_one, mut ticks) = (0, 0, 0);
+            while left(&fixture) {
+                ticks += 1;
+                assert!(ticks < 2_000, "the files of the scan arrive");
+                if ticks % 10 == 0 {
+                    save(&mut fixture);
+                }
+                fixture.tick(300);
+                let says_so = status.round().is_some_and(|round| round.full_speed);
+                let is_fast = says_so && pace(&mut fixture) == fast;
+                ticks_at_full_speed += usize::from(is_fast);
+                ticks_after_one += usize::from(is_fast || ticks_after_one > 0);
+            }
+            assert_eq!(ticks_at_full_speed > 0, is_on, "of {ticks} ticks");
+            assert_eq!(ticks_at_full_speed, ticks_after_one, "it never stops");
+
+            // The look for old work comes every 5 seconds.
+            for _ in 0..40 {
+                save(&mut fixture);
+                fixture.tick(300);
+            }
+            for _ in 0..100 {
+                save(&mut fixture);
+                fixture.tick(300);
+                assert_eq!(pace(&mut fixture), slow);
+                let round = status.round().expect("files still come");
+                assert!(round.first && !round.full_speed, "{round:?}");
+            }
+        }
+    }
+
+    /// Each thing that ends the speed of a first sync, and its way back.
+    #[test]
+    fn a_pause_a_stand_still_and_the_setting_each_end_the_speed_of_a_first_sync() {
+        let inputs = Arc::new(ChangingInputs::default());
+        inputs.change(|inputs| inputs.user_active = true);
+        let specs = [("work", SyncMode::TwoWay, false)];
+        let mut fixture = MultiFixture::new_sampling(&specs, inputs.clone(), |_| {});
+        fixture
+            .multi
+            .attach_status_publisher(Arc::new(LastStatus::default()));
+        fixture.multi.run_first_syncs_fast(true);
+        fixture.converge(8);
+        let runs = |fixture: &MultiFixture| {
+            let budget = fixture.multi.shared_budget.lock().expect("budget");
+            budget.first_sync_runs()
+        };
+        // The scan of the first sync goes on.
+        let held = Default::default();
+        let first_sync = |moved| crate::sync_round::Work {
+            first: Some(held),
+            first_goes_on: true,
+            scans: true,
+            moved,
+            ..Default::default()
+        };
+        let mut moved = 0;
+        let mut advance = |fixture: &mut MultiFixture| {
+            for _ in 0..2 {
+                moved += 1;
+                let now = crate::clock::Clock::now(fixture.clock.as_ref());
+                let at = timestamp_ms(fixture.now_ms);
+                let round = &mut fixture.multi.slots[0].round;
+                round.look(&first_sync(moved), String::new, now, at);
+            }
+        };
+        advance(&mut fixture);
+        fixture.multi.set_the_speed_of_a_first_sync();
+        assert!(runs(&fixture));
+
+        fixture.multi.run_first_syncs_fast(false);
+        fixture.multi.set_the_speed_of_a_first_sync();
+        assert!(!runs(&fixture), "the setting");
+        fixture.multi.run_first_syncs_fast(true);
+        fixture.multi.set_the_speed_of_a_first_sync();
+        assert!(runs(&fixture));
+
+        let still = constants::engine::SYNC_STANDS_STILL_SECONDS;
+        fixture.clock.advance(Duration::from_secs(still));
+        fixture.multi.set_the_speed_of_a_first_sync();
+        assert!(!runs(&fixture), "it stands still");
+        advance(&mut fixture);
+        fixture.multi.set_the_speed_of_a_first_sync();
+        assert!(runs(&fixture), "the first byte brings it back");
+
+        for (is_paused, why) in [(true, "a pause"), (false, "and its end")] {
+            let control = &fixture.multi.slots[0].control;
+            match is_paused {
+                true => control.request_pause(),
+                false => control.request_resume(),
+            }
+            fixture.tick(300);
+            advance(&mut fixture);
+            fixture.multi.set_the_speed_of_a_first_sync();
+            assert_eq!(runs(&fixture), !is_paused, "{why}");
+        }
     }
 
     /// The runtime tells the statistics why it is slow, and that a pause is

@@ -79,6 +79,9 @@ pub struct VaporConfig {
     pub user_activity: crate::UserActivitySetting,
     /// The device stays awake while files move and it is plugged in.
     pub keep_awake: bool,
+    /// The first sync of a profile runs at the ceilings of the idle boost,
+    /// also while a person uses the device.
+    pub fast_first_sync: bool,
 }
 
 /// The `trash` config group.
@@ -442,6 +445,7 @@ impl Default for VaporConfig {
             trash: TrashConfig::default(),
             user_activity: crate::UserActivitySetting::default(),
             keep_awake: constants::config::DEFAULT_KEEP_AWAKE,
+            fast_first_sync: constants::config::DEFAULT_FAST_FIRST_SYNC,
         }
     }
 }
@@ -619,6 +623,7 @@ impl VaporConfig {
             keys::KEY_TRASH => self.trash = other.trash.clone(),
             keys::KEY_USER_ACTIVITY => self.user_activity = other.user_activity,
             keys::KEY_KEEP_AWAKE => self.keep_awake = other.keep_awake,
+            keys::KEY_FAST_FIRST_SYNC => self.fast_first_sync = other.fast_first_sync,
             _ => {}
         }
     }
@@ -709,6 +714,13 @@ fn config_from_object(map: &serde_json::Map<String, serde_json::Value>) -> Vapor
         trash: field(map, keys::KEY_TRASH, defaults.trash, i, v),
         user_activity: field(map, keys::KEY_USER_ACTIVITY, defaults.user_activity, i, v),
         keep_awake: field(map, keys::KEY_KEEP_AWAKE, defaults.keep_awake, i, v),
+        fast_first_sync: field(
+            map,
+            keys::KEY_FAST_FIRST_SYNC,
+            defaults.fast_first_sync,
+            i,
+            v,
+        ),
     };
 
     for (key, value) in map {

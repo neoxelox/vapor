@@ -1759,10 +1759,8 @@ fn local_folder_renamed_during_a_download_in_it_is_one_move(ctx: &mut Ctx) -> Re
     // 2% of the capacity the sandbox pins: about 250 KB each second,
     // so each 1.5 MiB download below is in work for seconds. One
     // transfers at a time, as on a device that its user works at.
-    ctx.cli().config_set(
-        "resourceLimits",
-        r#"{"bandwidthPercent": 2, "concurrentTransfers": 1}"#,
-    )?;
+    ctx.cli()
+        .slow_link(r#"{"bandwidthPercent": 2, "concurrentTransfers": 1}"#)?;
     ctx.start_daemon()?;
     let mark = ctx.mark();
     let pages: Vec<String> = (1..=5).map(|number| format!("page-{number}.txt")).collect();
@@ -1891,8 +1889,7 @@ fn cloud_folder_renamed_during_an_upload_in_it_stays_one_folder(
     let home = ctx.primary.clone();
     ctx.configure_scope(&home)?;
     // About 250 KB each second: the upload below runs for seconds.
-    ctx.cli()
-        .config_set("resourceLimits", r#"{"bandwidthPercent": 2}"#)?;
+    ctx.cli().slow_link(r#"{"bandwidthPercent": 2}"#)?;
     ctx.start_daemon()?;
     let folder = sync_five_pages(ctx)?;
 

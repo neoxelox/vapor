@@ -902,8 +902,11 @@ fn replay_ten_thousand(bench: &mut Bench) -> Result<Replay, Failure> {
     }
 
     // With a user at the device the scan queues the files and one
-    // transfer at a time moves them, so the queue fills.
+    // transfer at a time moves them, so the queue fills. A first sync
+    // leaves the user out, unless its key is off.
     bench.set_station(Station::UserActive)?;
+    let fast_first_sync = constants::config::KEY_FAST_FIRST_SYNC;
+    bench.cli.config_set(fast_first_sync, "false")?;
     bench.start_running()?;
     // Every file is either queued or already in the cloud folder, at
     // the same moment: a queued file that moved leaves the queue as it
@@ -928,6 +931,7 @@ fn replay_ten_thousand(bench: &mut Bench) -> Result<Replay, Failure> {
     }
 
     bench.set_station(Station::Idle)?;
+    bench.cli.config_set(fast_first_sync, "true")?;
     let from = bench.start()?;
     let mut begins = None;
     let mut most_there = None;
