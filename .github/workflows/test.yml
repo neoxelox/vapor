@@ -277,7 +277,7 @@ jobs:
     needs: scope
     if: ${{ !cancelled() }}
     runs-on: ${{ github.run_attempt == 1 && needs.scope.outputs.macos-latest-daemon-runner || 'macos-latest' }}
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout
@@ -310,6 +310,12 @@ jobs:
         env:
           TREE: ${{ steps.scope.outputs.tree }}
         run: '[[ "$TREE" =~ ^[0-9a-f]{40}$ ]]'
+
+      - name: Select Xcode
+        if: steps.scope.outputs.mode == 'full'
+        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
+        with:
+          xcode-version: latest-stable
 
       - name: Set up Rust toolchain
         if: steps.scope.outputs.mode == 'full'
@@ -377,7 +383,7 @@ jobs:
     needs: scope
     if: ${{ !cancelled() }}
     runs-on: ${{ github.run_attempt == 1 && needs.scope.outputs.macos-latest-runner || 'macos-latest' }}
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout

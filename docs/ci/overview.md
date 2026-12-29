@@ -236,7 +236,8 @@ green. A part that is red, cancelled, or left out makes it red.
   at the sum: each one has to have done its steps on the tree
   (`scripts/ran.sh`).
 - *Re-run failed jobs* repeats the red part and the sum, and keeps the green
-  part.
+  part. A repeat of the sum alone only adds up again. *Re-run all jobs* is the
+  way to run the tests of macOS once more.
 - A new job of macOS in `test.yml` is one more part. The test of `scope.sh`
   is red until the check waits for it.
 
@@ -394,8 +395,8 @@ check cannot be left out with no notice.
 - Log lines of the tests: `scripts/rust/test.sh` runs the tests with
   `VAPOR_LOG_LEVEL=warning`, unless the variable is set. The tests of one
   run share one log file, and thousands of them waited for it.
-- Time limits: the `test` job has 45 minutes, and each of the two macOS
-  parts has 30. The tests compile in a
+- Time limits: the `test` job has 45 minutes, and so has each of the two
+  macOS parts. The tests compile in a
   step of their own, and the step that runs Tier 1 has 10 minutes. The
   budget of 300 s is checked when the tests end, so it cannot stop a
   test that never ends; the limit of the step does.
