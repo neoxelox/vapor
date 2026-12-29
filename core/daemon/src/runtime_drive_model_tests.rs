@@ -5900,8 +5900,8 @@ fn a_save_over_an_equal_copy_that_gets_another_name_is_no_lost_file() {
 }
 
 /// The write of a new file lands late, and Vapor sent it again: Google Drive has two
-/// objects of one name then. Vapor brings the file back from the one that is left, so
-/// the file is lost only with both.
+/// objects of one name then. Vapor knows the one of its second try. When only that one
+/// goes, Vapor takes the late one for a new file and brings it down, and nothing is lost.
 #[test]
 #[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
 fn a_file_with_two_objects_is_lost_with_both() {
@@ -5911,10 +5911,10 @@ fn a_file_with_two_objects_is_lost_with_both() {
     run.reaches(makes, None, 250);
     run.let_go(run.waiting(makes), Fault::Late(60_000));
     run.rest("the late write");
+    assert_eq!(run.judge(), Vec::<String>::new());
     let (_, there) = run.both_sides();
     let objects = there.iter().filter(|(name, _)| name == "lib/x.txt");
     assert_eq!(objects.count(), 2, "{there:?}");
-    assert_eq!(run.judge(), Vec::<String>::new());
     lose(&run, "lib/x.txt");
     let wrong = run.judge();
     let is_red = wrong
