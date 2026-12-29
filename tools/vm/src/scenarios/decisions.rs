@@ -13,6 +13,7 @@ use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::decision::{
     KIND_TYPE_MISMATCH, OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD, OPTION_PREFER_LOCAL,
 };
+use vapor_shared::constants::install::MACOS_BUNDLE_ID;
 use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 
 use crate::scenario::{
@@ -384,6 +385,23 @@ pub fn window_size(ctx: &Ctx) -> Result<[i64; 2], Failure> {
         Some([_, _, width, height]) => Ok([width, height]),
         None => Err(Failure::new("the main window has no size")),
     }
+}
+
+/// Gives the main window a size, and waits until macOS saved it. The next
+/// start of the app takes the saved one.
+pub fn resize_and_save(ctx: &Ctx, size: [i64; 2]) -> Result<(), Failure> {
+    let [width, height] = size;
+    ctx.app().resize_window(MAIN_WINDOW, size)?;
+    wait_until(
+        PROCESS_TIMEOUT,
+        "macOS to save the frame of the window",
+        || {
+            ctx.guest.succeeds(&format!(
+                "defaults read {MACOS_BUNDLE_ID} 'NSWindow Frame main-window' \
+                 | grep -q ' {width} {height} '"
+            ))
+        },
+    )
 }
 
 /// What the CLI says that an answer loses decides whether the app asks
@@ -971,8 +989,8 @@ fn answers_in_the_smallest_window(ctx: &mut Ctx) -> Result<(), Failure> {
     let shot = ctx.shot("the-smallest-window");
     // The next scenario in this guest gets the window as it was, also
     // after a failure.
-    let restored = ctx.app().resize_window(MAIN_WINDOW, size);
-    shown.and(shot).and(restored.map(drop))
+    let restored = resize_and_save(ctx, size);
+    shown.and(shot).and(restored)
 }
 
 /// The id of a device that no line of the smallest window can hold.

@@ -63,9 +63,7 @@ struct TrashView: View {
   private var content: some View {
     switch viewModel.trashContent {
     case .reading:
-      ProgressView()
-        .controlSize(.small)
-        .accessibilityLabel(viewModel.localized("trash_reading"))
+      WaitingRows(label: viewModel.localized("trash_reading"))
     case .noProfile:
       message(
         .folder, viewModel.localized("no_profile_title"),

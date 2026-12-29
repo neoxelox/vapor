@@ -23,6 +23,7 @@
 //   vapor-vm-driver write <text>
 //   vapor-vm-driver move  <app> <window selector> <x> <y>
 //   vapor-vm-driver resize <app> <window selector> <width> <height>
+//   vapor-vm-driver point <x> <y>
 //   vapor-vm-driver notifications
 //   vapor-vm-driver close-notifications
 //   vapor-vm-driver notification-action <desc part> <action>
@@ -600,6 +601,22 @@ case "resize":
   var size = CGSize(width: width, height: height)
   set(kAXSizeAttribute, of: window, to: AXValueCreate(.cgSize, &size))
   printJSON(describe(window, depth: 0))
+
+case "point":
+  // Moves the pointer there and presses nothing. It comes from a place next
+  // to the point, so that the view hears a move also when the pointer was
+  // there before.
+  guard rest.count == 2, let x = Double(rest[0]), let y = Double(rest[1]) else {
+    fail(.usage, "point expects a place on the screen")
+  }
+  for step in [3.0, 1, 0] {
+    CGEvent(
+      mouseEventSource: nil, mouseType: .mouseMoved,
+      mouseCursorPosition: CGPoint(x: x, y: y + step), mouseButton: .left)?
+      .post(tap: .cghidEventTap)
+    usleep(clickHoldMilliseconds * 1000)
+  }
+  printJSON(["at": [Int(x), Int(y)]])
 
 case "click":
   // The button goes down only where macOS has the control itself. It

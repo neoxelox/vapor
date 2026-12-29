@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use vapor_e2e::wait::{hold_for, wait_until};
 use vapor_e2e::{Failure, ensure};
-use vapor_shared::constants::install::MACOS_BUNDLE_ID;
 use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 use vapor_shared::constants::service::{DAEMON_LABEL, HEALTH_TICK_INTERVAL_SECONDS};
 
@@ -17,7 +16,7 @@ use crate::scenario::{
     SETTINGS_AUTO_LAUNCH, SETTINGS_USE_GITIGNORE, SETUP_WINDOW, SIDEBAR_OVERVIEW, STATUS_TIMEOUT,
     Scenario, SettingsPage, Start,
 };
-use crate::scenarios::decisions::window_size;
+use crate::scenarios::decisions::{resize_and_save, window_size};
 use crate::scenarios::menu::in_front;
 use crate::scenarios::setup::open_add_profile;
 use crate::scenarios::sign_in::wait_for_the_app_in_front;
@@ -202,17 +201,7 @@ fn main_window(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.open_main_window()?;
     let first = window_size(ctx)?;
     let other = [first[0] + 80, first[1] + 40];
-    ctx.app().resize_window(MAIN_WINDOW, other)?;
-    wait_until(
-        PROCESS_TIMEOUT,
-        "macOS to save the frame of the window",
-        || {
-            ctx.guest.succeeds(&format!(
-                "defaults read {MACOS_BUNDLE_ID} 'NSWindow Frame main-window' | grep -q ' {} {} '",
-                other[0], other[1]
-            ))
-        },
-    )?;
+    resize_and_save(ctx, other)?;
     ctx.restart_app()?;
     ctx.open_main_window()?;
     let kept = wait_until(APPEAR_TIMEOUT, "the window to have its last size", || {

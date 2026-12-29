@@ -25,7 +25,7 @@ struct ContentView: View {
         // more height than there is would push the window out of place.
         Color.vaporPanel
           .overlay(alignment: .topLeading) {
-            selectedItem.pane(viewModel)
+            PageStage(viewModel: viewModel)
               .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
               .accessibilityElement(children: .contain)
               .accessibilityIdentifier(AccessibilityID.page)
@@ -44,6 +44,7 @@ struct ContentView: View {
       }
     }
     .overlay(alignment: .topLeading) { sidebarButton }
+    .chartCards(of: viewModel.openAnswer)
     .background { Color.vaporSurface.movesWindow() }
     // It has no size: a view of AppKit under the whole window hides the rows
     // of the sidebar from assistive tools that ask what is at a point.
@@ -57,10 +58,6 @@ struct ContentView: View {
     .focusRingsForTheKeyboard()
     .disabled(!viewModel.mayUseTheRuntimeDirectory)
     .uninstallSheets(viewModel)
-  }
-
-  private var selectedItem: SidebarItem {
-    SidebarItem.selected(in: viewModel)
   }
 
   /// It stands at the right edge of the sidebar, and next to the buttons of

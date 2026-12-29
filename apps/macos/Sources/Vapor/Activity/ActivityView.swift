@@ -43,9 +43,7 @@ struct ActivityView: View {
   private var content: some View {
     switch viewModel.activityContent {
     case .reading:
-      ProgressView()
-        .controlSize(.small)
-        .accessibilityLabel(viewModel.localized("activity_reading"))
+      WaitingRows(label: viewModel.localized("activity_reading"))
     case .noProfile:
       message(
         viewModel.localized("no_profile_title"), icon: .folder,

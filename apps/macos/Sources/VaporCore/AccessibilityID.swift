@@ -105,6 +105,10 @@ public enum AccessibilityID {
     public static let detail = "analytics.detail"
     /// What the first tile offers when something is wrong.
     public static let action = "analytics.action"
+    /// Each hour or day of the first tile.
+    public static let day = "analytics.day"
+    /// The value of a chart under the pointer.
+    public static let card = "analytics.card"
     /// The line that says that the numbers are old.
     public static let notRunning = "analytics.not-running"
     public static let export = "analytics.export"
