@@ -283,17 +283,87 @@ public struct TimelineEventList: Equatable, Sendable {
   public var olderEvents: [String: UInt64]
   /// For each profile id, the older synced files that it left out.
   public var olderFiles: [String: UInt64]
+  /// Asks for what came after this answer. `nil` from a daemon that
+  /// cannot go on from one.
+  public var cursor: String?
+  /// These are only the events after the cursor that the app asked with.
+  public var continues: Bool
 
   /// Takes the events in the order of the daemon, the newest last. That
   /// order counts and not their times: the clock of a device can be set
   /// back.
   public init(
     oldestFirst events: [TimelineEvent] = [], olderEvents: [String: UInt64] = [:],
-    olderFiles: [String: UInt64] = [:]
+    olderFiles: [String: UInt64] = [:], cursor: String? = nil, continues: Bool = false
   ) {
     self.events = events.reversed()
     self.olderEvents = olderEvents
     self.olderFiles = olderFiles
+    self.cursor = cursor
+    self.continues = continues
+  }
+
+  /// This answer with the one that the daemon gave to its cursor. It is
+  /// what an answer with everything would be: what the daemon dropped from
+  /// a full list goes here too.
+  public func followed(by next: TimelineEventList) -> TimelineEventList {
+    guard next.continues else {
+      return next
+    }
+    /// The daemon keeps the files of each profile apart from the events.
+    struct List: Hashable {
+      var profileId: String
+      var isOfFiles: Bool
+
+      init(profileId: String, isOfFiles: Bool) {
+        self.profileId = profileId
+        self.isOfFiles = isOfFiles
+      }
+
+      init(_ event: TimelineEvent) {
+        self.init(
+          profileId: event.profileId,
+          isOfFiles: event.kind == VaporConstants.TimelineKind.file.rawValue)
+      }
+    }
+    func older(_ list: List, in answer: TimelineEventList) -> UInt64 {
+      (list.isOfFiles ? answer.olderFiles : answer.olderEvents)[list.profileId, default: 0]
+    }
+    let all = next.events + events
+    // Every entry of a list since the daemon started, less those that it
+    // no longer holds.
+    var taken = Dictionary(all.map { (List($0), UInt64(1)) }, uniquingKeysWith: +)
+    // A list can have older entries only.
+    for profile in olderEvents.keys {
+      taken[List(profileId: profile, isOfFiles: false), default: 0] += 0
+    }
+    for profile in olderFiles.keys {
+      taken[List(profileId: profile, isOfFiles: true), default: 0] += 0
+    }
+    var room: [List: UInt64] = [:]
+    for (list, count) in taken {
+      let ever = older(list, in: self) + count
+      room[list] = ever - min(ever, older(list, in: next))
+    }
+    var result = next
+    result.events = all.filter { event in
+      let list = List(event)
+      guard let left = room[list], left > 0 else {
+        return false
+      }
+      room[list] = left - 1
+      return true
+    }
+    for (list, left) in room where left > 0 {
+      // The first answer had no room for all that the daemon holds.
+      if list.isOfFiles {
+        result.olderFiles[list.profileId, default: 0] += left
+      } else {
+        result.olderEvents[list.profileId, default: 0] += left
+      }
+    }
+    result.continues = false
+    return result
   }
 
   /// A daemon that starts counts its entries from 1 again, so a

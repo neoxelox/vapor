@@ -180,9 +180,9 @@ not whole, and Vapor has no fault. `scenario.mov.txt` next to the video
 has what the recorder printed.
 
 The app reads the daemon's state at its start, after each action in
-the app, and on a 30-second timer. A scenario that changes the state
-from outside the app waits for the timer, so it can take that long;
-that is not a hang.
+the app, when the daemon says that something changed, and on a 30-second
+timer. A change from outside the app is on the screen in one to two
+seconds. Only a daemon that is killed waits for the timer.
 
 ## Mode 3: manual guest
 

@@ -262,3 +262,88 @@ func aProfileCountsWhatTheDaemonNoLongerListsOfItAndOfTheWholeDaemon() {
   #expect(list.leftOut(of: "home") == .init(events: 7, files: 3))
   #expect(list.leftOut(of: "docs") == .init(events: 5, files: 0))
 }
+
+/// The daemon keeps the last `limit` files of each profile, and the last
+/// `limit` events of all of them.
+private struct Daemon {
+  let limit: Int
+  var entries: [TimelineEvent] = []
+
+  mutating func add(_ event: TimelineEvent) {
+    var event = event
+    event.sequence = UInt64(entries.count + 1)
+    entries.append(event)
+  }
+
+  private var held: [TimelineEvent] {
+    let events = entries.filter { $0.kind != "file" }.suffix(limit)
+    let files = Dictionary(grouping: entries.filter { $0.kind == "file" }, by: \.profileId)
+    return (events + files.values.flatMap { $0.suffix(limit) }).sorted { $0.sequence < $1.sequence }
+  }
+
+  func answer(after sequence: UInt64? = nil) -> TimelineEventList {
+    let held = held
+    func older(_ isOfFiles: Bool) -> [String: UInt64] {
+      func count(_ list: [TimelineEvent]) -> [String: UInt64] {
+        Dictionary(
+          list.filter { ($0.kind == "file") == isOfFiles }.map { ($0.profileId, UInt64(1)) },
+          uniquingKeysWith: +)
+      }
+      return count(entries).merging(count(held)) { $0 - $1 }.filter { $0.value > 0 }
+    }
+    return TimelineEventList(
+      oldestFirst: held.filter { $0.sequence > sequence ?? 0 },
+      olderEvents: older(false), olderFiles: older(true),
+      cursor: String(entries.count), continues: sequence != nil)
+  }
+}
+
+@Test
+func anAnswerThatGoesOnFromAnotherGivesWhatAWholeOneDoes() {
+  var daemon = Daemon(limit: 4)
+  for name in ["a", "b", "c"] {
+    daemon.add(file(name))
+  }
+  daemon.add(event("scan"))
+  var list = daemon.answer()
+
+  for step in [
+    [], [file("d")], [event("pause"), event("resume", profile: "work")],
+    [file("e"), file("f"), event("scan"), event("scan"), event("scan")],
+    [file("g"), file("h"), file("i"), file("j")],
+  ] {
+    let sequence = UInt64(daemon.entries.count)
+    for event in step {
+      daemon.add(event)
+    }
+    list = list.followed(by: daemon.answer(after: sequence))
+    #expect(list == daemon.answer(), "after \(step.count) more")
+  }
+
+  // The daemon cannot go on from the cursor: it started again.
+  let other = answer([event("started")])
+  #expect(list.followed(by: other) == other)
+}
+
+/// The first answer had no room for all that the daemon holds.
+@Test
+func theEntriesThatNeverCameCountAsOlder() {
+  let first = TimelineEventList(
+    oldestFirst: [file("x")], olderFiles: ["home": 9], cursor: "10")
+  let next = TimelineEventList(
+    oldestFirst: [file("y")], olderFiles: ["home": 2], cursor: "11", continues: true)
+  let list = first.followed(by: next)
+  #expect(list.events.map(\.message) == ["synced y", "synced x"])
+  #expect(list.olderFiles == ["home": 9])
+}
+
+/// The files of a busy profile left no room for the one of another one.
+@Test
+func aListWithOnlyOlderEntriesKeepsItsCount() {
+  let first = TimelineEventList(
+    oldestFirst: [file("x")], olderEvents: ["daemon": 1], olderFiles: ["work": 3], cursor: "10")
+  let next = TimelineEventList(oldestFirst: [file("y")], cursor: "11", continues: true)
+  let list = first.followed(by: next)
+  #expect(list.olderEvents == ["daemon": 1])
+  #expect(list.olderFiles == ["work": 3])
+}

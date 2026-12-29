@@ -347,7 +347,6 @@ fn add_work(ctx: &Ctx) -> Result<(), Failure> {
          --local \"$HOME/{WORK_LOCAL}\" --cloud \"$HOME/{WORK_CLOUD}\""
     ))?;
     wait_profile_state(ctx, id, "running")?;
-    // The page is open already, so the next read of the timer brings it.
     ctx.app()
         .wait(
             &profile_row(id),

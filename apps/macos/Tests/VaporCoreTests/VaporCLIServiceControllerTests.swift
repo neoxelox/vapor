@@ -86,7 +86,8 @@ func statusDecodesTheHealthAndTheStartAtLoginSetting() throws {
           "consecutiveCrashes": 5,
           "lastCrashAtMs": 1750000000000,
           "awaitingRestart": true
-        }
+        },
+        "messages": {"state": "a.state", "progress": "a.progress"}
       }
       """
   )
@@ -94,7 +95,9 @@ func statusDecodesTheHealthAndTheStartAtLoginSetting() throws {
 
   #expect(
     try controller.status()
-      == ServiceStatusSnapshot(health: .crashLoopPaused, autoLaunchEnabled: true))
+      == ServiceStatusSnapshot(
+        health: .crashLoopPaused, autoLaunchEnabled: true,
+        messages: MessageNames(state: "a.state", progress: "a.progress")))
 
   func health(_ health: String, paused: Bool = false) throws -> ServiceHealthOutcome {
     runner.standardOutput = """
@@ -494,14 +497,18 @@ func timelineDecodesTheAnswerOfTheCLIAndWhatItLeavesOut() throws {
         ],
         "truncated": false,
         "olderEvents": {"daemon": 2},
-        "olderFiles": {"default": 4}
+        "olderFiles": {"default": 4},
+        "cursor": "1700000000000-44",
+        "continues": true
       }
       """)
   let controller = VaporCLIServiceController(runner: runner)
 
-  let list = try controller.timeline()
+  let list = try controller.timeline(after: "1700000000000-40")
 
-  #expect(runner.invocations == [["timeline", "--json"]])
+  #expect(runner.invocations == [["timeline", "--json", "--after", "1700000000000-40"]])
+  #expect(list.cursor == "1700000000000-44")
+  #expect(list.continues)
   #expect(
     list.events == [
       TimelineEvent(
@@ -523,8 +530,10 @@ func timelineDecodesTheAnswerOfTheCLIAndWhatItLeavesOut() throws {
     ])
   #expect(list.leftOut(of: "default") == .init(events: 2, files: 4))
 
+  // A daemon of an earlier build knows no cursor and gives everything.
   runner.standardOutput = #"{"schemaVersion": 6}"#
-  #expect(try controller.timeline() == TimelineEventList())
+  #expect(try controller.timeline(after: nil) == TimelineEventList())
+  #expect(runner.invocations.last == ["timeline", "--json"])
 }
 
 @Test

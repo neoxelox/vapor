@@ -115,6 +115,34 @@ func theSetupOpensByItselfAtTheFirstStartOfAnInstallWithNoProfile() async throws
   #expect(next.setup?.purpose == .firstRun)
 }
 
+/// `vapor init` in a terminal, with the app open: its daemon sends a
+/// message while the terminal still registers the jobs.
+@MainActor
+@Test
+func aMessageOfTheFirstProfileStartsNoSecondInstallNextToTheOneOfATerminal() async throws {
+  let app = try await appThatStarts(with: [])
+  app.viewModel.setup?.cancel()
+  app.controller.bootstrapResult = .started
+  app.controller.operations = []
+  let profile = SyncProfile(id: "home", name: "Home", providerKind: "filesystem")
+  var reading = DaemonReading(
+    service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true), status: .sample(),
+    profiles: [profile],
+    isForAMessage: true)
+
+  app.viewModel.apply(reading)
+  await app.settle()
+  #expect(!app.controller.operations.contains("bootstrap"))
+  #expect(app.viewModel.state.syncState != .notSetUp, "the profile shows at once")
+
+  // The timer. The login item of the app comes with it.
+  reading.isForAMessage = false
+  app.viewModel.apply(reading)
+  app.viewModel.apply(reading)
+  await app.settle()
+  #expect(app.controller.operations.count { $0 == "bootstrap" } == 1)
+}
+
 @MainActor
 @Test
 func everyProfileOffOrAFileThatDoesNotParseIsNoFirstRun() async throws {

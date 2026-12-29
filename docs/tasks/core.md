@@ -271,6 +271,11 @@ the primary path is blocked by it. See `docs/tasks/README.md`.
       (per-user, `AtLogOn` trigger, `RestartOnFailure`) via `ITaskService`
       through the `windows` crate, with `installed_environment`, which
       reads the environment of the installed task back.
+- [ ] P-350 The Windows form of `AppMessages`
+      (`core/platform/src/app_messages`), with the Windows app: a message with
+      no content that tells the app to read again. Today it sends nothing.
+      Done when the contract body passes on Windows and the app shows a
+      change with no timer. 2026-12-29.
 - [ ] C6-3 `core/platform/secrets/windows.rs`: Credential Manager via
       `keyring` or `windows` crate (`CredWriteW` / `CredReadW`). Windows
       also reads `VAPOR_SECRETS_COMMAND` then, as macOS and Linux do
@@ -423,6 +428,12 @@ Every `core/platform` trait has a Linux implementation that the daemon
 and the CLI consume, verified by Tier 1 and the e2e harness on Linux
 runners. What remains before Linux ships a surface:
 
+- [ ] P-349 The Linux form of `AppMessages`
+      (`core/platform/src/app_messages`), with the Linux app: a message with no
+      content that tells the app to read again. The session bus has signals,
+      and a host with no session has no app that would listen. Today it sends
+      nothing. Done when the contract body passes on Linux and the app shows
+      a change with no timer. 2026-12-29.
 - [ ] C7-7 Linux distribution trust chain doc:
       `docs/operations/linux/distribution-trust-chain.md` + systemd unit
       policy in `docs/operations/linux/systemd-unit-policy.md`.

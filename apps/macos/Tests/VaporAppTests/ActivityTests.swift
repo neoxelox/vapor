@@ -1,4 +1,5 @@
 import AppKit
+import Synchronization
 import Testing
 import VaporTestSupport
 
@@ -110,6 +111,83 @@ func theTimelineIsReadOnlyWhileThePaneIsOnTheScreen() async throws {
   await app.readDaemon()
   #expect(app.timelineReads == 3)
   #expect(app.messages == [], "a pane that comes back shows the last list at once")
+}
+
+/// A sync of many files gives a message each moment, and a whole answer
+/// has every file that the daemon still knows.
+@MainActor
+@Test
+func aReadOfTheTimelineAsksOnlyForWhatCameAfterTheLastOne() async throws {
+  let app = try await fixture()
+  app.controller.timelineAnswer = TimelineEventList(
+    oldestFirst: [file(1, "a.txt")], cursor: "7-1")
+  app.viewModel.setActivityOnScreen(true)
+  await app.settleActivity()
+
+  app.controller.timelineAnswer = TimelineEventList(
+    oldestFirst: [file(2, "b.txt")], cursor: "7-2", continues: true)
+  await app.readDaemon()
+  #expect(app.messages == ["synced b.txt", "synced a.txt"])
+
+  // The daemon started again, and gives everything that it has.
+  app.controller.timelineAnswer = TimelineEventList(
+    oldestFirst: [file(1, "c.txt")], cursor: "8-1")
+  await app.readDaemon()
+  #expect(app.messages == ["synced c.txt"])
+  #expect(app.controller.timelineCursors == [nil, "7-1", "7-2"])
+}
+
+@MainActor
+@Test
+func whatChangesDuringAReadIsReadAfterItOneTime() async throws {
+  let app = try await fixture()
+  app.viewModel.setActivityOnScreen(true)
+  app.viewModel.setStatsOnScreen(true, for: .analytics)
+  await app.settleActivity()
+  await app.settle(AppShellViewModel.statsQueue)
+  app.controller.operations = []
+
+  let answered = DispatchSemaphore(value: 0)
+  app.controller.onOperation = { _ in
+    answered.wait()
+    answered.signal()
+  }
+  let reading = DaemonReading(
+    service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true), status: .sample())
+  for _ in 0..<5 {
+    app.viewModel.readActivity(after: reading)
+    app.viewModel.readStats(after: reading)
+  }
+  answered.signal()
+  for _ in 0..<3 {
+    await app.settleActivity()
+    await app.settle(AppShellViewModel.statsQueue)
+  }
+
+  #expect(app.timelineReads == 2)
+  #expect(app.controller.operations.count == 4, "\(app.controller.operations)")
+}
+
+@MainActor
+@Test
+func theAppListensToTheNumbersWhileAPlaceShowsThem() async throws {
+  let app = try await fixture()
+  let names = Mutex<[String]>([])
+  app.controller.messages = MessageNames(state: "state", progress: "progress")
+  _ = app.holdFollowUps { name in names.withLock { $0.append(name) } }
+  await app.readDaemon()
+  #expect(names.withLock { $0 } == ["state"], "no place is on the screen")
+
+  app.viewModel.setActivityOnScreen(true, for: .menu)
+  app.viewModel.setStatsOnScreen(true, for: .home)
+  await app.settle()
+  #expect(names.withLock { $0 } == ["state", "progress"], "one time for both")
+
+  app.viewModel.closeActivity(for: .menu)
+  app.viewModel.setStatsOnScreen(false, for: .home)
+  app.viewModel.setStatsOnScreen(true, for: .home)
+  await app.settle()
+  #expect(names.withLock { $0 } == ["state", "progress", "progress"])
 }
 
 @MainActor

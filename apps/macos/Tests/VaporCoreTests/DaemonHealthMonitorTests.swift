@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import VaporTestSupport
+import notify
 
 @testable import VaporCore
 
@@ -202,6 +203,7 @@ func aFailedReadSaysWhetherAnotherOneFollows() {
 @Test
 func theTimerReadsWithNoRequest() async {
   let controller = RecordingServiceController()
+  controller.messages = MonitorFixture.messages
   let queue = DispatchQueue(label: "test.daemon-health.timer")
   let (readings, continuation) = AsyncStream.makeStream(of: DaemonReading.self)
   let monitor = DaemonHealthMonitor(
@@ -210,6 +212,7 @@ func theTimerReadsWithNoRequest() async {
     queue: queue,
     clock: { 0 },
     schedule: { _, _ in },
+    listen: { _, _ in nil },
     onReading: { reading, _ in continuation.yield(reading) },
     onFailure: { _, _ in }
   )
@@ -350,20 +353,242 @@ func aPausedMonitorReadsNothingAndReadsAtOnceWhenItGoesOn() {
   #expect(reads.readings.count == 1)
 }
 
+// The daemon says that something changed.
+
+@Test
+func aMessageReadsTheStatusAlone() {
+  let reads = MonitorFixture()
+  reads.monitor.readNow()
+  reads.drain()
+  reads.controller.operations = []
+  reads.controller.statuses = [.sample(runState: "paused")]
+
+  reads.send("state")
+  reads.drain()
+
+  #expect(reads.controller.operations == ["status"], "one process")
+  // The setting that the last whole read found can be another one by now.
+  var expected = reading(.running, .sample(runState: "paused"))
+  expected.service.autoLaunchEnabled = nil
+  expected.isForAMessage = true
+  #expect(reads.readings.last == expected)
+}
+
+/// The action that somebody waits for gives a message too, and the read of
+/// that message is on the queue first.
+@Test
+func aMessageDoesNotTakeThePlaceOfARequestThatComes() {
+  let reads = MonitorFixture()
+  reads.monitor.readNow()
+  reads.drain()
+  reads.controller.operations = []
+  let count = reads.readings.count
+
+  let isBusy = DispatchSemaphore(value: 0)
+  reads.queue.async { isBusy.wait() }
+  reads.send("state")
+  reads.monitor.readNow(until: { _, waited in waited >= 1 })
+  isBusy.signal()
+  reads.drain()
+
+  #expect(
+    reads.readings.dropFirst(count).map(\.isFollowedUp) == [true, false],
+    "no read says that it is the last one before the effect shows")
+  #expect(reads.controller.operations.first == "service-status")
+}
+
+@Test
+func aMessageReadsTheServiceTooWhenThatReadIsOld() {
+  let reads = MonitorFixture()
+  reads.monitor.readNow()
+  reads.drain()
+  for (time, operations) in [
+    (MonitorFixture.interval - 1, ["status"]),
+    (MonitorFixture.interval, ["service-status", "status"]),
+    (MonitorFixture.interval + 1, ["status"]),
+  ] {
+    reads.controller.operations = []
+    reads.drain(until: time)
+    reads.send("state")
+    reads.drain()
+    #expect(reads.controller.operations == operations, "at \(time)")
+    // Messages that never end take no read of the timer away.
+    #expect(reads.readings.last?.isForAMessage == (operations.count == 1), "at \(time)")
+  }
+}
+
+@Test
+func aMessageOfADaemonThatStartsOrEndsIsFollowedUntilItHasArrived() {
+  let reads = MonitorFixture()
+  reads.monitor.readNow()
+  reads.drain()
+
+  // The last message of the daemon, and its job takes a moment to end.
+  reads.controller.statuses = [nil]
+  reads.controller.healths = [.running, .stoppedExpected]
+  reads.send("state")
+  reads.drain()
+  #expect(reads.readings.last?.service.health == .stoppedExpected)
+  #expect(reads.readings.last?.isFollowedUp == false)
+  let count = reads.readings.count
+
+  // A terminal starts it again.
+  reads.controller.healths = [.running]
+  reads.controller.statuses = [.sample(runState: "starting"), .sample()]
+  reads.send("state")
+  reads.drain()
+  #expect(reads.readings.last?.status == .sample())
+  #expect(reads.readings.last?.isFollowedUp == false)
+  #expect(
+    reads.readings.dropFirst(count).map(\.isForAMessage) == [true, true],
+    "also the read that follows")
+
+  // An action of the user next to a message is no read for the message.
+  reads.controller.statuses = [nil, .sample()]
+  reads.send("state")
+  reads.queue.sync {}
+  reads.monitor.readNow()
+  reads.drain()
+  #expect(reads.readings.last?.isForAMessage == false)
+}
+
+@Test
+func manyMessagesDuringAReadGiveOneMoreRead() {
+  let reads = MonitorFixture()
+  reads.monitor.readNow()
+  reads.drain()
+  reads.controller.operations = []
+  reads.controller.onOperation = { _ in
+    reads.controller.onOperation = { _ in }
+    for _ in 0..<20 {
+      reads.send("state")
+    }
+  }
+
+  reads.send("state")
+  reads.drain()
+
+  #expect(reads.controller.operations == ["status", "status"])
+}
+
+@Test
+func theAppHearsOfTheNumbersOnlyWhileSomebodySeesThem() {
+  let reads = MonitorFixture()
+  reads.monitor.readNow()
+  reads.drain()
+  reads.controller.operations = []
+
+  reads.send("progress")
+  reads.drain()
+  #expect(reads.controller.operations.isEmpty, "no window, no process")
+
+  reads.monitor.setShowsProgress(true)
+  reads.drain()
+  #expect(reads.controller.operations == ["status"], "what changed before it listened")
+  reads.send("progress")
+  reads.drain()
+  #expect(reads.controller.operations == ["status", "status"])
+
+  reads.monitor.setShowsProgress(false)
+  reads.drain()
+  reads.send("progress")
+  reads.drain()
+  #expect(reads.controller.operations.count == 2)
+}
+
+@Test
+func aMonitorThatRestsOrEndedReadsForNoMessage() {
+  let reads = MonitorFixture()
+  reads.monitor.readNow()
+  reads.drain()
+  reads.controller.operations = []
+
+  reads.monitor.pause()
+  reads.send("state")
+  reads.drain()
+  #expect(reads.controller.operations.isEmpty)
+
+  reads.monitor.resume()
+  reads.drain()
+  reads.monitor.stop()
+  reads.controller.operations = []
+  reads.send("state")
+  reads.drain()
+  #expect(reads.controller.operations.isEmpty)
+  #expect(reads.names.isEmpty, "nobody listens any more")
+}
+
+/// The CLI of this Mac names no message for a host that sends none.
+@Test
+func theAppListensToTheNamesOfTheLastRead() {
+  let reads = MonitorFixture()
+  #expect(reads.names.isEmpty)
+  reads.monitor.readNow()
+  reads.drain()
+  #expect(reads.names == ["state"])
+
+  reads.controller.messages = MessageNames(state: "other", progress: "progress")
+  reads.monitor.readNow()
+  reads.drain()
+  #expect(reads.names == ["other"])
+
+  reads.controller.messages = nil
+  reads.monitor.readNow()
+  reads.drain()
+  #expect(reads.names.isEmpty)
+}
+
+@Test
+func aMessageOfMacOSReachesTheListenerUntilItGoes() async throws {
+  let name = "user.uid.\(geteuid()).sh.arn.vapor.test.\(UUID().uuidString)"
+  let (messages, continuation) = AsyncStream.makeStream(of: Void.self)
+  var listener = MessageListener(name: name) { continuation.yield() }
+  #expect(listener != nil)
+
+  #expect(notify_post(name) == NOTIFY_STATUS_OK)
+  var iterator = messages.makeAsyncIterator()
+  await iterator.next()
+
+  listener = nil
+  #expect(notify_post(name) == NOTIFY_STATUS_OK, "nobody hears it, and that is no error")
+}
+
 private func reading(
   _ health: ServiceHealthOutcome, _ status: DaemonStatusSnapshot?, isFollowedUp: Bool = false
 ) -> DaemonReading {
   DaemonReading(
-    service: ServiceStatusSnapshot(health: health, autoLaunchEnabled: true), status: status,
+    service: ServiceStatusSnapshot(
+      health: health, autoLaunchEnabled: true, messages: MonitorFixture.messages),
+    status: status,
     isFollowedUp: isFollowedUp)
 }
 
 /// A monitor whose delays are steps of a clock that the test owns. The
 /// queue of the monitor guards everything in it.
 private final class MonitorFixture: @unchecked Sendable {
+  static let interval: TimeInterval = 3_600
+  static let messages = MessageNames(state: "state", progress: "progress")
+
+  /// What a listener of the monitor is, until it goes.
+  private final class Listener {
+    let name: String
+    let heard: @Sendable () -> Void
+
+    init(name: String, heard: @escaping @Sendable () -> Void) {
+      self.name = name
+      self.heard = heard
+    }
+  }
+
+  private struct WeakListener {
+    weak var listener: Listener?
+  }
+
   let controller = RecordingServiceController()
   let loginItem = RecordingLoginItemController()
   let queue = DispatchQueue(label: "test.daemon-health")
+  private let lock = NSLock()
+  private var listeners: [WeakListener] = []
   var now: TimeInterval = 0
   private(set) var delays: [TimeInterval] = []
   private(set) var readings: [DaemonReading] = []
@@ -379,12 +604,17 @@ private final class MonitorFixture: @unchecked Sendable {
     launchAgentController: controller, loginItemController: loginItem)
   private(set) lazy var monitor = DaemonHealthMonitor(
     manager: manager,
-    interval: 3_600,
+    interval: MonitorFixture.interval,
     queue: queue,
     clock: { [unowned self] in now },
     schedule: { [unowned self] delay, work in
       delays.append(delay)
       waiting.append((now + delay, work))
+    },
+    listen: { [unowned self] name, heard in
+      let listener = Listener(name: name, heard: heard)
+      lock.withLock { listeners.append(WeakListener(listener: listener)) }
+      return listener
     },
     onReading: { [unowned self] reading, _ in
       readings.append(reading)
@@ -393,9 +623,39 @@ private final class MonitorFixture: @unchecked Sendable {
     onFailure: { [unowned self] _, isFollowedUp in failures.append(isFollowedUp) }
   )
 
+  init() {
+    controller.messages = Self.messages
+  }
+
+  private func current() -> [Listener] {
+    lock.lock()
+    defer { lock.unlock() }
+    return listeners.compactMap { $0.listener }
+  }
+
+  /// The names that the monitor listens to.
+  var names: [String] {
+    queue.sync {}
+    return current().map { $0.name }
+  }
+
+  /// A message of the daemon, on the thread of the caller.
+  func send(_ name: String) {
+    for listener in current() where listener.name == name {
+      listener.heard()
+    }
+  }
+
   /// Runs what is on the queue, and each read that waits for its delay,
   /// up to a time of the clock.
   func drain(until end: TimeInterval = .infinity) {
+    // A message puts its read on the queue from there.
+    for _ in 0..<3 {
+      drainOnce(until: end)
+    }
+  }
+
+  private func drainOnce(until end: TimeInterval) {
     queue.sync {
       while let next = waiting.indices.min(by: { waiting[$0].due < waiting[$1].due }),
         waiting[next].due <= end

@@ -37,8 +37,10 @@ pub const LOCAL_ROOT: &str = "VaporTest/local";
 pub const CLOUD_ROOT: &str = "VaporTest/cloud";
 
 /// The app reads the daemon's state at its start, after each action of
-/// the user, and on a 30-second timer. So a change that the app did not
-/// start itself reaches the screen within one tick plus a margin.
+/// the user, when the daemon says that something changed, and on a
+/// 30-second timer. So a change that the app did not start itself is on
+/// the screen in a second or two, and at the latest, when nobody tells it,
+/// within one tick plus a margin.
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(50);
 
 /// How long the app takes to show the answer of a daemon that is up,
@@ -727,10 +729,29 @@ impl<'a> Ctx<'a> {
 
     /// Opens the menu, clicks a control, and waits until the menu has
     /// closed. Quit takes the whole app away.
+    ///
+    /// A file that syncs adds a row to the open menu, up to a few rows, and
+    /// the buttons under the rows move down. One can leave its place between
+    /// the look and the press, and a person presses again then. So does
+    /// this, one time, and only when the control did move.
     pub fn click_menu_item(&self, selector: &str) -> Result<Node, Failure> {
         self.open_menu()?;
+        let ends_the_app = selector == MENU_QUIT;
         let clicked = self.app().click(selector, Some(MENU))?;
-        self.wait_menu_closed(&clicked, selector == MENU_QUIT)?;
+        let closed = self.wait_menu_closed(&clicked, ends_the_app);
+        let Err(failure) = closed else {
+            return Ok(clicked);
+        };
+        let now = self.app().find(selector, Some(MENU))?;
+        let place = now.and_then(|control| control.frame);
+        if place.is_none() || place == clicked.frame {
+            return Err(Failure::new(format!(
+                "{failure}; the control was at {:?} and is at {place:?}",
+                clicked.frame
+            )));
+        }
+        let clicked = self.app().click(selector, Some(MENU))?;
+        self.wait_menu_closed(&clicked, ends_the_app)?;
         Ok(clicked)
     }
 
@@ -796,9 +817,8 @@ impl<'a> Ctx<'a> {
         )
     }
 
-    /// Waits for a banner of Vapor with this title and gives it. The app
-    /// reads the daemon within one tick, and a banner stays on the screen
-    /// for about five seconds.
+    /// Waits for a banner of Vapor with this title and gives it. A banner
+    /// stays on the screen for about five seconds.
     pub fn wait_banner(&self, title: &str) -> Result<ui::Notification, Failure> {
         wait_for(
             STATUS_TIMEOUT,

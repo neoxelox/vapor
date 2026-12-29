@@ -126,9 +126,14 @@ extension AppShellViewModel {
   }
 
   /// A profile that a terminal made while the app ran: the start of the
-  /// app registered nothing, so the daemon starts now, once.
+  /// app registered nothing, so the daemon starts now, once. A message of a
+  /// daemon is no moment for it: the terminal can still register the same
+  /// jobs, and two installs at a time fail. The next read of the timer
+  /// starts it.
   func startWithFirstProfile(_ reading: DaemonReading) {
-    guard bootstrapFoundNoProfile, reading.profiles?.isEmpty == false else {
+    guard bootstrapFoundNoProfile, !reading.isForAMessage,
+      reading.profiles?.isEmpty == false
+    else {
       return
     }
     bootstrapFoundNoProfile = false

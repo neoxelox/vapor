@@ -207,9 +207,9 @@ pub fn wait_for_the_sign_out(profile: &str) {
     }
 }
 
-pub fn timeline() -> Result<TimelineResponse, IpcCliError> {
+pub fn timeline(after: Option<&str>) -> Result<TimelineResponse, IpcCliError> {
     let mut client = connect()?;
-    client.timeline().map_err(IpcCliError::from)
+    client.timeline(after).map_err(IpcCliError::from)
 }
 
 pub fn diagnostics() -> Result<DiagnosticsResponse, IpcCliError> {
@@ -1286,6 +1286,8 @@ mod tests {
             truncated: false,
             older_events: [(constants::timeline::INSTALL_PROFILE_ID.to_string(), 2)].into(),
             older_files: [("default".to_string(), 4)].into(),
+            cursor: "1700000000000-43".to_string(),
+            continues: false,
         };
         let rendered = serde_json::to_string_pretty(&timeline).expect("serialize");
         assert_eq!(
@@ -1330,7 +1332,9 @@ mod tests {
   },
   "olderFiles": {
     "default": 4
-  }
+  },
+  "cursor": "1700000000000-43",
+  "continues": false
 }"#
         );
     }
@@ -1352,6 +1356,8 @@ mod tests {
             truncated: false,
             older_events: Default::default(),
             older_files: Default::default(),
+            cursor: String::new(),
+            continues: false,
         };
         let texts = |timeline: &TimelineResponse| -> Vec<String> {
             render_timeline(timeline)

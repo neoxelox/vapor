@@ -1,7 +1,6 @@
 //! What the app shows for each state of the daemon. The daemon is put
 //! into the state through the CLI and the two sync folders, and the
-//! scenario reads the menu and Home. For a change that the app did not
-//! start, the next read is the timer's, so an assertion waits for it.
+//! scenario reads the menu and Home.
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};

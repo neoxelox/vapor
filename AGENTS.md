@@ -112,7 +112,12 @@ the owner: §10.1.
   - Delegates autolaunch, crash-loop, daemon control, and live status to
     `core/lifecycle` and the daemon by invoking the bundled `vapor` CLI
     (`Contents/Helpers/vapor`) as a subprocess with `--json` output; no
-    lifecycle policy is implemented in Swift. A text that a user typed
+    lifecycle policy is implemented in Swift. The daemon also sends the
+    app a message when something changed (`core/platform` `AppMessages`).
+    It has no content and is only the reason to read: every answer still
+    comes from the CLI, and the 30-second timer of the app stays for a
+    message that is lost and a daemon that crashed (owner, 2026-12-29).
+    A text that a user typed
     goes to the CLI on standard input (`--stdin`), never as an argument:
     macOS changes the Unicode form of the accents in an argument.
   - Restarts nothing. The supervisor job that every install registers

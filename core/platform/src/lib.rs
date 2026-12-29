@@ -25,6 +25,7 @@
 
 pub mod allocator;
 pub mod app_install;
+pub mod app_messages;
 pub mod device;
 pub mod fs_caps;
 pub mod fs_ops;
@@ -42,6 +43,7 @@ pub mod trash;
 pub mod volume_space;
 
 pub use app_install::{AppInstall, AppInstallError, InMemoryAppInstall, NativeAppInstall};
+pub use app_messages::{AppMessages, InMemoryAppMessages, NativeAppMessages, Topic};
 pub use fs_caps::{
     CaseSensitivity, FilesystemCapabilities, InMemoryFilesystemCapabilities,
     NativeFilesystemCapabilities,

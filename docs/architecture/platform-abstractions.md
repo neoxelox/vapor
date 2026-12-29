@@ -719,6 +719,30 @@ the tests of the crate, and against the native one in a Tier VM guest
 (scenario `V97`), because the native one removes the app of the Mac
 that it runs on.
 
+### `AppMessages`
+
+Tells an app that what it shows is old. The daemon sends a message of one
+of two topics, `state` or `progress`, when something changed, and the app
+reads then (`docs/architecture/macos/app-lifecycle.md` §The messages of
+the daemon). A message has no content. It waits for no listener, several
+can arrive as one, and one can get lost, so an app keeps its timer.
+
+`name` gives the name that a listener asks the OS for. Each runtime
+directory has its own (`runtime_paths::install_tag`), so an install never
+hears the daemon of a sandbox. The CLI gives the names to the app in
+`vapor service status --json`.
+
+| OS | Mechanism | Status |
+|---|---|---|
+| macOS | `notify_post`, with a name under `user.uid.<uid>.` that only the processes of the user can send and hear | Shipped. |
+| Linux | None yet | Planned with the Linux app. Gives no name and sends nothing today. |
+| Windows | None yet | Planned with the Windows app. Gives no name and sends nothing today. |
+
+The fake (`InMemoryAppMessages`) counts what was sent. The fake and the
+native one run the same contract body (`app_messages/contract.rs`), with a
+listener of each: it hears its own topic, not the other one and not
+another install, and a burst never loses the last message.
+
 ## Parity matrix
 
 Every trait must deliver the same contract on an OS before that OS
@@ -739,6 +763,7 @@ ships a surface (`AGENTS.md` §1). Where each one stands:
 | `MountTable` | shipped (`getfsstat`) | shipped (`/proc/self/mountinfo`) | reports none |
 | `VolumeSpace` | shipped (`statfs`) | shipped (`statvfs`) | stub |
 | `AppInstall` | shipped (`.pkg` install) | refuses: no package yet | refuses: no package yet |
+| `AppMessages` | shipped (`notify`) | sends none: no app yet | sends none: no app yet |
 
 macOS is the one shipping OS today. Linux has its native
 implementations and no app or release lane yet. The stubs compile, so

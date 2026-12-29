@@ -25,21 +25,6 @@ struct HomeView: View {
       viewModel.closeActivity(for: .home)
       viewModel.setStatsOnScreen(false, for: .home)
     }
-    // The state of a sync that moves is old after some seconds. Nobody
-    // sees it while the window is covered, and then nothing reads.
-    .task(id: isOnScreen && isMoving) {
-      while isOnScreen, isMoving {
-        try? await Task.sleep(for: .seconds(4))
-        guard !Task.isCancelled else {
-          return
-        }
-        viewModel.refresh()
-      }
-    }
-  }
-
-  private var isMoving: Bool {
-    viewModel.markMood(of: viewModel.homeState) == .moving
   }
 
   private var page: some View {
