@@ -135,8 +135,8 @@ fn read_on_a_thread(pipe: Option<impl Read + Send + 'static>) -> Receiver<String
 
 static TURN: Mutex<()> = Mutex::new(());
 
-/// Runs `make`, which starts a process or makes a pipe or a socket, while
-/// nothing else in the harness does so.
+/// Runs `make`, which starts a process or takes a connection, while nothing
+/// else in the harness does so.
 ///
 /// macOS makes a pipe or a socket and then marks it as one that no child gets,
 /// in two steps. A child that another thread starts between the two has it

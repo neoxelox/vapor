@@ -20,11 +20,12 @@ use crate::wait;
 /// into a cloud, which the product ends after one minute on its own.
 const LIMIT: Duration = Duration::from_secs(90);
 
-/// The commands that did not end, or whose output did not, each with the
-/// runtime directory of its home.
+/// The commands that gave no result: one that did not end, one whose output
+/// did not end, or one that did not start. Each has the runtime directory of
+/// its home.
 static HANGS: Mutex<Vec<(PathBuf, Failure)>> = Mutex::new(Vec::new());
 
-/// Takes the commands out that did not end for a home under `root`. A wait
+/// Takes the commands out that gave no result for a home under `root`. A wait
 /// asks again when a command gives no answer, so the runner asks here, and a
 /// scenario with such a command fails by its name.
 pub fn hangs_under(root: &Path) -> Vec<Failure> {
@@ -108,7 +109,7 @@ impl Cli {
                 "\n== the daemon (process {daemon})\n{}",
                 stacks_of(daemon)
             )),
-            None => seen.push_str("\n== the harness runs no daemon for this home\n"),
+            None => seen.push_str("\n== the harness knows no daemon that runs for this home\n"),
         }
         println!("[e2e] HANG in {}\n{seen}", self.home.dir.display());
         let file = self.home.logs_dir().join(format!("hang-{pid}.txt"));

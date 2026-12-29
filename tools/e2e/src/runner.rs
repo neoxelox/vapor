@@ -588,6 +588,7 @@ fn run_one(scenario: &Scenario, run: &Run) -> ScenarioResult {
     println!("[e2e] START {}: {}", scenario.id, scenario.name);
     let started = Instant::now();
     let scenario_root = run_root.join(scenario.id);
+    let mut hung = false;
     let outcome = (|| -> Result<Outcome, Failure> {
         let sandbox = Sandbox::create(&scenario_root)?;
         let sandbox = if scenario.needs.contains(&Need::Full) {
@@ -614,6 +615,7 @@ fn run_one(scenario: &Scenario, run: &Run) -> ScenarioResult {
         // A command that hung comes first: it is why the rest failed, and the
         // verdict of the scenario quotes the first failure.
         let mut failures = crate::cli::hangs_under(&scenario_root);
+        hung = !failures.is_empty();
         if let Err(error) = body
             && !failures.contains(&error)
         {
@@ -645,6 +647,8 @@ fn run_one(scenario: &Scenario, run: &Run) -> ScenarioResult {
     result.verdict = match (scenario.expect, failed) {
         (Expect::Pass, false) => Verdict::Pass,
         (Expect::Pass, true) => Verdict::Fail,
+        // A command that hung is not the gap.
+        (Expect::KnownGap(_), true) if hung => Verdict::Fail,
         (Expect::KnownGap(_), true) => Verdict::KnownGap,
         (Expect::KnownGap(_), false) => Verdict::UnexpectedPass,
     };

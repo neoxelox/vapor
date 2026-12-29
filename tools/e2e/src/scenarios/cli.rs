@@ -824,13 +824,9 @@ fn sigpipe(ctx: &mut Ctx) -> Result<(), Failure> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn_in_turn()?;
-    {
-        let stdout = child.stdout.as_mut().expect("piped stdout");
-        let mut one = [0u8; 1];
-        let _ = stdout.read(&mut one);
-    }
-    // Dropping stdout closes the read end; the writer gets SIGPIPE.
-    drop(child.stdout.take());
+    // The read end closes with the thread, and the writer gets SIGPIPE.
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    std::thread::spawn(move || stdout.read(&mut [0u8; 1]));
     let limit = wait::scaled(Duration::from_secs(90));
     let ended = crate::process::end_within(child, limit, "vapor logs", &|_| String::new())?;
     let (status, stderr) = (ended.status, ended.stderr);
