@@ -62,7 +62,8 @@ license: GPL-3.0-only
 - Never commit on `main`. The release-prep commit goes on a release
   branch too (`vapor-release`).
 - Never push unless the project owner asks. A request to open a PR
-  covers that PR's branch (`vapor-pr`). The owner's approval of a
+  covers that PR's branch, and its `<branch>-try` for a run of
+  `./scripts/try.sh` (`vapor-pr`). The owner's approval of a
   coordinator's plan covers the branch of each stage of that project
   (`vapor-coordinate`). A release request covers the release branch
   and the tag (`vapor-release`). Nothing else is covered.

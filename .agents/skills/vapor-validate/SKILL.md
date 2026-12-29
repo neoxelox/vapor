@@ -82,7 +82,7 @@ prints only what is red. A name that no test has and a scenario that Linux skips
 are red. Read how many tests ran on each system. What only a Mac shows stays on
 your machine or in a guest: the watcher, volumes, and the app. The logs are
 public, so it never runs with the Google Drive test account. One run at a time
-for each branch: the pull requests use the same machines.
+for each change: the pull requests use the same machines.
 
 `./scripts/test.sh --changed` runs the same tests on your machine. It is for a
 red run on macOS that you look into, and for nothing else.

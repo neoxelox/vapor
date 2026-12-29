@@ -136,7 +136,8 @@ merge, or reads it in the message that names the merge.
 **No worker starts before the owner approves the plan.** An agent
 pushes a branch and opens a PR only when the owner asks for it, and
 the approval of the plan is that request (`AGENTS.md` §10). It covers
-the PR of each stage of the project, and nothing else. Keep the
+the PR of each stage of the project, a `<branch>-try` of the stage for
+`./scripts/try.sh` (`AGENTS.md` §10), and nothing else. Keep the
 owner's reply in the status file, word for word and with its date:
 each brief quotes it. After the approval, ask no more for a start. A
 stage that you add later, a split or a fix, starts as any other stage.
@@ -490,8 +491,9 @@ Include:
    full `lint`, `test`, or `e2e` on the
    machine: GitHub does (owner, 2026-12-29). The long runs that the stage needs (Tier VM, a soak, `perf`,
    a check with the Google Drive test account) start when the draft is
-   open, next to CI and the review. The request covers this one PR
-   and the pushes of its branch. Put every fix that is ready into one
+   open, next to CI and the review. The request covers this one PR,
+   the pushes of its branch, and `<branch>-try` for `./scripts/try.sh`,
+   which you remove after the run. Put every fix that is ready into one
    push. Do not merge." For a stage that builds on the head of another PR, add:
    "Start with `git fetch origin && git reset --hard <that head>`.
    Open no PR before that PR merges. When I tell you that it merged,

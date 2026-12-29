@@ -23,7 +23,8 @@ on main", "is it ready"), after confirming the earlier ones still hold.
 
 - Open a PR only when the owner asks. The request covers this branch's
   pushes (the first push, the fix commits, a rebase onto a moved
-  `main`), nothing else, and never `main` (`AGENTS.md` §10). For a
+  `main`) and `<branch>-try` for a run of `./scripts/try.sh`, nothing
+  else, and never `main` (`AGENTS.md` §10). For a
   worker of a coordinator, the request is the owner's approval of the
   coordinator's plan (`vapor-coordinate`).
 - Never commit, rebase, or push on `main`. Never `git switch main`:

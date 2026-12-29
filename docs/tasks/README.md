@@ -99,10 +99,9 @@ to develop and to release. Updates from inside Vapor (`core.md` P-345) come in
    the cloud (P-346, its proof TR-39, and P-337, which holds this version).
    Then a sync that moves: P-331 (fewer questions to Google Drive for
    each file).
-2. The first sync ends soon: `core.md` P-333 (no sleep), P-334 with
-   `macos.md` M3-43 (higher limits).
-3. Fewer and better questions: `core.md` P-335, P-336, P-342, `macos.md`
-   M3-37.
+2. The first sync ends soon: `core.md` P-334 with `macos.md` M3-43
+   (higher limits).
+3. Fewer and better questions: `core.md` P-335, P-336, P-342.
 4. The app: `macos.md` M3-32 to M3-34, M3-40, M3-44, M3-45.
 5. For the owner to decide before a build: `core.md` P-337.
 6. For the owner to do: `core.md` D-3, the review of the root `README.md`.
@@ -271,7 +270,7 @@ tier proves each one.
 3. Only touch Wave 12+ work if the project owner has explicitly
    opted into a non-macOS surface.
 4. Move the task to `[~]` in its task file when you start. Remove it
-   from the file in the change that completes it, with its
-   `CHANGELOG.md` line.
+   from the file in the change that completes it. In a coordinated build
+   the coordinator removes it, one time a day (`vapor-docs`).
 5. Update this README when your work closes a wave or unblocks a new
    one.
