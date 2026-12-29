@@ -6,14 +6,18 @@
 #   ./scripts/try.sh --tests "waits:: the_end_of_the_pool" --on windows
 #   ./scripts/try.sh --tests all --crates vapor-providers
 #   ./scripts/try.sh --scenarios S137,S208 --rounds 5 [<branch>]
+#   ./scripts/try.sh --all
 #
 #   --changed            clippy, and every test of the crates and scripts that
 #                        the branch changes, on both systems. A crate that uses
 #                        a changed one compiles, and the pull request tests it
+#   --all                clippy, every test of every crate and script, and every
+#                        scenario, on both systems: for a tree that no pull
+#                        request tests, such as one of two branches together
 #   --tests <names>      parts of the names of tests, or `all`
-#   --crates <names>     the crates of these tests (vapor-daemon)
-#   --scenarios <ids>    scenarios of Tier E2E. They run on Linux only
-#   --on <system>        linux (without --changed), windows, or both
+#   --crates <names>     the crates of these tests (vapor-daemon), or `all`
+#   --scenarios <ids>    scenarios of Tier E2E, or `all`. They run on Linux only
+#   --on <system>        linux, windows, or both (with --changed and --all)
 #   --rounds <1 to 20>   how many times (1)
 #   <branch>             a branch on GitHub (the one of this checkout)
 #
@@ -48,11 +52,13 @@ check_what_runs() {
   read -r -a crates_list <<<"${crates//,/ }"
   read -r -a scenarios_list <<<"$(tr 'a-z,' 'A-Z ' <<<"$scenarios")"
   [[ "$changed" == true || -n "${tests_list[*]-}${scenarios_list[*]-}" ]] ||
-    stop "say what to run: --changed, --tests, --scenarios"
+    stop "say what to run: --all, --changed, --tests, --scenarios"
   [[ -z "${tests_list[*]-}" || -n "${crates_list[*]-}" ]] || stop "--crates names no crate"
-  [[ " ${tests_list[*]-} " != *" all "* || ${#tests_list[@]} -eq 1 ]] || stop "\`all\` stands alone"
+  for name in "${tests_list[*]-}" "${crates_list[*]-}" "${scenarios_list[*]-}"; do
+    [[ ! " $name " =~ " "(all|ALL)" " || "$name" =~ ^(all|ALL)$ ]] || stop "\`all\` stands alone"
+  done
   for name in ${scenarios_list[@]+"${scenarios_list[@]}"}; do
-    [[ "$name" =~ ^[SR][0-9]+$ ]] || stop "a scenario has an id such as S137"
+    [[ "$name" =~ ^([SR][0-9]+|ALL)$ ]] || stop "a scenario has an id such as S137"
   done
 }
 
@@ -84,33 +90,38 @@ job() {
   check_what_runs
   logs="$(mktemp -d)"
   : >"$logs/ended"
-  local round name known names=() ids=""
+  local round name known names=() which=()
   # `run <crate>` runs nothing and is green for a crate that is not there.
   # The files of a Windows checkout have other line ends.
   known="$(grep -hm1 '^name = ' core/*/Cargo.toml tools/*/Cargo.toml | tr -d '\r')"
-  for name in "${crates_list[@]}"; do
+  [[ "${crates_list[*]-}" != all ]] || crates_list=()
+  for name in ${crates_list[@]+"${crates_list[@]}"}; do
     grep -qxF "name = \"$name\"" <<<"$known" || stop "no crate has the name $name"
   done
   [[ "${tests_list[*]-}" == all ]] || names=(-- ${tests_list[@]+"${tests_list[@]}"})
-  local run_tests=(./scripts/rust/test.sh run "${crates_list[@]}" ${names[@]+"${names[@]}"})
+  local run_tests=(./scripts/rust/test.sh run ${crates_list[@]+"${crates_list[@]}"} ${names[@]+"${names[@]}"})
   # So the time of a round is the time of the tests.
   if [[ "$changed" == true ]]; then
     tests_list=(all)
     run_tests=(./scripts/test.sh --branch)
     part 0 clippy ./scripts/rust/lint.sh clippy
     part 0 compile ./scripts/test.sh --branch --no-run
+  elif [[ "${tests_list[*]-} $crates" == "all all" ]]; then
+    run_tests=(./scripts/test.sh)
+    part 0 clippy ./scripts/rust/lint.sh clippy
+    part 0 compile ./scripts/test.sh --no-run
   elif [[ -n "${tests_list[*]-}" ]]; then
     part 0 compile ./scripts/rust/test.sh build
   fi
-  ids="$(IFS=,; echo "${scenarios_list[*]-}")"
+  [[ "${scenarios_list[*]-}" == ALL ]] || which=(--only "$(IFS=,; echo "${scenarios_list[*]-}")")
   for ((round = 1; round <= rounds; round++)); do
     # A program that does not compile has nothing to run.
     ! grep -qE $'^0\tcompile\t[^0]' "$logs/ended" || break
     if [[ -n "${tests_list[*]-}" ]]; then
       part "$round" tests "${run_tests[@]}"
     fi
-    if [[ -n "$ids" ]]; then
-      part "$round" scenarios ./scripts/e2e.sh --jobs 32 --only "$ids"
+    if [[ -n "${scenarios_list[*]-}" ]]; then
+      part "$round" scenarios ./scripts/e2e.sh --jobs 32 ${which[@]+"${which[@]}"}
     fi
   done
   # From standard input: Git for Windows changes what looks like a path in the
@@ -159,7 +170,13 @@ def of_tests(text):
 
 def of_scenarios(text):
     ran["scenarios"] = len(re.findall(r"^\[e2e\] (?:PASS|KNOWN-GAP|FAIL|FIXED\?) ", text, re.M))
-    for name in scenarios:
+    names = scenarios
+    if names == ["ALL"]:
+        # What this machine cannot run is no fault here.
+        names = re.findall(r"^\[e2e\] (?:FAIL|FIXED\?) (\w+): ", text, re.M)
+        if not ran["scenarios"]:
+            yield "the scenarios", text.splitlines()[-MOST:] or ["no scenario ran"]
+    for name in names:
         ended = re.search(rf"^\[e2e\] (PASS|KNOWN-GAP|FAIL|FIXED\?|SKIP) {name}: (.*)$", text, re.M)
         if not ended:
             yield name, ["it has no verdict"]
@@ -217,9 +234,10 @@ sys.exit(1 if red else 0)
 
 start() {
   tests="" crates="vapor-daemon" scenarios="" rounds=1 changed=false
-  local on="" systems system list="" named=false branch="" commit mark run="" try_again look answer="" log said status
+  local all=false on="" systems system list="" named=false branch="" commit mark run="" try_again look answer="" log said status
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      --all) all=true; shift ;;
       --changed) changed=true; shift ;;
       --tests | --crates | --scenarios | --rounds | --on)
         [[ $# -gt 1 ]] || stop "$1 needs a value"
@@ -236,12 +254,17 @@ start() {
         ;;
     esac
   done
+  if [[ "$all" == true ]]; then
+    [[ "$changed $named$scenarios" == "false false" ]] || stop "--all runs everything, so name nothing next to it"
+    tests=all crates=all
+    [[ "$on" == windows ]] || scenarios=all
+  fi
   check_what_runs
   [[ "$changed" == false || "$named" == false ]] || stop "--changed finds the tests by itself"
-  case "${on:-$changed}" in
-    linux | false) systems=(ubuntu-latest) ;;
+  case "${on:-$changed $all}" in
+    linux | "false false") systems=(ubuntu-latest) ;;
     windows) systems=(windows-latest) ;;
-    both | true) systems=(ubuntu-latest windows-latest) ;;
+    both | *true*) systems=(ubuntu-latest windows-latest) ;;
     *) stop "--on is linux, windows, or both" ;;
   esac
   [[ "$on" != windows || -z "${scenarios_list[*]-}" ]] || stop "the scenarios run on Linux only"

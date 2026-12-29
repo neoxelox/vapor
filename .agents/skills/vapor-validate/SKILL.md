@@ -67,6 +67,8 @@ Push the branch, which needs no pull request, and then:
 ./scripts/try.sh --tests "<part of a name> <another one>" --rounds 5
 ./scripts/try.sh --tests "<part of a name>" --on windows
 ./scripts/try.sh --tests all --crates vapor-providers
+./scripts/try.sh --all                             # two branches merged into one tree
+./scripts/try.sh --scenarios all --rounds 15       # a rare red one
 ```
 
 A draft runs all of that by itself. The script is for a branch with no pull
@@ -78,8 +80,8 @@ uses a changed one compiles and does not run: the pull request tests it.
 `NOTHING RAN` says that the branch has no test for that system.
 
 It tests the branch as it is on GitHub, takes no turn on your machine, and
-prints only what is red. A name that no test has and a scenario that Linux skips
-are red. Read how many tests ran on each system. What only a Mac shows stays on
+prints only what is red. A name that no test has and a named scenario that Linux
+skips are red. Read how many tests ran on each system. What only a Mac shows stays on
 your machine or in a guest: the watcher, volumes, and the app. The logs are
 public, so it never runs with the Google Drive test account. One run at a time
 for each change: the pull requests use the same machines.
