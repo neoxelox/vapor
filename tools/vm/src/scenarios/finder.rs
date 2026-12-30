@@ -55,6 +55,15 @@ fn put_back(ctx: &mut Ctx) -> Result<(), Failure> {
         let _ = ctx.shot("at-the-failure");
     }
     let cleaned = leave_finder_clean(ctx, &file);
+    verdict(ctx, result, cleaned)
+}
+
+/// What a scenario answers that cleaned up after `result`.
+pub fn verdict(
+    ctx: &mut Ctx,
+    result: Result<(), Failure>,
+    cleaned: Result<(), Failure>,
+) -> Result<(), Failure> {
     match (result, cleaned) {
         (Err(failure), Err(cleanup)) => {
             // The scenario's failure is the verdict. The note says what
@@ -106,14 +115,7 @@ fn trash_and_put_back(ctx: &mut Ctx, file: &str) -> Result<(), Failure> {
     // A closed menu reads every item as enabled, and an open one with
     // no selection does too. The item counts only with the file
     // selected and the menu open, when Finder has checked it.
-    finder(ctx).press(FILE_MENU, Some(MENU_BAR))?;
-    finder(ctx).wait(
-        &format!("title=Quick Look \u{201c}{file}\u{201d}"),
-        Some(MENU_BAR),
-        APPEAR_TIMEOUT,
-        &format!("the File menu to show {file} as the selection"),
-        Node::is_on_screen,
-    )?;
+    open_the_file_menu_on(ctx, file)?;
     let item = finder(ctx).wait(
         PUT_BACK,
         Some(MENU_BAR),
@@ -145,6 +147,20 @@ fn trash_and_put_back(ctx: &mut Ctx, file: &str) -> Result<(), Failure> {
     wait_queue_empty(ctx)?;
     expect_nothing_else(ctx, file)?;
     ctx.shot("put-back-done")
+}
+
+/// Opens the File menu, which names `file` when it is the selection.
+pub fn open_the_file_menu_on(ctx: &Ctx, file: &str) -> Result<(), Failure> {
+    finder(ctx).press(FILE_MENU, Some(MENU_BAR))?;
+    finder(ctx)
+        .wait(
+            &format!("title=Quick Look \u{201c}{file}\u{201d}"),
+            Some(MENU_BAR),
+            APPEAR_TIMEOUT,
+            &format!("the File menu to show {file} as the selection"),
+            Node::is_on_screen,
+        )
+        .map(drop)
 }
 
 fn wait_queue_empty(ctx: &Ctx) -> Result<(), Failure> {
@@ -179,13 +195,32 @@ fn expect_nothing_else(ctx: &Ctx, file: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Closes the File menu and the two windows that the scenario opened,
-/// the Trash and the local folder that Put Back shows, and takes the
-/// file out of the trash after a failure. The windows that the guest
-/// had before stay. Each step runs also after one failed, and the first
-/// failure is the answer.
+/// Closes what the scenario opened, the Trash and the local folder that
+/// Put Back shows, and takes the file out of the trash after a failure.
 fn leave_finder_clean(ctx: &Ctx, file: &str) -> Result<(), Failure> {
-    let titles = [TRASH, local_folder()];
+    let mut first = close(ctx, &[TRASH, local_folder()]);
+    keep_first(
+        &mut first,
+        ctx.guest.sh_ok(&format!("rm -f ~/.Trash/{file}")).map(drop),
+    );
+    first
+}
+
+/// Whether Finder has a window with one of `titles`. Its menus name a
+/// folder that was open too, so only the list of the windows says it.
+pub fn has_a_window(ctx: &Ctx, titles: &[&str]) -> Option<bool> {
+    let windows = ui::windows(ctx.guest).ok()?;
+    Some(
+        windows
+            .iter()
+            .any(|window| window.owner == "Finder" && titles.contains(&window.title.as_str())),
+    )
+}
+
+/// Closes the File menu and the windows with `titles`. The windows that
+/// the guest had before stay. Each step runs also after one failed, and
+/// the first failure is the answer.
+pub fn close(ctx: &Ctx, titles: &[&str]) -> Result<(), Failure> {
     let mut first = Ok(());
     if file_menu_open(ctx) {
         // An open menu closes at a click on its title, as for a user.
@@ -215,19 +250,9 @@ fn leave_finder_clean(ctx: &Ctx, file: &str) -> Result<(), Failure> {
         &mut first,
         wait_until(
             PROCESS_TIMEOUT,
-            "Finder to close the Trash and the local folder",
-            || {
-                ui::windows(ctx.guest).is_ok_and(|all| {
-                    !all.iter().any(|window| {
-                        window.owner == "Finder" && titles.contains(&window.title.as_str())
-                    })
-                })
-            },
+            &format!("Finder to close `{}`", titles.join("` and `")),
+            || has_a_window(ctx, titles) == Some(false),
         ),
-    );
-    keep_first(
-        &mut first,
-        ctx.guest.sh_ok(&format!("rm -f ~/.Trash/{file}")).map(drop),
     );
     first
 }

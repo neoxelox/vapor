@@ -427,6 +427,8 @@ func emptyWaitsForTheListAfterAChangeAlsoWhileTheDaemonStarts() async throws {
   await app.settle()
   #expect(app.viewModel.trash.canBeEmptied)
   #expect(app.viewModel.state.actionFailure?.action == .emptyTrash)
+  #expect(app.viewModel.failure(of: [.emptyTrash], profile: "home") != nil)
+  #expect(app.viewModel.failure(of: [.emptyTrash], profile: "work") == nil)
 }
 
 @MainActor

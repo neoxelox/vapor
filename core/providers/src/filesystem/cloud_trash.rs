@@ -43,6 +43,8 @@ pub struct CloudTrashEntry {
     /// the trash keeps the day of a deletion, and no time.
     pub discarded_at_ms: u64,
     pub size_bytes: u64,
+    /// Where the file is.
+    pub stored_at: PathBuf,
 }
 
 /// Why the trash of a cloud folder could not be read. Each holds the
@@ -230,12 +232,6 @@ impl ListedCloudTrash {
             .iter()
             .filter_map(|(file, seen)| entry_of(&trash, file, *seen))
             .collect()
-    }
-
-    /// Where the file `id` is now, when the trash held it at the list.
-    pub fn stored_at(&self, id: &str) -> Result<PathBuf, ProviderError> {
-        let edge = self.edge.as_ref().ok_or_else(|| no_edge(&self.root, id))?;
-        file_to_restore(edge, id, &self.files).map(|(file, _)| file)
     }
 
     /// Puts the file `id` back in the cloud folder, when the trash held
@@ -640,6 +636,7 @@ fn entry_of(trash: &Path, file: &Path, seen: SeenFile) -> Option<CloudTrashEntry
         original_path: RemotePath::new(original_names(&names)?.join("/")).ok()?,
         discarded_at_ms: day_start_ms(names.first()?)?,
         size_bytes: seen.size_bytes,
+        stored_at: file.to_path_buf(),
     })
 }
 
@@ -832,9 +829,11 @@ impl TrashEdge {
         fs_ops::remove_on_volume(day, &self.volume).is_ok()
     }
 
-    /// The regular files under `folder`, at any depth, but Vapor's own
-    /// and the ones on a disk. A link is no file and no folder here,
-    /// and is not followed.
+    /// The regular files under `folder`, at any depth, but Vapor's own,
+    /// the ones on a disk, and the ones that an OS writes for the view of a
+    /// folder: a person who looks into the trash in the Finder gets one, and
+    /// it goes with its day. A link is no file and no folder here, and is not
+    /// followed.
     fn files_under(&self, folder: &Path, failure: &mut FirstFailure) -> Vec<PathBuf> {
         let mut files = Vec::new();
         let mut folders: Vec<PathBuf> = self.folders_to_walk(folder, failure).into_iter().collect();
@@ -845,10 +844,14 @@ impl TrashEdge {
                 };
                 if kind.is_dir() {
                     folders.extend(self.folders_to_walk(&child.path(), failure));
-                } else if kind.is_file()
-                    && !is_internal_file_name(&child.file_name().to_string_lossy())
-                {
-                    files.push(child.path());
+                } else if kind.is_file() {
+                    let name = child.file_name();
+                    let name = name.to_string_lossy();
+                    if !is_internal_file_name(&name)
+                        && !constants::filtering::is_os_folder_file(&name)
+                    {
+                        files.push(child.path());
+                    }
                 }
             }
         }
@@ -1009,6 +1012,8 @@ mod tests {
             b"t",
         );
         cloud.discarded("notes/x.txt", b"x");
+        // The Finder writes one into a folder that a person looks into.
+        cloud.discarded("2026-12-06/docs/.DS_Store", b"view");
 
         let entries = cloud.listed().entries();
 
@@ -1042,6 +1047,11 @@ mod tests {
             ]
         );
         assert_eq!(day_ms("2026-12-06"), 1_796_515_200_000);
+        let stored: Vec<Vec<u8>> = entries
+            .iter()
+            .map(|entry| fs::read(&entry.stored_at).expect("where it is"))
+            .collect();
+        assert_eq!(stored, [&b"b"[..], b"first", b"second"]);
     }
 
     #[test]

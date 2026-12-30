@@ -511,7 +511,6 @@ impl CloudTrashOf {
     fn to_json(&self, entry: CloudTrashEntry, rules: &Rules) -> TrashEntryJson {
         let original_path = self.cloud_root.join(entry.original_path.as_str());
         let restores_to = rules.restores_to(&self.profile_id, Location::Cloud, &original_path);
-        let stored_at = self.trash.stored_at(&entry.id).ok();
         TrashEntryJson {
             refusal: restores_to.as_ref().err().map(Held::code),
             restores_to: restores_to.ok(),
@@ -523,7 +522,7 @@ impl CloudTrashOf {
             reason: String::new(),
             discarded_at_ms: entry.discarded_at_ms,
             size_bytes: entry.size_bytes,
-            stored_at,
+            stored_at: Some(entry.stored_at),
         }
     }
 }
@@ -829,7 +828,7 @@ pub fn list_trash(
         for held in look.trashes {
             let place = places.entry(held.profile_id).or_default();
             for entry in held.entries {
-                let stored_at = held.trash.stored_at(&entry.id);
+                let stored_at = held.trash.stored_at(&entry);
                 place.push((entry, stored_at));
             }
         }

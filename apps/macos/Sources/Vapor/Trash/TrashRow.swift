@@ -34,6 +34,8 @@ struct TrashRow: View {
           .buttonStyle(.vapor)
           .disabled(isRestoring || viewModel.trash.isEmptying)
           .accessibilityIdentifier(AccessibilityID.Trash.restore(entry))
+          // A click on a button that is off goes to the row behind it.
+          .onTapGesture {}
         }
       }
       .contentShape(Rectangle())
