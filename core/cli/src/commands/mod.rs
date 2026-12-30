@@ -28,6 +28,7 @@ pub mod report;
 pub mod run;
 pub mod service;
 pub mod stats;
+pub mod supervisor;
 pub mod trash;
 pub mod uninstall;
 pub mod values;

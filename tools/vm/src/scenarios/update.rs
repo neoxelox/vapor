@@ -405,7 +405,7 @@ fn app_log_lines(ctx: &Ctx, text: &str) -> Result<usize, Failure> {
 /// What an install of `version` leaves: the app, one set of jobs that
 /// runs that build with no crash counted, the command, and one login
 /// item.
-fn installed_as(ctx: &Ctx, step: &str, version: &str) -> Result<(), Failure> {
+pub(super) fn installed_as(ctx: &Ctx, step: &str, version: &str) -> Result<(), Failure> {
     let app = app_version(ctx)?;
     ensure!(
         app == version,
@@ -590,7 +590,7 @@ fn missing_flag(record: &[&str]) -> Option<&'static str> {
 // -- Builds -------------------------------------------------------------
 
 /// The build of the app on disk, from its bundle.
-fn app_version(ctx: &Ctx) -> Result<String, Failure> {
+pub(super) fn app_version(ctx: &Ctx) -> Result<String, Failure> {
     Ok(ctx
         .guest
         .sh_ok(&format!(

@@ -508,6 +508,7 @@ tests is the tree that merges, and the tag step checks it.
       - `Applications/Vapor.app/Contents/MacOS/Vapor`
       - `Applications/Vapor.app/Contents/MacOS/vapord`
       - `Applications/Vapor.app/Contents/Helpers/vapor`
+      - `Applications/Vapor.app/Contents/Helpers/vapors`
       - `Applications/Vapor.app/Contents/Resources/Acknowledgments.txt`, the licence notices of the work of other projects: the Phosphor icons, and each Rust crate in the two binaries
       - `Applications/Vapor.app/Contents/Resources/Acknowledgments-RustStandardLibrary.html`, the notices of the Rust standard library, as the toolchain ships them
       - the `postinstall` script that links `/usr/local/bin/vapor`
@@ -548,7 +549,7 @@ into the environment, then the matrix entry, then the trust chain doc.
    `.deb` and `.rpm` on Linux) and to write the assets under `dist/`,
    named `Vapor-<os>-<arch>.<ext>`.
 5. **Validate outputs**, gated on the platform: the equivalent of the
-   macOS `verify-package.sh` run (the three executables in the package,
+   macOS `verify-package.sh` run (the four executables in the package,
    an install on the runner, and `vapor` on the `PATH` after it) and,
    when `enabled`, that the signature verifies.
 6. **Upload** is the shared step: `matrix.assets` goes up as

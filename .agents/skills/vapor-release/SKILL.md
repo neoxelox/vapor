@@ -179,8 +179,8 @@ corrects them after it (the runbook, "Immutable releases").
   publish, and the immutable releases setting is on.
 - Release assets: `Vapor-macos-arm64.pkg`, `Checksums.txt`.
 - The installer holds `Applications/Vapor.app` with
-  `Contents/MacOS/Vapor`, `Contents/MacOS/vapord`, and
-  `Contents/Helpers/vapor`, and the `postinstall` script that links
+  `Contents/MacOS/Vapor`, `Contents/MacOS/vapord`,
+  `Contents/Helpers/vapor`, and `Contents/Helpers/vapors`, and the `postinstall` script that links
   `/usr/local/bin/vapor`
   (`apps/macos/scripts/verify-package.sh <file>` checks it; the package
   job also installs it on its runner).

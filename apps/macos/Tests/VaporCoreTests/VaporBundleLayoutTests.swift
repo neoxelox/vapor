@@ -122,7 +122,7 @@ func validateRequiredExecutablesRejectsMissingCLIBinary() throws {
 }
 
 @Test
-func validateRequiredExecutablesAcceptsAppBundleWithAllThreeBinaries() throws {
+func validateRequiredExecutablesRejectsMissingSupervisorBinary() throws {
   let fileManager = FileManager.default
   let bundleURL = try makeBundleRoot(fileManager: fileManager)
   defer { try? fileManager.removeItem(at: bundleURL.deletingLastPathComponent()) }
@@ -137,6 +137,36 @@ func validateRequiredExecutablesAcceptsAppBundleWithAllThreeBinaries() throws {
   )
   try makeExecutable(
     at: bundleURL.appendingPathComponent(VaporBundleLayout.cliExecutableRelativePath),
+    fileManager: fileManager
+  )
+
+  let path =
+    bundleURL.appendingPathComponent(VaporBundleLayout.supervisorExecutableRelativePath).path
+  #expect(throws: VaporBundleLayout.ValidationError.missingExecutable(path: path)) {
+    try VaporBundleLayout.validateRequiredExecutables(in: bundleURL, fileManager: fileManager)
+  }
+}
+
+@Test
+func validateRequiredExecutablesAcceptsAppBundleWithAllFourBinaries() throws {
+  let fileManager = FileManager.default
+  let bundleURL = try makeBundleRoot(fileManager: fileManager)
+  defer { try? fileManager.removeItem(at: bundleURL.deletingLastPathComponent()) }
+
+  try makeExecutable(
+    at: bundleURL.appendingPathComponent(VaporBundleLayout.appExecutableRelativePath),
+    fileManager: fileManager
+  )
+  try makeExecutable(
+    at: bundleURL.appendingPathComponent(VaporBundleLayout.daemonExecutableRelativePath),
+    fileManager: fileManager
+  )
+  try makeExecutable(
+    at: bundleURL.appendingPathComponent(VaporBundleLayout.cliExecutableRelativePath),
+    fileManager: fileManager
+  )
+  try makeExecutable(
+    at: bundleURL.appendingPathComponent(VaporBundleLayout.supervisorExecutableRelativePath),
     fileManager: fileManager
   )
 

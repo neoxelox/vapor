@@ -29,6 +29,7 @@ pub mod settings;
 pub mod setup;
 pub mod sign_in;
 pub mod states;
+pub mod supervisor;
 pub mod sync_now;
 pub mod trash;
 pub mod uninstall;
@@ -108,6 +109,7 @@ pub fn all() -> Vec<Scenario> {
     list.extend(login_item::scenarios());
     list.extend(drive::scenarios());
     list.extend(uninstall::scenarios());
+    list.extend(supervisor::scenarios());
     list.extend(update::scenarios());
     list.extend(published::scenarios());
     // `V101` comes after `V99`, not after `V10`.

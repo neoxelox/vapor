@@ -148,6 +148,19 @@ pub fn daemon_answers() -> bool {
     .is_ok()
 }
 
+/// The build of the daemon that answers on the socket, or `None` when
+/// none answers. A daemon that refuses the handshake speaks another IPC
+/// version, so it is another build too.
+pub fn running_daemon_build() -> Option<String> {
+    match status() {
+        Ok(status) => Some(status.daemon),
+        Err(IpcCliError::Client(vapor_ipc::ClientError::IncompatibleVersion(_))) => {
+            Some("another IPC version".to_string())
+        }
+        Err(_) => None,
+    }
+}
+
 pub fn status() -> Result<StatusResponse, IpcCliError> {
     let mut client = connect()?;
     client.status().map_err(IpcCliError::from)

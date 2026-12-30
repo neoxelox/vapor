@@ -153,6 +153,10 @@ Do not move heavy compute into an app process or the fs-watch callback path.
 - The macOS app/program name must be `Vapor`.
 - The CLI binary name must be `vapor` (crate `core/cli`).
 - The daemon binary name must be `vapord`.
+- The supervisor binary name must be `vapors` (owner, 2026-12-29). It is
+  what a list of processes shows. No job file names it: the job of the
+  supervisor starts the CLI, which becomes `vapors`
+  (`docs/operations/macos/launchagent-policy.md`).
 - The daemon package/crate name should remain `vapor-daemon` for naming consistency.
 - Brand/domain identifiers are fixed: brand `ARN`, domain `arn.sh`, bundle ID `sh.arn.vapor`.
 - The macOS app bundle identifier must remain `sh.arn.vapor` unless the project owner explicitly changes it.
@@ -346,12 +350,13 @@ Full policy: `docs/operations/macos/distribution-trust-chain.md`.
   and updated (owner, 2026-11-21). The Developer ID Application
   certificate signs the app and the Developer ID Installer certificate
   signs the installer; both are notarized and stapled.
-- `Vapor.app` must contain the three executables:
+- `Vapor.app` must contain the four executables:
   - `Contents/MacOS/Vapor`
   - `Contents/MacOS/vapord`
   - `Contents/Helpers/vapor` (the CLI the app shim drives; it lives in
     `Helpers/` because the default macOS filesystem is case-insensitive
     and `vapor` would collide with `Vapor` inside `MacOS/`)
+  - `Contents/Helpers/vapors` (the supervisor)
 - The raw `.app` bundle directory remains a local packaging/validation
   artifact; the installer is the release asset.
 - Runtime daemon launch must target only the bundled sibling binary
@@ -556,7 +561,7 @@ variable turns the rule off, and none is to be added.
 - Runtime artifacts must live under a single vapor directory root (`vapor_dir`): config, logs, and durable state.
 - Configuration file path is `vapor_dir/vapor.json`.
 - Logs are written under `vapor_dir/logs/`.
-- Durable queue/state DB paths live under `vapor_dir/state/` (`vapor.sqlite` for the implicit profile, `profiles/<id>/vapor.sqlite` per configured profile, `removals/<id>.json` for a removal of a profile that is not over, `lifecycle.json` for crash-loop state, `statistics.sqlite` for what Vapor counted about its own work, `app.json` for the profile that the user selected last in the Mac app and for how that app looks).
+- Durable queue/state DB paths live under `vapor_dir/state/` (`vapor.sqlite` for the implicit profile, `profiles/<id>/vapor.sqlite` per configured profile, `removals/<id>.json` for a removal of a profile that is not over, `lifecycle.json` for crash-loop state, `service.lock` for one change of the login jobs at a time, `statistics.sqlite` for what Vapor counted about its own work, `app.json` for the profile that the user selected last in the Mac app and for how that app looks).
 - Runtime directory selection is code-defined and env-overridable only; it is not a user-configurable `vapor.json` field.
 - Runtime directory resolution order is:
   1. `VAPOR_DIR` environment variable (explicit override)

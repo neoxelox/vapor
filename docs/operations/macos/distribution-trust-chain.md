@@ -110,12 +110,14 @@ Vapor takes the change.
   root: keep it to the link, and test a change with
   `scripts/tests/installer.sh`. The one other piece of the release that
   runs as root is the helper of `vapor uninstall` (see "Removal").
-- `dist/Vapor.app` must include three executables:
+- `dist/Vapor.app` must include four executables:
   - `Contents/MacOS/Vapor`
   - `Contents/MacOS/vapord`
   - `Contents/Helpers/vapor` (the CLI; kept out of `Contents/MacOS/`
     because the default macOS filesystem is case-insensitive and
     `vapor` would collide with `Vapor`)
+  - `Contents/Helpers/vapors` (the supervisor, which the CLI becomes when
+    launchd starts it)
 - Runtime daemon launch path must be the bundled binary
   (`Contents/MacOS/vapord`) only; the bundled CLI resolves it first as
   a sibling, then at `../MacOS/vapord`. Started through the link on the

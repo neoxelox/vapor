@@ -402,6 +402,7 @@ jobs:
           test -x dist/Vapor.app/Contents/MacOS/Vapor
           test -x dist/Vapor.app/Contents/MacOS/vapord
           test -x dist/Vapor.app/Contents/Helpers/vapor
+          test -x dist/Vapor.app/Contents/Helpers/vapors
           # What is in the installer, and what it leaves on this runner:
           # the app in /Applications and `vapor` on the PATH.
           apps/macos/scripts/verify-package.sh dist/Vapor-macos-arm64.pkg --install

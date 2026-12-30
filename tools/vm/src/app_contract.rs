@@ -26,10 +26,11 @@ const PATIENCE: Duration = Duration::from_secs(90);
 const APART: &str = "/Users/Shared/vapor-vm-apart";
 
 /// The executables that make an app whole.
-const EXECUTABLES: [&str; 3] = [
+const EXECUTABLES: [&str; 4] = [
     "Contents/MacOS/Vapor",
     "Contents/MacOS/vapord",
     "Contents/Helpers/vapor",
+    "Contents/Helpers/vapors",
 ];
 
 /// The install of a guest. It exists only where [`check_machine`]

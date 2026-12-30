@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 
 use vapor_lifecycle::{
     CrashLoopStateSnapshot, DaemonHealthCheckOutcome, DaemonLifecycleActionResult,
-    DaemonLifecycleError, DaemonLifecycleManager, JobOwner, OwnedInstaller,
+    DaemonLifecycleError, DaemonLifecycleManager, JobOwner, JobsLock, OwnedInstaller,
 };
 // The JSON-file stores and the native installer only exist where a
 // native service manager does.
@@ -256,6 +256,58 @@ pub fn replace_daemon_of_another_build(
     }
     manager.replace_daemon(now)?;
     Ok(true)
+}
+
+/// What the supervisor does at its start: [`replace_daemon_of_another_build`]
+/// in its turn with the commands that change the jobs. It waits for one that
+/// works, until `stop`. One that takes longer than `limit` hangs, and the
+/// supervisor goes on. `running_build` is asked after the wait.
+pub fn replace_an_older_daemon_in_turn(
+    manager: &DaemonLifecycleManager,
+    jobs: &Jobs,
+    running_build: &dyn Fn() -> Option<String>,
+    limit: Duration,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<bool, ServiceCommandError> {
+    let since = Instant::now();
+    let turn = loop {
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let turn = jobs.change.try_hold();
+        if turn.is_some() || since.elapsed() >= limit {
+            break turn;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let build = running_build();
+    let replaced = replace_daemon_of_another_build(
+        manager,
+        jobs.daemon.as_ref(),
+        build.as_deref(),
+        Instant::now(),
+    );
+    drop(turn);
+    replaced
+}
+
+/// [`dispatch`] for a command of a person. One that can start the daemon
+/// takes its turn with the commands that change the jobs: a start loads a job
+/// that launchd does not have, and that can be the one of an install that
+/// works at this moment.
+pub fn dispatch_in_turn(
+    command: ServiceCommand,
+    manager: &DaemonLifecycleManager,
+    jobs: &Jobs,
+    now: Instant,
+) -> Result<ServiceCommandOutcome, ServiceCommandError> {
+    let can_start = matches!(
+        command,
+        ServiceCommand::Start | ServiceCommand::Restart | ServiceCommand::Check
+    );
+    let turn = can_start.then(|| jobs.change.hold()).transpose()?;
+    let now = turn.as_ref().map_or(now, |turn| now + turn.waited());
+    dispatch(command, manager, jobs.daemon.as_ref(), now)
 }
 
 /// Entry point for the binary's `clap` dispatch. The `manager`,
@@ -597,6 +649,8 @@ pub struct Service {
 pub struct Jobs {
     pub daemon: Arc<OwnedInstaller>,
     pub supervisor: Arc<OwnedInstaller>,
+    /// Held by each command that registers or removes a job.
+    pub change: JobsLock,
 }
 
 impl Service {
@@ -705,6 +759,7 @@ pub fn native_service(daemon_binary: PathBuf) -> Result<Service, ServiceCommandE
         Ok(Jobs {
             daemon: owned(NativeServiceInstaller::for_current_user(daemon)?),
             supervisor: owned(NativeServiceInstaller::for_current_user(supervisor)?),
+            change: JobsLock::new(vapor_shared::runtime_paths::jobs_lock_path()),
         })
     })()
     .map_err(|error| error.to_string());
@@ -821,11 +876,14 @@ pub struct AutoLaunchOutcome {
 /// install, and stops the daemon of that job. With no job of this
 /// install it reaches no service manager at all: a daemon started by
 /// hand keeps running.
+///
+/// One such command runs at a time. `running_build` is asked after the
+/// wait for another one, which can have started the daemon of this build.
 pub fn set_auto_launch(
     wanted: bool,
     door: AutoLaunchDoor,
     service: &Service,
-    running_build: Option<&str>,
+    running_build: &dyn Fn() -> Option<String>,
     now: Instant,
 ) -> Result<AutoLaunchOutcome, ServiceCommandError> {
     let manager = &service.manager;
@@ -846,6 +904,8 @@ pub fn set_auto_launch(
         }
         Err(reason) => return Err(refused(reason.clone())),
     };
+    let change = jobs.change.hold()?;
+    let now = now + change.waited();
     let daemon = jobs.daemon.owner()?;
     let supervisor = jobs.supervisor.owner()?;
     let others: Vec<String> = [&supervisor, &daemon]
@@ -1019,7 +1079,12 @@ pub fn set_auto_launch(
         .map_err(undo)?;
     // The jobs are in place: a replacement that reports an error (a
     // daemon slow to exit) is the supervisor's to finish.
-    replace_daemon_of_another_build(manager, jobs.daemon.as_ref(), running_build, now)?;
+    replace_daemon_of_another_build(
+        manager,
+        jobs.daemon.as_ref(),
+        running_build().as_deref(),
+        now,
+    )?;
     Ok(AutoLaunchOutcome {
         action,
         notes: Vec::new(),
@@ -1310,12 +1375,13 @@ pub fn ensure_supervisor(
 /// that: the daemon starts, syncs nothing, and says what is wrong with
 /// it. A file that does not parse, or an `autoLaunch` of the wrong type,
 /// ends the bootstrap with the reason.
+///
+/// It takes its turn with [`set_auto_launch`].
 pub fn bootstrap_with_supervisor(
     manager: &DaemonLifecycleManager,
-    installer: &dyn ServiceInstaller,
-    supervisor: &dyn ServiceInstaller,
+    jobs: &Jobs,
     configuration: &vapor_shared::config::VaporConfigLoadResult,
-    running_build: Option<&str>,
+    running_build: &dyn Fn() -> Option<String>,
     now: Instant,
 ) -> Result<ServiceCommandOutcome, ServiceCommandError> {
     if super::refusal::configuration_problems(configuration).is_empty()
@@ -1323,11 +1389,14 @@ pub fn bootstrap_with_supervisor(
     {
         return Ok(ServiceCommandOutcome::NotSetUp);
     }
+    let installer = jobs.daemon.as_ref();
+    let change = jobs.change.hold()?;
+    let now = now + change.waited();
     let outcome = dispatch(ServiceCommand::Bootstrap, manager, installer, now)?;
     // The supervisor first: if the replacement below reports an error
     // (a daemon slow to exit), the supervisor is there to finish it.
-    ensure_supervisor(installer, supervisor)?;
-    replace_daemon_of_another_build(manager, installer, running_build, now)?;
+    ensure_supervisor(installer, jobs.supervisor.as_ref())?;
+    replace_daemon_of_another_build(manager, installer, running_build().as_deref(), now)?;
     Ok(outcome)
 }
 
@@ -1398,6 +1467,11 @@ impl BinaryStamp {
     pub fn replaced_by(&self, now: &Self) -> bool {
         matches!((&self.0, &now.0), (Some(before), Some(after)) if before != after)
     }
+
+    /// Whether the file is there now and was not before.
+    pub fn came_with(&self, now: &Self) -> bool {
+        self.0.is_none() && now.0.is_some()
+    }
 }
 
 /// The clock of the supervisor loop.
@@ -1415,6 +1489,9 @@ pub struct SupervisorWatch {
     /// can be slow (a large state database to check, a volume that
     /// wakes up), and a slow start is not a hang.
     pub start_limit: Duration,
+    /// How long the loop leaves the daemon to a command that changes the jobs.
+    /// One that takes longer hangs, and the daemon needs its supervisor.
+    pub change_limit: Duration,
 }
 
 impl SupervisorWatch {
@@ -1425,8 +1502,19 @@ impl SupervisorWatch {
             look: Duration::from_millis(constants::service::SUPERVISOR_WATCH_MILLIS),
             silence_limit: Duration::from_secs(constants::service::UNRESPONSIVE_KILL_SECONDS),
             start_limit: Duration::from_secs(constants::service::UNRESPONSIVE_START_SECONDS),
+            change_limit: Duration::from_secs(constants::service::JOBS_CHANGE_HANGS_SECONDS),
         }
     }
+}
+
+/// What the supervisor loop looks at, next to the job of the daemon.
+pub struct SupervisorLooks<'a> {
+    /// Whether an update replaced a program of the supervisor.
+    pub updated: &'a dyn Fn() -> bool,
+    /// Whether the daemon answers on its socket.
+    pub answers: &'a dyn Fn() -> bool,
+    /// Held by a command that changes the jobs.
+    pub change: &'a JobsLock,
 }
 
 /// Runs supervision ticks every `interval` until a shutdown signal
@@ -1446,24 +1534,33 @@ impl SupervisorWatch {
 /// `UNRESPONSIVE_KILL_SECONDS` is ended; the tick after that counts
 /// the exit and starts a new one under the crash-loop guard. While
 /// auto-launch is off no new one follows, so the silence is not timed.
+///
+/// While a command holds `change`, no tick runs: that command ends the daemon
+/// and starts it, and a start in between would load the job that it replaces.
 pub fn check_loop(
     manager: &DaemonLifecycleManager,
     installer: &dyn ServiceInstaller,
     watch: SupervisorWatch,
     json: bool,
     stop: &std::sync::atomic::AtomicBool,
-    updated: &dyn Fn() -> bool,
-    answers: &dyn Fn() -> bool,
+    looks: &SupervisorLooks<'_>,
 ) -> Result<Option<DaemonHealthCheckOutcome>, ServiceCommandError> {
     use std::sync::atomic::Ordering;
+    let SupervisorLooks {
+        updated,
+        answers,
+        change,
+    } = looks;
     let SupervisorWatch {
         interval,
         look: watch,
         silence_limit,
         start_limit,
+        change_limit,
     } = watch;
     let mut last: Option<DaemonHealthCheckOutcome> = None;
     let mut silent_since: Option<Instant> = None;
+    let mut changing_since: Option<Instant> = None;
     // Whether the daemon that runs now has answered, and how many
     // daemons in a row were ended before they ever did.
     let mut answered = false;
@@ -1472,10 +1569,23 @@ pub fn check_loop(
         if updated() {
             break;
         }
+        let turn = change.try_hold();
+        if turn.is_some() {
+            changing_since = None;
+        } else if changing_since.get_or_insert_with(Instant::now).elapsed() < change_limit {
+            // The daemon after the change is another one, with its own time to
+            // start.
+            silent_since = None;
+            answered = false;
+            ended_before_an_answer = 0;
+            std::thread::sleep(Duration::from_millis(250).min(watch));
+            continue;
+        }
         let outcome = match dispatch(ServiceCommand::Check, manager, installer, Instant::now())? {
             ServiceCommandOutcome::Health(outcome) => outcome,
             _ => unreachable!("check yields a health outcome"),
         };
+        drop(turn);
         if last.as_ref() != Some(&outcome) {
             let rendered = ServiceCommandOutcome::Health(outcome.clone());
             if json {
@@ -1624,6 +1734,7 @@ mod tests {
         supervisor: Arc<InMemoryServiceInstaller>,
         settings: Arc<dyn AutoLaunchSettingStore>,
         service: Service,
+        _runtime: tempfile::TempDir,
     }
 
     fn owned(job: Arc<dyn ServiceInstaller>, directory: &str) -> Arc<OwnedInstaller> {
@@ -1655,12 +1766,14 @@ mod tests {
     ) -> Doors {
         let daemon = fake_installer();
         let supervisor = fake_installer();
+        let (runtime, change) = own_lock();
         let jobs = Jobs {
             daemon: owned(daemon.clone(), directory),
             supervisor: owned(
                 supervisor_job.unwrap_or_else(|| supervisor.clone()),
                 directory,
             ),
+            change,
         };
         let manager = DaemonLifecycleManager::with_crash_loop_policy(
             jobs.daemon.clone(),
@@ -1681,7 +1794,16 @@ mod tests {
                 manager,
                 jobs: Ok(jobs),
             },
+            _runtime: runtime,
         }
+    }
+
+    /// The lock of an install that nothing else has. It gives up at once,
+    /// so a test never waits.
+    fn own_lock() -> (tempfile::TempDir, JobsLock) {
+        let runtime = tempfile::TempDir::new().expect("temp");
+        let lock = JobsLock::new(runtime.path().join("service.lock")).with_limit(Duration::ZERO);
+        (runtime, lock)
     }
 
     fn doors(key: Option<bool>) -> Doors {
@@ -1719,7 +1841,7 @@ mod tests {
             true,
             AutoLaunchDoor::Key,
             &doors.service,
-            None,
+            &|| None,
             Instant::now(),
         )
         .expect("true");
@@ -1737,9 +1859,16 @@ mod tests {
         // and reaches no service manager.
         let doors = doors(Some(true));
         let now = Instant::now();
-        set_auto_launch(true, AutoLaunchDoor::Service, &doors.service, None, now).expect("true");
-        let outcome = set_auto_launch(false, AutoLaunchDoor::Service, &doors.service, None, now)
-            .expect("false");
+        set_auto_launch(true, AutoLaunchDoor::Service, &doors.service, &|| None, now)
+            .expect("true");
+        let outcome = set_auto_launch(
+            false,
+            AutoLaunchDoor::Service,
+            &doors.service,
+            &|| None,
+            now,
+        )
+        .expect("false");
         assert_eq!(outcome.action, DaemonLifecycleActionResult::Stopped);
         assert_eq!(
             doors.daemon.operations(),
@@ -1761,7 +1890,7 @@ mod tests {
             false,
             AutoLaunchDoor::Key,
             &doors.service,
-            None,
+            &|| None,
             Instant::now(),
         )
         .expect("false");
@@ -1781,7 +1910,7 @@ mod tests {
     fn the_jobs_of_another_install_stay_whatever_the_door() {
         let real = doors(Some(true));
         let now = Instant::now();
-        set_auto_launch(true, AutoLaunchDoor::Service, &real.service, None, now)
+        set_auto_launch(true, AutoLaunchDoor::Service, &real.service, &|| None, now)
             .expect("the real install");
         let operations = (real.daemon.operations(), real.supervisor.operations());
 
@@ -1791,6 +1920,7 @@ mod tests {
             let jobs = Jobs {
                 daemon: owned(real.daemon.clone(), "/tmp/sandbox/.vapor"),
                 supervisor: owned(real.supervisor.clone(), "/tmp/sandbox/.vapor"),
+                change: real.service.jobs.as_ref().expect("jobs").change.clone(),
             };
             let manager = DaemonLifecycleManager::new(jobs.daemon.clone(), settings.clone());
             (
@@ -1806,7 +1936,7 @@ mod tests {
         // line that names the install the jobs serve.
         let (settings, service) = sandbox(Some(true));
         let outcome =
-            set_auto_launch(false, AutoLaunchDoor::Key, &service, None, now).expect("false");
+            set_auto_launch(false, AutoLaunchDoor::Key, &service, &|| None, now).expect("false");
         assert_eq!(
             outcome.notes,
             vec![
@@ -1823,7 +1953,7 @@ mod tests {
             (true, AutoLaunchDoor::Key),
         ] {
             let (settings, service) = sandbox(Some(false));
-            let reason = refusal(set_auto_launch(wanted, door, &service, None, now));
+            let reason = refusal(set_auto_launch(wanted, door, &service, &|| None, now));
             assert!(
                 reason.contains("belongs to the install at /home/ada/.vapor"),
                 "{reason}"
@@ -1846,7 +1976,7 @@ mod tests {
         let now = Instant::now();
         let (settings, service) = unreached(Some(true));
         let outcome =
-            set_auto_launch(false, AutoLaunchDoor::Key, &service, None, now).expect("false");
+            set_auto_launch(false, AutoLaunchDoor::Key, &service, &|| None, now).expect("false");
         assert_eq!(outcome.action, DaemonLifecycleActionResult::Unchanged);
         assert!(
             outcome.notes[0].contains("was not reached")
@@ -1862,7 +1992,7 @@ mod tests {
             (true, AutoLaunchDoor::Key),
         ] {
             let (settings, service) = unreached(Some(false));
-            let reason = refusal(set_auto_launch(wanted, door, &service, None, now));
+            let reason = refusal(set_auto_launch(wanted, door, &service, &|| None, now));
             assert!(reason.contains("was not reached"), "{reason}");
             assert_eq!(settings.read().expect("read"), Some(false));
         }
@@ -1886,7 +2016,7 @@ mod tests {
             true,
             AutoLaunchDoor::Key,
             &doors.service,
-            None,
+            &|| None,
             t0,
         ));
         assert!(
@@ -1908,7 +2038,7 @@ mod tests {
                 .register_unexpected_daemon_exit(t0)
                 .expect("crash");
         }
-        let outcome = set_auto_launch(true, AutoLaunchDoor::Key, &doors.service, None, t0)
+        let outcome = set_auto_launch(true, AutoLaunchDoor::Key, &doors.service, &|| None, t0)
             .expect("registered already");
         assert_eq!(
             outcome.action,
@@ -1971,7 +2101,7 @@ mod tests {
             true,
             AutoLaunchDoor::Key,
             &doors.service,
-            None,
+            &|| None,
             Instant::now(),
         )
         .expect_err("the supervisor job is refused");
@@ -2034,7 +2164,7 @@ mod tests {
             true,
             AutoLaunchDoor::Key,
             &doors.service,
-            None,
+            &|| None,
             Instant::now(),
         )
         .expect_err("the key is not written");
@@ -2060,7 +2190,7 @@ mod tests {
                 .register_unexpected_daemon_exit(t0)
                 .expect("crash");
         }
-        set_auto_launch(true, AutoLaunchDoor::Key, &doors.service, None, t0)
+        set_auto_launch(true, AutoLaunchDoor::Key, &doors.service, &|| None, t0)
             .expect_err("the key is not written");
         assert_eq!(
             doors.supervisor.operations(),
@@ -2111,7 +2241,7 @@ mod tests {
     }
 
     fn set_false(doors: &Doors, now: Instant) -> Result<AutoLaunchOutcome, ServiceCommandError> {
-        set_auto_launch(false, AutoLaunchDoor::Key, &doors.service, None, now)
+        set_auto_launch(false, AutoLaunchDoor::Key, &doors.service, &|| None, now)
     }
 
     #[test]
@@ -2431,8 +2561,11 @@ mod tests {
             SupervisorWatch::every(Duration::from_millis(20)),
             false,
             &stop,
-            &|| false,
-            &|| true,
+            &SupervisorLooks {
+                updated: &|| false,
+                answers: &|| true,
+                change: &own_lock().1,
+            },
         )
         .expect("loop");
         stopper.join().expect("stopper");
@@ -2479,8 +2612,11 @@ mod tests {
             watch,
             false,
             &stop,
-            &|| false,
-            &answers,
+            &SupervisorLooks {
+                updated: &|| false,
+                answers: &answers,
+                change: &own_lock().1,
+            },
         )
         .expect("loop");
         stopper.join().expect("stopper");
@@ -2497,6 +2633,7 @@ mod tests {
             look: Duration::from_millis(5),
             silence_limit: Duration::from_secs(60),
             start_limit: Duration::from_secs(60),
+            change_limit: Duration::from_secs(60),
         };
         let crashed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (crash, daemon) = (crashed.clone(), installer.clone());
@@ -2539,6 +2676,7 @@ mod tests {
             look: Duration::from_millis(5),
             silence_limit: Duration::from_millis(60),
             start_limit: Duration::from_secs(600),
+            change_limit: Duration::from_secs(60),
         };
         let replaced = |installer: &InMemoryServiceInstaller| {
             let operations = installer.operations();
@@ -2573,6 +2711,7 @@ mod tests {
             look: Duration::from_millis(1),
             silence_limit: Duration::from_millis(1),
             start_limit: Duration::from_secs(600),
+            change_limit: Duration::from_secs(60),
         };
         let looks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (asked, seen) = (looks.clone(), looks.clone());
@@ -2633,6 +2772,7 @@ mod tests {
             look: Duration::from_millis(2),
             silence_limit: Duration::from_millis(20),
             start_limit: Duration::from_millis(40),
+            change_limit: Duration::from_secs(60),
         };
         // The loop runs for many start limits after the first kill:
         // long enough to end the second daemon too, if it did that.
@@ -2692,6 +2832,7 @@ mod tests {
             look: Duration::from_millis(1),
             silence_limit: limit,
             start_limit: limit,
+            change_limit: Duration::from_secs(60),
         };
         let settings = Arc::new(InMemoryAutoLaunchSettingStore::seeded(Some(false)));
         let looks = Arc::new(AtomicUsize::new(0));
@@ -2748,6 +2889,206 @@ mod tests {
         );
     }
 
+    /// A command that changes the jobs ends the daemon and starts it. A start
+    /// of the supervisor in between loads the job that the command replaces.
+    #[test]
+    fn the_check_loop_starts_nothing_while_a_command_changes_the_jobs() {
+        for (change_limit, starts) in [(Duration::from_secs(60), false), (Duration::ZERO, true)] {
+            let installer = fake_installer();
+            installer.set_status_for_testing(ServiceStatus::Running);
+            let settings = Arc::new(InMemoryAutoLaunchSettingStore::seeded(Some(true)));
+            let manager = DaemonLifecycleManager::new(installer.clone(), settings);
+            let now = Instant::now();
+            dispatch(ServiceCommand::Check, &manager, installer.as_ref(), now).expect("it ran");
+            installer.set_status_for_testing(ServiceStatus::Stopped);
+
+            let (_runtime, change) = own_lock();
+            let _command = change.hold().expect("a command changes the jobs");
+            let looks = std::sync::atomic::AtomicUsize::new(0);
+            check_loop(
+                &manager,
+                installer.as_ref(),
+                SupervisorWatch {
+                    look: Duration::from_millis(1),
+                    change_limit,
+                    ..SupervisorWatch::every(Duration::from_millis(1))
+                },
+                false,
+                &std::sync::atomic::AtomicBool::new(false),
+                &SupervisorLooks {
+                    updated: &|| looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 5,
+                    answers: &|| true,
+                    change: &change,
+                },
+            )
+            .expect("loop");
+            assert_eq!(
+                installer.operations().contains(&"start"),
+                starts,
+                "a command that takes longer than {change_limit:?} hangs"
+            );
+        }
+    }
+
+    /// A daemon job that is started only by who has the turn.
+    struct StartsInTurn {
+        inner: Arc<InMemoryServiceInstaller>,
+        change: JobsLock,
+    }
+
+    impl ServiceInstaller for StartsInTurn {
+        fn install_and_enable(&self) -> Result<(), ServiceInstallError> {
+            self.inner.install_and_enable()
+        }
+        fn disable_and_uninstall(&self) -> Result<(), ServiceInstallError> {
+            self.inner.disable_and_uninstall()
+        }
+        fn start_daemon(&self) -> Result<(), ServiceInstallError> {
+            assert!(self.change.try_hold().is_none(), "a start with no turn");
+            self.inner.start_daemon()
+        }
+        fn stop_daemon(&self) -> Result<(), ServiceInstallError> {
+            self.inner.stop_daemon()
+        }
+        fn kill_daemon(&self) -> Result<(), ServiceInstallError> {
+            self.inner.kill_daemon()
+        }
+        fn status(&self) -> Result<ServiceStatus, ServiceInstallError> {
+            self.inner.status()
+        }
+        fn installed_environment(&self) -> Result<Vec<(String, String)>, ServiceInstallError> {
+            self.inner.installed_environment()
+        }
+        fn held_without_definition(&self) -> Result<bool, ServiceInstallError> {
+            self.inner.held_without_definition()
+        }
+    }
+
+    /// The tick of the supervisor, its start, and the commands of a person.
+    /// An install that works at that moment would take the job that they load
+    /// for the one that it replaces.
+    #[test]
+    fn each_start_of_the_daemon_has_its_turn() {
+        let daemon = fake_installer();
+        daemon.set_status_for_testing(ServiceStatus::Running);
+        let (_runtime, change) = own_lock();
+        let in_turn = Arc::new(StartsInTurn {
+            inner: daemon.clone(),
+            change: change.clone(),
+        });
+        let jobs = Jobs {
+            daemon: owned(in_turn, INSTALL),
+            supervisor: owned(fake_installer(), INSTALL),
+            change: change.clone(),
+        };
+        let settings = Arc::new(InMemoryAutoLaunchSettingStore::seeded(Some(true)));
+        let manager = DaemonLifecycleManager::new(jobs.daemon.clone(), settings);
+        let go_on = std::sync::atomic::AtomicBool::new(false);
+        let starts = || {
+            daemon
+                .operations()
+                .iter()
+                .filter(|op| **op == "start")
+                .count()
+        };
+        let now = Instant::now();
+
+        let older = || {
+            assert!(change.try_hold().is_none(), "asked with no turn");
+            Some("vapord/0.0.0-older".to_string())
+        };
+        let replace =
+            |limit| replace_an_older_daemon_in_turn(&manager, &jobs, &older, limit, &go_on);
+        assert!(replace(Duration::from_secs(60)).expect("replace"));
+        assert_eq!(starts(), 1);
+        for (command, status, at) in [
+            (ServiceCommand::Start, ServiceStatus::Stopped, 2),
+            (ServiceCommand::Restart, ServiceStatus::Running, 3),
+        ] {
+            daemon.set_status_for_testing(status);
+            dispatch_in_turn(command, &manager, &jobs, now).expect("a start");
+            assert_eq!(starts(), at, "{command:?}");
+        }
+        // The crash-loop guard can hold the start for a moment. The deadline
+        // only ends a run in which it never comes.
+        daemon.set_status_for_testing(ServiceStatus::Stopped);
+        let until = Instant::now() + Duration::from_secs(10);
+        check_loop(
+            &manager,
+            jobs.daemon.as_ref(),
+            SupervisorWatch::every(Duration::from_millis(1)),
+            false,
+            &go_on,
+            &SupervisorLooks {
+                updated: &|| starts() == 4 || Instant::now() >= until,
+                answers: &|| true,
+                change: &change,
+            },
+        )
+        .expect("loop");
+        assert_eq!(starts(), 4, "the tick");
+
+        // A command that works: the ones of a person say so, and a stop needs
+        // no turn. The supervisor goes on when that command hangs.
+        let _works = change.hold().expect("a command works");
+        for command in [
+            ServiceCommand::Start,
+            ServiceCommand::Restart,
+            ServiceCommand::Check,
+        ] {
+            let refused = dispatch_in_turn(command, &manager, &jobs, now).expect_err("busy");
+            assert!(refused.to_string().contains("another command"), "{refused}");
+        }
+        dispatch_in_turn(ServiceCommand::Status, &manager, &jobs, now).expect("status");
+        dispatch_in_turn(ServiceCommand::Stop, &manager, &jobs, now).expect("stop");
+        assert_eq!(starts(), 4);
+        daemon.set_status_for_testing(ServiceStatus::Running);
+        assert!(replace(Duration::ZERO).expect("it goes on"));
+        assert_eq!(starts(), 5);
+    }
+
+    /// The daemon answered, and a command replaced it. The next one is slow to
+    /// start, as with a large state database, and has the time of a start.
+    #[test]
+    fn the_check_loop_gives_the_daemon_after_a_change_the_time_of_a_start() {
+        let installer = fake_installer();
+        installer.set_status_for_testing(ServiceStatus::Running);
+        let settings = Arc::new(InMemoryAutoLaunchSettingStore::seeded(Some(true)));
+        let manager = DaemonLifecycleManager::new(installer.clone(), settings);
+        let (_runtime, change) = own_lock();
+        let command = std::cell::RefCell::new(None);
+        let looks = std::cell::Cell::new(0);
+        check_loop(
+            &manager,
+            installer.as_ref(),
+            SupervisorWatch {
+                look: Duration::from_millis(1),
+                silence_limit: Duration::from_millis(1),
+                ..SupervisorWatch::every(Duration::from_millis(1))
+            },
+            false,
+            &std::sync::atomic::AtomicBool::new(false),
+            &SupervisorLooks {
+                updated: &|| {
+                    looks.set(looks.get() + 1);
+                    match looks.get() {
+                        3 => *command.borrow_mut() = Some(change.hold().expect("a command")),
+                        6 => drop(command.borrow_mut().take()),
+                        _ => {}
+                    }
+                    looks.get() > 40
+                },
+                answers: &|| looks.get() < 3,
+                change: &change,
+            },
+        )
+        .expect("loop");
+        assert!(
+            !installer.operations().contains(&"kill"),
+            "it had no time to start"
+        );
+    }
+
     #[test]
     fn the_check_loop_ends_when_nothing_is_installed() {
         let installer = fake_installer();
@@ -2760,8 +3101,11 @@ mod tests {
             SupervisorWatch::every(Duration::from_secs(60)),
             false,
             &stop,
-            &|| false,
-            &|| true,
+            &SupervisorLooks {
+                updated: &|| false,
+                answers: &|| true,
+                change: &own_lock().1,
+            },
         )
         .expect("loop");
         assert_eq!(last, Some(DaemonHealthCheckOutcome::NotInstalled));
@@ -2782,8 +3126,11 @@ mod tests {
             SupervisorWatch::every(Duration::from_millis(1)),
             false,
             &stop,
-            &|| looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1,
-            &|| true,
+            &SupervisorLooks {
+                updated: &|| looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1,
+                answers: &|| true,
+                change: &own_lock().1,
+            },
         )
         .expect("loop");
         assert_eq!(last, Some(DaemonHealthCheckOutcome::Running));
@@ -2834,7 +3181,7 @@ mod tests {
             true,
             AutoLaunchDoor::Service,
             &doors.service,
-            Some("vapord/0.0.0-older"),
+            &|| Some("vapord/0.0.0-older".to_string()),
             Instant::now(),
         )
         .expect("install");
@@ -2843,6 +3190,53 @@ mod tests {
             vec!["install", "start", "stop", "start"]
         );
         assert_eq!(doors.supervisor.operations(), vec!["install", "start"]);
+    }
+
+    /// An app that starts and a command in a terminal can register the same
+    /// jobs at one moment. The second one takes its turn, and has nothing
+    /// left to do: it asks which build runs only then.
+    #[test]
+    fn two_installs_at_one_time_take_turns_and_the_second_finds_the_work_done() {
+        let doors = doors(None);
+        let jobs = doors.service.jobs.as_ref().expect("jobs");
+        let first = jobs.change.hold().expect("the first");
+        let load = configuration(r#"{"localRoot":"/tmp/a","cloudRoot":"/tmp/b"}"#).1;
+        let install = |running: Option<&'static str>| {
+            let running = || {
+                // Asked before the turn of this command, the answer could be
+                // the daemon that the other one replaces.
+                assert!(jobs.change.hold().is_err(), "asked with no lock");
+                running.map(str::to_string)
+            };
+            let door = AutoLaunchDoor::Service;
+            set_auto_launch(true, door, &doors.service, &running, Instant::now()).map(drop)
+        };
+        let uninstall = || {
+            let door = AutoLaunchDoor::Service;
+            set_auto_launch(false, door, &doors.service, &|| None, Instant::now()).map(drop)
+        };
+        let bootstrap = || {
+            let manager = &doors.service.manager;
+            bootstrap_with_supervisor(manager, jobs, &load, &|| None, Instant::now()).map(drop)
+        };
+        for refused in [install(None), uninstall(), bootstrap()] {
+            let error = refused.expect_err("two at one time");
+            assert!(error.to_string().contains("another command"), "{error}");
+        }
+        assert!(doors.daemon.operations().is_empty());
+        assert!(doors.supervisor.operations().is_empty());
+        drop(first);
+
+        install(None).expect("the first");
+        let done = (doors.daemon.operations(), doors.supervisor.operations());
+        let this_build: &'static str = this_build().leak();
+        install(Some(this_build)).expect("the second");
+        let after = (doors.daemon.operations(), doors.supervisor.operations());
+        assert!(
+            !after.0[done.0.len()..].contains(&"stop")
+                && !after.1[done.1.len()..].contains(&"stop"),
+            "the second one stopped what the first one started: {after:?}"
+        );
     }
 
     /// Auto-launch off with the daemon job still registered: the user
@@ -2856,12 +3250,17 @@ mod tests {
         let supervisor = fake_installer();
         let settings = Arc::new(InMemoryAutoLaunchSettingStore::seeded(Some(false)));
         let manager = DaemonLifecycleManager::new(installer.clone(), settings);
+        let (_runtime, change) = own_lock();
+        let jobs = Jobs {
+            daemon: owned(installer.clone(), INSTALL),
+            supervisor: owned(supervisor.clone(), INSTALL),
+            change,
+        };
         let outcome = bootstrap_with_supervisor(
             &manager,
-            installer.as_ref(),
-            supervisor.as_ref(),
+            &jobs,
             &configuration(r#"{"localRoot":"/tmp/a","cloudRoot":"/tmp/b"}"#).1,
-            None,
+            &|| None,
             Instant::now(),
         )
         .expect("bootstrap");
@@ -2909,12 +3308,17 @@ mod tests {
                 installer.clone(),
                 Arc::new(InMemoryAutoLaunchSettingStore::new()),
             );
+            let (_runtime, change) = own_lock();
+            let jobs = Jobs {
+                daemon: owned(installer.clone(), INSTALL),
+                supervisor: owned(supervisor.clone(), INSTALL),
+                change,
+            };
             let outcome = bootstrap_with_supervisor(
                 &manager,
-                installer.as_ref(),
-                supervisor.as_ref(),
+                &jobs,
                 &configuration(text).1,
-                None,
+                &|| None,
                 Instant::now(),
             )
             .expect("bootstrap");

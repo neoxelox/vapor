@@ -24,7 +24,7 @@ the macOS-specific app lifecycle and transport choices are recorded.
   daemon), expected lifecycle behavior (login startup, window close,
   reopen, quit), crash-loop coordination with `core/lifecycle`, and the
   bundle layout (`Contents/MacOS/Vapor`, `Contents/MacOS/vapord`,
-  `Contents/Helpers/vapor`).
+  `Contents/Helpers/vapor`, `Contents/Helpers/vapors`).
 - `ipc-transport.md`: macOS-specific IPC transport: default Unix
   domain socket under `<vapor_dir>/vapord.sock`, permissions, framing,
   optional NSXPC wrapping, shutdown semantics, and test harness.

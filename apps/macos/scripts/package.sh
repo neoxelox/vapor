@@ -210,6 +210,12 @@ if [[ ! -f "$cli_binary_path" ]]; then
   exit 1
 fi
 
+supervisor_binary_path="$ROOT_DIR/target/release/vapors"
+if [[ ! -f "$supervisor_binary_path" ]]; then
+  echo "[package] Expected supervisor binary missing at $supervisor_binary_path"
+  exit 1
+fi
+
 resource_bundle_path="$ROOT_DIR/apps/macos/.build/release/Vapor_VaporCore.bundle"
 if [[ ! -d "$resource_bundle_path" ]]; then
   echo "[package] Expected SwiftPM resource bundle missing at $resource_bundle_path"
@@ -243,14 +249,19 @@ chmod +x "$macos_dir/vapord"
 cp "$cli_binary_path" "$helpers_dir/vapor"
 chmod +x "$helpers_dir/vapor"
 
+# Next to the CLI, which becomes it.
+cp "$supervisor_binary_path" "$helpers_dir/vapors"
+chmod +x "$helpers_dir/vapors"
+
 assert_bundle_executable "$macos_dir/$EXECUTABLE_NAME" "app executable"
 assert_bundle_executable "$macos_dir/vapord" "daemon executable"
 assert_bundle_executable "$helpers_dir/vapor" "CLI executable"
+assert_bundle_executable "$helpers_dir/vapors" "supervisor executable"
 
 # A release binary holds no path of the checkout that built it: the
 # repository is public, and the path names the machine and its user.
 checkout_physical="$(cd "$ROOT_DIR" && pwd -P)"
-for binary in "$macos_dir/$EXECUTABLE_NAME" "$macos_dir/vapord" "$helpers_dir/vapor"; do
+for binary in "$macos_dir/$EXECUTABLE_NAME" "$macos_dir/vapord" "$helpers_dir/vapor" "$helpers_dir/vapors"; do
   for checkout in "$ROOT_DIR" "$checkout_physical"; do
     if LC_ALL=C grep -a -F -q "$checkout" "$binary"; then
       echo "[package] $binary holds the path of the checkout ($checkout)"
@@ -356,9 +367,9 @@ iconutil -c icns "$ICONSET_DIR" -o "$resources_dir/$icon_name.icns"
 } >"$resources_dir/Acknowledgments.txt"
 cp "$RUST_LIBRARY_NOTICES" "$resources_dir/$RUST_LIBRARY_NOTICES_NAME"
 
-# Inside-out signing: the daemon and the CLI are signed first, each with
-# its own invocation, then the app bundle, whose seal covers both. Apple
-# documents `--deep` as unsuitable for production signing.
+# Inside-out signing: the daemon, the CLI, and the supervisor are signed
+# first, each with its own invocation, then the app bundle, whose seal
+# covers them. Apple documents `--deep` as unsuitable for production signing.
 sign_args=(--force)
 if [[ -n "$VAPOR_SIGN_IDENTITY" ]]; then
   sign_args+=(--options runtime --timestamp --sign "$VAPOR_SIGN_IDENTITY")
@@ -368,6 +379,7 @@ fi
 
 codesign "${sign_args[@]}" "$macos_dir/vapord"
 codesign "${sign_args[@]}" "$helpers_dir/vapor"
+codesign "${sign_args[@]}" "$helpers_dir/vapors"
 codesign "${sign_args[@]}" "$app_bundle"
 
 plutil -lint "$info_plist"

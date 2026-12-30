@@ -222,7 +222,8 @@ backoff computed by `core/lifecycle::CrashLoopGuard`:
 - Task Scheduler: `RestartOnFailure` matching the guard.
 
 The one service that is kept alive by the OS is the supervisor
-(`vapor service check --loop`, descriptor `keep_alive: true`):
+(`vapor service check --loop`, which becomes the program `vapors`;
+descriptor `keep_alive: true`):
 `KeepAlive=true` on launchd, `Restart=always` with `RestartSec=5` on
 systemd. Every install registers it next to the daemon. It is the
 supervisor that applies the guard's backoff to the daemon, and the one

@@ -109,6 +109,7 @@ fn install(ctx: &mut Ctx) -> Result<(), Failure> {
         "Contents/MacOS/Vapor",
         "Contents/MacOS/vapord",
         "Contents/Helpers/vapor",
+        "Contents/Helpers/vapors",
     ] {
         ensure!(
             ctx.guest

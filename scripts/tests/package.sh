@@ -9,7 +9,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$ROOT_DIR/scripts/tests/cases.sh"
 explain_failures
 SCRIPTS="$ROOT_DIR/apps/macos/scripts"
-EXECUTABLES=(Contents/MacOS/Vapor Contents/MacOS/vapord Contents/Helpers/vapor)
+EXECUTABLES=(Contents/MacOS/Vapor Contents/MacOS/vapord Contents/Helpers/vapor Contents/Helpers/vapors)
 NOTICES=Contents/Resources/Acknowledgments.txt
 LIBRARY_NOTICES=Contents/Resources/Acknowledgments-RustStandardLibrary.html
 ICONS_PART="Phosphor (https://phosphoricons.com): the icons.\n\nCopyright (c) 2023 Phosphor Icons\n\nGoogle Drive is a trademark of Google Inc.\n\n"
@@ -59,11 +59,11 @@ no_entitlement_passes() {
   local app="$TEST_ROOT/plain/Vapor.app"
   make_app "$app"
   check "$SCRIPTS/verify-entitlements.sh" "$app"
-  expect 0 "3 executables"
+  expect 0 "4 executables"
 
   codesign --force --options runtime --sign - "$app/Contents/MacOS/vapord"
   check "$SCRIPTS/verify-entitlements.sh" "$app"
-  expect 0 "3 executables"
+  expect 0 "4 executables"
 }
 
 # In each executable, and in one that the bundle does not have today.
@@ -83,7 +83,7 @@ an_entitlement_fails() {
     codesign --force --sign - "$app/$executable"
   done
   check "$SCRIPTS/verify-entitlements.sh" "$app"
-  expect 0 "4 executables"
+  expect 0 "5 executables"
 }
 
 # What the check cannot read is not a pass.

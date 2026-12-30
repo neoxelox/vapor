@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sourced by the scripts that compile the `vapor` and `vapord` that ship
+# Sourced by the scripts that compile the `vapor`, `vapors`, and `vapord` that ship
 # (`scripts/rust/build.sh`, `apps/macos/scripts/package.sh`); not an
 # entrypoint.
 #
@@ -12,5 +12,5 @@ vapor_build_shipping_binaries() {
   vapor_heavy build \
     cargo build --manifest-path "$1/Cargo.toml" --locked --release \
     --package vapor-daemon --bin vapord \
-    --package vapor-cli --bin vapor
+    --package vapor-cli --bin vapor --bin vapors
 }

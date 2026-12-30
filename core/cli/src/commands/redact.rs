@@ -58,6 +58,7 @@ const STRUCTURAL_NAMES: &[&str] = &[
     constants::runtime::APP_LOG_FILE_NAME,
     constants::ipc::SOCKET_FILE_NAME,
     constants::runtime::LIFECYCLE_STATE_FILE_NAME,
+    constants::runtime::JOBS_LOCK_FILE_NAME,
     constants::runtime::TRASH_ENTRY_META_FILE_NAME,
     constants::filtering::GIT_IGNORE_FILE_NAME,
     constants::filtering::VAPOR_IGNORE_FILE_NAME,
@@ -77,6 +78,7 @@ const SENTENCE_ENDS: &[char] = &['.', '?', '!'];
 const BUILD_NAMES: &[&str] = &[
     constants::runtime::DAEMON_BINARY_NAME,
     constants::runtime::CLI_BINARY_NAME,
+    constants::runtime::SUPERVISOR_BINARY_NAME,
     "vapor-cli",
 ];
 

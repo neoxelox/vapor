@@ -14,7 +14,7 @@ use vapor_cli::RunOptions;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use vapor_cli::ServiceCommand;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use vapor_cli::commands::service as service_cmd;
+use vapor_cli::commands::{daemon_binary, service as service_cmd, supervisor};
 use vapor_cli::{
     commands::{
         auth as auth_cmd, check as check_cmd, cloud as cloud_cmd, config as config_cmd,
@@ -869,7 +869,7 @@ enum ServiceAction {
         #[arg(long = "loop")]
         keep_looping: bool,
         /// Seconds between checks with `--loop`.
-        #[arg(long, value_name = "SECONDS")]
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
         interval: Option<u64>,
         /// Print JSON.
         #[arg(long)]
@@ -1237,7 +1237,7 @@ impl init_cmd::InitHost for NativeInitHost {
             // service manager that is not reached, or that gives no
             // answer, reads as not installed: the install is what then
             // says what is wrong.
-            let installed = locate_daemon_binary()
+            let installed = daemon_binary::located()
                 .and_then(|daemon| service_cmd::native_service(daemon).ok())
                 .is_some_and(|service| {
                     service.jobs.as_ref().is_ok_and(|jobs| {
@@ -1265,14 +1265,14 @@ impl init_cmd::InitHost for NativeInitHost {
     fn install_service(&mut self, linger: Option<bool>) -> Result<Option<String>, String> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
-            let daemon = locate_daemon_binary()
+            let daemon = daemon_binary::located()
                 .ok_or_else(|| "vapord binary not found near the running CLI".to_string())?;
             let service = service_cmd::native_service(daemon).map_err(|e| e.to_string())?;
             let outcome = service_cmd::set_auto_launch(
                 true,
                 service_cmd::AutoLaunchDoor::Key,
                 &service,
-                running_daemon_build().as_deref(),
+                &ipc_cmd::running_daemon_build,
                 Instant::now(),
             )
             .map_err(|e| e.to_string())?;
@@ -1291,13 +1291,13 @@ impl init_cmd::InitHost for NativeInitHost {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             // Nothing is installed with no daemon binary.
-            let daemon = locate_daemon_binary().unwrap_or_default();
+            let daemon = daemon_binary::located().unwrap_or_default();
             let service = service_cmd::native_service(daemon).map_err(|e| e.to_string())?;
             let outcome = service_cmd::set_auto_launch(
                 false,
                 service_cmd::AutoLaunchDoor::Key,
                 &service,
-                None,
+                &|| None,
                 Instant::now(),
             )
             .map_err(|e| e.to_string())?;
@@ -2660,7 +2660,7 @@ fn dispatch_service(action: ServiceAction) -> Result<ExitCode, String> {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn dispatch_service(action: ServiceAction) -> Result<ExitCode, String> {
-    let mut check_loop: Option<Duration> = None;
+    let mut check_loop: Option<supervisor::LoopOptions> = None;
     #[cfg(target_os = "linux")]
     let mut linger_choice: Option<bool> = None;
     let (request, json) = match action {
@@ -2689,9 +2689,7 @@ fn dispatch_service(action: ServiceAction) -> Result<ExitCode, String> {
             interval,
         } => {
             if keep_looping {
-                check_loop = Some(Duration::from_secs(interval.unwrap_or(
-                    vapor_shared::constants::service::HEALTH_TICK_INTERVAL_SECONDS,
-                )));
+                check_loop = Some(supervisor::LoopOptions::new(interval, json));
             } else if interval.is_some() {
                 return Err("--interval only means something with --loop".to_string());
             }
@@ -2702,72 +2700,28 @@ fn dispatch_service(action: ServiceAction) -> Result<ExitCode, String> {
         }
     };
 
-    {
-        let daemon_binary = locate_daemon_binary().ok_or_else(|| {
-            "vapord binary not found near the running CLI; install via the macOS app or set PATH"
-                .to_string()
-        })?;
-        let service = service_cmd::native_service(daemon_binary).map_err(|e| e.to_string())?;
-        if let Some(interval) = check_loop {
-            // A supervisor that the service manager started always
-            // reaches it; one run by hand with another HOME has nothing
-            // to supervise.
-            let jobs = match &service.jobs {
-                Ok(jobs) => jobs,
-                Err(reason) => {
-                    eprintln!("vapor: {reason}");
-                    return Ok(ExitCode::SUCCESS);
-                }
-            };
-            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let flag = stop.clone();
-            vapor_platform::ProcessSupervisor::register_shutdown_handler(
-                &vapor_platform::NativeProcessSupervisor::new(),
-                move || flag.store(true, std::sync::atomic::Ordering::SeqCst),
-            )
-            .map_err(|e| e.to_string())?;
-            // A supervisor that starts after an update is the new
-            // build: a daemon of the old one still runs, and is replaced
-            // here. The supervisor of the old build ended itself when
-            // it saw its binary replaced, which is what started this one.
-            // An error here (a daemon slow to exit) does not end the
-            // supervisor: the replacement left the daemon meant to run,
-            // and the ticks below start it.
-            if let Err(error) = service_cmd::replace_daemon_of_another_build(
-                &service.manager,
-                jobs.daemon.as_ref(),
-                running_daemon_build().as_deref(),
-                Instant::now(),
-            ) {
-                eprintln!("vapor: warning: replacing the daemon of another build: {error}");
-            }
-            let binary = vapor_cli::commands::daemon_binary::cli_path();
-            let started_as = binary.as_deref().map(service_cmd::BinaryStamp::of);
-            let updated = || match (&binary, &started_as) {
-                (Some(path), Some(stamp)) => stamp.replaced_by(&service_cmd::BinaryStamp::of(path)),
-                _ => false,
-            };
-            service_cmd::check_loop(
-                &service.manager,
-                jobs.daemon.as_ref(),
-                service_cmd::SupervisorWatch::every(interval),
-                json,
-                &stop,
-                &updated,
-                &|| ipc_cmd::daemon_answers(),
-            )
-            .map_err(|e| e.to_string())?;
-            return Ok(ExitCode::SUCCESS);
+    if let Some(options) = check_loop {
+        let cli = daemon_binary::cli_path();
+        // Before the look at the program next to it: an install that brings
+        // another one from here on is seen.
+        let programs = cli.as_deref().map(supervisor::Programs::of);
+        if let Some(cli) = &cli {
+            supervisor::become_supervisor(cli, options);
         }
+        return supervisor::run(programs, options);
+    }
+
+    {
+        let daemon_binary = daemon_binary::for_a_service()?;
+        let service = service_cmd::native_service(daemon_binary).map_err(|e| e.to_string())?;
         let now = Instant::now();
         let outcome = match request {
             ServiceRequest::AutoLaunch { wanted } => {
-                let running_build = if wanted { running_daemon_build() } else { None };
                 let result = service_cmd::set_auto_launch(
                     wanted,
                     service_cmd::AutoLaunchDoor::Service,
                     &service,
-                    running_build.as_deref(),
+                    &ipc_cmd::running_daemon_build,
                     now,
                 )
                 .map_err(|e| e.to_string())?;
@@ -2811,19 +2765,17 @@ fn dispatch_service(action: ServiceAction) -> Result<ExitCode, String> {
                 let jobs = service.reached().map_err(|e| e.to_string())?;
                 service_cmd::bootstrap_with_supervisor(
                     &service.manager,
-                    jobs.daemon.as_ref(),
-                    jobs.supervisor.as_ref(),
+                    jobs,
                     &vapor_shared::config::load_from(&resolve_configuration_path()),
-                    running_daemon_build().as_deref(),
+                    &ipc_cmd::running_daemon_build,
                     now,
                 )
                 .map_err(|e| e.to_string())?
             }
             ServiceRequest::Command(command) => {
                 let jobs = service.reached().map_err(|e| e.to_string())?;
-                let outcome =
-                    service_cmd::dispatch(command, &service.manager, jobs.daemon.as_ref(), now)
-                        .map_err(|e| e.to_string())?;
+                let outcome = service_cmd::dispatch_in_turn(command, &service.manager, jobs, now)
+                    .map_err(|e| e.to_string())?;
                 if let service_cmd::ServiceCommandOutcome::Action(result) = &outcome {
                     service_cmd::confirm_started(command, result, &daemon_answers_within)?;
                 }
@@ -2876,7 +2828,7 @@ fn set_auto_launch_key(path: &std::path::Path, value: &str) -> Result<ExitCode, 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let _ = path;
-        let daemon = match locate_daemon_binary() {
+        let daemon = match daemon_binary::located() {
             Some(daemon) => daemon,
             None if wanted => {
                 return Err(
@@ -2888,12 +2840,11 @@ fn set_auto_launch_key(path: &std::path::Path, value: &str) -> Result<ExitCode, 
             None => PathBuf::new(),
         };
         let service = service_cmd::native_service(daemon).map_err(|e| e.to_string())?;
-        let running_build = if wanted { running_daemon_build() } else { None };
         let outcome = service_cmd::set_auto_launch(
             wanted,
             service_cmd::AutoLaunchDoor::Key,
             &service,
-            running_build.as_deref(),
+            &ipc_cmd::running_daemon_build,
             Instant::now(),
         )
         .map_err(|e| e.to_string())?;
@@ -2945,20 +2896,6 @@ fn daemon_answers_within(wait: Duration) -> bool {
     }
 }
 
-/// The build of the daemon that answers on the socket, or `None` when
-/// none answers. A daemon that refuses the handshake speaks another IPC
-/// version, so it is another build too.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn running_daemon_build() -> Option<String> {
-    match ipc_cmd::status() {
-        Ok(status) => Some(status.daemon),
-        Err(vapor_cli::commands::IpcCliError::Client(
-            vapor_ipc::ClientError::IncompatibleVersion(_),
-        )) => Some("another IPC version".to_string()),
-        Err(_) => None,
-    }
-}
-
 /// What to tell the user about lingering after an install, when there
 /// is something to tell.
 #[cfg(target_os = "linux")]
@@ -2973,18 +2910,4 @@ fn linger_note(outcome: &service_cmd::LingerOutcome) -> Option<String> {
              you log out. An administrator can turn it on: sudo loginctl enable-linger $USER"
         )),
     }
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn locate_daemon_binary() -> Option<PathBuf> {
-    use vapor_cli::commands::daemon_binary::{self, DaemonBinarySource};
-    let daemon = daemon_binary::locate()?;
-    if daemon.source == DaemonBinarySource::SearchPath {
-        eprintln!(
-            "vapor: warning: using vapord from PATH ({}) instead of a sibling of this \
-             binary; the service definition will pin this path.",
-            daemon.path.display()
-        );
-    }
-    Some(daemon.path)
 }

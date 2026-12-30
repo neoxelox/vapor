@@ -28,13 +28,14 @@ fail() {
 
 [[ -f "$PACKAGE" ]] || fail "no installer at $PACKAGE"
 
-# The three executables, and the licence notices of the work of other
+# The four executables, and the licence notices of the work of other
 # projects in the app.
 payload="$(pkgutil --payload-files "$PACKAGE")"
 for file in \
   ./Applications/Vapor.app/Contents/MacOS/Vapor \
   ./Applications/Vapor.app/Contents/MacOS/vapord \
   ./Applications/Vapor.app/Contents/Helpers/vapor \
+  ./Applications/Vapor.app/Contents/Helpers/vapors \
   ./Applications/Vapor.app/Contents/Resources/Acknowledgments.txt \
   ./Applications/Vapor.app/Contents/Resources/Acknowledgments-RustStandardLibrary.html; do
   grep -qxF "$file" <<<"$payload" || fail "the installer does not hold $file"
@@ -98,7 +99,7 @@ sudo installer -pkg "$PACKAGE" -target /
 
 app="/Applications/Vapor.app"
 link="/usr/local/bin/vapor"
-for executable in "$app/Contents/MacOS/Vapor" "$app/Contents/MacOS/vapord" "$app/Contents/Helpers/vapor"; do
+for executable in "$app/Contents/MacOS/Vapor" "$app/Contents/MacOS/vapord" "$app/Contents/Helpers/vapor" "$app/Contents/Helpers/vapors"; do
   [[ -x "$executable" ]] || fail "the install left no $executable"
 done
 [[ -L "$link" ]] || fail "the install left no link at $link"

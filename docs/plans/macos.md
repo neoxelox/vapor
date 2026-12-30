@@ -22,13 +22,14 @@ or durable state in Swift.
 - Latest macOS target only (`26.0`).
 - Distribution is script-first and CI-runnable; Xcode project/workspace is an
   optional debugging convenience, never the release source of truth.
-- `Vapor.app` is the single distributable package and must embed three
+- `Vapor.app` is the single distributable package and must embed four
   executables:
   - `Contents/MacOS/Vapor` (app)
   - `Contents/MacOS/vapord` (daemon)
   - `Contents/Helpers/vapor` (CLI: kept out of `Contents/MacOS/`
     because the default macOS filesystem is case-insensitive and
     `vapor` would collide with `Vapor`)
+  - `Contents/Helpers/vapors` (supervisor)
 - Runtime daemon launch targets the bundled binary only
   (`Contents/MacOS/vapord`; the bundled CLI resolves it first as a
   sibling, then at `../MacOS/vapord`), never a global install path.
@@ -148,11 +149,11 @@ Xcode archive flow.
 Ordered steps:
 
 1. Build release binary via SwiftPM.
-2. Build `vapord` and `vapor` release binaries via `cargo`.
+2. Build the `vapord`, `vapor`, and `vapors` release binaries via `cargo`.
 3. Create `dist/Vapor.app/Contents/{MacOS,Helpers,Resources}`.
-4. Copy `Vapor` and `vapord` into `Contents/MacOS/` and `vapor` into
-   `Contents/Helpers/`; set execute permissions; assert all three exist
-   and are executable.
+4. Copy `Vapor` and `vapord` into `Contents/MacOS/`, and `vapor` and
+   `vapors` into `Contents/Helpers/`; set execute permissions; assert all
+   four exist and are executable.
 5. Generate `Info.plist` with bundle metadata (`CFBundleShortVersionString`
    from root `VERSION`; `CFBundleVersion` from an Apple-valid mapping;
    `VaporVersion` + `VaporGitCommit` for provenance;
@@ -202,7 +203,7 @@ in the script (`AGENTS.md` §2.2). Environment inputs:
 
 Full policy in `docs/operations/macos/distribution-trust-chain.md`.
 
-- Code signing (Developer ID Application) for all three executables,
+- Code signing (Developer ID Application) for all four executables,
   and (Developer ID Installer) for the installer.
 - Hardened runtime enabled for distributable binaries.
 - Notarization + staple required for release artifacts.
@@ -237,8 +238,8 @@ Full policy in `docs/operations/macos/distribution-trust-chain.md`.
 - Window-close vs menubar-quit vs daemon-stop semantics pass automated
   logic coverage (see §4) via `AppLifecycleCoordinator` state transitions.
 - `dist/Vapor.app` always embeds `Contents/MacOS/Vapor`,
-  `Contents/MacOS/vapord`, and `Contents/Helpers/vapor`; runtime launch
-  resolves the bundled binaries only.
+  `Contents/MacOS/vapord`, `Contents/Helpers/vapor`, and
+  `Contents/Helpers/vapors`; runtime launch resolves the bundled binaries only.
 - Signed + notarized path works end-to-end when credentials are supplied.
 - `AGENTS.md` invariants for throttle discipline, durability, and low-impact
   goals are preserved: validated via the core runtime's platform-native

@@ -20,9 +20,9 @@ use crate::guest::{Guest, Session, guest_results, guest_stage};
 use crate::places::Place;
 use crate::runner::{self, Paths};
 
-/// The harness and the two binaries that it runs. `scripts/vm.sh` builds
+/// The harness and the binaries that it runs. `scripts/vm.sh` builds
 /// them and the stage has them for the guests.
-pub const BINARIES: [&str; 3] = ["vapor-e2e", "vapor", "vapord"];
+pub const BINARIES: [&str; 4] = ["vapor-e2e", "vapor", "vapors", "vapord"];
 
 /// The folder of the stage, next to the binaries, with the states that the
 /// published versions left.
