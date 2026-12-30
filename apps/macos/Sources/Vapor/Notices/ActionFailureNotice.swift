@@ -10,18 +10,36 @@ struct ActionFailureNotice: View {
   let actions: [ShellAction]
   /// `nil` for a control of the whole install.
   var profile: String?
+  /// No card is around it.
+  var standsAlone = false
 
   var body: some View {
-    if let failure = viewModel.state.actionFailure, actions.contains(failure.action),
-      failure.profileId == profile
-    {
-      ActionFailureText(viewModel: viewModel, failure: failure)
+    if let failure = viewModel.failure(of: actions, profile: profile) {
+      if standsAlone {
+        ActionFailureBanner(viewModel: viewModel, failure: failure)
+      } else {
+        ActionFailureText(viewModel: viewModel, failure: failure)
+      }
     }
   }
 }
 
-/// What did not happen, and why. The sign has the colour, because small
-/// text in it is hard to read.
+/// The same on a card of its own, for a place with no card around it: a loose
+/// line on a page looks like a fault of the page.
+struct ActionFailureBanner: View {
+  let viewModel: AppShellViewModel
+  let failure: ActionFailure
+
+  var body: some View {
+    HomeNote(
+      icon: .warning,
+      text: viewModel.localized(failure.action.failureLocalizationKey, failure.reason),
+      identifier: AccessibilityID.Notice.actionFailure)
+  }
+}
+
+/// What did not happen, and why, on the card of its control. The sign has the
+/// colour, because small text in it is hard to read.
 struct ActionFailureText: View {
   let viewModel: AppShellViewModel
   let failure: ActionFailure

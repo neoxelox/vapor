@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use vapor_e2e::wait::{wait_for, wait_until};
+use vapor_e2e::wait::{hold_for, wait_for, wait_until};
 use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 
@@ -17,6 +17,7 @@ use crate::scenario::{
     CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, NOTICE_ACTION_FAILURE, PROCESS_TIMEOUT,
     READ_TIMEOUT, STATUS_TIMEOUT, Scenario, Start, as_paragraph,
 };
+use crate::scenarios::finder;
 use crate::scenarios::window::{select_profile, wait_a_profile};
 
 const SIDEBAR_TRASH: &str = "id=sidebar.trash";
@@ -107,6 +108,13 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "in push-only, Restore puts an item of the cloud folder in the local folder and says so, and the mirror sends it; in pull-only no row has a Restore, one line says why, and Empty asks about the trash of this Mac alone and leaves the one of the cloud folder",
             guest: GuestKind::Shared(Start::Profile),
             run: trash_of_a_mirror,
+        },
+        Scenario {
+            id: "V206",
+            name: "trash-in-the-finder",
+            proves: "a click on a row of Trash opens the folder of the item in the Finder with the item selected, and so does the arrow of the row, for an item of this Mac and for one of the cloud folder; the look changes nothing in the list, and Restore opens no folder",
+            guest: GuestKind::Shared(Start::Profile),
+            run: trash_in_the_finder,
         },
     ]
 }
@@ -533,6 +541,86 @@ fn empty_the_trash_of_this_mac(ctx: &Ctx) -> Result<(), Failure> {
     ctx.app().click(EMPTY, Some(MAIN_WINDOW))?;
     wait_question(ctx, DEVICE, 1)?;
     answer(ctx, CONFIRM_EMPTY)
+}
+
+fn trash_in_the_finder(ctx: &mut Ctx) -> Result<(), Failure> {
+    sync_file(ctx, &DEFAULT, "shopping.txt", "bread and milk")?;
+    sync_file(ctx, &DEFAULT, "errands.txt", "post office")?;
+    sync_file(ctx, &DEFAULT, "recipes.txt", "soup")?;
+    let here = delete(ctx, &DEFAULT, "shopping.txt", DEVICE)?;
+    let there = delete(ctx, &DEFAULT, "errands.txt", CLOUD)?;
+    // It keeps the folder of `there` in the trash after a restore.
+    delete(ctx, &DEFAULT, "recipes.txt", CLOUD)?;
+    let folders = [folder_of(&here), folder_of(&there)];
+    let result = rows_open_the_finder(ctx, &here, &there);
+    if result.is_err() {
+        // The cleanup closes the windows that show the failure.
+        let _ = ctx.shot("at-the-failure");
+    }
+    let cleaned = finder::close(ctx, &folders);
+    finder::verdict(ctx, result, cleaned)
+}
+
+/// The name of the folder that an item of the trash is in.
+fn folder_of(item: &Value) -> &str {
+    text(item, "storedAt")
+        .rsplit('/')
+        .nth(1)
+        .unwrap_or_default()
+}
+
+fn rows_open_the_finder(ctx: &mut Ctx, here: &Value, there: &Value) -> Result<(), Failure> {
+    open_trash(ctx)?;
+    wait_row(ctx, here)?;
+    wait_row(ctx, there)?;
+    ctx.shot("rows")?;
+    let listed = items(ctx, &DEFAULT)?;
+    for (item, part) in [
+        (here, "name"),
+        (here, "show"),
+        (there, "name"),
+        (there, "show"),
+    ] {
+        let folder = folder_of(item);
+        let file = text(item, "storedAt")
+            .rsplit('/')
+            .next()
+            .unwrap_or_default();
+        ctx.open_main_window()?;
+        ctx.app().click(&row(part, item), Some(MAIN_WINDOW))?;
+        wait_until(
+            PROCESS_TIMEOUT,
+            &format!("a Finder window on `{folder}` after a click on the {part}"),
+            || finder::has_a_window(ctx, &[folder]) == Some(true),
+        )?;
+        if part == "name" {
+            ctx.shot("the-item-in-the-finder")?;
+        }
+        finder::expect_selected(ctx, file)?;
+        finder::close(ctx, &[folder])?;
+    }
+    // The Finder writes this file when it wants to, so the scenario does it.
+    ctx.guest.sh_ok(&format!(
+        "echo a-view > \"$(dirname '{}')/.DS_Store\"",
+        text(there, "storedAt")
+    ))?;
+    ensure!(
+        items(ctx, &DEFAULT)? == listed,
+        "the look into the trash changed what it lists"
+    );
+
+    // Restore is a button in the row, and opens no folder.
+    // The Finder shows the folder of the item, or the one it went back to.
+    let folders = [folder_of(there), finder::title_of(CLOUD_ROOT)];
+    ctx.open_main_window()?;
+    restore(ctx, there)?;
+    ctx.app()
+        .wait_gone(&row("name", there), Some(MAIN_WINDOW))?;
+    hold_for(
+        Duration::from_secs(3),
+        "the Finder has no window after a Restore",
+        || finder::has_a_window(ctx, &folders) == Some(false),
+    )
 }
 
 fn trash_with_no_daemon(ctx: &mut Ctx) -> Result<(), Failure> {

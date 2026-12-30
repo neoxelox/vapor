@@ -209,6 +209,7 @@ public enum AccessibilityID {
 
     public static func name(_ entry: String) -> String { "trash.name.\(entry)" }
     public static func facts(_ entry: String) -> String { "trash.facts.\(entry)" }
+    public static func show(_ entry: String) -> String { "trash.show.\(entry)" }
     public static func restore(_ entry: String) -> String { "trash.restore.\(entry)" }
   }
 

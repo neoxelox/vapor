@@ -177,7 +177,8 @@ the daemon opened, so there is one, and it never answers by itself.
 `trash list --json` gives four lists. `entries` has the items, newest
 first. Each one has `restoresTo`, the path that a restore puts it at
 while that path is free, or `null` and a `refusal`, the code with
-which a restore of it refuses. `places` has one row for each profile
+which a restore of it refuses. `storedAt` is where the item is in the
+trash. `places` has one row for each profile
 and place (`device` or `cloud`) that holds an item: `count`,
 `sizeBytes`, a `mark`, which changes when the set of items changes,
 and a `refusal` when `empty` does not remove it. `unread` has one row

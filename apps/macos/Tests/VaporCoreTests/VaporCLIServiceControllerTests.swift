@@ -660,11 +660,12 @@ func trashListingDecodesTheListOfTheCLI() throws {
           {"profileId": "default", "location": "device", "id": "1700000000000-0001",
            "originalPath": "/r/Photos 2025", "kind": "directory", "reason": "cloud-delete",
            "discardedAtMs": 1700000000000, "sizeBytes": 12,
-           "restoresTo": "/r/Photos 2025", "refusal": null},
+           "restoresTo": "/r/Photos 2025", "refusal": null,
+           "storedAt": "/t/default/1700000000000-0001/Photos 2025"},
           {"profileId": "work", "location": "cloud", "id": "2023-11-14/docs/a.txt",
            "originalPath": "/c/docs/a.txt", "kind": "file", "reason": "",
            "discardedAtMs": 1699920000000, "sizeBytes": 5,
-           "restoresTo": null, "refusal": "trash-pull-only"}
+           "restoresTo": null, "refusal": "trash-pull-only", "storedAt": null}
         ],
         "places": [
           {"profileId": "default", "location": "device", "count": 1, "sizeBytes": 12,
@@ -703,7 +704,8 @@ func trashListingDecodesTheListOfTheCLI() throws {
           profileId: "default", location: .device, entry: "1700000000000-0001"),
         originalPath: "/r/Photos 2025", restoresTo: "/r/Photos 2025", isFolder: true,
         reason: "cloud-delete",
-        removedAtMs: 1_700_000_000_000, sizeBytes: 12),
+        removedAtMs: 1_700_000_000_000, sizeBytes: 12,
+        storedAt: "/t/default/1700000000000-0001/Photos 2025"),
       TrashItem(
         id: TrashItem.ID(profileId: "work", location: .cloud, entry: "2023-11-14/docs/a.txt"),
         originalPath: "/c/docs/a.txt", restoresTo: nil, refusal: "trash-pull-only",

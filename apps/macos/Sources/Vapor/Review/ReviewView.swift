@@ -70,7 +70,7 @@ struct ReviewView: View {
       // cards. In one lazy stack with the lines, SwiftUI keeps such a card
       // when a sheet closes at that moment.
       VStack(spacing: Design.Space.medium) {
-        ForEach(refused) { ActionFailureText(viewModel: viewModel, failure: $0.failure) }
+        ForEach(refused) { ActionFailureBanner(viewModel: viewModel, failure: $0.failure) }
         LazyVStack(spacing: Design.Space.medium) {
           ForEach(questions) { question in
             QuestionCard(viewModel: viewModel, question: question)

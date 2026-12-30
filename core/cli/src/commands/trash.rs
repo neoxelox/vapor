@@ -65,6 +65,10 @@ pub struct TrashEntryJson {
     pub restores_to: Option<PathBuf>,
     /// The code with which a restore of the item refuses.
     pub refusal: Option<&'static str>,
+    /// Where the item is in the trash. `None` when it left the trash after
+    /// the list.
+    #[serde(serialize_with = "lossy_or_none")]
+    pub stored_at: Option<PathBuf>,
 }
 
 /// What the trash of one profile in one place holds.
@@ -337,7 +341,7 @@ impl Rules {
     }
 }
 
-fn to_json(entry: TrashEntry, rules: &Rules) -> TrashEntryJson {
+fn to_json(entry: TrashEntry, stored_at: Option<PathBuf>, rules: &Rules) -> TrashEntryJson {
     let restores_to = rules.restores_to(&entry.profile_id, Location::Device, &entry.original_path);
     TrashEntryJson {
         refusal: restores_to.as_ref().err().map(Held::code),
@@ -350,6 +354,7 @@ fn to_json(entry: TrashEntry, rules: &Rules) -> TrashEntryJson {
         reason: entry.reason,
         discarded_at_ms: entry.discarded_at_ms,
         size_bytes: entry.size_bytes,
+        stored_at,
     }
 }
 
@@ -359,6 +364,16 @@ pub struct TrashFolder {
     pub location: Location,
     #[serde(serialize_with = "lossy")]
     pub path: PathBuf,
+}
+
+fn lossy_or_none<S: serde::Serializer>(
+    path: &Option<PathBuf>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match path {
+        Some(path) => lossy(path, serializer),
+        None => serializer.serialize_none(),
+    }
 }
 
 /// A path as JSON can hold it, whatever its bytes are.
@@ -507,6 +522,7 @@ impl CloudTrashOf {
             reason: String::new(),
             discarded_at_ms: entry.discarded_at_ms,
             size_bytes: entry.size_bytes,
+            stored_at: Some(entry.stored_at),
         }
     }
 }
@@ -808,25 +824,28 @@ pub fn list_trash(
         let look = device_trashes(config, trash_root, device_id, state_directory, None);
         report.unread.extend(look.unread);
         // The folders of one profile are one place.
-        let mut places: BTreeMap<String, Vec<TrashEntry>> = BTreeMap::new();
-        for trash in look.trashes {
-            places
-                .entry(trash.profile_id)
-                .or_default()
-                .extend(trash.entries);
+        let mut places: BTreeMap<String, Vec<(TrashEntry, Option<PathBuf>)>> = BTreeMap::new();
+        for held in look.trashes {
+            let place = places.entry(held.profile_id).or_default();
+            for entry in held.entries {
+                let stored_at = held.trash.stored_at(&entry);
+                place.push((entry, stored_at));
+            }
         }
         for (profile_id, entries) in places {
             report.places.push(TrashPlaceJson {
                 profile_id,
                 location: Location::Device,
                 count: entries.len(),
-                size_bytes: entries.iter().map(|entry| entry.size_bytes).sum(),
-                mark: mark_of_entries(entries.iter()),
+                size_bytes: entries.iter().map(|(entry, _)| entry.size_bytes).sum(),
+                mark: mark_of_entries(entries.iter().map(|(entry, _)| entry)),
                 refusal: None,
             });
-            report
-                .entries
-                .extend(entries.into_iter().map(|entry| to_json(entry, &rules)));
+            report.entries.extend(
+                entries
+                    .into_iter()
+                    .map(|(entry, stored_at)| to_json(entry, stored_at, &rules)),
+            );
         }
     }
     if location != Some(Location::Device) {
@@ -2780,6 +2799,7 @@ mod tests {
                 size_bytes: 12,
                 restores_to: Some(PathBuf::from("/r/notes.txt")),
                 refusal: None,
+                stored_at: Some(PathBuf::from("/t/default/1700000000000-0001/notes.txt")),
             }],
             places: vec![TrashPlaceJson {
                 profile_id: "default".into(),
@@ -2813,7 +2833,8 @@ mod tests {
       "discardedAtMs": 1700000000000,
       "sizeBytes": 12,
       "restoresTo": "/r/notes.txt",
-      "refusal": null
+      "refusal": null,
+      "storedAt": "/t/default/1700000000000-0001/notes.txt"
     }
   ],
   "places": [
@@ -2844,6 +2865,22 @@ mod tests {
             serde_json::to_string(&UnreadCode::Unreadable).expect("serialize"),
             r#""unreadable""#
         );
+    }
+
+    /// The app shows an item there in the Finder.
+    #[test]
+    fn a_list_says_where_each_item_lies() {
+        let disks = DiskProfiles::new(&["disk"]);
+        disks.discarded("disk", "2026-12-06/docs/a.txt", b"in the cloud folder");
+        disks.discarded_on_device("disk", b"on this device");
+        let mut held: Vec<_> = disks
+            .report(None)
+            .entries
+            .into_iter()
+            .map(|entry| std::fs::read(entry.stored_at.expect("a place")).expect("the item"))
+            .collect();
+        held.sort();
+        assert_eq!(held, [&b"in the cloud folder"[..], b"on this device"]);
     }
 
     #[test]
@@ -2889,6 +2926,7 @@ mod tests {
                     size_bytes: 3 * 1024 * 1024,
                     restores_to: Some(PathBuf::from("/r/big.bin")),
                     refusal: None,
+                    stored_at: None,
                 },
                 TrashEntryJson {
                     profile_id: "disk".into(),
@@ -2901,6 +2939,7 @@ mod tests {
                     size_bytes: 1,
                     restores_to: None,
                     refusal: Some(codes::REFUSED_PULL_ONLY),
+                    stored_at: None,
                 },
             ],
             ..TrashListReport::default()

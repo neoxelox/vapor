@@ -234,16 +234,19 @@ extension AppShellViewModel {
     }
   }
 
-  /// The failure of an action that was for the whole install, or for
-  /// `profile`.
   private func failureSentence(
     of actions: [ShellAction], profile: SyncProfile.ID? = nil
   ) -> String? {
-    guard let failure = state.actionFailure, actions.contains(failure.action),
-      failure.profileId == profile
-    else {
-      return nil
+    failure(of: actions, profile: profile).map {
+      localized($0.action.failureLocalizationKey, $0.reason)
     }
-    return localized(failure.action.failureLocalizationKey, failure.reason)
+  }
+
+  /// The failure of an action that was for the whole install, or for
+  /// `profile`.
+  public func failure(of actions: [ShellAction], profile: SyncProfile.ID?) -> ActionFailure? {
+    state.actionFailure.flatMap {
+      actions.contains($0.action) && $0.profileId == profile ? $0 : nil
+    }
   }
 }
