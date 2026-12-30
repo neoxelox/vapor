@@ -36,8 +36,13 @@ struct PerformancePage: View {
           }
         }
         SwitchRow(
-          title: viewModel.localized("settings_idle_boost"),
+          title: viewModel.localized("settings_idle_boost"), isNextToCaptions: true,
           identifier: AccessibilityID.Settings.idleBoost, isOn: idleBoostBinding)
+        SwitchRow(
+          title: viewModel.localized("settings_keep_awake"),
+          caption: viewModel.localized("settings_keep_awake_detail"),
+          captionID: AccessibilityID.Settings.keepAwakeDetail,
+          identifier: AccessibilityID.Settings.keepAwake, isOn: keepAwakeBinding)
       }
       ActionFailureNotice(viewModel: viewModel, actions: [.limits])
     }
@@ -61,6 +66,12 @@ struct PerformancePage: View {
     Binding(
       get: { viewModel.limitSettings.usesIdleBoost },
       set: { viewModel.setUsesIdleBoost($0) })
+  }
+
+  private var keepAwakeBinding: Binding<Bool> {
+    Binding(
+      get: { viewModel.limitSettings.keepsAwake },
+      set: { viewModel.setKeepsAwake($0) })
   }
 }
 

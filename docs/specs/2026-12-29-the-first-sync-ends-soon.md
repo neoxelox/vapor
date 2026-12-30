@@ -1,8 +1,9 @@
 # The first sync ends soon
 
-Status: the device stays awake (D1 to D8) and the speed (D9 to D14) are built
-in the daemon and the CLI. The switches in the app and the question of the
-setup are open: `docs/tasks/macos.md` M3-43.
+Status: the device stays awake (D1 to D8) is built in the daemon, the CLI, and
+the Mac app. The speed (D9 to D14) is built in the daemon and the CLI. Its
+switch in the app, the button on Home, and the question of the setup are open:
+`docs/tasks/macos.md` M3-43.
 
 ## Goal
 

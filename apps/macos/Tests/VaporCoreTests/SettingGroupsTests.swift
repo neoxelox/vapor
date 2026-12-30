@@ -67,14 +67,18 @@ func theGroupsShowWhatTheFileHoldsAndTheDefaultsForWhatItDoesNot() {
   #expect(defaults.isEnabled == VaporConstants.TrashSettings.defaultEnabled)
   #expect(defaults.retentionDays == VaporConstants.TrashSettings.defaultRetentionDays)
 
-  let limits = LimitSettings(
-    limits: .object(["cpuPercent": .integer(40), "memoryPercent": .string("much")]),
-    idleBoost: .object(["enabled": .bool(false)]))
+  let limits = LimitSettings(file: [
+    "resourceLimits": .object(["cpuPercent": .integer(40), "memoryPercent": .string("much")]),
+    "idleBoost": .object(["enabled": .bool(false)]),
+    "keepAwake": .bool(false),
+  ])
   #expect(limits.cpuPercent == 40)
   #expect(limits.memoryPercent == VaporConstants.ResourceLimits.defaultMemoryPercent)
   #expect(limits.bandwidthPercent == VaporConstants.ResourceLimits.defaultBandwidthPercent)
   #expect(limits.concurrentTransfers == nil, "no value is automatic")
   #expect(!limits.usesIdleBoost)
+  #expect(!limits.keepsAwake)
+  #expect(LimitSettings(file: ["keepAwake": .string("no")]).keepsAwake, "no switch is the default")
 }
 
 @Test

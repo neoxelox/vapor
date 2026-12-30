@@ -243,8 +243,8 @@ public struct TrashSettings: Equatable, Sendable {
   }
 }
 
-/// The top-level `resourceLimits` group of `vapor.json` and the switch of
-/// the `idleBoost` group, as the file holds them.
+/// What `vapor.json` says about the use of this Mac: the group
+/// `resourceLimits`, the switch of the group `idleBoost`, and `keepAwake`.
 public struct LimitSettings: Equatable, Sendable {
   public var cpuPercent: Int
   public var memoryPercent: Int
@@ -254,8 +254,12 @@ public struct LimitSettings: Equatable, Sendable {
   public var usesIdleBoost: Bool
   /// The share of the processor while nobody uses this Mac.
   public var awayCpuPercent: Int
+  public var keepsAwake: Bool
 
-  public init(limits: JSONValue?, idleBoost: JSONValue?) {
+  /// `file` holds the top-level keys.
+  public init(file: [String: JSONValue]) {
+    let limits = file[VaporConstants.ConfigKeys.resourceLimits]
+    let idleBoost = file[VaporConstants.ConfigKeys.idleBoost]
     let keys = VaporConstants.ResourceLimits.self
     cpuPercent = limits.integer(keys.cpuPercent) ?? keys.defaultCpuPercent
     memoryPercent = limits.integer(keys.memoryPercent) ?? keys.defaultMemoryPercent
@@ -266,6 +270,11 @@ public struct LimitSettings: Equatable, Sendable {
     awayCpuPercent =
       idleBoost.integer(VaporConstants.IdleBoost.cpuPercent)
       ?? VaporConstants.IdleBoost.defaultCpuPercent
+    if case .bool(let isOn) = file[VaporConstants.ConfigKeys.keepAwake] {
+      keepsAwake = isOn
+    } else {
+      keepsAwake = VaporConstants.Defaults.keepAwake
+    }
   }
 }
 

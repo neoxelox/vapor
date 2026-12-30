@@ -1217,6 +1217,20 @@ func aLimitStaysInTheRangeThatTheDaemonTakes() async throws {
 
 @MainActor
 @Test
+func theAwakeSwitchWritesItsKeyAndNoOther() async throws {
+  let app = try AppFixture(vaporJSON: #"{"language": "en", "resourceLimits": {"cpuPercent": 20}}"#)
+  #expect(app.viewModel.limitSettings.keepsAwake)
+
+  app.viewModel.setKeepsAwake(true)
+  #expect(try app.writtenKeys() == ["language", "resourceLimits"], "nothing changed")
+  app.viewModel.setKeepsAwake(false)
+  #expect(!app.viewModel.limitSettings.keepsAwake)
+  #expect(app.viewModel.limitSettings.cpuPercent == 20)
+  #expect(try app.writtenKeys() == ["keepAwake", "language", "resourceLimits"])
+}
+
+@MainActor
+@Test
 func theWindowShowsWhatACommandWroteWhileTheAppRan() async throws {
   let app = try AppFixture()
   try app.writeConfiguration(#"{"trash": {"retentionDays": 14}}"#)

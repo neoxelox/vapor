@@ -91,13 +91,16 @@ struct SwitchRow: View {
   let title: String
   var caption: String?
   var captionID = ""
+  /// The other rows of the group have a line under their name. This name
+  /// gets the weight of theirs.
+  var isNextToCaptions = false
   let identifier: String
   @Binding var isOn: Bool
 
   var body: some View {
     HStack(spacing: Design.Space.medium) {
       VStack(alignment: .leading, spacing: 2) {
-        RowTitle(title, hasCaption: caption != nil)
+        RowTitle(title, hasCaption: caption != nil || isNextToCaptions)
           .accessibilityHidden(true)
         if let caption {
           SettingsCaption(text: caption, identifier: captionID)
