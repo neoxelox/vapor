@@ -2039,6 +2039,8 @@ pub struct DaemonRuntime {
     /// The trash purge in flight, if any.
     trash_purge: Option<crate::provider_jobs::ProviderCall<(usize, usize)>>,
     left_cloud_folders: crate::left_cloud_folders::LeftCloudFolders,
+    /// When an open question about a git repository last got another text.
+    repository_questions_changed: std::collections::HashMap<i64, SystemTime>,
     /// The old files that wait until no program has them open.
     files_aside: crate::files_aside::Passes,
     /// Staging folders that a walk found stale (a restore from a trash
@@ -4354,7 +4356,7 @@ impl DaemonRuntime {
     }
 
     /// The git repositories in which two devices worked before they synced: looks
-    /// at both sides, and makes one state the one of both when the two say which.
+    /// at both sides, asks, and carries out the answers.
     fn tend_repositories(&mut self, now: SystemTime) -> Result<(), DaemonRuntimeError> {
         use crate::repositories::{Around, Event};
         if self.staged_executor.repositories.is_idle() {
@@ -4375,8 +4377,10 @@ impl DaemonRuntime {
             Some(filter) if !filter.may_start(path, PendingIntentKind::Upload) => None,
             _ => Some(false),
         };
+        let own_op_ids = crate::executor::own_op_id_prefix(&self.device_id, &self.profile_id);
         let around = Around {
             is_ignored: &is_ignored,
+            own_op_ids: &own_op_ids,
             local_root: &local_root,
             provider: &self.app.provider_arc(),
             mode: &self.provider_call_mode,
@@ -4389,15 +4393,110 @@ impl DaemonRuntime {
         let repositories = &mut self.staged_executor.repositories;
         for event in repositories.tick(&mut self.state_db, &around)? {
             match event {
+                Event::Ask(git, asking) => self.ask_about_a_repository(&git, &asking, now)?,
+                Event::Ended { git, summary } => self.a_repository_ended(&git, &summary, now)?,
                 Event::Passed(git) => logging::info(
-                    "One state of a git repository goes to both devices",
+                    "One state of a git repository goes to both devices; only one of them had work of its own",
                     &[("path", git.display().to_string())],
                 ),
-                Event::Gone(git) => logging::info(
-                    "A git repository that waited is not on both sides any more",
-                    &[("path", git.display().to_string())],
-                ),
+                Event::Gone(git) => {
+                    let summary = "nothing to do: the repository is not on both sides any more";
+                    self.a_repository_ended(&git, summary, now)?;
+                }
             }
+        }
+        Ok(())
+    }
+
+    fn ask_about_a_repository(
+        &mut self,
+        git: &Path,
+        asking: &crate::repository_question::Asking,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        let kind = crate::repository_question::DECISION_KIND;
+        if let Some(open) = self.state_db.open_decision(kind, Some(git))? {
+            let is_another = open.question != asking.question
+                || open.options != asking.options
+                || open.evidence != asking.evidence;
+            let changes_after =
+                Duration::from_secs(constants::repository::QUESTION_CHANGES_AFTER_SECONDS);
+            let changed_at = self.repository_questions_changed.get(&open.id).copied();
+            let since = now.duration_since(changed_at.unwrap_or(open.created_at));
+            // A new commit changes what the question shows. What the user can do, and what they
+            // lose with it, changes only when something happened that they wait for.
+            let to_do = |evidence: &serde_json::Value| -> Vec<serde_json::Value> {
+                let devices = evidence["devices"].as_array().into_iter().flatten();
+                let staged = devices.map(|device| device["staged"].clone());
+                let steps = ["merge", "mergeEnds", "byHand"].map(|key| evidence[key].clone());
+                staged.chain(steps).collect()
+            };
+            let has_other_answers =
+                open.options != asking.options || to_do(&open.evidence) != to_do(&asking.evidence);
+            if has_other_answers || is_another && since.is_ok_and(|since| since >= changes_after) {
+                self.state_db.update_open_decision(
+                    open.id,
+                    &asking.question,
+                    &asking.options,
+                    &asking.evidence,
+                    now,
+                )?;
+                self.repository_questions_changed.insert(open.id, now);
+            }
+            return Ok(());
+        }
+        // An answer that is under way.
+        if self.state_db.open_decision_question(kind, git)?.is_some() {
+            return Ok(());
+        }
+        let id = self.state_db.create_decision(
+            kind,
+            crate::state_db::DecisionScope::Path,
+            Some(git),
+            &asking.question,
+            &asking.options,
+            &asking.evidence,
+            now,
+        )?;
+        logging::info(
+            "Asked which state of a git repository both devices use",
+            &[
+                ("profile_id", self.profile_id.clone()),
+                ("decision_id", id.to_string()),
+                ("path", git.display().to_string()),
+            ],
+        );
+        self.announce_decisions(&[id], now);
+        Ok(())
+    }
+
+    /// The state of a repository waits no more: its question goes, or its answer is
+    /// carried out.
+    fn a_repository_ended(
+        &mut self,
+        git: &Path,
+        summary: &str,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        logging::info(
+            "A git repository that two devices worked in has one state again",
+            &[
+                ("path", git.display().to_string()),
+                ("outcome", summary.to_string()),
+            ],
+        );
+        let kind = crate::repository_question::DECISION_KIND;
+        let Some(question) = self.state_db.open_decision_question(kind, git)? else {
+            return Ok(());
+        };
+        self.repository_questions_changed.remove(&question.id);
+        if !question.answered {
+            self.withdraw_decision(question.id, now)?;
+            return Ok(());
+        }
+        self.state_db.mark_decision_applied(question.id, now)?;
+        if let Some(decision) = self.state_db.decision(question.id)? {
+            self.note_applied_decision(&decision, summary, now);
         }
         Ok(())
     }
@@ -5248,6 +5347,7 @@ impl DaemonRuntime {
             last_cloud_trash_purge_inst: None,
             trash_purge: None,
             left_cloud_folders: Default::default(),
+            repository_questions_changed: Default::default(),
             files_aside,
             stale_temp_folders: Vec::new(),
             stale_temp_reap: None,
@@ -7583,14 +7683,15 @@ impl DaemonRuntime {
         use crate::one_way;
         let provider = self.provider_name();
         let mode = self.sync_scope.sync_mode;
-        // These questions are of two-way. A mirror asks neither: its
-        // source of truth decides about files that do not sync, and about
-        // a file against a folder. An answer given before the change
-        // would act against it.
+        // These questions are of two-way. A mirror asks none of them: its
+        // source of truth decides about files that do not sync, about a
+        // file against a folder, and about the state of a git repository.
+        // An answer given before the change would act against it.
         if mode != vapor_shared::SyncMode::TwoWay {
             for kind in [
                 crate::cloud_only_files::DECISION_KIND,
                 crate::type_mismatch::DECISION_KIND,
+                crate::repository_question::DECISION_KIND,
             ] {
                 let went = self.state_db.withdraw_questions_of_kind(kind, now)?;
                 if went > 0 {
@@ -11968,6 +12069,7 @@ impl DaemonRuntime {
     /// Acts on decisions the user answered through the CLI since the
     /// last tick, and marks each one applied.
     fn apply_resolved_decisions(&mut self, now: SystemTime) -> Result<(), DaemonRuntimeError> {
+        self.staged_executor.repositories.hear_the_answers();
         let resolved = self.state_db.resolved_unapplied_decisions()?;
         self.decision_retries
             .retain(|id, _| resolved.iter().any(|decision| decision.id == *id));
@@ -12205,6 +12307,15 @@ impl DaemonRuntime {
                             continue;
                         }
                     }
+                }
+                (crate::repository_question::DECISION_KIND, choice) => {
+                    let git = decision.path.clone().unwrap_or_default();
+                    let repositories = &mut self.staged_executor.repositories;
+                    if repositories.answer(&git, choice, now) {
+                        // A worker carries it out, and `tend_repositories` ends it.
+                        continue;
+                    }
+                    "nothing to do: the repository waits for no answer".to_string()
                 }
                 (constants::decision::KIND_CONFLICT, _) => {
                     // `vapor decisions resolve` applies a conflict answer
@@ -38940,12 +39051,95 @@ mod tests {
         assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
     }
 
-    /// Two devices committed before they synced, and nobody can say which one goes on. The state
-    /// waits and tells the user what ends that. Nothing is written over, there is no copy, and
-    /// everything else goes on: the files of the project, its objects, and other repositories,
+    /// `git gc` on two devices writes these files with other content on each one. A copy would
+    /// be one more question about something that git makes again.
+    #[test]
+    fn a_file_that_git_makes_again_gets_no_copy() {
+        const FILES: [&str; 5] = [
+            "FETCH_HEAD",
+            "info/refs",
+            "objects/info/packs",
+            "objects/info/commit-graph",
+            "objects/pack/multi-pack-index",
+        ];
+        let mut fixture = BidirectionalFixture::new();
+        fixture.converge(10);
+        let there = fixture.cloud_root.join("app/.git");
+        for folder in ["info", "objects/info", "objects/pack"] {
+            let folder = fixture.watch_root.join("app/.git").join(folder);
+            std::fs::create_dir_all(folder).expect("folder");
+        }
+        fixture.write_local("app/.git/HEAD", b"ref: refs/heads/main");
+        for name in FILES {
+            fixture.write_local(&format!("app/.git/{name}"), b"of both");
+        }
+        let all_are = |side: &Path| FILES.iter().all(|name| side.join(name).is_file());
+        assert!(fixture.tick_until(1_000, |_| all_are(&there)));
+        (0..30).for_each(|_| drop(fixture.tick(1_000)));
+        for name in FILES {
+            std::fs::write(there.join(name), "of the other device").expect("write");
+        }
+        let mut fixture = fixture.restarted(|provider| Box::new(provider));
+        for name in FILES {
+            fixture.write_local(&format!("app/.git/{name}"), b"of this device");
+        }
+        (0..300).for_each(|_| drop(fixture.tick(1_000)));
+        let asked = fixture.runtime.state_db().decisions(true).expect("read");
+        assert!(asked.is_empty(), "{asked:?}");
+        let marker = vapor_shared::constants::conflict::COPY_MARKER;
+        let here = fixture.watch_root.join("app/.git");
+        for side in [&here, &there] {
+            let found = files_and_folders_in(side);
+            let mut copies = found
+                .iter()
+                .filter(|path| path.to_string_lossy().contains(marker));
+            assert_eq!(copies.next(), None);
+        }
+        for name in FILES {
+            let read = |side: &Path| std::fs::read_to_string(side.join(name)).expect("the file");
+            assert_eq!(read(&here), read(&there), "{name}");
+        }
+    }
+
+    /// A new commit changes the text of an open question now and then, and never in the moment
+    /// in which the user reads it. Another set of answers shows at once.
+    #[test]
+    fn an_open_question_about_a_repository_gets_its_answers_at_once_and_its_text_later() {
+        use crate::repository_question::{Asking, options};
+        let mut fixture = BidirectionalFixture::new();
+        let git = fixture.watch_root.join("app/.git");
+        let names = crate::repository_work::Names {
+            here: "laptop".to_string(),
+            there: "desktop".to_string(),
+        };
+        let start = SystemTime::now();
+        let away = Some(crate::repository_work::Limit::ACommitIsAway);
+        let mut ask = |text: &str, limit, seconds: u64| {
+            let asking = Asking {
+                question: text.to_string(),
+                options: options(&names, limit),
+                evidence: serde_json::json!({}),
+            };
+            let now = start + Duration::from_secs(seconds);
+            let asked = (fixture.runtime).ask_about_a_repository(&git, &asking, now);
+            asked.expect("ask");
+            let open = fixture.runtime.state_db().decisions(false).expect("read");
+            assert_eq!(open.len(), 1);
+            (open[0].question.clone(), open[0].options.len())
+        };
+        let later = constants::repository::QUESTION_CHANGES_AFTER_SECONDS;
+        assert_eq!(ask("one", away, 0), ("one".to_string(), 0));
+        assert_eq!(ask("two", None, 5), ("two".to_string(), 2));
+        assert_eq!(ask("three", None, 10), ("two".to_string(), 2));
+        assert_eq!(ask("four", None, 5 + later), ("four".to_string(), 2));
+    }
+
+    /// Two devices committed before they synced, and nobody but the user can say which one
+    /// goes on. There is one question. Nothing is written over, there is no copy, and everything
+    /// else goes on: the files of the project, its objects, and other repositories,
     /// also when one is a submodule of the other. The state in the cloud is not read all the time.
     #[test]
-    fn a_repository_that_two_devices_changed_waits_and_says_so() {
+    fn a_repository_that_two_devices_changed_waits_and_asks_one_question() {
         let (project, submodule) = ("app/.git", "app/.git/modules/one");
         for (waits, name, goes_on) in [(project, "app", submodule), (submodule, "app/one", project)]
         {
@@ -39038,17 +39232,16 @@ mod tests {
                 assert_eq!(found, text, "{}", path.display());
             }
         }
-        let blocked = fixture
-            .runtime
-            .state_db()
-            .blocked_intents(8)
-            .expect("the list");
-        assert!(!blocked.is_empty());
-        let begin = format!("waits for you: {project} was changed on two devices.");
-        for row in blocked {
-            let reason = row.last_error.expect("a reason");
-            assert!(reason.starts_with(&begin), "{reason}");
-        }
+        let asked = fixture.runtime.state_db().decisions(false).expect("read");
+        let found: Vec<_> = asked
+            .iter()
+            .map(|one| (&*one.kind, one.path.clone()))
+            .collect();
+        let git = fixture.watch_root.join(waits);
+        assert_eq!(found, [(constants::decision::KIND_REPOSITORY, Some(git))]);
+        assert_eq!(asked[0].evidence["folder"], project);
+        let blocked = fixture.runtime.state_db().blocked_intents(8);
+        assert_eq!(blocked.expect("the list").len(), 0);
 
         let runs =
             |fixture: &BidirectionalFixture| fixture.runtime.staged_executor.repositories.runs;
@@ -42535,6 +42728,47 @@ mod tests {
         assert!(!fixture.cloud_root.join("plans").exists());
         assert!(!plans.exists());
         assert!(!unapplied(&fixture));
+    }
+
+    /// The source of a mirror decides about a git repository too. An answer from before would
+    /// wait there, and act when the profile is two-way again.
+    #[test]
+    fn a_mirror_withdraws_the_question_about_a_git_repository() {
+        use crate::repository_question::DECISION_KIND;
+        for mode in [
+            vapor_shared::SyncMode::PullOnly,
+            vapor_shared::SyncMode::PushOnly,
+        ] {
+            let fixture = OfflineFixture::new();
+            let mut state_db = DurableStateDb::open(&fixture.database_path).expect("state db");
+            for (name, is_answered) in [("open", false), ("answered", true)] {
+                let git = fixture.watch_root.join(name).join(".git");
+                let names = crate::repository_work::Names {
+                    here: "laptop".to_string(),
+                    there: "desktop".to_string(),
+                };
+                let id = state_db.create_decision(
+                    DECISION_KIND,
+                    crate::state_db::DecisionScope::Path,
+                    Some(&git),
+                    "Which one?",
+                    &crate::repository_question::options(&names, None),
+                    &serde_json::json!({}),
+                    timestamp_ms(0),
+                );
+                let id = id.expect("ask");
+                if is_answered {
+                    let answer = state_db.resolve_decision(id, "laptop", timestamp_ms(1));
+                    answer.expect("answer");
+                }
+            }
+            drop(state_db);
+            let (runtime, _clock) = fixture.start_in_mode(mode);
+            let mut asked = runtime.state_db().decisions(true).expect("read");
+            asked.retain(|decision| decision.kind == DECISION_KIND);
+            let choices: Vec<_> = asked.iter().map(|one| one.choice.as_deref()).collect();
+            assert_eq!(choices, [Some("withdrawn"); 2], "{mode:?}");
+        }
     }
 
     #[test]

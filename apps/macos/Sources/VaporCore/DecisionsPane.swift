@@ -72,15 +72,162 @@ extension OpenQuestion {
     return side == VaporConstants.Decision.sideFolder
   }
 
-  /// The cloud has two entries with this name, and one of them syncs.
-  public var isAboutTwoInTheCloud: Bool {
-    evidence["sharedBy"]?.string != nil
-  }
-
   /// The name that the cloud has in the place of this one, because it
   /// cannot tell the two apart.
   public var nameInTheWay: String? {
     evidence["takenBy"]?.string
+  }
+
+  /// The name that `rename` gives the one that is in the way.
+  public var newName: String? {
+    evidence["newName"]?.string
+  }
+
+  /// A name in a folder that one of the two sides cannot hold.
+  public struct BadName: Equatable, Sendable {
+    public var name: String
+    /// `nil` where the direction of the profile forbids the rename.
+    public var newName: String?
+    public var isFolder: Bool
+    public var isInTheCloud: Bool
+    /// The disk of this device refuses it, and another one can take it.
+    public var isRefusedByTheDisk: Bool
+  }
+
+  /// In the order that the Finder shows them.
+  public var badNames: [BadName] {
+    guard kind == VaporConstants.Decision.folderNames, case .array(let names)? = evidence["names"]
+    else {
+      return []
+    }
+    return names.compactMap { bad in
+      guard let name = bad["name"]?.string else {
+        return nil
+      }
+      return BadName(
+        name: name, newName: bad["newName"]?.string, isFolder: bad["folder"] == .bool(true),
+        isInTheCloud: bad["side"]?.string == VaporConstants.Decision.sideCloud,
+        isRefusedByTheDisk: bad["why"]?.string == VaporConstants.Decision.whyDisk)
+    }
+    .sorted { comesFirst($0.name, before: $1.name) }
+  }
+
+  /// The order of the Finder: "2" comes before "10".
+  private func comesFirst(_ name: String, before other: String) -> Bool {
+    name.localizedStandardCompare(other) == .orderedAscending
+  }
+
+  /// One of the objects of a cloud folder that have one name.
+  public struct Twin: Equatable, Sendable {
+    public var isFolder: Bool
+    public var sizeBytes: Int64?
+    public var modifiedAt: Date?
+    /// The name that "Keep Both" gives it. `nil` for the one that keeps its
+    /// name, and in a mirror.
+    public var newName: String?
+  }
+
+  /// A name that more than one object has. The first one syncs.
+  public struct Twins: Equatable, Sendable {
+    public var name: String
+    public var objects: [Twin]
+    /// Why files with one content do not become one by themselves, in the word
+    /// of the daemon.
+    public var why: String?
+
+    public var areFiles: Bool { !objects.contains(where: \.isFolder) }
+  }
+
+  public var twins: [Twins] {
+    guard kind == VaporConstants.Decision.folderTwins, case .array(let all)? = evidence["twins"]
+    else {
+      return []
+    }
+    return all.compactMap { twins in
+      guard let name = twins["name"]?.string, case .array(let objects)? = twins["objects"] else {
+        return nil
+      }
+      return Twins(
+        name: name,
+        objects: objects.map { object in
+          Twin(
+            isFolder: object["folder"] == .bool(true),
+            sizeBytes: object["sizeBytes"]?.number.flatMap { Int64(exactly: $0) },
+            modifiedAt: object["modifiedAtMs"]?.number.map {
+              Date(timeIntervalSince1970: $0 / 1000)
+            },
+            newName: object["newName"]?.string)
+        },
+        why: twins["why"]?.string)
+    }
+    .sorted { comesFirst($0.name, before: $1.name) }
+  }
+
+  /// The object that an answer to a question about one name keeps.
+  public func twin(keptBy option: Option) -> Twin? {
+    guard twins.count == 1, option.key.hasPrefix(VaporConstants.Decision.keepOnePrefix),
+      let number = Int(option.key.dropFirst(VaporConstants.Decision.keepOnePrefix.count)),
+      twins[0].objects.indices.contains(number - 1)
+    else {
+      return nil
+    }
+    return twins[0].objects[number - 1]
+  }
+
+  /// Where a device stands in a git repository in which two of them worked.
+  public struct Device: Equatable, Identifiable, Sendable {
+    public var name: String
+    public var isThisOne: Bool
+    /// `nil` for a commit that is checked out with no branch.
+    public var branch: String?
+    public var commit: String?
+    /// The first line of the message of the commit.
+    public var subject: String?
+    public var committedAt: Date?
+    /// Something is staged there, and no commit has it.
+    public var isStaged = true
+    /// All its commits are on this device. Until then nobody can choose.
+    public var isWhole = true
+
+    public var id: String { name }
+  }
+
+  public var devices: [Device] {
+    guard kind == VaporConstants.Decision.repository, case .array(let all)? = evidence["devices"]
+    else {
+      return []
+    }
+    return all.compactMap { device in
+      device["name"]?.string.map { name in
+        Device(
+          name: name, isThisOne: device["thisDevice"] == .bool(true),
+          branch: device["branch"]?.string, commit: device["commit"]?.string,
+          subject: device["subject"]?.string.flatMap { $0.isEmpty ? nil : $0 },
+          committedAt: device["committedAt"]?.number.map { Date(timeIntervalSince1970: $0 / 1000) },
+          isStaged: device["staged"] != .bool(false), isWhole: device["isWhole"] != .bool(false))
+      }
+    }
+  }
+
+  /// The command that joins the work of both devices.
+  public var mergeCommand: String? {
+    evidence["merge"]?.string
+  }
+
+  /// The question ends with that command. Else the user chooses this device after it.
+  public var endsWithTheMerge: Bool {
+    evidence["mergeEnds"] == .bool(true)
+  }
+
+  /// More of the repository differs than what is checked out.
+  public var othersDiffer: Bool {
+    evidence["othersDiffer"] == .bool(true)
+  }
+
+  /// git waits for the user on this Mac, as in a merge with a conflict. Until that ends only
+  /// this Mac can be chosen.
+  public var hasAnOpenOperation: Bool {
+    evidence["open"]?.string != nil
   }
 
   /// The files and folders that only the cloud has.

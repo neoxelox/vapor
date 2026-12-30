@@ -109,7 +109,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S338",
             name: "both-sides-had-a-commit",
-            proves: "both sides had a commit on one branch: the repository waits, no branch moves, git works here (`fsck`, `gc`, `log --all`), a ref leads to each of the two commits, and no conflict copy is in the `.git`; `vapor blocked` names the project and the two commands that end it; other files sync meanwhile, and after these commands both sides have the merge",
+            proves: "both sides had a commit on one branch: there is one question for the repository, no branch moves, git works here (`fsck`, `gc`, `log --all`), a ref leads to each of the two commits, and no conflict copy is in the `.git`; other files sync meanwhile, and after a commit and the command that the question shows both sides have the merge",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: both_sides_had_a_commit,
@@ -117,22 +117,34 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S339",
             name: "two-devices-commit-offline",
-            proves: "two devices with one cloud commit on one branch while Vapor is stopped: on each device a ref leads to all six commits, and git works",
+            proves: "two devices with one cloud commit on one branch while Vapor is stopped: on each device a ref leads to all six commits, and git works; only the device that came second asks, one time, and each device goes on to commit",
             needs: &[Need::NativeWatcher, Need::Filesystem],
-            expect: Expect::KnownGap(
-                "the repository waits for the user, and no question asks which state goes on",
-            ),
+            expect: Expect::Pass,
             run: two_devices_commit_offline,
         },
         Scenario {
             id: "S340",
             name: "each-device-stays-on-its-branch",
-            proves: "two devices commit on two branches while Vapor is stopped: both branches are right on both devices, the second device is still on its own branch, and no conflict copy is in a `.git`",
+            proves: "two devices commit on two branches while Vapor is stopped: until the answer each device stays on its own branch and has the one of the other device under its name, and no conflict copy is in a `.git`; after either answer both branches are at their last commit on both devices",
             needs: &[Need::NativeWatcher, Need::Filesystem],
-            expect: Expect::KnownGap(
-                "the repository waits for the user, and no question asks which state goes on",
-            ),
+            expect: Expect::Pass,
             run: each_device_stays_on_its_branch,
+        },
+        Scenario {
+            id: "S348",
+            name: "the-answer-for-a-repository-loses-no-commit",
+            proves: "two devices worked in one repository, each with a stash, a staged file, and a worktree on no branch; the user of the second device chooses the first one while Vapor is stopped, and Vapor is killed while it carries that out: both devices have the state of the first one, a ref leads to each commit, the old state of the second device is in its trash, and the question is gone",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: the_answer_for_a_repository_loses_no_commit,
+        },
+        Scenario {
+            id: "S349",
+            name: "a-merge-ends-the-question-for-a-repository",
+            proves: "two devices worked in one repository: the user does what the question says, in that order, a commit of all files and then the command that it shows; the question goes with no answer, and both devices have the merged branch",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: a_merge_ends_the_question_for_a_repository,
         },
         Scenario {
             id: "S351",
@@ -1108,19 +1120,11 @@ fn both_sides_had_a_commit(ctx: &mut Ctx) -> Result<(), Failure> {
     let mine = here.commit_files("mine", 3)?;
     ctx.start_daemon()?;
     ctx.wait_exists(&here.folder.join("src/theirs-0.txt"), CONVERGE_TIMEOUT)?;
-    // The state of the repository waits, and the user reads what ends that.
-    const SAYS: &str =
-        "project was changed on two devices. Commit what is open in it, then run `git merge ";
-    let mut other = String::new();
-    ctx.wait_until(REPOSITORY_SYNCS_WITHIN, "the reason of the wait", || {
-        let list = ctx.cli().ok(&["blocked"]).unwrap_or_default();
-        let rest = list.split_once(SAYS).map(|(_, rest)| rest);
-        other = rest
-            .and_then(|rest| rest.split('`').next())
-            .unwrap_or_default()
-            .to_string();
-        !other.is_empty()
+    // The state of the repository waits, and the user gets one question.
+    ctx.wait_until(REPOSITORY_SYNCS_WITHIN, "the question", || {
+        open_questions(ctx, &home).is_ok_and(|asked| asked.len() == 1)
     })?;
+    let (question, ..) = the_question(ctx, &home)?;
     let commits = [mine.clone(), elsewhere.id];
     git_works_with(&here, &commits)?;
     let branch = |of: &Repository| of.git(&["rev-parse", "refs/heads/main"]);
@@ -1133,8 +1137,7 @@ fn both_sides_had_a_commit(ctx: &mut Ctx) -> Result<(), Failure> {
     write_file(&home.local.join("notes.txt"), "a note")?;
     ctx.wait_exists(&home.cloud.join("notes.txt"), CONVERGE_TIMEOUT)?;
 
-    here.commit("what is open")?;
-    here.git(&["merge", "--quiet", "--no-edit", &other])?;
+    do_what_it_says(&here, &question)?;
     let merged = branch(&here)?;
     ctx.wait_until(REPOSITORY_SYNCS_WITHIN, "the merge in the cloud", || {
         branch(&copy).is_ok_and(|found| found == merged)
@@ -1144,11 +1147,8 @@ fn both_sides_had_a_commit(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.settle(REPOSITORY_SYNCS_WITHIN)?;
     here.is_whole_in(&copy, None)?;
     let questions = ctx.cli().json(&["decisions", "list", "--json"])?;
-    let asked = questions["decisions"].as_array().map_or(0, Vec::len);
-    ensure!(
-        asked == 0,
-        "{asked} questions for one repository: {questions}"
-    );
+    let left = questions["decisions"].as_array().map_or(0, Vec::len);
+    ensure!(left == 0, "{left} questions after the merge: {questions}");
     Ok(())
 }
 
@@ -1176,18 +1176,7 @@ fn sync_one_after_the_other(ctx: &mut Ctx, second: &Home) -> Result<(), Failure>
     ctx.start_daemon()?;
     ctx.settle(REPOSITORY_SYNCS_WITHIN)?;
     ctx.start_daemon_in(second, kind, true)?;
-    // A repository that waits for the user never gets there.
-    let mut waits = false;
-    ctx.wait_until(
-        REPOSITORY_SYNCS_WITHIN,
-        "the second device to be done",
-        || {
-            let list = ctx.cli_for(second).ok(&["blocked"]).unwrap_or_default();
-            waits = list.contains("waits for you: ");
-            waits || (ctx.settle_home(second, SETTLE_QUIET, 2 * SETTLE_QUIET)).is_ok()
-        },
-    )?;
-    ensure!(!waits, "the repository waits for the user");
+    ctx.settle_home(second, SETTLE_QUIET, REPOSITORY_SYNCS_WITHIN)?;
     ctx.settle(REPOSITORY_SYNCS_WITHIN)?;
     ctx.settle_home(second, SETTLE_QUIET, REPOSITORY_SYNCS_WITHIN)
 }
@@ -1204,7 +1193,27 @@ fn two_devices_commit_offline(ctx: &mut Ctx) -> Result<(), Failure> {
     }
     sync_one_after_the_other(ctx, &second)?;
     git_works_with(&here, &commits)?;
-    git_works_with(&there, &commits)
+    git_works_with(&there, &commits)?;
+    let asked = [&home, &second].map(|home| open_questions(ctx, home));
+    let [first, second_asked] = asked;
+    ensure!(first?.is_empty(), "the device that came first asks too");
+    let second_asked = second_asked?.len();
+    ensure!(
+        second_asked == 1,
+        "{second_asked} questions for one repository"
+    );
+
+    commits.push(here.commit_files("first-more", 1)?);
+    commits.push(there.commit_files("second-more", 1)?);
+    ctx.wait_until(
+        REPOSITORY_SYNCS_WITHIN,
+        "the new commits on both devices",
+        || {
+            [&here, &there]
+                .iter()
+                .all(|device| (device.unreachable(&commits)).is_ok_and(|lost| lost.is_empty()))
+        },
+    )
 }
 
 fn a_git_status_on_an_idle_device_asks_nothing(ctx: &mut Ctx) -> Result<(), Failure> {
@@ -1273,36 +1282,308 @@ fn open_questions(ctx: &Ctx, home: &Home) -> Result<Vec<serde_json::Value>, Fail
     Ok(questions.into_iter().filter(is_one).collect())
 }
 
-fn each_device_stays_on_its_branch(ctx: &mut Ctx) -> Result<(), Failure> {
+/// The one open question, and the names of this device and of the other one in it.
+fn the_question(ctx: &Ctx, home: &Home) -> Result<(serde_json::Value, String, String), Failure> {
+    let mut asked = open_questions(ctx, home)?;
+    ensure!(
+        asked.len() == 1,
+        "{} questions for one repository",
+        asked.len()
+    );
+    let question = asked.remove(0);
+    let (this, other) = devices_in(&question);
+    Ok((question, this, other))
+}
+
+/// Does what the question tells the user, in that order, to have the work of both.
+fn do_what_it_says(repository: &Repository, question: &serde_json::Value) -> Result<(), Failure> {
+    let command = question["evidence"]["merge"].as_str().unwrap_or_default();
+    let steps = format!("commit all files in the folder, then run `{command}`");
+    let text = question["question"].as_str().unwrap_or_default();
+    ensure!(
+        command.starts_with("git merge ") && text.contains(&steps),
+        "the question says something else: {question}"
+    );
+    repository.commit("what is open")?;
+    let command: Vec<&str> = command.split(' ').skip(1).collect();
+    repository.git(&[&command[..], &["--no-edit"]].concat())?;
+    Ok(())
+}
+
+/// The names of this device and of the other one in a question.
+fn devices_in(question: &serde_json::Value) -> (String, String) {
+    let name = |is_this: bool| {
+        let devices = question["evidence"]["devices"].as_array();
+        let mut devices = devices.into_iter().flatten();
+        let device = devices.find(|device| device["thisDevice"] == is_this);
+        device
+            .and_then(|device| device["name"].as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    (name(true), name(false))
+}
+
+fn answer(
+    ctx: &Ctx,
+    home: &Home,
+    question: &serde_json::Value,
+    choice: &str,
+) -> Result<(), Failure> {
+    ctx.cli_for(home).ok(&[
+        "decisions",
+        "resolve",
+        &question["id"].to_string(),
+        "--choose",
+        choice,
+    ])?;
+    Ok(())
+}
+
+/// Waits until a branch is at `commit` on each device and no question is left.
+fn both_have(
+    ctx: &mut Ctx,
+    second: &Home,
+    devices: [&Repository; 2],
+    branch: &str,
+    commit: &str,
+) -> Result<(), Failure> {
+    ctx.wait_until(REPOSITORY_SYNCS_WITHIN, "one state on both devices", || {
+        devices.iter().all(|device| {
+            let is = device.git(&["rev-parse", branch]);
+            is.is_ok_and(|is| is.trim() == commit)
+        })
+    })?;
+    ctx.settle(REPOSITORY_SYNCS_WITHIN)?;
+    ctx.settle_home(second, SETTLE_QUIET, REPOSITORY_SYNCS_WITHIN)?;
+    for home in [ctx.primary.clone(), second.clone()] {
+        let left = open_questions(ctx, &home)?;
+        ensure!(left.is_empty(), "a question is left: {left:?}");
+    }
+    let [one, two] = devices.map(|device| -> Result<_, Failure> {
+        let head = device.git(&["rev-parse", "--symbolic-full-name", "HEAD"])?;
+        let staged = device.git(&["diff", "--cached", "--name-only"])?;
+        Ok((head, staged))
+    });
+    let (one, two) = (one?, two?);
+    ensure!(one == two, "the two devices differ: {one:?} and {two:?}");
+    Ok(())
+}
+
+fn the_answer_for_a_repository_loses_no_commit(ctx: &mut Ctx) -> Result<(), Failure> {
     let home = ctx.primary.clone();
     let (here, _) = project_and_copy(&home)?;
-    for branch in ["topic-one", "topic-two"] {
-        here.git(&["branch", branch])?;
-    }
     let second = two_stopped_devices(ctx, &home)?;
     let there = Repository::at(&second, second.local.join("project"));
-    here.git(&["switch", "--quiet", "topic-one"])?;
-    there.git(&["switch", "--quiet", "topic-two"])?;
+    let kind = ctx.paths.daemon_kind;
+    let mut commits = Vec::new();
+    for (device, name) in [(&here, "first"), (&there, "second")] {
+        commits.push(device.commit_files(name, 2)?);
+        for part in ["one", "two"] {
+            let file = device.folder.join("src").join(format!("{name}-0.txt"));
+            write_file(&file, format!("{name} in the stash, {part}").as_bytes())?;
+            device.git(&["stash", "push", "--quiet"])?;
+            commits.push(device.git(&["rev-parse", "stash@{0}"])?.trim().to_string());
+        }
+        let worktree = format!("../{name}-on-no-branch");
+        device.git(&["worktree", "add", "--quiet", "--detach", &worktree])?;
+        let worktree = Repository::at(device.home, device.folder.join(&worktree));
+        commits.push(worktree.commit_files(&format!("{name}-detached"), 1)?);
+        write_file(&device.folder.join(format!("{name}-staged.txt")), b"staged")?;
+        device.git(&["add", &format!("{name}-staged.txt")])?;
+    }
+    let main = here.git(&["rev-parse", "main"])?.trim().to_string();
+    ctx.start_daemon()?;
+    ctx.settle(REPOSITORY_SYNCS_WITHIN)?;
+    let daemon = ctx.start_daemon_in(&second, kind, true)?;
+    ctx.settle_home(&second, SETTLE_QUIET, REPOSITORY_SYNCS_WITHIN)?;
+    ctx.wait_until(REPOSITORY_SYNCS_WITHIN, "the question", || {
+        open_questions(ctx, &second).is_ok_and(|asked| asked.len() == 1)
+    })?;
+    ctx.stop_daemon(daemon)?;
+
+    let (question, _, first) = the_question(ctx, &second)?;
+    answer(ctx, &second, &question, &first)?;
+    let daemon = ctx.start_daemon_in(&second, kind, true)?;
+    let staging = there.folder.join(".git");
+    let works = || {
+        let names = fs::read_dir(&staging).into_iter().flatten().flatten();
+        let prefix = constants::provider::TEMP_FILE_PREFIX;
+        names.into_iter().any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("{prefix}repository"))
+        })
+    };
+    // It can be over before anybody sees it. The unit tests force each step.
+    let _ = ctx.wait_until(
+        std::time::Duration::from_secs(5),
+        "the work on the answer",
+        works,
+    );
+    ctx.kill_daemon(daemon)?;
+    ctx.start_daemon_in(&second, kind, true)?;
+    both_have(ctx, &second, [&here, &there], "main", &main)?;
+    for device in [&here, &there] {
+        // A stash names its older entries in its reflog, and a worktree on no
+        // branch names its commit in its `HEAD`.
+        let mut named = device.git(&["rev-list", "--all"])?;
+        named += &device.git(&["rev-list", "--walk-reflogs", "refs/stash"])?;
+        let lost: Vec<&String> = commits.iter().filter(|id| !named.contains(*id)).collect();
+        ensure!(lost.is_empty(), "nothing names {lost:?} of {commits:?}");
+        git_works_with(device, &[])?;
+    }
+    let staged = there.git(&["diff", "--cached", "--name-only"])?;
+    ensure!(
+        staged.trim() == "first-staged.txt",
+        "the index is not the one of the first device: {staged}"
+    );
+    let trash = ctx.cli_for(&second).json(&["trash", "list", "--json"])?;
+    ensure!(
+        trash.to_string().contains("git-state-of-"),
+        "the old state is not in the trash: {trash}"
+    );
+    Ok(())
+}
+
+fn a_merge_ends_the_question_for_a_repository(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let (here, _) = project_and_copy(&home)?;
+    let second = two_stopped_devices(ctx, &home)?;
+    let there = Repository::at(&second, second.local.join("project"));
     let commits = [
-        here.commit_files("on-one", 2)?,
-        there.commit_files("on-two", 2)?,
+        here.commit_files("first", 2)?,
+        there.commit_files("second", 2)?,
     ];
     sync_one_after_the_other(ctx, &second)?;
-    for (repository, branch) in [(&here, "topic-one"), (&there, "topic-two")] {
-        let on = repository.git(&["rev-parse", "--abbrev-ref", "HEAD"])?;
-        ensure!(
-            on.trim() == branch,
-            "a device that worked on {branch} is on {} now",
-            on.trim()
-        );
+    ctx.wait_until(REPOSITORY_SYNCS_WITHIN, "the question", || {
+        open_questions(ctx, &second).is_ok_and(|asked| asked.len() == 1)
+    })?;
+    let (question, ..) = the_question(ctx, &second)?;
+    do_what_it_says(&there, &question)?;
+    let main = there.git(&["rev-parse", "main"])?.trim().to_string();
+    both_have(ctx, &second, [&here, &there], "main", &main)?;
+    for device in [&here, &there] {
+        git_works_with(device, &commits)?;
     }
-    for repository in [&here, &there] {
-        for (name, commit) in ["topic-one", "topic-two"].iter().zip(&commits) {
-            let is = repository.git(&["rev-parse", name])?;
-            ensure!(is.trim() == commit, "{name} is not at its last commit");
+    Ok(())
+}
+
+fn each_device_stays_on_its_branch(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    // One repository for each answer.
+    let mut here = Vec::new();
+    for name in ["project", "other"] {
+        let repository = Repository::init(&home, home.local.join(name))?;
+        repository.commit_files("one", 10)?;
+        for branch in ["topic-one", "topic-two"] {
+            repository.git(&["branch", branch])?;
         }
-        git_works_with(repository, &commits)?;
+        here.push(repository);
     }
+    let second = two_stopped_devices(ctx, &home)?;
+    let mut work = Vec::new();
+    for (number, here) in here.iter().enumerate() {
+        let name = here.folder.file_name().expect("a name");
+        let there = Repository::at(&second, second.local.join(name));
+        here.git(&["switch", "--quiet", "topic-one"])?;
+        there.git(&["switch", "--quiet", "topic-two"])?;
+        let commits = [
+            here.commit_files(&format!("on-one-{number}"), 2)?,
+            there.commit_files(&format!("on-two-{number}"), 2)?,
+        ];
+        work.push((here, there, commits));
+    }
+    sync_one_after_the_other(ctx, &second)?;
+    ctx.wait_until(
+        REPOSITORY_SYNCS_WITHIN,
+        "a question for each repository",
+        || open_questions(ctx, &second).is_ok_and(|asked| asked.len() == 2),
+    )?;
+    let asked = open_questions(ctx, &second)?;
+    for ((here, there, commits), takes_the_first) in work.iter().zip([true, false]) {
+        let name = here.folder.file_name().and_then(|name| name.to_str());
+        let question = asked
+            .iter()
+            .find(|asked| asked["evidence"]["folder"].as_str() == name);
+        let question = question.ok_or_else(|| Failure::new(format!("no question for {name:?}")))?;
+        let (this, first) = devices_in(question);
+        // Until the answer each device is on its branch, and has the one of the other
+        // device under its name.
+        for (device, branch, commit, other) in [
+            (*here, "topic-one", &commits[0], format!("{this}/topic-two")),
+            (
+                there,
+                "topic-two",
+                &commits[1],
+                format!("{first}/topic-one"),
+            ),
+        ] {
+            let on = device.git(&["rev-parse", "--abbrev-ref", "HEAD", "HEAD"])?;
+            ensure!(
+                on.split_whitespace().next() == Some(branch),
+                "a device that worked on {branch} is on {on} now"
+            );
+            ensure!(
+                device.git(&["rev-parse", branch])?.trim() == commit,
+                "{branch} is not at its last commit"
+            );
+            let of_the_other = if branch == "topic-one" {
+                &commits[1]
+            } else {
+                &commits[0]
+            };
+            ensure!(
+                device.git(&["rev-parse", &other])?.trim() == of_the_other,
+                "{other} is not at the last commit of the other device"
+            );
+            git_works_with(device, commits)?;
+        }
+        let choice = if takes_the_first { &first } else { &this };
+        answer(ctx, &second, question, choice)?;
+        let devices = [*here, there];
+        ctx.wait_until(
+            REPOSITORY_SYNCS_WITHIN,
+            "both branches on both devices",
+            || {
+                devices.iter().all(|device| {
+                    let is_at = |(name, commit): (&str, &String)| {
+                        device
+                            .git(&["rev-parse", name])
+                            .is_ok_and(|is| is.trim() == commit)
+                    };
+                    ["topic-one", "topic-two"]
+                        .into_iter()
+                        .zip(commits)
+                        .all(is_at)
+                })
+            },
+        )?;
+        let branch = if takes_the_first {
+            "topic-one"
+        } else {
+            "topic-two"
+        };
+        ctx.wait_until(
+            REPOSITORY_SYNCS_WITHIN,
+            "the branch of the chosen device",
+            || {
+                devices.iter().all(|device| {
+                    let on = device.git(&["symbolic-ref", "--short", "HEAD"]);
+                    on.is_ok_and(|on| on.trim() == branch)
+                })
+            },
+        )?;
+    }
+    ctx.settle(REPOSITORY_SYNCS_WITHIN)?;
+    ctx.settle_home(&second, SETTLE_QUIET, REPOSITORY_SYNCS_WITHIN)?;
+    for (here, there, commits) in &work {
+        git_works_with(here, commits)?;
+        git_works_with(there, commits)?;
+    }
+    let left = open_questions(ctx, &second)?;
+    ensure!(left.is_empty(), "a question is left: {left:?}");
     Ok(())
 }
 

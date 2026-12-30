@@ -255,8 +255,8 @@ Two rules of git do not fit a sync of files (`core/daemon/src/repository_removal
 ### When a repository has two states
 
 Two versions of a branch cannot both have its name, and a conflict copy in
-`refs/` makes `git fetch`, `git gc`, and `git log --all` fail. So the
-state of a repository is no matter of one file. The state is `HEAD`, the index,
+`refs/` makes `git fetch`, `git gc`, and `git log --all` fail. So no conflict copy
+is made of the state of a repository. The state is `HEAD`, the index,
 `packed-refs`, `refs/` without the remotes, `logs/`, `worktrees/`, and the files
 with a name in capitals. It is one thing, and one place decides about it
 (`core/daemon/src/repositories.rs`).
@@ -282,7 +282,7 @@ only where there is no last sync.
   a thing of its own.
 - **An index goes only with its commit.** When the branch of a work tree gets a commit
   of the other side, the index here would take that commit back with the next one. So
-  the two do not say it.
+  that is a case for the user.
 - **One new commit can have the other one.** After a `git merge`, and for an old copy of
   a repository, one of two new commits is in the history of the other. The further one
   goes on. A `git reset` on one side is a change too, and no older state. A tag stays
@@ -309,12 +309,13 @@ only where there is no last sync.
 - **A reflog follows its ref**, and one that begins with all lines of the other one is
   the newer one. With no last sync and no such order this device keeps its own.
 
-The rest waits: one name with two new commits, a name that one side removed and the other
-one moved, a work tree with work on both sides, and two names that cannot
-stand next to each other (`new` and `new/x`).
+The rest is the question: one name with two new commits, a name that one side removed
+and the other one moved, a work tree with work on both sides, and two names that cannot
+stand next to each other (`new` and `new/x`). Two devices that commit on two branches
+get it too, although no branch differs: nobody else can say what is checked out.
 
 What Vapor cannot read (a missing commit, a damaged index, more than 10,000
-commits) is no evidence, and never a reason to go on. It reads loose objects and
+commits) is a reason to ask, and never a reason to go on. It reads loose objects and
 packs itself (`git_objects.rs`), and starts no git.
 
 - **First a name, then anything else.** Before a file of a state is replaced or
@@ -328,31 +329,67 @@ packs itself (`git_objects.rs`), and starts no git.
   for 10 minutes at most: a device can go off right there.
 - **A new device has no state yet.** `HEAD` comes down last, so a repository without one is
   still on its way. Nothing in it is work, and it waits for no decision.
-- **What a fetch wrote** (`refs/remotes/`, `FETCH_HEAD`) needs no evidence. The
-  cloud's stays, and the next `git fetch` writes it again.
+- **What git makes again** needs no evidence: what a fetch wrote (`refs/remotes/`,
+  `FETCH_HEAD`), and the lists and caches of `git gc` (`info/refs`, `objects/info/packs`,
+  `objects/info/commit-graph`, `objects/pack/multi-pack-index`). The cloud's stays, and the
+  next `git fetch` or `git gc` writes it again.
 
-**When the two do not say it.** Both have work that the other one lacks. Then the state
-of that repository waits, on both sides, and nothing is written over. Each commit gets a
-ref under the name of its device, and the one of this device goes to the cloud. The
-objects, `config`, what a fetch wrote, the files of the project, and every other
-repository go on. A submodule counts as another repository: it goes on while its project
-waits, and the other way round.
+**The question.** While it is open:
 
-The files that wait count as blocked, and their reason says what ends it: "waits for you:
-app was changed on two devices. Commit what is open in it, then run `git merge
-desktop/main`". The commit comes first because the files of the other device are here
-already, and git merges over no file that is not committed. Each other clash has its own
-words: a branch that is not checked out, one that went back on the other device (`git
-reset`), one that a side deleted, a tag, staged work, another branch on each device, or a
-new stash on both.
+- **Nothing else waits.** Both devices go on to commit. The objects of both, `config`, what a
+  fetch wrote, the files of the project, and every other repository sync as always. A submodule
+  counts as another repository: it goes on while its project waits, and the other way round. The
+  state here does not go up and the one in the cloud does not come down: such work ends at once,
+  and a scan finds the difference later.
+- **Every commit that is here has a name on both devices.** Each branch and tag that differs
+  gets a ref under the name of its device: `main` of `mac-studio` is
+  `refs/remotes/mac-studio/main`, which git shows as `mac-studio/main`. So does
+  each entry of the stash, because only a reflog names the older ones
+  (`mac-studio/stash-1`), and each `HEAD` that is on no branch, also of a linked
+  worktree (`mac-studio/detached-review`). The refs of this device sync, and
+  follow each new commit within some seconds. Those of the other device stay here
+  until its state goes away in the cloud.
+- **The name** is the id of the device. When `config` has a remote of that name,
+  it is `<device>-vapor`. A ref that an earlier question left keeps its commit:
+  the new one gets a number (`main-2`). When no write of Vapor in the cloud says
+  which device it was, the name is `cloud`.
+- **The end with no answer.** When the two states say it themselves, the question goes. This
+  is so after a `git reset` to the other commit, after the same commit on both sides, when the
+  project goes, and after a merge, when nothing but the branch that is checked out differs. The
+  refs that the question wrote go too when a branch leads to their commits.
+- **The merge.** The question shows the command, such as `git merge mac-studio/main`, when both
+  are on one branch and the two histories have a commit in common. The user commits all files
+  before it: those of the other device are here already, and git merges over no file that is not
+  committed. The worker asks the same rules what they say after that merge. When something else
+  differs too, such as a staged file on the other device, a tag, or a stash, the merge does not
+  end the question. Then it says to choose this device after it.
+- **By hand.** Where no merge helps, the question says what does. Each clash has its own words:
+  a branch that is not checked out, one that went back on the other device (`git reset`), one
+  that a side deleted, a tag, staged work, another branch on each device, two names with no room
+  next to each other, or a new stash on both.
+- **The next look.** This device sees its own change within seconds, and a change in the cloud
+  with the change feed. A look at both sides reads the state in the cloud, so with no change it
+  comes each 5 minutes only.
+- **When nobody can choose.** While a commit of the other device is still to come, the question
+  has no answer. git fails over a ref to a commit that is not here, so it can get no name, and
+  with either answer it would lose the one that it has on its own device. When that device never
+  comes back, the question stays. The commits of this one are in the cloud with their refs.
+- **Only this device.** While git has a merge, a rebase, or the like open here, nothing is
+  written into that `.git` until the user ends it. So the state of the other device cannot be
+  the one of both. The question says which of the two cases it is, and the answers come back
+  with the next look. An answer that is given already waits too.
+- **The answer** is the name of a device. Each work tree is the one of that device, and
+  so is each name over which the two clash. Every other name takes the side that changed
+  it. A commit of the other device that lost its name has one under the name of that
+  device. The answer counts for as long as its question has it: each run begins with a look
+  after a start and after a new answer, and an answer whose question opens again counts no more.
 
-The wait ends when the two states say it themselves: after a `git merge`, a `git reset` to
-the other commit, the same commit on both sides, or when the project goes. This device
-sees its own change within seconds, and a change in the cloud with its file. A look at both
-sides reads the state in the cloud, so with no change it comes each 5 minutes only.
+A repository with no `HEAD` on this device is still on its way: nobody can have worked in it,
+so it gets no question. When somebody copies another state of it into the folder at that
+moment, a file that differs gets a conflict copy, and no commit is lost.
 
-**How a state goes to both.** The decision is stored before the first step, and each
-step can run again after a kill:
+**How a state goes to both.** What the two states say, or the answer, is stored before the
+first step, and each step can run again after a kill:
 
 1. The state in the cloud comes into a folder in the `.git` whose name syncs
    nowhere, `packed-refs` last: a device sends it before it removes the files of its refs.
@@ -362,8 +399,9 @@ step can run again after a kill:
    to be written here, and Vapor takes no lock: it would fail a command of somebody
    who works. Then it looks a second time that nothing changed.
 3. It looks at both sides one more time. When the two states do not say it themselves
-   any more, it begins again.
-4. The commits that lose their name get their refs.
+   any more, and the user did not answer, it begins again.
+4. The commits that lose their name get their refs, also those of a commit that
+   was made after the answer.
 5. The files of a work tree that gives way go to the trash as one folder,
    `git-state-of-<device>`. A side that did nothing has nothing to put there.
 6. The refs come, then the rest, the index and then `HEAD` last.

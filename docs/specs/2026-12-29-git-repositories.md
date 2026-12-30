@@ -1,9 +1,7 @@
 # Git repositories stay whole while they sync
 
-Status: in build. The order and the wait for git are built. Open are the state of
-two devices, the empty folders that git needs, and the removals that come from the
-cloud (`docs/tasks/core.md` P-346). How it works: `docs/architecture/data-flow.md`
-§The order in a git repository.
+Status: built. Open: the proof over a long time (`docs/tasks/core.md` P-346, TR-39). How it
+works: `docs/architecture/data-flow.md` §The order in a git repository.
 
 ## Goal
 
@@ -104,7 +102,8 @@ Three facts about git, tested the same day:
 
 ## Verification
 
-Each fact that is repaired has a scenario of Tier E2E: S334 to S337 and S345 for
-the order and the wait for git. S327, S338 to S343, and S346 to S349 come with the
-parts that are open.
-The proof over a long time is TR-39.
+Each fact that is repaired has a scenario of Tier E2E: S334 to S337 and S345
+(the order and the wait for git), S327 and S346 (an older state), S347 (a first
+contact), S338 to S340, S348, S349, and S351 (two devices), and S341 to S343 (what git
+needs, and what stays). V217 of Tier VM
+has the card in the Mac app. The proof over a long time is TR-39.

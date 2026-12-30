@@ -11,15 +11,18 @@ use serde_json::Value;
 use vapor_e2e::wait::{wait_for, wait_until};
 use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::decision::{
-    KIND_TYPE_MISMATCH, OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD, OPTION_PREFER_LOCAL,
+    KIND_FOLDER_NAMES, KIND_FOLDER_TWINS, KIND_REPOSITORY, KIND_TYPE_MISMATCH, OPTION_KEEP_BOTH,
+    OPTION_KEEP_ONE_PREFIX, OPTION_PREFER_CLOUD, OPTION_PREFER_LOCAL, OPTION_RENAME, OPTION_SKIP,
 };
+use vapor_shared::constants::engine::THROTTLE_INPUTS_STATIC;
+use vapor_shared::constants::env::VAPOR_THROTTLE_INPUTS;
 use vapor_shared::constants::install::MACOS_BUNDLE_ID;
 use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 
 use crate::scenario::{
-    CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, NOTICE_ACTION_FAILURE, OVERVIEW_ACTION,
-    OVERVIEW_STATUS, OVERVIEW_STATUS_DETAIL, PROCESS_TIMEOUT, READ_TIMEOUT, SIDEBAR_DECISIONS,
-    SIDEBAR_OVERVIEW, STATUS_TIMEOUT, Scenario, Start,
+    CLI_PATH, CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, NOTICE_ACTION_FAILURE,
+    OVERVIEW_ACTION, OVERVIEW_STATUS, OVERVIEW_STATUS_DETAIL, PROCESS_TIMEOUT, READ_TIMEOUT,
+    SIDEBAR_DECISIONS, SIDEBAR_OVERVIEW, STATUS_TIMEOUT, Scenario, Start,
 };
 use crate::scenarios::window::{
     HOME, WORK, add_two_profiles, profile_state, select_profile, wait_a_profile,
@@ -124,6 +127,20 @@ pub fn scenarios() -> Vec<Scenario> {
             run: type_mismatch_answers,
         },
         Scenario {
+            id: "V217",
+            name: "a-repository-of-two-devices",
+            proves: "two devices commit on one branch of a git repository before they sync: Review shows one card with the last commit of each device, its button copies the command that joins their work, and with the trash off an answer asks first, says what is staged no longer, and gives this Mac the state of the other device while a ref leads to the commit that was here",
+            guest: GuestKind::Shared(Start::Profile),
+            run: a_repository_of_two_devices,
+        },
+        Scenario {
+            id: "V199",
+            name: "names-that-cannot-sync",
+            proves: "the names in a cloud folder that no device can hold are one card in Review, each next to its new name: three of them, and forty, of which six show with how many more there are and with the answers in sight; one click on Rename gives all of them the new names on both sides and the card goes; a name of this Mac is a card that says so, and Skip leaves it as it is and ends the question",
+            guest: GuestKind::Shared(Start::Profile),
+            run: names_that_cannot_sync,
+        },
+        Scenario {
             id: "V164",
             name: "answers-in-the-smallest-window",
             proves: "in the smallest main window every card and every button of a question stays inside the window, also with three versions of which one names a device with a long name",
@@ -146,7 +163,7 @@ fn questions(ctx: &Ctx) -> Option<Vec<Value>> {
 
 /// Waits until the daemon asks `count` questions of this kind about the
 /// profile.
-fn wait_questions(
+pub(super) fn wait_questions(
     ctx: &Ctx,
     profile: &str,
     kind: &str,
@@ -180,7 +197,7 @@ fn file_of(question: &Value) -> Result<&str, Failure> {
 }
 
 /// The selector of one part of the row of a question.
-fn part(name: &str, question: &Value) -> String {
+pub(super) fn part(name: &str, question: &Value) -> String {
     format!("id=decisions.{name}.{}", question["id"])
 }
 
@@ -243,7 +260,7 @@ fn two_profiles_with_a_question_of_home(ctx: &Ctx) -> Result<Value, Failure> {
 // -- The page ---------------------------------------------------------
 
 /// Opens Review. It is in the sidebar once the app knows of a question.
-fn open_decisions(ctx: &Ctx) -> Result<(), Failure> {
+pub(super) fn open_decisions(ctx: &Ctx) -> Result<(), Failure> {
     ctx.open_main_window()?;
     ctx.app().wait(
         SIDEBAR_DECISIONS,
@@ -306,7 +323,7 @@ fn wait_words(ctx: &Ctx, question: &Value, key: &str) -> Result<(), Failure> {
         .map(drop)
 }
 
-fn wait_message(ctx: &Ctx, key: &str) -> Result<(), Failure> {
+pub(super) fn wait_message(ctx: &Ctx, key: &str) -> Result<(), Failure> {
     ctx.wait_text(MESSAGE, Some(MAIN_WINDOW), key, READ_TIMEOUT)
         .map(drop)
 }
@@ -332,17 +349,23 @@ pub fn wait_count(ctx: &Ctx, count: usize, limit: Duration) -> Result<(), Failur
 
 /// Whether an answer keeps one of the cards of the question.
 fn is_on_a_card(question: &Value, key: &str) -> bool {
-    question["kind"] == CONFLICT || [OPTION_PREFER_LOCAL, OPTION_PREFER_CLOUD].contains(&key)
+    let keeps_one = |key: &str| {
+        let number = key.strip_prefix(OPTION_KEEP_ONE_PREFIX);
+        number.is_some_and(|number| number.parse::<usize>().is_ok())
+    };
+    question["kind"] == CONFLICT
+        || [OPTION_PREFER_LOCAL, OPTION_PREFER_CLOUD].contains(&key)
+        || question["kind"] == KIND_FOLDER_TWINS && keeps_one(key)
 }
 
-fn click(ctx: &Ctx, control: &str) -> Result<(), Failure> {
+pub(super) fn click(ctx: &Ctx, control: &str) -> Result<(), Failure> {
     ctx.reveal(control)?;
     ctx.app().click(control, Some(MAIN_WINDOW)).map(drop)
 }
 
 /// Clicks one answer of a question: its button, or its card and then the
 /// button that keeps the selected one.
-fn click_answer(ctx: &Ctx, question: &Value, key: &str) -> Result<(), Failure> {
+pub(super) fn click_answer(ctx: &Ctx, question: &Value, key: &str) -> Result<(), Failure> {
     click(ctx, &format!("{}.{key}", part("option", question)))?;
     if is_on_a_card(question, key) {
         click(ctx, &part("keep", question))?;
@@ -991,6 +1014,20 @@ fn open_a_type_mismatch(ctx: &Ctx) -> Result<Value, Failure> {
     Ok(question)
 }
 
+/// Fails when a control is not whole inside the window, where it stands now.
+fn is_whole_inside(ctx: &Ctx, control: &str) -> Result<(), Failure> {
+    let window = ctx.app().wait_for(MAIN_WINDOW, None)?.area()?;
+    let area = ctx.app().wait_for(control, Some(MAIN_WINDOW))?.area()?;
+    ensure!(
+        (0..2).all(|side| {
+            area[side] >= window[side]
+                && area[side] + area[side + 2] <= window[side] + window[side + 2]
+        }),
+        "`{control}` runs out of the window: {area:?} in {window:?}"
+    );
+    Ok(())
+}
+
 /// Fails when a card or a button of the question runs out of the window.
 fn everything_is_inside(ctx: &Ctx, question: &Value) -> Result<(), Failure> {
     let options = question["options"].as_array().cloned().unwrap_or_default();
@@ -998,7 +1035,6 @@ fn everything_is_inside(ctx: &Ctx, question: &Value) -> Result<(), Failure> {
         options.len() == 3,
         "the question must have three answers: {question}"
     );
-    let window = ctx.app().wait_for(MAIN_WINDOW, None)?.area()?;
     let mut controls = vec![part("keep", question)];
     for option in &options {
         controls.push(format!(
@@ -1009,14 +1045,7 @@ fn everything_is_inside(ctx: &Ctx, question: &Value) -> Result<(), Failure> {
     }
     for control in &controls {
         ctx.reveal(control)?;
-        let area = ctx.app().wait_for(control, Some(MAIN_WINDOW))?.area()?;
-        ensure!(
-            (0..2).all(|side| {
-                area[side] >= window[side]
-                    && area[side] + area[side + 2] <= window[side] + window[side + 2]
-            }),
-            "`{control}` runs out of the window: {area:?} in {window:?}"
-        );
+        is_whole_inside(ctx, control)?;
     }
     Ok(())
 }
@@ -1039,6 +1068,241 @@ fn type_mismatch_answers(ctx: &mut Ctx) -> Result<(), Failure> {
             ))
         },
     )
+}
+
+/// How many names the card shows, and how many the large folder has.
+const SHOWN_NAMES: usize = 6;
+const MANY_NAMES: usize = 40;
+
+/// Waits for the question about the names of a folder.
+fn wait_names_of(ctx: &Ctx, open: usize, folder: &str) -> Result<Value, Failure> {
+    wait_questions(ctx, DEFAULT, KIND_FOLDER_NAMES, open)?
+        .into_iter()
+        .find(|question| field(question, "path").is_ok_and(|path| path.ends_with(folder)))
+        .ok_or_else(|| Failure::new(format!("no question is about the names in {folder}")))
+}
+
+/// A device of its own in the guest: its folder, its runtime directory, and its daemon.
+struct SecondDevice {
+    pid: String,
+}
+
+impl SecondDevice {
+    const NAME: &str = "mac-studio";
+    /// Under the folder that the reset before the next scenario removes.
+    const FILES: &str = "VaporTest/second/files";
+    const STATE: &str = "VaporTest/second/state";
+
+    fn start(ctx: &Ctx) -> Result<Self, Failure> {
+        let vapor = |arguments: &str| {
+            let state = Self::STATE;
+            format!(
+                "VAPOR_DIR=\"$HOME/{state}\" {VAPOR_THROTTLE_INPUTS}={THROTTLE_INPUTS_STATIC} \
+                 '{CLI_PATH}' {arguments}"
+            )
+        };
+        ctx.guest.sh_ok(&format!("mkdir -p ~/{}", Self::STATE))?;
+        for (key, value) in [
+            ("deviceId", Self::NAME.to_string()),
+            ("localRoot", format!("$HOME/{}", Self::FILES)),
+            ("cloudRoot", format!("$HOME/{CLOUD_ROOT}")),
+        ] {
+            ctx.guest
+                .sh_ok(&vapor(&format!("config set {key} \"{value}\"")))?;
+        }
+        // The variables stand before the program, so `env` starts it.
+        let run = format!("nohup env {} >/dev/null 2>&1 </dev/null &", vapor("run"));
+        let pid = ctx.guest.sh_ok(&format!("{run} echo $!"))?;
+        Ok(Self {
+            pid: pid.trim().to_string(),
+        })
+    }
+
+    fn stop(self, ctx: &Ctx) -> Result<(), Failure> {
+        let pid = &self.pid;
+        ctx.guest.sh_ok(&format!("kill {pid}"))?;
+        wait_until(PROCESS_TIMEOUT, "the second device to go off", || {
+            !ctx.guest.succeeds(&format!("kill -0 {pid} 2>/dev/null"))
+        })
+    }
+}
+
+/// Runs git in the project `app` under `root`.
+fn git_in(ctx: &Ctx, root: &str, arguments: &str) -> Result<String, Failure> {
+    let read = ctx.guest.sh_ok(&format!(
+        "git -C ~/{root}/app -c user.name=Sam -c user.email=sam@example.com {arguments}"
+    ))?;
+    Ok(read.trim().to_string())
+}
+
+/// Commits a new file, and gives the id of the commit.
+fn commit_in(ctx: &Ctx, root: &str, file: &str, message: &str) -> Result<String, Failure> {
+    ctx.guest
+        .sh_ok(&format!("echo '{message}' > ~/{root}/app/{file}"))?;
+    git_in(ctx, root, &format!("add {file}"))?;
+    git_in(ctx, root, &format!("commit --quiet -m '{message}'"))?;
+    git_in(ctx, root, "rev-parse main")
+}
+
+fn main_is_at(ctx: &Ctx, root: &str, commit: &str) -> bool {
+    let read = ctx
+        .guest
+        .sh_ok(&format!("cat ~/{root}/app/.git/refs/heads/main"));
+    read.is_ok_and(|read| read.trim() == commit)
+}
+
+fn a_repository_of_two_devices(ctx: &mut Ctx) -> Result<(), Failure> {
+    const HERE: &str = "macbook-air";
+    const THERE: &str = SecondDevice::NAME;
+
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    ctx.vapor_ok(&format!("config set deviceId {HERE}"))?;
+    ctx.vapor_ok("config set trash.enabled false")?;
+    ctx.restart_daemon_on_neutral_inputs()?;
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    ctx.guest
+        .sh_ok(&format!("git init --quiet -b main ~/{LOCAL_ROOT}/app"))?;
+    let first = commit_in(ctx, LOCAL_ROOT, "readme.txt", "Start")?;
+    let second = SecondDevice::start(ctx)?;
+    wait_until(
+        STATUS_TIMEOUT,
+        "the repository on the second device",
+        || {
+            main_is_at(ctx, SecondDevice::FILES, &first)
+                && git_in(ctx, SecondDevice::FILES, "status --short").is_ok()
+        },
+    )?;
+
+    ctx.vapor_ok("pause")?;
+    wait_profile_state(ctx, DEFAULT, "paused")?;
+    let here = commit_in(ctx, LOCAL_ROOT, "login.txt", "Fix the login")?;
+    ctx.guest
+        .sh_ok(&format!("echo draft > ~/{LOCAL_ROOT}/app/notes.txt"))?;
+    git_in(ctx, LOCAL_ROOT, "add notes.txt")?;
+    let there = commit_in(ctx, SecondDevice::FILES, "page.txt", "Add the new page")?;
+    wait_until(STATUS_TIMEOUT, "the new commit in the cloud folder", || {
+        main_is_at(ctx, CLOUD_ROOT, &there)
+    })?;
+    ctx.vapor_ok("resume")?;
+    ctx.vapor_ok("reconcile")?;
+
+    let question = wait_question(ctx, DEFAULT, KIND_REPOSITORY)?;
+    open_decisions(ctx)?;
+    wait_row(ctx, &question)?;
+    let title = ctx
+        .copy
+        .get("question_repository_format")?
+        .replace("%@", "app");
+    ctx.app().wait_says(&title, Some(MAIN_WINDOW))?;
+    for (device, subject) in [(HERE, "Fix the login"), (THERE, "Add the new page")] {
+        ctx.app().wait(
+            &format!("{}.{device}", part("commit", &question)),
+            Some(MAIN_WINDOW),
+            READ_TIMEOUT,
+            &format!("the card of {device} to say \"{subject}\""),
+            |node| node.text() == subject,
+        )?;
+    }
+    ctx.shot("both-devices")?;
+    click(ctx, &part("copy-merge", &question))?;
+    let command = format!("git merge {THERE}/main");
+    wait_until(APPEAR_TIMEOUT, "the command on the clipboard", || {
+        ctx.guest.sh_ok("pbpaste").is_ok_and(|read| read == command)
+    })?;
+
+    expect_loss(&question, THERE, "permanent")?;
+    click_answer(ctx, &question, THERE)?;
+    wait_confirmation(ctx, &question, THERE)?;
+    let staged = ctx.copy.get("loss_staged_mac")?;
+    ctx.app()
+        .wait_for(&format!("value~={staged}"), Some(CONFIRMATION))?;
+    ctx.shot("confirmation")?;
+    let label = shown_label(option(&question, THERE)?)?;
+    close_confirmation(ctx, CONFIRM_ANSWER, &label)?;
+    wait_message(ctx, "decisions_empty_title")?;
+    ctx.shot("answered")?;
+    second.stop(ctx)?;
+
+    wait_until(STATUS_TIMEOUT, "the state of the second device", || {
+        main_is_at(ctx, LOCAL_ROOT, &there)
+    })?;
+    let named = git_in(ctx, LOCAL_ROOT, &format!("for-each-ref --contains {here}"))?;
+    ensure!(
+        named.contains(&format!("refs/remotes/{HERE}/main")),
+        "no ref leads to the commit of this Mac: {named}"
+    );
+    let staged = git_in(ctx, LOCAL_ROOT, "diff --cached --name-only")?;
+    ensure!(staged.is_empty(), "still staged: {staged}");
+    let draft = ctx
+        .guest
+        .sh_ok(&format!("cat ~/{LOCAL_ROOT}/app/notes.txt"))?;
+    ensure!(draft == "draft\n", "the staged file changed: {draft}");
+    git_in(ctx, LOCAL_ROOT, "fsck").map(drop)
+}
+
+fn names_that_cannot_sync(ctx: &mut Ctx) -> Result<(), Failure> {
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    ctx.restart_daemon_on_neutral_inputs()?;
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    ctx.guest.sh_ok(&format!(
+        "cd ~/{CLOUD_ROOT} && mkdir Plans Invoices \
+         && for n in 'Garden 3\\4.pdf' 'Kitchen 1\\2.pdf' 'Roof\\Walls.key'; do \
+              printf '%s' \"$n\" > \"Plans/$n\"; done \
+         && for n in $(seq 1 {MANY_NAMES}); do echo $n > \"Invoices/Invoice 2026\\\\$n.pdf\"; done"
+    ))?;
+    ctx.vapor_ok("reconcile")?;
+    let few = wait_names_of(ctx, 2, "/Plans")?;
+    open_decisions(ctx)?;
+    wait_row(ctx, &few)?;
+    wait_words(ctx, &few, "question_names_rename_cloud")?;
+    ctx.shot("three-names")?;
+    click_answer(ctx, &few, OPTION_RENAME)?;
+
+    let many = wait_names_of(ctx, 1, "/Invoices")?;
+    wait_row(ctx, &many)?;
+    let more = part("more-names", &many);
+    let rest = MANY_NAMES - SHOWN_NAMES;
+    ctx.app().wait(
+        &more,
+        Some(MAIN_WINDOW),
+        READ_TIMEOUT,
+        "the card to say how many more names there are",
+        |node| node.text() == format!("and {rest} more"),
+    )?;
+    // In the window at its first size nobody has to scroll to the answers. The card
+    // moves up when the one above it goes.
+    for option in [OPTION_SKIP, OPTION_RENAME] {
+        let answer = format!("{}.{option}", part("option", &many));
+        wait_until(READ_TIMEOUT, "the answers inside the window", || {
+            is_whole_inside(ctx, &answer).is_ok()
+        })?;
+    }
+    ctx.shot("forty-names")?;
+    click_answer(ctx, &many, OPTION_RENAME)?;
+    wait_message(ctx, "decisions_empty_title")?;
+    wait_until(STATUS_TIMEOUT, "both sides to have the new names", || {
+        ctx.guest.succeeds(&format!(
+            "for root in ~/{LOCAL_ROOT} ~/{CLOUD_ROOT}; do \
+               test \"$(ls $root/Invoices | wc -l | tr -d ' ')\" = {MANY_NAMES} \
+                 && test \"$(cat \"$root/Invoices/Invoice 2026-7.pdf\")\" = 7 \
+                 && test \"$(cat \"$root/Plans/Garden 3-4.pdf\")\" = 'Garden 3\\4.pdf' || exit 1; \
+             done"
+        ))
+    })?;
+
+    ctx.guest.sh_ok(&format!(
+        "echo 'as it is' > ~/{LOCAL_ROOT}/Plans/'April\\May.pdf'"
+    ))?;
+    ctx.vapor_ok("reconcile")?;
+    let here = wait_names_of(ctx, 1, "/Plans")?;
+    wait_row(ctx, &here)?;
+    wait_words(ctx, &here, "question_names_rename_mac_one")?;
+    ctx.shot("a-name-on-this-mac")?;
+    click_answer(ctx, &here, OPTION_SKIP)?;
+    wait_message(ctx, "decisions_empty_title")?;
+    ctx.guest
+        .sh_ok(&format!("test -f ~/{LOCAL_ROOT}/Plans/'April\\May.pdf'"))
+        .map(drop)
 }
 
 fn answers_in_the_smallest_window(ctx: &mut Ctx) -> Result<(), Failure> {

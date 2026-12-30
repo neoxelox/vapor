@@ -180,6 +180,15 @@ public enum AccessibilityID {
     public static func option(_ key: String, of number: Int64) -> String {
       "decisions.option.\(number).\(key)"
     }
+    /// How many names a question has that the card does not show.
+    public static func moreNames(_ number: Int64) -> String { "decisions.more-names.\(number)" }
+    /// The last commit of a device in a git repository.
+    public static func commit(_ device: String, of number: Int64) -> String {
+      "decisions.commit.\(number).\(device)"
+    }
+    /// The command that joins the work of both devices, and the button that copies it.
+    public static func merge(_ number: Int64) -> String { "decisions.merge.\(number)" }
+    public static func copyMerge(_ number: Int64) -> String { "decisions.copy-merge.\(number)" }
     public static func reveal(_ number: Int64) -> String { "decisions.reveal.\(number)" }
     public static func answering(_ number: Int64) -> String { "decisions.answering.\(number)" }
   }

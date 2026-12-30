@@ -155,7 +155,7 @@ impl Asker<'_> {
     }
 
     /// The operation that is open in `git_dir`, begun or carried on by this device.
-    fn is_open_in(&self, git_dir: &Path) -> Result<Option<&'static str>, StateDbError> {
+    pub(crate) fn is_open_in(&self, git_dir: &Path) -> Result<Option<&'static str>, StateDbError> {
         for (name, what) in OPEN {
             if self.is_of_this_device(&git_dir.join(name), git_dir)? {
                 return Ok(Some(what));

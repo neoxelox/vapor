@@ -60,11 +60,15 @@ reasons in engine terms, are in
 - You can work in one git repository on two devices. When both changed it
   before they synced, Vapor keeps the later state, and each commit that
   would lose its branch gets a name such as `mac-studio/main`. When both
-  have a new commit on one branch, there is no later state. Then the
-  branches of that repository wait on both devices, and nothing is
-  overwritten. `vapor blocked` and Home say what to do, for example
-  "Commit what is open in it, then run `git merge mac-studio/main`".
-  Your files and all other repositories go on.
+  have a new commit on one branch, there is no later state. Then both go
+  on, nothing is overwritten, and the device that syncs second asks which
+  state both use. To have the work of both, commit all files, then run
+  the command that the question shows, such as `git merge mac-studio/main`.
+  The question goes then, or it tells you to choose this device after it.
+  The list of staged files of the device that you do not choose goes to
+  the trash. Your files and all other repositories go on. While a merge
+  or a rebase is open, only this device can be chosen. While a commit of
+  the other device is not here yet, nobody can choose.
 
   Two things can come back that you removed. Both do no harm, and you can
   remove them again:

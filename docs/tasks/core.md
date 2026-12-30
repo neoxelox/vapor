@@ -2654,6 +2654,52 @@ Vapor's trash off, such a file is gone at once.
 
 ### A question, the status, or an ignore rule is not right
 
+- [ ] P-387 (fault) Take the old conflict copies out of a `.git` with no commit lost.
+      `1.0.0-alpha.2` made one for each file of a `.git` that differed on two devices, and each
+      has a question. git takes no `~` in the name of a ref. So with one such copy under
+      `refs/` (`refs/heads/main~conflict-mac-…`, a tag, the stash, a ref of a remote),
+      `git gc`, `git fetch`, and `git log --all` end with an error. The copies of the index,
+      `HEAD`, `packed-refs`, a reflog, `ORIG_HEAD`, and `COMMIT_EDITMSG` make no command fail,
+      and with the copy of an object `git gc` prints "bad sha1 file" (git 2.54, one try each).
+      What a user sees: up to five questions for each repository, and a `git gc` that fails.
+      **What the first try showed** (branch `vap/copies-of-branches`, not merged): the copy
+      under `refs/` stops `git gc`, and so it keeps the commits that only the other copies
+      name. When it goes, `git gc` throws them away after some weeks. A review found three
+      ways, by reading:
+      1. The look for these commits ends with an error, for example over a `.DS_Store` in
+         `.git/worktrees/`, and the copy under `refs/` has gone before it.
+      2. git works in a linked worktree, so the commit of its copied `HEAD` waits, and the
+         copies of the project do not.
+      3. Only a copied reflog or a copied `ORIG_HEAD` names the commit, as after
+         `git commit --amend`, or only the copy of an index has the staged content.
+      **The order that a repair needs**, one repository at a time, on a worker:
+      1. Take a file for a copy of Vapor only when its name has the form that Vapor writes, its
+         place is in the state of a repository, and it is exactly the version in its row of
+         the sync index.
+      2. Give each commit that a copy names a ref under the name of its device
+         (`refs/remotes/mac/topic`), when no ref of this device leads to it. A commit that is
+         not on this device gets none.
+      3. Go on only when nothing of that repository waits or failed. Then each copy under
+         `refs/` gets the name `refs/remotes/<device>/<name>`. A name that is taken in the
+         `packed-refs` of the cloud is not free, also when it looks free here.
+      4. The old name leaves the cloud and each other device only when the new one is there.
+      5. The other copies go to the trash, and their questions close.
+      **Open:** whether each line of a copied reflog and `ORIG_HEAD` get a ref, or only the
+      last one. git keeps such a commit for 30 days.
+      Done when a repository with a copy of each kind has no question left, `git gc
+      --prune=now` keeps each commit, and a test forces the three ways above, a git that works,
+      a stop after each step, and two devices of which only one has the update. 2026-12-30.
+- [ ] P-396 (gap) Give the question for a git repository a safe way out when the other device
+      never comes back. While a commit of that device is not here, the question has no answer:
+      git fails over a ref to a commit that it does not have, so this device cannot keep a name
+      for it, and an answer would take the one name that it has
+      (`docs/architecture/data-flow.md` §When a repository has two states). When that device is
+      lost, or was erased, the commit never comes, and the question stays. The branches of that
+      repository do not sync then. The commits of this device are in the cloud with their refs.
+      To do: an answer that goes on without that device, and that says in plain words what the
+      person gives up. Think of a device that comes back after it, whose commit then needs a
+      name. Done when a scenario ends the question without the second device, and another one
+      brings that device back with its commit still named. 2026-12-30.
 - [ ] P-319 (fault) End a question about a file against a folder when the file has come
       down. Seen on the model of Google Drive. A file in the cloud takes the name of the
       folder `lib/b`, and the folder goes there. The order:
@@ -3374,6 +3420,27 @@ Vapor's trash off, such a file is gone at once.
 Ideas that may be done: an entry here never holds work back, and it
 is not counted as open work (`README.md`).
 
+- [ ] P-356 Let a branch through while the question about its repository is
+      open, when only one side changed it and no `HEAD` or linked worktree
+      of the other side is on it. Two devices that work on two different
+      branches then each have both under their own names at once, and the
+      question is only about what is checked out. Today such a branch is
+      there as `<device>/<branch>` until the answer
+      (`docs/architecture/data-flow.md` §When a repository has two
+      states). Idea from the review of the question, 2026-12-29.
+- [ ] P-358 Leave out the objects of a git repository that only the refs of
+      a coding tool name, such as the checkpoints of T3 Code under
+      `refs/t3/`. It is possible at all because an object will never leave a
+      device because it left the cloud. The cost is to know them. An object
+      is written before the ref that names it, so each object would wait for
+      its ref before it goes up, and the backup of a commit comes later. From
+      each new ref Vapor would have to follow the commits and the trees to
+      the first object that it knows, which means to read and unpack every
+      new object one time, and a pack needs a reader of its own, because the
+      daemon starts no git. It would keep the owner of each object, about 30
+      bytes for each, and send an object late when a branch of the user names
+      it after all. A missed one leaves a branch without its commit in the
+      cloud. Idea of the owner's answers of 2026-12-29.
 - [ ] P-62 Follow the kinds of proxy and the proxy sign-ins that the
       HTTP transport does not: an NTLM, Kerberos, or Digest sign-in; a
       password that the keychain holds; a SOCKS proxy; and a proxy that

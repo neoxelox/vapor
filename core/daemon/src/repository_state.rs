@@ -69,6 +69,18 @@ pub fn is_of_a_fetch(name: &str) -> bool {
     name.starts_with(REMOTES) || name.starts_with(REFLOGS_OF_REMOTES) || name == "FETCH_HEAD"
 }
 
+/// Whether git makes the file `name` of a git folder again from the rest of it: what a fetch
+/// writes, and the lists and the caches that `git gc` writes.
+pub fn is_made_again(name: &str) -> bool {
+    let of_gc = [
+        "info/refs",
+        "objects/info/packs",
+        "objects/info/commit-graph",
+        "objects/pack/multi-pack-index",
+    ];
+    is_of_a_fetch(name) || of_gc.contains(&name)
+}
+
 /// What git keeps while an operation is open, in the folder of the project and in the
 /// one of each linked worktree.
 const OPEN: [&str; 8] = [

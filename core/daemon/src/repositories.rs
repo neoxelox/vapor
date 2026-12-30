@@ -1,17 +1,20 @@
 //! The git repositories whose state is not the same on both sides.
 //!
-//! At the first file of a state that both sides changed, the whole state of that
-//! repository waits: nothing of it goes up, and nothing of it comes down. Everything
-//! else goes on.
+//! Two versions of a branch cannot both have its name, and a conflict copy in a
+//! `.git` breaks git. So at the first such file the whole state of the repository
+//! waits: nothing of it goes up, and nothing of it comes down, until one state is the
+//! one of both devices. Everything else goes on.
 //!
 //! This is the one place that decides, with both whole states at hand
 //! ([`crate::repository_work`]). Most of the time the two say it themselves: one
-//! device did nothing, or has the commits of the other one already. Then a worker makes
-//! one state the one of both, and nobody is asked.
+//! device did nothing, or has the commits of the other one already. When both have
+//! work that the other one lacks, the user gets one question for the repository. The
+//! commits of both are in the cloud then, and each device has the branches of the
+//! other one under its name (`mac-studio/main`).
 //!
-//! When both have work that the other one lacks, each commit gets a ref under the name of
-//! its device (`mac-studio/main`), and the state waits until the user made one of the two.
-//! The status says what does that.
+//! The device that came second holds its state back, so it is the one that asks.
+//! The question ends with an answer, or when the two states say it after all, as
+//! after a `git merge`. In doubt it stays.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -23,13 +26,14 @@ use vapor_providers::{HashAlgorithm, Provider, RemotePath};
 use vapor_shared::constants::{self, repository};
 
 use crate::event_intents::PendingIntentKind;
-use crate::git_at_work::git_dir_of;
+use crate::git_at_work::{Asker, git_dir_of};
 use crate::local_version::LocalVersion;
 use crate::provider_jobs::{ProviderCall, ProviderCallMode};
 use crate::repository_order::{each_intent, since};
-use crate::repository_state::{PACKED_REFS, is_state, says_what_was_done};
+use crate::repository_question::{Asking, project_of};
+use crate::repository_state::{PACKED_REFS, Which, is_state, says_what_was_done};
 use crate::repository_work::{
-    After, Failure, Kept, Look, Names, Settled, Step, Stops, Waited, Work,
+    After, Failure, Kept, Limit, Look, Names, Settled, Step, Stops, Waited, Work,
 };
 use crate::root_identity::AdoptedLocalRoot;
 use crate::state_db::{DurableStateDb, StateDbError};
@@ -46,11 +50,21 @@ struct Held {
     is_clear: bool,
 }
 
+/// What a file of a state that waits does meanwhile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Hold {
+    /// The worker says in a moment which state goes to both.
+    Until(SystemTime),
+    /// The user has a question. Its work ends, and a scan finds the difference after
+    /// the answer.
+    UntilTheAnswer,
+}
+
 struct Repository {
     held: Held,
     /// When to look next.
     due: SystemTime,
-    /// The refs that this wait wrote. After a restart the next look finds them.
+    /// The refs that this question wrote. After a restart the next look finds them.
     kept: Kept,
     /// Those that the decision needs in the cloud before it goes on.
     needed: Kept,
@@ -58,9 +72,12 @@ struct Repository {
     waits_for_commits: Option<(BTreeSet<String>, SystemTime)>,
     /// What the other device sent, with its branch still to come, and since when.
     waits_for_the_rest: Option<(String, SystemTime)>,
-    /// Both sides have work that the other one lacks. The state waits until the two say it, and
-    /// this tells the user how to end that.
+    /// The question is open, or was before this start.
+    has_a_question: bool,
+    /// What the last look at an open question found here.
     open: Option<Open>,
+    /// The answer of the user: the side whose work tree both get.
+    answer: Option<Answer>,
     /// The refs in `kept` that have another commit in the cloud: they get another name.
     taken: BTreeSet<PathBuf>,
     failure: Option<String>,
@@ -71,10 +88,17 @@ enum Done {
     Settled(Result<Step, Failure>),
 }
 
-/// A state over which two devices clash.
+struct Answer {
+    choice: Which,
+    /// The question is still answered this way in this tick. It can open again, or go.
+    holds: bool,
+    /// A look found that the answer can be carried out, or a run that did it was killed.
+    can_go: bool,
+}
+
+/// A look at both sides that ended with the question.
 struct Open {
-    reason: String,
-    /// What this device had at the last look. A `git merge` or a `git reset` changes it.
+    /// What this device had then. A `git merge` or a `git reset` changes it.
     here: Vec<Option<LocalVersion>>,
     next_look: SystemTime,
 }
@@ -111,6 +135,8 @@ pub(crate) struct Around<'a> {
     pub mode: &'a ProviderCallMode,
     pub algorithm: HashAlgorithm,
     pub device_id: &'a str,
+    /// How each upload of this device begins its id.
+    pub own_op_ids: &'a str,
     pub trash: Option<&'a Arc<LocalTrash>>,
     /// What the ignore rules say of a path. `None` while they are not known.
     pub is_ignored: &'a dyn Fn(&Path) -> Option<bool>,
@@ -123,7 +149,13 @@ pub(crate) struct Around<'a> {
 /// What the runtime has to say.
 #[derive(Debug)]
 pub(crate) enum Event {
+    Ask(PathBuf, Asking),
     /// One state is the one of both now.
+    Ended {
+        git: PathBuf,
+        summary: String,
+    },
+    /// The same, and nobody was asked.
     Passed(PathBuf),
     /// The repository is not on both sides any more.
     Gone(PathBuf),
@@ -154,10 +186,10 @@ pub(crate) fn is_whole_here(path: &Path) -> bool {
     repository_of(path).is_some_and(|(git, _)| git.join("HEAD").is_file())
 }
 
-/// Whether the next `git fetch` writes the file at `path` again, so that of two
-/// versions one is enough.
-pub(crate) fn is_of_a_fetch(path: &Path) -> bool {
-    repository_of(path).is_some_and(|(_, name)| crate::repository_state::is_of_a_fetch(&name))
+/// Whether git writes the file at `path` again by itself, so that of two versions one is
+/// enough.
+pub(crate) fn is_made_again(path: &Path) -> bool {
+    repository_of(path).is_some_and(|(_, name)| crate::repository_state::is_made_again(&name))
 }
 
 /// The git folder of the ref at `path`, and the name of the ref.
@@ -210,7 +242,9 @@ impl Repositories {
             if let Ok(held) = serde_json::from_str::<Held>(&entry.value) {
                 // Of a run that was killed. git waits for them, also with no network.
                 crate::git_at_work::remove_the_locks_that_stayed_in(&held.git);
-                let repository = Repository::new(held, now);
+                let mut repository = Repository::new(held, now);
+                // The work of a state that waited can have ended before this start.
+                repository.has_a_question = true;
                 found.by_git.insert(repository.held.git.clone(), repository);
             }
         }
@@ -221,16 +255,14 @@ impl Repositories {
         self.by_git.is_empty() && self.run.is_none()
     }
 
-    /// Until when the file at `path` waits, and why, when it belongs to a state that waits.
-    pub(crate) fn hold(&self, path: &Path, now: SystemTime) -> Option<(SystemTime, &str)> {
-        let (seconds, reason) = match &self.that_holds(path)?.open {
-            Some(open) => (repository::LOOKS_AGAIN_SECONDS, open.reason.as_str()),
-            None => (
-                repository::LOOKS_AFTER_A_CHANGE_SECONDS,
-                constants::engine::REPOSITORY_ORDER_WAIT_REASON,
-            ),
-        };
-        Some((now + Duration::from_secs(seconds), reason))
+    /// What the file at `path` waits for, when it belongs to a state that waits.
+    pub(crate) fn hold(&self, path: &Path, now: SystemTime) -> Option<Hold> {
+        let repository = self.that_holds(path)?;
+        let soon = now + Duration::from_secs(repository::LOOKS_AFTER_A_CHANGE_SECONDS);
+        Some(match repository.has_a_question {
+            true => Hold::UntilTheAnswer,
+            false => Hold::Until(soon),
+        })
     }
 
     pub(crate) fn holds(&self, path: &Path) -> bool {
@@ -249,7 +281,7 @@ impl Repositories {
             let names = repository.held.names.as_ref();
             names.is_some_and(|names| name.starts_with(&format!("refs/remotes/{}/", names.there)))
         };
-        let is_held = is_state(&name) || !repository.held.is_clear && is_of_the_other();
+        let is_held = is_state(&name) || !repository.is_decided() && is_of_the_other();
         is_held.then_some(repository)
     }
 
@@ -315,7 +347,9 @@ impl Repositories {
         let repository = ref_at(path).and_then(|(git, _)| self.by_git.get_mut(&git));
         if let Some(repository) = repository {
             repository.taken.insert(path.to_path_buf());
+            repository.needed.remove(path);
             repository.held.is_clear = false;
+            repository.open = None;
             repository.due = now;
         }
     }
@@ -368,12 +402,53 @@ impl Repositories {
         }
     }
 
+    /// Before the answers of a tick come in with [`Self::answer`].
+    pub(crate) fn hear_the_answers(&mut self) {
+        for repository in self.by_git.values_mut() {
+            if let Some(answer) = &mut repository.answer {
+                answer.holds = false;
+            }
+        }
+    }
+
+    /// The user chose the device `choice`. `false` when the repository waits for no such answer.
+    pub(crate) fn answer(&mut self, git: &Path, choice: &str, now: SystemTime) -> bool {
+        let Some(repository) = self.by_git.get_mut(git) else {
+            return false;
+        };
+        let names = repository.held.names.as_ref();
+        let choice = names.and_then(|names| match choice {
+            here if here == names.here => Some(Which::Here),
+            there if there == names.there => Some(Which::There),
+            _ => None,
+        });
+        let Some(choice) = choice else {
+            return false;
+        };
+        match &mut repository.answer {
+            Some(answer) if answer.choice == choice => answer.holds = true,
+            _ => {
+                repository.answer = Some(Answer {
+                    choice,
+                    holds: true,
+                    can_go: Work::began(git),
+                });
+                repository.open = None;
+                repository.due = now;
+            }
+        }
+        true
+    }
+
     pub(crate) fn tick(
         &mut self,
         state_db: &mut DurableStateDb,
         around: &Around<'_>,
     ) -> Result<Vec<Event>, StateDbError> {
         let mut events = Vec::new();
+        for repository in self.by_git.values_mut() {
+            repository.answer.take_if(|answer| !answer.holds);
+        }
         if let Some((git, mut call)) = self.run.take() {
             match call.take() {
                 None => self.run = Some((git, call)),
@@ -403,6 +478,7 @@ impl Repositories {
         }
         let waits = is_ignored.is_none()
             || self.waits_for_its_own_refs(state_db, around, &git)?
+            || self.waits_for_the_user_of_git(state_db, around, &git)?
             || self.is_open_as_before(&git, around.now);
         match self.by_git.get_mut(&git) {
             Some(repository) if waits => {
@@ -414,7 +490,20 @@ impl Repositories {
         Ok(events)
     }
 
-    /// Whether two devices still clash over the repository as at the last look. A look reads the
+    /// Whether the answer needs writes here while git has something open. The user ends that
+    /// first, also when it takes days.
+    fn waits_for_the_user_of_git(
+        &self,
+        state_db: &DurableStateDb,
+        around: &Around<'_>,
+        git: &Path,
+    ) -> Result<bool, StateDbError> {
+        let answer = self.by_git.get(git).and_then(|one| one.answer.as_ref());
+        let comes_here = answer.is_some_and(|answer| answer.choice == Which::There);
+        Ok(comes_here && open_here(state_db, around, git)?.is_some())
+    }
+
+    /// Whether nothing changed here since the last look at an open question. A look reads the
     /// state in the cloud, and the user can take days.
     fn is_open_as_before(&self, git: &Path, now: SystemTime) -> bool {
         let open = self
@@ -432,7 +521,7 @@ impl Repositories {
         around: &Around<'_>,
         git: &Path,
     ) -> Result<bool, StateDbError> {
-        let Some(repository) = self.by_git.get(git).filter(|one| one.held.is_clear) else {
+        let Some(repository) = self.by_git.get(git).filter(|one| one.is_decided()) else {
             return Ok(false);
         };
         for path in repository.needed.keys() {
@@ -491,6 +580,7 @@ impl Repositories {
             kept: repository.kept.clone(),
             in_the_cloud,
             taken: repository.taken.clone(),
+            open_here: open_here(state_db, around, git)?,
             stops: Arc::clone(&self.stops),
             provider: Arc::clone(around.provider),
             algorithm: around.algorithm,
@@ -501,12 +591,18 @@ impl Repositories {
             #[cfg(test)]
             pause: None,
             #[cfg(test)]
+            before_the_locks: std::sync::Mutex::default(),
+            #[cfg(test)]
             ends_before: std::sync::atomic::AtomicIsize::new(-1),
         };
+        // What the two states say themselves needs no answer.
+        let answer = repository.answer.as_ref().filter(|answer| answer.can_go);
+        let choice = answer.map(|answer| answer.choice);
+        let choice = choice.filter(|_| !repository.held.is_clear);
         let decided = repository.held.names.clone();
-        let decided = decided.filter(|_| repository.held.is_clear);
+        let decided = decided.filter(|_| repository.held.is_clear || choice.is_some());
         let call = ProviderCall::start(around.mode, "repository", move || match decided {
-            Some(names) => Done::Settled(work.settle(None, &names, &waited)),
+            Some(names) => Done::Settled(work.settle(choice, &names, &waited)),
             None => Done::Looked(work.look(&waited)),
         });
         self.run = Some((git.to_path_buf(), call));
@@ -538,6 +634,9 @@ impl Repositories {
                 if matches!(failure, Failure::Changed | Failure::ACommitIsMissing) {
                     // The next look says it anew.
                     repository.held.is_clear = false;
+                    if let Some(answer) = &mut repository.answer {
+                        answer.can_go = false;
+                    }
                     repository.held.store(state_db, now)?;
                 }
                 failure.to_string()
@@ -548,21 +647,13 @@ impl Repositories {
             }
             Ok(Done::Looked(Ok((look, kept)))) => {
                 repository.failure = None;
-                if let Look::BothHaveCommits(does) = &look {
-                    // The other device can read the commits of this one meanwhile.
-                    let names = repository.held.names.as_ref();
-                    let own = names.map(|names| git.join("refs/remotes").join(&names.here));
-                    let mut of_here = kept.clone();
-                    of_here.retain(|path, _| own.as_ref().is_some_and(|own| path.starts_with(own)));
-                    repository.sends(state_db, &of_here, now)?;
-                    repository.opens(around.local_root, does, now);
-                } else {
-                    repository.open = None;
+                repository.open = None;
+                if matches!(look, Look::BothHaveCommits(_)) {
+                    repository.sends_its_own(state_db, &kept, now)?;
                 }
                 repository.kept = kept;
                 repository.needed.clear();
-                repository.looked(state_db, look, now)?;
-                return Ok(None);
+                return repository.looked(state_db, around, look);
             }
             Ok(Done::Settled(Ok(Step::Keeps(kept)))) => {
                 repository.failure = None;
@@ -600,6 +691,9 @@ impl Repositories {
     ) -> Result<Option<Event>, StateDbError> {
         let now = around.now;
         let Some(repository) = self.by_git.get_mut(git) else {
+            return Ok(None);
+        };
+        let Some(names) = repository.held.names.clone() else {
             return Ok(None);
         };
         let fresh = crate::safeguards::IntentSource::Fresh;
@@ -648,19 +742,34 @@ impl Repositories {
         for path in settled.left {
             state_db.discard_queued_of_kind_at(&path, PendingIntentKind::Download)?;
         }
+        let was_asked = repository.has_a_question;
         self.forget(state_db, git, now)?;
         Work::forget_the_note(git);
-        Ok(Some(Event::Passed(git.to_path_buf())))
+        if !was_asked {
+            return Ok(Some(Event::Passed(git.to_path_buf())));
+        }
+        let (winner, other) = match settled.work_tree {
+            Which::Here => (names.here, names.there),
+            Which::There => (names.there, names.here),
+        };
+        Ok(Some(Event::Ended {
+            git: git.to_path_buf(),
+            summary: format!(
+                "both devices are where {winner} was; a commit of {other} that lost its branch \
+                 has one under its name"
+            ),
+        }))
     }
 
-    /// The wait ends, and what waited goes on at once.
+    /// The wait ends, and what waited goes on at once. When there was a question, a scan finds
+    /// what changed in the state meanwhile.
     fn forget(
         &mut self,
         state_db: &mut DurableStateDb,
         git: &Path,
         now: SystemTime,
     ) -> Result<(), StateDbError> {
-        self.by_git.remove(git);
+        let repository = self.by_git.remove(git);
         state_db.delete_state(&state_key(git))?;
         let mut waiting = Vec::new();
         for kind in crate::repository_order::KINDS {
@@ -671,7 +780,8 @@ impl Repositories {
                 &since(SystemTime::UNIX_EPOCH),
                 &|part| part > crate::repository_order::Part::OfAPack,
                 &mut |row, _| {
-                    let is_of_this = row.waits_for.as_deref().is_some_and(is_a_wait_for_a_state);
+                    let is_of_this = row.waits_for.as_deref()
+                        == Some(constants::engine::REPOSITORY_ORDER_WAIT_REASON);
                     if row.is_pending && row.available_at > now && is_of_this {
                         waiting.push(row.id);
                     }
@@ -679,28 +789,21 @@ impl Repositories {
                 },
             )?;
         }
-        state_db.make_due_at(&waiting, now, None)
-    }
-}
-
-/// Whether the reason of a row can be the one of a state that waits.
-pub(crate) fn is_a_wait_for_a_state(reason: &str) -> bool {
-    reason == constants::engine::REPOSITORY_ORDER_WAIT_REASON
-        || reason.starts_with(constants::engine::REPOSITORY_OPEN_PREFIX)
-}
-
-/// The project of the git folder `git` as the user knows it. git keeps a submodule under
-/// `modules`, by the path that it has in its project.
-fn project_of(local_root: &Path, git: &Path) -> String {
-    let below = git.strip_prefix(local_root).unwrap_or(git);
-    let mut names: Vec<_> = below.iter().map(|name| name.to_string_lossy()).collect();
-    if let Some(at) = names.iter().position(|name| name == ".git") {
-        let is_a_submodule = names.get(at + 1).is_some_and(|name| name == "modules");
-        names.drain(at..=at + usize::from(is_a_submodule));
-    }
-    match names.is_empty() {
-        true => "The git repository".to_string(),
-        false => names.join("/"),
+        state_db.make_due_at(&waiting, now, None)?;
+        if repository.is_some_and(|repository| !repository.has_a_question) {
+            return Ok(());
+        }
+        let is_there = |folder: &&Path| folder.symlink_metadata().is_ok_and(|found| found.is_dir());
+        if let Some(folder) = git.ancestors().find(is_there) {
+            let scan = [(
+                folder.to_path_buf(),
+                PendingIntentKind::ReconcileSubtree,
+                now,
+            )];
+            let source = crate::safeguards::IntentSource::ReconcileBacklog;
+            state_db.enqueue_intents_coalesced(&scan, source)?;
+        }
+        Ok(())
     }
 }
 
@@ -728,6 +831,27 @@ fn synced(state_db: &DurableStateDb, git: &Path) -> Result<BTreeMap<String, Stri
         found.into_iter().for_each(&mut add);
     }
     Ok(synced)
+}
+
+/// What git has open in the repository or in one of its linked worktrees, begun on this device.
+fn open_here(
+    state_db: &DurableStateDb,
+    around: &Around<'_>,
+    git: &Path,
+) -> Result<Option<&'static str>, StateDbError> {
+    let asker = Asker {
+        state_db,
+        own_op_ids: around.own_op_ids,
+    };
+    let linked = std::fs::read_dir(git.join("worktrees"));
+    let linked = linked.into_iter().flatten().flatten();
+    let folders = std::iter::once(git.to_path_buf()).chain(linked.map(|one| one.path()));
+    for folder in folders {
+        if let Some(what) = asker.is_open_in(&folder)? {
+            return Ok(Some(what));
+        }
+    }
+    Ok(None)
 }
 
 /// The versions of the files that each `git merge`, `git reset`, and commit writes.
@@ -787,10 +911,17 @@ impl Repository {
             needed: Kept::new(),
             waits_for_commits: None,
             waits_for_the_rest: None,
+            has_a_question: false,
             open: None,
+            answer: None,
             taken: BTreeSet::new(),
             failure: None,
         }
+    }
+
+    /// Whether a worker carries out what both sides get.
+    fn is_decided(&self) -> bool {
+        self.held.is_clear || self.answer.is_some()
     }
 
     /// Sends the refs that the cloud does not have yet.
@@ -811,34 +942,30 @@ impl Repository {
         Ok(())
     }
 
-    /// The two states do not say which one goes on. Tells the user how to end that.
-    fn opens(&mut self, local_root: &Path, does: &str, now: SystemTime) {
-        let git = &self.held.git;
-        let name = project_of(local_root, git);
-        let prefix = constants::engine::REPOSITORY_OPEN_PREFIX;
-        let reason = format!("{prefix}{name} was changed on two devices. {does}");
-        if self.open.is_none() {
-            crate::logging::info(
-                "Two devices worked in one git repository before they synced; it waits until one state has the work of both",
-                &[
-                    ("path", git.display().to_string()),
-                    ("reason", reason.clone()),
-                ],
-            );
-        }
-        self.open = Some(Open {
-            reason,
-            here: versions_in(git),
-            next_look: now + Duration::from_secs(repository::LOOKS_AT_AN_OPEN_ONE_SECONDS),
-        });
+    /// Sends the refs that keep the commits of this device. Those of the other one stay here
+    /// until its state goes away in the cloud.
+    fn sends_its_own(
+        &self,
+        state_db: &mut DurableStateDb,
+        kept: &Kept,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        let Some(names) = &self.held.names else {
+            return Ok(());
+        };
+        let own = self.held.git.join("refs/remotes").join(&names.here);
+        let own = kept.iter().filter(|(path, _)| path.starts_with(&own));
+        let own = own.map(|(path, commit)| (path.clone(), commit.clone()));
+        self.sends(state_db, &own.collect(), now)
     }
 
     fn looked(
         &mut self,
         state_db: &mut DurableStateDb,
+        around: &Around<'_>,
         look: Look,
-        now: SystemTime,
-    ) -> Result<(), StateDbError> {
+    ) -> Result<Option<Event>, StateDbError> {
+        let now = around.now;
         match look {
             Look::Named(names) => {
                 self.held.names = Some(names);
@@ -868,12 +995,36 @@ impl Repository {
                 self.held.store(state_db, now)?;
                 self.due = now;
             }
-            // The user ends it, and each change here or there is a reason for a look.
-            Look::BothHaveCommits(_) => {
+            Look::BothHaveCommits(clashing) => {
+                self.waits_for_the_rest = None;
+                self.has_a_question = true;
+                if let Some(answer) = &mut self.answer {
+                    // A commit that is not here would lose its name with either answer.
+                    answer.can_go = clashing.limit != Some(Limit::ACommitIsAway);
+                    if answer.can_go {
+                        self.due = now;
+                        return Ok(None);
+                    }
+                }
                 self.due = now + Duration::from_secs(repository::LOOKS_AFTER_A_CHANGE_SECONDS);
+                self.open = Some(Open {
+                    here: versions_in(&self.held.git),
+                    next_look: now + Duration::from_secs(repository::LOOKS_AT_AN_OPEN_ONE_SECONDS),
+                });
+                if self.answer.is_some() {
+                    return Ok(None);
+                }
+                // A run that did not come to its end says nothing about what the user sees now.
+                Work::forget_the_note(&self.held.git);
+                let Some(names) = &self.held.names else {
+                    return Ok(None);
+                };
+                let project = project_of(&self.held.git, around.local_root);
+                let asking = Asking::new(&project, names, *clashing);
+                return Ok(Some(Event::Ask(self.held.git.clone(), asking)));
             }
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -889,6 +1040,8 @@ mod tests {
         repositories: Repositories,
         now: SystemTime,
         is_ignored: Option<bool>,
+        /// The answer that the decision has.
+        answer: Option<&'static str>,
     }
 
     impl Device {
@@ -902,6 +1055,7 @@ mod tests {
                 repositories: Repositories::default(),
                 now: SystemTime::now(),
                 is_ignored: Some(false),
+                answer: None,
             }
         }
 
@@ -936,23 +1090,35 @@ mod tests {
                 mode: &ProviderCallMode::Inline,
                 algorithm: self.fixture.provider.content_hash_algorithm(),
                 device_id: "laptop",
+                own_op_ids: "laptop-",
                 trash: Some(&self.fixture.trash),
                 is_ignored: &|_| self.is_ignored,
                 may_work: true,
                 now: self.now,
             };
+            self.repositories.hear_the_answers();
+            if let Some(answer) = self.answer {
+                let git = self.fixture.git();
+                self.repositories.answer(&git, answer, self.now);
+            }
             let events = self.repositories.tick(&mut self.state_db, &around);
             let mut events = events.expect("a tick");
             assert!(events.len() <= 1);
             events.pop()
         }
 
-        /// Begins the wait with the reflog of `HEAD`, and gives the event that ends it.
-        fn waits(&mut self) -> Option<Event> {
+        fn asks(&mut self) -> Asking {
             let conflict = self.fixture.git().join("logs/HEAD");
-            let begun = (self.repositories).begin(&mut self.state_db, &conflict, self.now);
-            assert!(begun.expect("begin"));
-            self.next_event()
+            (self.repositories)
+                .begin(&mut self.state_db, &conflict, self.now)
+                .expect("begin");
+            match self.next_event() {
+                Some(Event::Ask(git, asking)) => {
+                    assert_eq!(git, self.fixture.git());
+                    asking
+                }
+                other => panic!("no question: {other:?}"),
+            }
         }
 
         fn queued(&self, kind: PendingIntentKind) -> Vec<String> {
@@ -991,104 +1157,161 @@ mod tests {
         }
     }
 
-    /// Two devices with a commit of their own on one branch.
-    fn clash() -> Device {
+    #[test]
+    fn the_question_names_both_devices_and_the_merge_that_ends_it() {
         let mut device = Device::new();
-        for side in ["local", "cloud"] {
-            device.fixture.index(side, "index", '1');
-        }
-        assert!(device.waits().is_none());
-        assert!(
-            device
-                .repositories
-                .holds(&device.fixture.git().join("HEAD"))
+        let asking = device.asks();
+        assert_eq!(
+            asking.question,
+            "laptop and desktop both worked in the git repository app before they synced. All \
+             commits are safe. Which device has the state that both should use? To have the \
+             work of both, commit all files in the folder, then run `git merge desktop/main`, and \
+             choose laptop after that."
         );
-        device
+        let keys: Vec<&str> = asking
+            .options
+            .iter()
+            .map(|option| option.key.as_str())
+            .collect();
+        assert_eq!(keys, ["laptop", "desktop"]);
+        let devices = &asking.evidence["devices"];
+        assert_eq!(devices[0]["thisDevice"], true);
+        assert_eq!(devices[1]["subject"], "The c");
+        assert_eq!(devices[1]["branch"], "main");
+        assert_eq!(asking.evidence["merge"], "git merge desktop/main");
+        // The refs of the other device stay here until the answer needs them.
+        let sent = device.queued(PendingIntentKind::Upload);
+        assert!(sent.contains(&"refs/remotes/laptop/main".to_string()));
+        let is_own = |name: &String| name.starts_with("refs/remotes/laptop/");
+        assert!(sent.iter().all(is_own), "{sent:?}");
     }
 
-    /// Nobody can say which one goes on, so nothing is written over, and each commit has a ref.
-    /// The user reads what to do.
+    /// The other device sent its branch and went off before its commit. With either answer the
+    /// commit would lose its last name there, so nobody can choose, and an answer that is given
+    /// already waits, also over a restart.
     #[test]
-    fn two_states_with_work_wait_and_say_what_ends_that() {
-        let mut device = clash();
-        for (name, commit) in [("laptop/main", 'b'), ("desktop/main", 'c')] {
-            let kept = device.fixture.text(&format!("refs/remotes/{name}"));
-            assert_eq!(kept.trim(), id(commit));
-        }
-        assert_eq!(device.fixture.text("refs/heads/main").trim(), id('b'));
-        let head = device.fixture.git().join("HEAD");
-        let reason = |device: &Device| {
-            let held = device
-                .repositories
-                .hold(&head, device.now)
-                .expect("it waits");
-            held.1.to_string()
-        };
-        let wanted = "waits for you: app was changed on two devices. Commit what is open in it, then run `git merge desktop/main`";
-        assert_eq!(reason(&device), wanted);
-        // It stays so, also over a restart.
-        assert!(device.next_event().is_none());
-        device.starts_again();
-        assert!(device.repositories.holds(&head));
-        assert!(device.next_event().is_none());
-        assert_eq!(reason(&device), wanted);
-    }
-
-    /// Each way in which the wait ends, soon after the user did it.
-    #[test]
-    fn a_clash_ends_when_the_user_ends_it() {
-        for (what, commit_here) in [("a merge", 'e'), ("a reset", 'c'), ("the same commit", 'e')] {
-            let mut device = clash();
-            device.fixture.commit("e", "bc");
-            let log = format!("ab{commit_here}");
-            device.fixture.state(
-                "local",
-                &[
-                    ("refs/heads/main", &commit_here.to_string()),
-                    ("logs/HEAD", &crate::repository_work::tests::reflog(&log)),
-                ],
-            );
-            if what == "the same commit" {
-                let log = crate::repository_work::tests::reflog("ace");
-                device
-                    .fixture
-                    .state("cloud", &[("refs/heads/main", "e"), ("logs/HEAD", &log)]);
-            }
-            // A file of the state waits for a minute at a time.
+    fn a_commit_that_is_away_holds_each_answer_until_it_comes() {
+        for is_answered in [false, true] {
+            let mut device = Device::new();
+            let asking = device.asks();
+            assert_eq!(asking.options.len(), 2);
+            let object = device.fixture.git().join("objects/cc");
+            let away = device.fixture.temp.path().join("away");
+            std::fs::rename(&object, &away).expect("the commit did not come");
             let head = device.fixture.git().join("HEAD");
-            let row = (device.state_db)
-                .enqueue_intent(&head, PendingIntentKind::Upload, device.now)
-                .expect("enqueue");
-            let (_, reason) = device.repositories.hold(&head, device.now).expect("held");
-            let later = device.now + Duration::from_secs(3_600);
-            (device.state_db)
-                .make_due_at(&[row.id], later, Some(reason))
-                .expect("it waits");
-            let start = device.now;
-            let passed = device.next_event_with_its_refs();
-            assert!(
-                matches!(passed, Some(Event::Passed(_))),
-                "{what}: {passed:?}"
-            );
-            let waited = device.now.duration_since(start).expect("later").as_secs();
-            assert!(waited <= 60, "{what}: {waited}");
-            let row = device.state_db.intent_record(row.id).expect("read");
-            let due = row.expect("the row").available_at;
-            assert!(due <= device.now, "{what}: it goes on at once");
-            assert!(!device.repositories.holds(&head), "{what}");
-            let main = device.fixture.text("refs/heads/main");
-            assert_eq!(main.trim(), id(commit_here), "{what}");
+            device.repositories.changed(&head, device.now);
+            if is_answered {
+                device.answer = Some("laptop");
+                device.starts_again();
+                assert!(device.next_event_with_its_refs().is_none());
+            } else {
+                let Some(Event::Ask(_, asking)) = device.next_event() else {
+                    panic!("the question stays, with no answer");
+                };
+                assert_eq!(asking.options, []);
+                let says = "A commit of desktop is not here yet";
+                assert!(asking.question.contains(says), "{}", asking.question);
+                assert_eq!(asking.evidence["devices"][1]["isWhole"], false);
+                assert_eq!(asking.evidence["merge"], serde_json::Value::Null);
+            }
+            assert_eq!(device.fixture.text("refs/heads/main").trim(), id('b'));
+
+            std::fs::rename(&away, &object).expect("it comes");
+            device.repositories.changed(&head, device.now);
+            match device.next_event_with_its_refs() {
+                Some(Event::Ended { .. }) => assert!(is_answered),
+                Some(Event::Ask(_, asking)) => {
+                    assert!(!is_answered);
+                    assert_eq!(asking.options.len(), 2);
+                }
+                other => panic!("{is_answered}: {other:?}"),
+            }
+            let kept = device.fixture.text("refs/remotes/desktop/main");
+            assert_eq!(kept.trim(), id('c'), "{is_answered}");
         }
-        let mut device = clash();
-        let project = device.fixture.temp.path().join("local/app");
-        std::fs::remove_dir_all(&project).expect("the user removes it");
-        assert!(matches!(device.next_event(), Some(Event::Gone(_))));
-        assert!(device.repositories.is_idle());
     }
 
-    /// What the status says about each clash is true: the wait ends when the user did it.
+    /// The other device removes or moves the project while Vapor is off, and the user answers.
+    /// An empty place in the cloud says nothing about the branches here.
     #[test]
-    fn the_status_says_what_ends_each_clash() {
+    fn an_answer_removes_nothing_when_the_project_left_the_cloud() {
+        for answer in ["laptop", "desktop"] {
+            let mut device = Device::new();
+            for name in ["HEAD", "refs/heads/main", "refs/heads/own"] {
+                device.synced(name);
+            }
+            device.asks();
+            std::fs::remove_dir_all(device.fixture.cloud_git()).expect("the project goes");
+            device.answer = Some(answer);
+            device.starts_again();
+            let gone = (0..40).find_map(|_| device.tick());
+            assert!(matches!(gone, Some(Event::Gone(_))), "{answer}: {gone:?}");
+            assert_eq!(device.fixture.text("refs/heads/main").trim(), id('b'));
+            assert_eq!(device.fixture.text("refs/heads/own").trim(), id('5'));
+        }
+    }
+
+    /// The question opens again, for example because the trash is off now. No worker goes on with
+    /// the old answer, and another one counts.
+    #[test]
+    fn an_answer_goes_with_its_question() {
+        let mut device = Device::new();
+        device.asks();
+        device.answer = Some("desktop");
+        device.tick();
+        device.answer = None;
+        let asked = device.next_event_with_its_refs();
+        assert!(matches!(asked, Some(Event::Ask(..))), "{asked:?}");
+        assert_eq!(device.fixture.text("refs/heads/main").trim(), id('b'));
+        device.answer = Some("laptop");
+        let ended = device.next_event_with_its_refs();
+        assert!(matches!(ended, Some(Event::Ended { .. })), "{ended:?}");
+        assert_eq!(device.fixture.text("refs/heads/main").trim(), id('b'));
+    }
+
+    /// A look is under way while the user answers. What it finds is no reason to wait for the
+    /// next look at an open question.
+    #[test]
+    fn an_answer_during_a_look_goes_on_at_once() {
+        let mut device = Device::new();
+        device.asks();
+        let index = device.fixture.git().join("index");
+        device.repositories.changed(&index, device.now);
+        while device.repositories.run.is_none() {
+            device.tick();
+        }
+        device.answer = Some("laptop");
+        let start = device.now;
+        assert!(matches!(
+            device.next_event_with_its_refs(),
+            Some(Event::Ended { .. })
+        ));
+        let waited = device.now.duration_since(start).expect("later").as_secs();
+        assert!(waited <= 60, "{waited}");
+    }
+
+    /// A run with no question began to write what the other device has, and did not come to its
+    /// end. The user sees what is here now, and their answer counts.
+    #[test]
+    fn a_note_of_an_earlier_run_does_not_win_over_an_answer() {
+        let mut device = Device::new();
+        device.asks();
+        let note = device.fixture.leave_the_note_of(Which::There);
+        // `begin` forgets a note, so this one is of a run after it.
+        device.repositories = Repositories::load(&device.state_db, device.now).expect("load");
+        assert!(matches!(device.next_event(), Some(Event::Ask(..))));
+        assert!(!note.exists());
+        device.answer = Some("laptop");
+        assert!(matches!(
+            device.next_event_with_its_refs(),
+            Some(Event::Ended { .. })
+        ));
+        assert_eq!(device.fixture.text("refs/heads/main").trim(), id('b'));
+    }
+
+    /// What the question says about each clash is true: it goes when the user did that.
+    #[test]
+    fn the_question_says_what_ends_each_clash() {
         use crate::repository_work::tests::reflog;
         type Files<'a> = &'a [(&'a str, &'a str)];
         struct Case<'a> {
@@ -1257,30 +1480,18 @@ mod tests {
             write(&device, "local", &on_main("c", of_the_other));
             write(&device, "local", case.here);
             write(&device, "cloud", case.there);
-            assert!(device.waits().is_none(), "{says}");
+            let asking = device.asks();
+            assert_eq!(asking.evidence["byHand"], says);
+            // Where a merge ends it, the question says that alone.
+            let step = asking.evidence["merge"].as_str().unwrap_or(says);
+            assert!(asking.question.contains(step), "{}", asking.question);
             let head = device.fixture.git().join("HEAD");
-            let (_, reason) = device.repositories.hold(&head, device.now).expect("held");
-            let wanted = format!("waits for you: app was changed on two devices. {says}");
-            assert_eq!(reason, wanted);
             write(&device, "local", case.then_here);
             write(&device, "cloud", case.then_there);
             device.repositories.changed(&head, device.now);
             let ended = device.next_event_with_its_refs();
-            assert!(matches!(ended, Some(Event::Passed(_))), "{says}: {ended:?}");
-        }
-    }
-
-    /// A project, one in a folder, one of the whole sync folder, and a submodule.
-    #[test]
-    fn the_status_names_the_project_as_the_user_knows_it() {
-        let root = Path::new("/sync");
-        for (git, name) in [
-            ("app/.git", "app"),
-            ("work/app/.git", "work/app"),
-            (".git", "The git repository"),
-            ("app/.git/modules/libs/one", "app/libs/one"),
-        ] {
-            assert_eq!(project_of(root, &root.join(git)), name);
+            let is_over = matches!(ended, Some(Event::Ended { .. }));
+            assert!(is_over, "{says}: {ended:?}");
         }
     }
 
@@ -1289,12 +1500,7 @@ mod tests {
         let mut device = Device::new();
         let git = device.fixture.git();
         assert!(!device.repositories.holds(&git.join("HEAD")));
-        let index = git.join("index");
-        let begun = (device.repositories).begin(&mut device.state_db, &index, device.now);
-        assert!(begun.expect("begin"));
-        // The first look names the devices.
-        device.tick();
-        device.tick();
+        device.asks();
         for (name, waits) in [
             ("HEAD", true),
             ("refs/heads/main", true),
@@ -1335,6 +1541,141 @@ mod tests {
         }
         device.starts_again();
         assert!(device.repositories.holds(&git.join("HEAD")));
+        assert!(
+            device
+                .repositories
+                .holds(&git.join("refs/remotes/desktop/main"))
+        );
+    }
+
+    #[test]
+    fn an_answer_outlives_a_restart_and_the_refs_of_the_other_device_go_first() {
+        let mut device = Device::new();
+        device.asks();
+        let git = device.fixture.git();
+        device.answer = Some("laptop");
+        device.starts_again();
+        assert!(
+            device.next_event().is_none(),
+            "the cloud lacks the refs of desktop"
+        );
+        assert_eq!(
+            device.queued(PendingIntentKind::Upload),
+            ["refs/remotes/desktop/main", "refs/remotes/laptop/main"]
+        );
+        assert!(
+            !device
+                .repositories
+                .holds(&git.join("refs/remotes/desktop/main"))
+        );
+        device.synced("refs/remotes/desktop/main");
+        device.synced("refs/remotes/laptop/main");
+        assert!(matches!(device.next_event(), Some(Event::Ended { .. })));
+        assert!(!device.repositories.holds(&git.join("HEAD")));
+        let uploads = device.queued(PendingIntentKind::Upload);
+        for name in ["index", "refs/heads/main", "logs/HEAD", "refs/heads/own"] {
+            assert!(
+                uploads.iter().any(|queued| queued == name),
+                "{name} in {uploads:?}"
+            );
+        }
+        // The other `packed-refs` stays: the file of `main` hides its old commit. `main` leads to
+        // the commit of this device again, so its ref goes.
+        assert_eq!(
+            device.queued(PendingIntentKind::Delete),
+            ["ORIG_HEAD", "refs/remotes/laptop/main"]
+        );
+        device.starts_again();
+        assert!(
+            !device.repositories.holds(&git.join("HEAD")),
+            "nothing is left of it"
+        );
+    }
+
+    /// The refs that the question wrote are here since the look, and the cloud has none of them.
+    #[test]
+    fn an_answer_with_no_restart_sends_the_refs_of_the_other_device_too() {
+        let mut device = Device::new();
+        device.asks();
+        device.answer = Some("laptop");
+        assert!(device.next_event().is_none(), "the cloud lacks the refs");
+        for name in device.queued(PendingIntentKind::Upload) {
+            device.synced(&name);
+        }
+        assert!(matches!(device.next_event(), Some(Event::Ended { .. })));
+        assert_eq!(device.fixture.text("refs/heads/main").trim(), id('b'));
+    }
+
+    /// git waits for the user here, as in a merge with a conflict. Until that ends the state of
+    /// the other device cannot come, and an answer that is given already waits too.
+    #[test]
+    fn nothing_comes_into_a_merge_that_is_open_here() {
+        let mut device = Device::new();
+        device.asks();
+        let git = device.fixture.git();
+        let merge = git.join("MERGE_HEAD");
+        device.fixture.state("local", &[("MERGE_HEAD", "c")]);
+        let changes = |device: &mut Device| {
+            device.repositories.changed(&git.join("index"), device.now);
+            match device.next_event() {
+                Some(Event::Ask(_, asking)) => asking,
+                other => panic!("no question: {other:?}"),
+            }
+        };
+        let asking = changes(&mut device);
+        assert_eq!(asking.options.len(), 1);
+        assert_eq!(asking.options[0].key, "laptop");
+        assert_eq!(asking.evidence["open"], "a merge");
+        assert!((asking.question).contains("git has a merge open in the folder"));
+        std::fs::remove_file(&merge).expect("the user ends it");
+        assert_eq!(changes(&mut device).options.len(), 2);
+
+        device.answer = Some("desktop");
+        device.fixture.state("local", &[("MERGE_HEAD", "c")]);
+        assert!(device.next_event_with_its_refs().is_none());
+        assert_eq!(device.fixture.text("refs/heads/main").trim(), id('b'));
+        std::fs::remove_file(&merge).expect("the user ends it");
+        assert!(matches!(
+            device.next_event_with_its_refs(),
+            Some(Event::Ended { .. })
+        ));
+        // git packed the branch on the other device.
+        assert_eq!(device.fixture.text("refs/heads/main"), "");
+        assert!(device.fixture.text("packed-refs").contains(&id('c')));
+    }
+
+    /// No branch differs then, and still nothing but the user can say where both devices are.
+    #[test]
+    fn with_two_branches_the_question_is_about_the_one_that_is_checked_out() {
+        let mut device = Device::new();
+        device
+            .fixture
+            .state("local", &[("HEAD", "ref: refs/heads/own\n")]);
+        let asking = device.asks();
+        assert_eq!(
+            asking.question,
+            "laptop and desktop both worked in the git repository app before they synced, laptop \
+             on own and desktop on main. All commits are safe. Which device has the branch that \
+             both should have checked out? Or end the difference in the repository yourself. \
+             Commit what is open in it, then run `git switch main` and `git merge desktop/main`."
+        );
+        assert_eq!(asking.evidence["merge"], serde_json::Value::Null);
+    }
+
+    /// The files of a state whose worker is not done wait for some seconds. With a
+    /// question open their work ends: that can take days.
+    #[test]
+    fn the_work_of_a_state_waits_for_the_worker_and_ends_with_a_question() {
+        let mut device = Device::new();
+        let head = device.fixture.git().join("HEAD");
+        (device.repositories)
+            .begin(&mut device.state_db, &head, device.now)
+            .expect("begin");
+        let held = device.repositories.hold(&head, device.now);
+        assert!(matches!(held, Some(Hold::Until(until)) if until > device.now));
+        assert!(matches!(device.next_event(), Some(Event::Ask(..))));
+        let held = device.repositories.hold(&head, device.now);
+        assert_eq!(held, Some(Hold::UntilTheAnswer));
     }
 
     #[test]
@@ -1379,6 +1720,60 @@ mod tests {
         assert_eq!(scans.expect("the queue"), Vec::<PathBuf>::new());
     }
 
+    /// Each way in which the user ends the question with no answer, soon after they did it.
+    #[test]
+    fn a_question_ends_soon_after_the_user_ended_the_clash() {
+        for (what, commit_here) in [("a merge", 'e'), ("a reset", 'c'), ("the same commit", 'e')] {
+            let mut device = Device::new();
+            for side in ["local", "cloud"] {
+                device.fixture.index(side, "index", '1');
+            }
+            device.asks();
+            // The user takes hours, and nothing happens meanwhile.
+            device.now += Duration::from_secs(10_000);
+            assert!(matches!(device.next_event(), Some(Event::Ask(..))));
+            device.fixture.commit("e", "bc");
+            let log = format!("ab{commit_here}");
+            device.fixture.state(
+                "local",
+                &[
+                    ("refs/heads/main", &commit_here.to_string()),
+                    ("logs/HEAD", &crate::repository_work::tests::reflog(&log)),
+                ],
+            );
+            if what == "the same commit" {
+                let log = crate::repository_work::tests::reflog("ace");
+                device
+                    .fixture
+                    .state("cloud", &[("refs/heads/main", "e"), ("logs/HEAD", &log)]);
+            }
+            // A file of the state that waited since before the question.
+            let head = device.fixture.git().join("HEAD");
+            let row = (device.state_db)
+                .enqueue_intent(&head, PendingIntentKind::Upload, device.now)
+                .expect("enqueue");
+            let reason = constants::engine::REPOSITORY_ORDER_WAIT_REASON;
+            let later = device.now + Duration::from_secs(3_600);
+            (device.state_db)
+                .make_due_at(&[row.id], later, Some(reason))
+                .expect("it waits");
+            let start = device.now;
+            let passed = device.next_event_with_its_refs();
+            assert!(
+                matches!(passed, Some(Event::Ended { .. })),
+                "{what}: {passed:?}"
+            );
+            let waited = device.now.duration_since(start).expect("later").as_secs();
+            assert!(waited <= 60, "{what}: {waited}");
+            let row = device.state_db.intent_record(row.id).expect("read");
+            let due = row.expect("the row").available_at;
+            assert!(due <= device.now, "{what}: it goes on at once");
+            assert!(!device.repositories.holds(&head), "{what}");
+            let main = device.fixture.text("refs/heads/main");
+            assert_eq!(main.trim(), id(commit_here), "{what}");
+        }
+    }
+
     /// The commit of the other device has to be in the cloud under its name before the state
     /// there gives way.
     #[test]
@@ -1394,7 +1789,13 @@ mod tests {
             device.synced_as(&name, &path, None);
         }
         device.fixture.index("local", "index", '1');
-        assert!(device.waits().is_none(), "the cloud lacks the ref of `c`");
+        let begun =
+            (device.repositories).begin(&mut device.state_db, &git.join("logs/HEAD"), device.now);
+        assert!(begun.expect("begin"));
+        assert!(
+            device.next_event().is_none(),
+            "the cloud lacks the ref of `c`"
+        );
         let of_the_other = "refs/remotes/desktop/main";
         assert_eq!(device.queued(PendingIntentKind::Upload), [of_the_other]);
         assert!(!device.repositories.holds(&git.join(of_the_other)));
@@ -1514,15 +1915,18 @@ mod tests {
     }
 
     /// Another device wrote a ref for this one meanwhile, with another commit. Both commits
-    /// need a name, so the one of this wait gets another one before the branch moves.
+    /// need a name, so the one of this wait gets another one.
     #[test]
     fn a_ref_that_has_another_commit_in_the_cloud_is_not_written_over() {
-        let mut device = clash();
-        let own = device.fixture.git().join("refs/remotes/laptop/main");
+        let mut device = Device::new();
+        let git = device.fixture.git();
+        device.asks();
+        let own = git.join("refs/remotes/laptop/main");
+        assert!(device.repositories.keeps_a_commit_at(&own));
         // The one of the cloud came down.
         std::fs::write(&own, format!("{}\n", id('5'))).expect("write");
         device.repositories.gives_another_name(&own, device.now);
-        assert!(device.next_event().is_none());
+        assert!(matches!(device.next_event(), Some(Event::Ask(..))));
         assert_eq!(
             device.fixture.text("refs/remotes/laptop/main").trim(),
             id('5')
@@ -1531,18 +1935,20 @@ mod tests {
             device.fixture.text("refs/remotes/laptop/main-2").trim(),
             id('b')
         );
-        assert_eq!(device.fixture.text("refs/heads/main").trim(), id('b'));
+        let sent = device.queued(PendingIntentKind::Upload);
+        assert!(sent.contains(&"refs/remotes/laptop/main-2".to_string()));
     }
 
     #[test]
-    fn a_project_that_goes_ends_its_wait() {
+    fn a_project_that_goes_takes_its_question_along() {
         let mut device = Device::new();
-        let index = device.fixture.git().join("index");
-        let begun = (device.repositories).begin(&mut device.state_db, &index, device.now);
-        assert!(begun.expect("begin"));
+        device.asks();
         let project = device.fixture.temp.path().join("local/app");
         std::fs::remove_dir_all(&project).expect("the user removes it");
         assert!(matches!(device.next_event(), Some(Event::Gone(_))));
-        assert!(device.repositories.is_idle());
+        let scans = (device.state_db)
+            .queued_paths_of_kind(PendingIntentKind::ReconcileSubtree)
+            .expect("the queue");
+        assert_eq!(scans, [device.fixture.temp.path().join("local")]);
     }
 }

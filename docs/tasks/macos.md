@@ -156,6 +156,15 @@ after each id is the kind of the task (`README.md`). M5-1 and M5-7 wait
 for the two Apple certificates. The first release is a prerelease, which
 ships unsigned (`AGENTS.md` §7.1).
 
+- [ ] P-392 (fault) Open the filter of Activity and the export of Analytics with VoiceOver on
+      macOS 26. Both are buttons that open a menu. With the mouse each click opened it (6 of
+      6), and with the press of the accessibility API none did (0 of 18), although the app
+      answered that press with no error. Measured on 2026-12-30 on a runner of GitHub with
+      macOS 26. On macOS 27 the press opens both. VoiceOver and Voice Control may use that
+      press, and nobody tried either of them.
+      What a user can see: with one of the two on macOS 26, the menu does not open.
+      Done when somebody opened both menus with VoiceOver on macOS 26, and a check presses them
+      there. 2026-12-30.
 - [ ] M3-26 (gap) A button on the page Help makes the report of
       `vapor report`, shows the folder in the Finder, and says to read
       it before it goes into an issue. Today a person needs a terminal

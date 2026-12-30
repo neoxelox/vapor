@@ -345,6 +345,12 @@ public enum NotificationPlanner {
       let file =
         newest.kind == VaporConstants.Decision.conflict ? newest.path.map(fileName(of:)) : nil
       if questions.count == 1 {
+        // Sync goes on, so it does not say that it waits.
+        if newest.kind == VaporConstants.Decision.repository {
+          return make(
+            group, copy.text("notification_question_title"),
+            copy.text("notification_repository_body"))
+        }
         guard let file else {
           return make(
             group, copy.text("notification_question_title"),

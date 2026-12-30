@@ -470,8 +470,6 @@ func aQuestionThatGetsOtherWordsShowsThemOnItsPageAndInTheMenu() async throws {
   #expect(shown() == (.questions([rewritten]), rewritten.text))
 }
 
-/// "Photos can't sync" is false when the cloud has it twice, because one
-/// of the two does sync.
 @MainActor
 @Test
 func aNameThatIsTakenIsNoNameThatCannotSync() throws {
@@ -487,11 +485,6 @@ func aNameThatIsTakenIsNoNameThatCannotSync() throws {
     words(["side": .string("local")])
       == QuestionWords(
         title: "“photos” can’t sync with this name", detail: "Rename it, or leave it out"))
-  #expect(
-    words(["side": .string("cloud"), "sharedBy": .string("two folders")])
-      == QuestionWords(
-        title: "“photos” is in the cloud twice",
-        detail: "Rename one of them there. Until then only one of them syncs."))
   #expect(
     words(["side": .string("local"), "takenBy": .string("Photos")])
       == QuestionWords(

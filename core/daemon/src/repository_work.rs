@@ -14,6 +14,7 @@
 //!    files go. So each name is there at each moment, in the one form or in the other.
 //! 5. The rest comes, the index and then `HEAD` last.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
@@ -48,6 +49,50 @@ pub(crate) struct Names {
     pub there: String,
 }
 
+/// Where one device stands, for the question.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Stand {
+    /// The branch, or `None` when `HEAD` is on no branch.
+    pub branch: Option<String>,
+    pub commit: String,
+    pub subject: String,
+    pub at: Option<SystemTime>,
+    /// Something is staged, or git has to end something, so no commit has all of it.
+    pub is_staged: bool,
+}
+
+/// Why the user cannot choose each device for now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Limit {
+    /// A commit of the other device can still come. git fails over a ref to one that is not
+    /// here, so it can get no name, and with either answer it would lose the one it has.
+    ACommitIsAway,
+    /// This is open here, and nothing comes into the `.git` until the user ends it.
+    IsOpen(&'static str),
+}
+
+/// What a user can merge to have the work of both.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ToMerge {
+    /// The ref with the last commit of the other device, as a user writes it.
+    pub name: String,
+    /// The two states say it themselves after that.
+    pub ends_it: bool,
+}
+
+/// Two states over which only the user can decide.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Clashing {
+    pub here: Stand,
+    pub there: Stand,
+    /// More than the branches that are checked out.
+    pub others_differ: bool,
+    pub to_merge: Option<ToMerge>,
+    /// What the user does so that the two states say it themselves, or a first step to that.
+    pub by_hand: String,
+    pub limit: Option<Limit>,
+}
+
 /// What a look at both sides found.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Look {
@@ -62,9 +107,8 @@ pub(crate) enum Look {
     IsInTheMiddle(String),
     /// The two states say themselves what both sides get.
     IsClear(Names),
-    /// Both have work that the other one lacks. The commits of each device that would lose a
-    /// name have their refs. The text tells the user what ends it.
-    BothHaveCommits(String),
+    /// Both have work that the other one lacks.
+    BothHaveCommits(Box<Clashing>),
 }
 
 /// A file of the state after an answer, against the one in the cloud.
@@ -95,6 +139,8 @@ pub(crate) struct Settled {
     pub dropped: Vec<PathBuf>,
     /// What stays in the cloud alone.
     pub left: Vec<PathBuf>,
+    /// The side whose work tree both have now.
+    pub work_tree: Which,
 }
 
 /// How far a run came.
@@ -191,12 +237,14 @@ pub(crate) struct Work {
     pub local_root: PathBuf,
     pub device_id: String,
     pub names: Option<Names>,
-    /// What this wait wrote before: only such a ref can take another commit.
+    /// What this question wrote before: only such a ref can take another commit.
     pub kept: Kept,
     /// Those of them that the cloud has too.
     pub in_the_cloud: BTreeSet<PathBuf>,
     /// Names of such refs that have another commit in the cloud.
     pub taken: BTreeSet<PathBuf>,
+    /// What git has open here, begun on this device.
+    pub open_here: Option<&'static str>,
     /// The daemon ends, and nothing more is written.
     pub stops: Arc<Stops>,
     pub provider: Arc<dyn Provider>,
@@ -210,6 +258,9 @@ pub(crate) struct Work {
     /// A test stops the daemon at this change of a file.
     #[cfg(test)]
     pub pause: Option<Arc<tests::Pause>>,
+    /// What a test does after the state of the cloud came and before the locks.
+    #[cfg(test)]
+    pub before_the_locks: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// A test ends the run before this change of a file, as a kill does.
     #[cfg(test)]
     pub ends_before: std::sync::atomic::AtomicIsize,
@@ -295,7 +346,8 @@ impl Work {
             let mut of_there = kept_under(&names.there, &refs[1], &refs[0]);
             of_there.retain(|_, commit| !both.unsaid.commits.contains(commit));
             let mut written = self.keep_the_commits(&objects, &names.here, of_here)?.0;
-            written.extend(self.keep_the_commits(&objects, &names.there, of_there)?.0);
+            let of_there = self.keep_the_commits(&objects, &names.there, of_there)?.0;
+            written.extend(of_there.clone());
             let remotes = self.git.join("refs/remotes");
             let known = |side: Which, commit: &String| {
                 let of_the_side = remotes.join(match side {
@@ -313,9 +365,113 @@ impl Work {
             };
             let history =
                 |from: &str, is_it: &dyn Fn(&str) -> bool| objects.first_in_history(from, is_it);
-            let does = what_ends(clash.as_ref(), &both, &history, known)?;
-            Ok((Look::BothHaveCommits(does), written))
+            let by_hand = what_ends(clash.as_ref(), &both, &history, known)?;
+            let here = self.stand_of(&both, Which::Here)?;
+            let there = self.stand_of(&both, Which::There)?;
+            let comes = |commit: &String| !both.unsaid.commits.contains(commit);
+            let others_differ = others_differ(&both.refs, [&here, &there]);
+            let limit = match missing.iter().any(comes) {
+                true => Some(Limit::ACommitIsAway),
+                false => self.open_here.map(Limit::IsOpen),
+            };
+            // With two branches checked out a merge does not say which one both get.
+            let may_merge = limit.is_none() && here.branch == there.branch;
+            let to_merge = match may_merge {
+                true => self.to_merge(both, &objects, [&here, &there], &of_there)?,
+                false => None,
+            };
+            let clashing = Clashing {
+                here,
+                there,
+                others_differ,
+                to_merge,
+                by_hand,
+                limit,
+            };
+            Ok((Look::BothHaveCommits(Box::new(clashing)), written))
         })
+    }
+
+    /// Where the device with this state stands: its branch, and its last commit with
+    /// the words and the time that the reflog has.
+    fn stand_of(&self, both: &Both<'_>, of: Which) -> io::Result<Stand> {
+        let (side, refs) = (both.sides[of as usize], &both.refs[of as usize]);
+        let read = |name: &str| -> io::Result<String> {
+            let Some(path) = side.files.get(name) else {
+                return Ok(String::new());
+            };
+            Ok(String::from_utf8_lossy(&fs::read(path)?).into_owned())
+        };
+        let head = read("HEAD")?;
+        let head = head.trim();
+        let full = head.strip_prefix("ref: ");
+        let commit = full.map_or(Some(head), |name| {
+            refs.commits.get(name).map(String::as_str)
+        });
+        let commit = commit.unwrap_or_default().to_string();
+        let reflog = read("logs/HEAD")?;
+        let line = reflog.lines().rfind(|line| {
+            let is_of_it = line.split(' ').nth(1) == Some(commit.as_str());
+            is_of_it && line.contains("\tcommit")
+        });
+        let (subject, at) = line.and_then(subject_and_time).unwrap_or_default();
+        Ok(Stand {
+            branch: full.map(|name| name.strip_prefix("refs/heads/").unwrap_or(name).to_string()),
+            commit,
+            subject,
+            at,
+            is_staged: !side
+                .folders()
+                .all(|folder| both.quiet[of as usize].contains(folder)),
+        })
+    }
+
+    /// The last commit of the other device, when git can merge it into the branch that is
+    /// checked out here. `kept` has the refs of its commits.
+    fn to_merge(
+        &self,
+        mut both: Both<'_>,
+        objects: &Objects,
+        [here, there]: [&Stand; 2],
+        kept: &Kept,
+    ) -> Result<Option<ToMerge>, Failure> {
+        const MERGE: &str = "the merge";
+        let remotes = self.git.join("refs/remotes");
+        let path = kept.iter().find(|(_, commit)| **commit == there.commit);
+        let name = path.and_then(|(path, _)| path.strip_prefix(&remotes).ok());
+        let (Some(name), Some(branch)) = (name, &here.branch) else {
+            return Ok(None);
+        };
+        let is_there = |commit: &str| commit == there.commit;
+        if objects.first_in_history(&here.commit, &is_there).is_some() {
+            return Ok(None);
+        }
+        // git joins no two histories that begin apart.
+        let of_there = RefCell::new(BTreeSet::new());
+        objects.first_in_history(&there.commit, &|commit| {
+            of_there.borrow_mut().insert(commit.to_string());
+            false
+        });
+        let is_shared = |commit: &str| of_there.borrow().contains(commit);
+        if objects.first_in_history(&here.commit, &is_shared).is_none() {
+            return Ok(None);
+        }
+        // This device as it is then: all is committed, and its branch has both commits.
+        let branch = format!("refs/heads/{branch}");
+        both.refs[0].commits.insert(branch, MERGE.to_string());
+        both.quiet[0].insert(String::new());
+        both.same_index.remove("");
+        both.hashes[0].insert("index".to_string(), MERGE.to_string());
+        let history = |from: &str, is_it: &dyn Fn(&str) -> bool| match from == MERGE {
+            true if is_it(MERGE) => Some(MERGE.to_string()),
+            true => [here, there]
+                .iter()
+                .find_map(|stand| objects.first_in_history(&stand.commit, is_it)),
+            false => objects.first_in_history(from, is_it),
+        };
+        let ends_it = self.merged_with(&both, &history, None)?.is_ok();
+        let name = name.to_string_lossy().replace('\\', "/");
+        Ok(Some(ToMerge { name, ends_it }))
     }
 
     fn both<'a>(
@@ -496,14 +652,23 @@ impl Work {
         objects: &Objects,
         choice: Option<Which>,
     ) -> Result<Result<Merged, Clash>, Failure> {
+        let history =
+            |from: &str, is_it: &dyn Fn(&str) -> bool| objects.first_in_history(from, is_it);
+        self.merged_with(both, &history, choice)
+    }
+
+    fn merged_with(
+        &self,
+        both: &Both<'_>,
+        history: History<'_>,
+        choice: Option<Which>,
+    ) -> Result<Result<Merged, Clash>, Failure> {
         let algorithm = self.algorithm;
         let last = Last {
             files: &self.synced,
             hash_of: &|bytes| vapor_providers::filesystem::hash_hex_of_bytes_with(bytes, algorithm),
         };
-        let history =
-            |from: &str, is_it: &dyn Fn(&str) -> bool| objects.first_in_history(from, is_it);
-        Ok(both.merged(&last, &history, choice)?)
+        Ok(both.merged(&last, history, choice)?)
     }
 
     /// Gives this device what both sides get, and says what is left to do in the cloud. With
@@ -516,16 +681,28 @@ impl Work {
         waited: &Waited,
     ) -> Result<Step, Failure> {
         self.in_a_clean_folder(|| {
+            let open_before = open_in(&Side::here(&self.git)?);
             let cloud = self.cloud()?;
+            // The project left the cloud since the look. That says nothing about its branches.
+            if cloud.side.files.is_empty() {
+                return Err(Failure::Changed);
+            }
             if let Some(step) = self.keep_what_is_here(&cloud, choice, names, waited)? {
                 return Ok(step);
             }
             // Everything after this sees the last commit of the user, and none
             // comes until the end.
+            #[cfg(test)]
+            if let Some(act) = self.before_the_locks.lock().expect("the hook").take() {
+                act();
+            }
             let _locks = self.stops.take_locks(&self.git)?;
             // A stop waits for the locks from here on.
             self.next_change()?;
             let here = Side::here(&self.git)?;
+            if choice == Some(Which::There) && !open_in(&here).is_subset(&open_before) {
+                return Err(Failure::Busy);
+            }
             let objects = Objects::of(&self.git);
             let (both, merged) = self.decide(&here, &cloud, &objects, choice, waited)?;
             let is_a_choice = self.began_with().or(choice).is_some();
@@ -547,6 +724,7 @@ impl Work {
                 files: self.after(&cloud, &merged)?,
                 dropped: self.drop_what_is_named(&kept, &merged, &objects)?,
                 kept,
+                work_tree: merged.work_tree,
             }))
         })
     }
@@ -564,6 +742,11 @@ impl Work {
         let missing = commits_that_stay_away(&both, objects, waited);
         let missing = missing.map_err(|_| Failure::ACommitIsMissing)?;
         both.unsaid.commits = self.nowhere(&both, cloud, &missing)?;
+        // It would lose its name on the device that has it.
+        let comes = |commit: &String| !both.unsaid.commits.contains(commit);
+        if answer.is_some() && missing.iter().any(comes) {
+            return Err(Failure::ACommitIsMissing);
+        }
         // A run after a kill goes on with the side of the one before.
         let choice = self.began_with().or(answer);
         let merged = self.merged(&both, objects, choice)?;
@@ -626,6 +809,7 @@ impl Work {
             left: self.left(cloud, &merged),
             dropped: self.drop_what_is_named(&kept, &merged, &objects)?,
             kept,
+            work_tree: merged.work_tree,
         })))
     }
 
@@ -663,6 +847,11 @@ impl Work {
 
     fn began_with(&self) -> Option<Which> {
         serde_json::from_slice(&fs::read(self.note()).ok()?).ok()
+    }
+
+    /// Whether a run of `git` began to write and did not come to its end.
+    pub(crate) fn began(git: &Path) -> bool {
+        note_in(git).symlink_metadata().is_ok()
     }
 
     fn note_the_beginning(&self, work_tree: Which) -> Result<(), Failure> {
@@ -825,12 +1014,11 @@ impl Work {
         vapor_providers::filesystem::hash_hex_of_file_with(path, self.algorithm)
     }
 
-    /// Writes the refs `wanted`, which keep commits of `device`. A ref that is there
-    /// takes another commit when this
-    /// wait wrote it, or when the new commit has the old one in its history.
-    /// Any other one can be the only name of its commit, so a ref with a number
-    /// comes next to it. The second value says whether each commit is here: git
-    /// fails over a ref to one that it does not have.
+    /// Writes the refs `wanted`, which keep commits of `device`. A ref that is there takes
+    /// another commit when this question wrote it, or when the new commit has the old one in its
+    /// history. Any other one can be the only name of its commit, so a ref with a number comes
+    /// next to it. The second value says whether each commit is here: git fails over a ref to
+    /// one that it does not have.
     fn keep_the_commits(
         &self,
         objects: &Objects,
@@ -1091,6 +1279,28 @@ fn wanted_refs<'a>(
     ]
 }
 
+/// Whether a name that both sides have differs, besides the branches that are checked out.
+fn others_differ([here, there]: &[Refs; 2], stands: [&Stand; 2]) -> bool {
+    let checked_out = stands.map(|stand| stand.branch.as_ref());
+    let is_another = |name: &str| {
+        let branch = name.strip_prefix("refs/heads/");
+        branch.is_none_or(|branch| !checked_out.iter().flatten().any(|name| *name == branch))
+    };
+    let mut names = here.commits.iter();
+    let has_two_stashes = !here.stash.is_empty() && !there.stash.is_empty();
+    has_two_stashes && here.stash != there.stash
+        || names.any(|(name, commit)| {
+            is_another(name) && there.commits.get(name).is_some_and(|other| other != commit)
+        })
+}
+
+/// The folders of a side in which git has to end something.
+fn open_in(side: &Side) -> BTreeSet<String> {
+    let folders = side.folders();
+    let open = folders.filter(|folder| side.has_an_open_operation(folder));
+    open.map(str::to_string).collect()
+}
+
 /// The commits that the state in the cloud names, and that git here does not have, once nobody
 /// waits for them any more. Those that this device names too are for git here to find. `Err`
 /// when one of them can still come.
@@ -1115,10 +1325,19 @@ fn commits_that_stay_away(
     })
 }
 
+/// The word `text` for a shell. git allows `&`, `;`, and `$` in the name of a branch.
+pub(crate) fn for_a_shell(text: &str) -> String {
+    let is_plain = |c: char| c.is_alphanumeric() || "._/-+@%:=,".contains(c);
+    match text.chars().all(is_plain) {
+        true => text.to_string(),
+        false => format!("'{}'", text.replace('\'', r"'\''")),
+    }
+}
+
 /// How many letters of an id a user reads.
 const SHORT_ID: usize = 10;
 
-/// What the user can do about a clash, for the status. `known` gives the name of a commit of
+/// What the user can do about a clash. `known` gives the name of a commit of
 /// a side, and `None` when it is not here. With no clash, such a commit is what the two
 /// states need.
 fn what_ends(
@@ -1182,12 +1401,15 @@ fn what_ends(
     let (what, takes) = match (branch, name.strip_prefix("refs/tags/")) {
         (Some(branch), _) => (
             format!("The branch `{branch}`"),
-            format!("git branch {branch}"),
+            format!("git branch {}", for_a_shell(branch)),
         ),
-        (_, Some(tag)) => (format!("The tag `{tag}`"), format!("git tag -f {tag}")),
+        (_, Some(tag)) => (
+            format!("The tag `{tag}`"),
+            format!("git tag -f {}", for_a_shell(tag)),
+        ),
         _ => (
             format!("The ref `{name}`"),
-            format!("git update-ref {name}"),
+            format!("git update-ref {}", for_a_shell(name)),
         ),
     };
     let Some(there) = there else {
@@ -1197,10 +1419,12 @@ fn what_ends(
     };
     // After a `git reset` there, the commit there is an older one, and to merge it does nothing.
     let went_back = here.is_some_and(|here| history(here, &|commit| commit == there).is_some());
+    let known = |side, commit| known(side, commit).map(|name| for_a_shell(&name));
     let own = here.and_then(|here| known(Which::Here, here));
     let Some(there) = known(Which::There, there) else {
         return Ok(has_not_come);
     };
+    let branch = branch.map(for_a_shell);
     let head = both.sides[0].text("HEAD")?.unwrap_or_default();
     let is_checked_out = head.trim().strip_prefix("ref: ") == Some(name.as_str());
     // The files of the other device are here already, and git merges over no open file.
@@ -1266,8 +1490,16 @@ fn holds(content: &Content, path: &Path) -> bool {
     }
 }
 
-/// Where the device with this state stands: its branch, and its last commit with
-/// the words and the time that the reflog has.
+/// `<old> <new> <name> <mail> <seconds> <zone>\tcommit: <subject>`
+fn subject_and_time(line: &str) -> Option<(String, Option<SystemTime>)> {
+    let (who, what) = line.split_once('\t')?;
+    let subject = what.split_once(": ")?.1.trim().to_string();
+    let seconds = who.rsplit(' ').nth(1)?.parse::<u64>().ok();
+    let at = seconds
+        .and_then(|seconds| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds)));
+    Some((subject, at))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1452,6 +1684,14 @@ pub(crate) mod tests {
             }
         }
 
+        /// A run that began to write the work tree of `side` was stopped.
+        pub(crate) fn leave_the_note_of(&self, side: Which) -> PathBuf {
+            let note = note_in(&self.git());
+            let text = serde_json::to_vec(&side).expect("the side");
+            fs::write(&note, text).expect("the note");
+            note
+        }
+
         fn work(&self, ends_before: isize) -> Work {
             Work {
                 git: self.git(),
@@ -1462,8 +1702,10 @@ pub(crate) mod tests {
                 kept: self.kept.clone(),
                 in_the_cloud: self.sent.clone(),
                 taken: BTreeSet::new(),
+                open_here: None,
                 stops: Arc::default(),
                 pause: None,
+                before_the_locks: Mutex::default(),
                 provider: Arc::clone(&self.provider),
                 algorithm: self.provider.content_hash_algorithm(),
                 root: None,
@@ -1574,7 +1816,22 @@ pub(crate) mod tests {
         );
         assert!(!fixture.git().join("refs/remotes").exists());
 
-        assert!(matches!(fixture.look(), Look::BothHaveCommits(_)));
+        let stand = |commit: char| Stand {
+            branch: Some("main".to_string()),
+            commit: id(commit),
+            subject: format!("The {commit}"),
+            at: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_000_000)),
+            is_staged: true,
+        };
+        let both = Clashing {
+            here: stand('b'),
+            there: stand('c'),
+            others_differ: false,
+            to_merge: to_merge("desktop/main", false),
+            by_hand: "Commit what is open in it, then run `git merge desktop/main`".to_string(),
+            limit: None,
+        };
+        assert_eq!(fixture.look(), Look::BothHaveCommits(Box::new(both)));
         for (name, commit) in [("laptop/main", 'b'), ("desktop/main", 'c')] {
             let name = format!("refs/remotes/{name}");
             assert_eq!(fixture.text(&name), format!("{}\n", id(commit)), "{name}");
@@ -1612,6 +1869,112 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_shell_takes_the_name_of_a_branch_as_one_word() {
+        for (name, word) in [
+            ("desktop/feature/login-2", "desktop/feature/login-2"),
+            ("desktop/größer", "desktop/größer"),
+            ("desktop/a&b", "'desktop/a&b'"),
+            ("desktop/$(rm)", "'desktop/$(rm)'"),
+            ("desktop/it's", r"'desktop/it'\''s'"),
+        ] {
+            assert_eq!(for_a_shell(name), word);
+        }
+    }
+
+    fn to_merge(name: &str, ends_it: bool) -> Option<ToMerge> {
+        Some(ToMerge {
+            name: name.to_string(),
+            ends_it,
+        })
+    }
+
+    /// The user gets the command that joins the work, and no promise that it does not keep.
+    #[test]
+    fn the_merge_is_of_the_last_commit_and_says_whether_it_ends_the_question() {
+        // What each case changes, the refs that the state has then, and what to merge.
+        type Files<'a> = &'a [(&'a str, &'a str)];
+        let tag = [("refs/tags/v1", "b")];
+        let cases: [(&str, Files<'_>, Files<'_>, char, Option<ToMerge>); 7] = [
+            ("one branch", &[], &[], '1', to_merge("desktop/main", true)),
+            (
+                "staged there",
+                &[],
+                &[],
+                '2',
+                to_merge("desktop/main", false),
+            ),
+            (
+                "a tag too",
+                &tag,
+                &[("refs/tags/v1", "c")],
+                '1',
+                to_merge("desktop/main", false),
+            ),
+            (
+                "an older ref",
+                &[("refs/remotes/desktop/main", "5")],
+                &[],
+                '1',
+                to_merge("desktop/main-2", true),
+            ),
+            (
+                "it is here",
+                &[("refs/heads/main", "e"), ("logs/HEAD", "")],
+                &tag,
+                '1',
+                None,
+            ),
+            (
+                "nothing in common",
+                &[("refs/heads/main", "f")],
+                &[],
+                '1',
+                None,
+            ),
+            (
+                "two branches",
+                &[("HEAD", "ref: refs/heads/own\n")],
+                &[],
+                '1',
+                None,
+            ),
+        ];
+        for (what, here, there, staged_there, wanted) in cases {
+            let mut fixture = Fixture::new();
+            fixture.commit("e", "bc");
+            fixture.commit("f", "");
+            fixture.index("local", "index", '2');
+            fixture.index("cloud", "index", staged_there);
+            fixture.state("local", here);
+            fixture.state("cloud", there);
+            if what == "it is here" {
+                fixture.state("local", &[("refs/tags/v1", "5")]);
+            }
+            let Look::BothHaveCommits(clashing) = fixture.look() else {
+                panic!("no question: {what}");
+            };
+            assert_eq!(clashing.to_merge, wanted, "{what}");
+            let has_two_tags = ["a tag too", "it is here"].contains(&what);
+            assert_eq!(clashing.others_differ, has_two_tags, "{what}");
+        }
+    }
+
+    /// The user began a merge between the answer and its first write.
+    #[test]
+    fn an_answer_writes_nothing_into_a_merge_that_just_began() {
+        let mut fixture = Fixture::new();
+        fixture.look();
+        let work = fixture.work(-1);
+        let merge = fixture.git().join("MERGE_HEAD");
+        *work.before_the_locks.lock().expect("the hook") = Some(Box::new(move || {
+            fs::write(&merge, id('c')).expect("a merge begins");
+        }));
+        let answer = work.settle(Some(Which::There), &names(), &Waited::default());
+        assert!(matches!(answer, Err(Failure::Busy)), "{answer:?}");
+        assert_eq!(fixture.text("refs/heads/main").trim(), id('b'));
+    }
+
+    #[test]
     fn a_commit_that_is_not_here_gets_no_ref_and_stops_the_answer_that_needs_one() {
         let mut fixture = Fixture::new();
         let object = fixture
@@ -1629,8 +1992,13 @@ pub(crate) mod tests {
         let (look, _) = fixture.work(-1).look(&waited).expect("a look");
         assert!(matches!(look, Look::BothHaveCommits(_)));
         assert!(!fixture.git().join("refs/remotes/desktop/main").exists());
-        for waited in [&Waited::default(), &waited] {
-            let answer = fixture.settle_after(-1, Some(Which::Here), waited);
+        let waits = [
+            (Which::Here, &Waited::default()),
+            (Which::There, &Waited::default()),
+            (Which::There, &waited),
+        ];
+        for (answer, waited) in waits {
+            let answer = fixture.settle_after(-1, Some(answer), waited);
             assert!(matches!(answer, Err(Failure::ACommitIsMissing)));
         }
         // `HEAD` goes last, so the other device can be in the middle of its first sync.

@@ -1086,7 +1086,7 @@ pub mod repository {
     /// changed on this one: it reads the state in the cloud each time.
     pub const LOOKS_AT_AN_OPEN_ONE_SECONDS: u64 = 300;
     /// How long a commit of the other device can stay away with no download of an
-    /// object in the queue, before Vapor goes on without it.
+    /// object in the queue, before the question opens without it.
     pub const OBJECTS_COME_WITHIN_SECONDS: u64 = 120;
     /// How long the rest of what another device sends can stay away, when its branch
     /// comes after its reflog: that device can go off in the middle.
@@ -1103,6 +1103,9 @@ pub mod repository {
     pub const INDEX_BYTES_AT_MOST: u64 = 256 * 1024 * 1024;
     /// No system gives a file a longer path.
     pub const PATH_BYTES_AT_MOST: usize = 4_096;
+    /// An open question shows the last commits, and changes this often at most:
+    /// a user has to read it and answer meanwhile.
+    pub const QUESTION_CHANGES_AFTER_SECONDS: u64 = 600;
 }
 
 /// Decisions: the questions the daemon parks (`vapor decisions`). Each
@@ -1127,6 +1130,10 @@ pub mod decision {
     /// A file changed in more than one place before the changes synced;
     /// Vapor kept every version, and one has to stay.
     pub const KIND_CONFLICT: &str = "conflict";
+    /// Two devices worked in one git repository before they synced, and one
+    /// state has to be the one of both. Its options are the names of the
+    /// two devices.
+    pub const KIND_REPOSITORY: &str = "repository";
     /// A profile is set to a one-way mode, which overwrites and removes
     /// on one side; it holds until the user says yes to that.
     pub const KIND_ONE_WAY_MODE: &str = "one-way-mode";
@@ -1182,7 +1189,8 @@ pub mod decision {
     pub const OPTION_REMOVE: &str = "remove";
     pub const OPTION_KEEP: &str = "keep";
     // A `conflict` has one option per version, keyed by the version's
-    // file name, so it has no fixed option keys.
+    // file name, and a `repository` one per device, so they have no fixed
+    // option keys.
 
     /// What an option loses: nothing is removed or overwritten.
     pub const LOSS_NONE: &str = "none";
@@ -2469,9 +2477,6 @@ pub mod engine {
     /// How the reason starts when that other work cannot go on by itself. The
     /// rest names its file, and the row counts as blocked.
     pub const REPOSITORY_BLOCKED_PREFIX: &str = "waits for a file that cannot sync: ";
-    /// How the reason starts of the state of a repository that waits because two devices
-    /// changed it. The rest says how the user ends that, and the row counts as blocked.
-    pub const REPOSITORY_OPEN_PREFIX: &str = "waits for you: ";
     /// How long a branch, or another file that names objects, has to be
     /// the same before it goes: the watcher reported the objects that it
     /// names by then.

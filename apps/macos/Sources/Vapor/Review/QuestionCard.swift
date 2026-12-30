@@ -54,6 +54,9 @@ struct QuestionCard: View {
     }
     .disabled(viewModel.decisions.answering.contains(question.id))
     .accessibilityElement(children: .contain)
+    // The daemon can change an open question. The key that was selected can be another
+    // file in the new one.
+    .onChange(of: question.mark) { selectedKey = nil }
   }
 }
 
@@ -149,10 +152,11 @@ private struct AnswerConfirmation: ViewModifier {
             title: viewModel.localized(
               "decisions_confirm_title_format",
               viewModel.title(of: answer.option, in: answer.question)),
-            text: viewModel.confirmation(of: answer.question),
+            text: viewModel.confirmation(of: answer),
             answer: .init(
               title: viewModel.confirmTitle(of: answer),
-              identifier: AccessibilityID.Decisions.confirmAnswer, isLoss: true
+              identifier: AccessibilityID.Decisions.confirmAnswer,
+              isLoss: answer.option.loss == .permanent
             ) { viewModel.confirmAnswer() },
             cancel: .init(
               title: viewModel.localized("cancel"),
@@ -161,7 +165,10 @@ private struct AnswerConfirmation: ViewModifier {
           ) {
             FileIcon(
               name: answer.question.path.map(AppShellViewModel.name(of:)) ?? "",
-              isFolder: answer.question.kind == VaporConstants.Decision.cloudOnlyFiles, size: 64)
+              isFolder: [
+                VaporConstants.Decision.cloudOnlyFiles, VaporConstants.Decision.folderTwins,
+                VaporConstants.Decision.repository,
+              ].contains(answer.question.kind), size: 64)
           }
         }
       }
