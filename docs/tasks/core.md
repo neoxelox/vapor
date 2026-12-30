@@ -3211,6 +3211,40 @@ Vapor's trash off, such a file is gone at once.
       downloads and removals in the queue, and the removals run without
       the wait of five minutes, while a real rename on the other device
       stays a move. 2026-12-27.
+- [ ] P-413 (fault) Let the removals of old git objects go on when one of them is back.
+      `git gc` removes objects on this device, and their removals wait in the queue until no
+      other work of the repository is on its way. Some of these objects can be here again
+      with no report, as from an old copy in the cloud. When such a removal has its turn,
+      Vapor drops it ("the file is on this device again") and looks at the file for an
+      upload. That look counts as work of the repository, so all other removals wait 30
+      seconds more. Nothing is lost, and nothing of the user waits: with 58 to 70 removals
+      stuck, files in the project and outside of it were in the cloud after 1 to 2 seconds,
+      and a commit after 3. Until the queue is empty, old objects stay in the cloud, and
+      the status shows waiting work.
+      Measured: 80 removals with 40 of the objects back needed 341 seconds, about six rows
+      each 30 seconds. It can take longer: 2 of 40 random rounds of S350 next to an old copy
+      (seeds 321547475 and 52666177) still had 582 and 161 rows after 300 seconds, at about
+      one object each 30 seconds. By calculation, 582 such rows would need almost 5 hours.
+      An idea: the index knows the object, and the file is the one that synced, so a dropped
+      removal needs no look for an upload, or that look does not hold the other removals.
+      Done when a test queues removals, puts the objects back with no report, and the queue
+      is empty after one look. 2026-12-30.
+- [ ] P-418 (fault) Take the rest of a move away right after the file came to its new place.
+      The other device renames the folder `lib`, and at that moment a program here makes a
+      new folder in it. Vapor renames `lib` here, and the new folder goes along. In the
+      cloud that folder is in the new `lib`, so Vapor works file by file: it fetches each
+      file to the place that it has in the cloud, and the old one stays at the renamed
+      folder. One file then stands at two places on this device.
+      What a user sees: an extra file for about six minutes. Then it goes to the trash of
+      this device. No text is lost: a file goes only while it is as it synced.
+      Since a report of the watcher about a file that is as it synced queues no work, the
+      extra file waits for a later look. Before, that report led to a look within seconds.
+      The skipped report is what makes a large first sync fast, so it stays.
+      Seen in the random program 3169001291530000906, where the user removes `lib` in these
+      minutes. The test then says `LOST`: 24 and 29 of 1 000 orders, and 0 of 2 000 when the
+      user removes nothing. `1.0.0-alpha.2` gives 4 of 2 000.
+      Done when a test forces the order, and the old place is empty as soon as the file is
+      at the new one, with no report of the watcher. 2026-12-30.
 
 ### A question, the status, or an ignore rule is not right
 
@@ -3421,6 +3455,21 @@ Vapor's trash off, such a file is gone at once.
       Done when such work ends or waits with the question about the file and the folder,
       with no failed piece of work, and a test with an older folder proves it. The
       message stays for a real Google document. 2026-12-26.
+- [ ] P-417 (fault) Finish two ends of the questions about versions. Both come from
+      reading the code, and no run has shown them. No file is lost by what was read.
+      The first: no test shows the answer to a question about two versions while no
+      file has the name. The upload of a file with an open question met another version,
+      so Vapor took the file aside, and the download waits. By reading `keep` in
+      `core/daemon/src/conflict.rs`, the kept version gets the last name of the file,
+      the text of the cloud then takes that name, the kept text becomes a copy, and no
+      text is lost.
+      The second: when a folder gets the capitals that it has in the cloud
+      (`core/daemon/src/reconcile_walk.rs`), the records of second files
+      (`name_aliases`) seem to stay at the old spelling. A copy that stands for a second
+      file then has no record any more, and nobody asks about its real name.
+      Done when a test gives that answer with no file at the name and finds both texts,
+      and when a test forces the change of the capitals with a second file in the folder
+      and the question about its name still comes. 2026-12-30.
 
 ### Speed
 
