@@ -501,7 +501,7 @@ func theRowOfARunSaysHowManyFilesWentWhichWayAndWhatTheyDid() async throws {
 
   let up = try run([file(1, "a.txt"), file(2, "a.txt", action: .changed), file(3, "b.txt")])
   #expect(app.viewModel.title(of: up, locale: english) == "2 files to the disk")
-  #expect(app.viewModel.actions(of: up, locale: english) == "2 added and 1 changed")
+  #expect(app.viewModel.actions(of: up, locale: english) == "2 new and 1 changed")
 
   let down = try run([
     file(1, "photos", action: .moved, direction: .down, oldPath: "pictures", isFolder: true),
@@ -521,7 +521,7 @@ func theRowOfARunSaysHowManyFilesWentWhichWayAndWhatTheyDid() async throws {
     file(3, "b.txt", action: .removed, twin: .other),
   ])
   let went = "2 files of the same name moved to Trash on the disk"
-  #expect(app.viewModel.actions(of: twins, locale: english) == "1 added and \(went)")
+  #expect(app.viewModel.actions(of: twins, locale: english) == "1 new and \(went)")
 }
 
 @MainActor

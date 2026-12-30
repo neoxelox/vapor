@@ -11,6 +11,11 @@ struct ChartCard: Equatable {
   let answer: StatsSummary.Question?
   /// The step in its chart.
   let step: Anchor<CGRect>
+  let isUnder: Bool
+
+  /// The room that a chart leaves over it for its card, so that the card hides
+  /// no line of text there.
+  static let room = CardPlacement.gap + 26
 }
 
 private struct ChartCardKey: PreferenceKey {
@@ -24,6 +29,8 @@ private struct ChartCardKey: PreferenceKey {
 extension EnvironmentValues {
   /// The open answer that a view is a part of.
   @Entry var answerOfCharts: StatsSummary.Question?
+  /// The card stands under its chart: over it a text stands close.
+  @Entry var cardStandsUnder = false
 }
 
 extension View {
@@ -44,7 +51,7 @@ extension View {
     overlayPreferenceValue(ChartCardKey.self) { cards in
       if let card = cards.first(where: { $0.answer == answer }) {
         GeometryReader { proxy in
-          CardLayout(thing: proxy[card.step]) {
+          CardLayout(thing: proxy[card.step], isUnder: card.isUnder) {
             Text(card.text)
               .font(.system(size: 12, weight: .medium))
               .monospacedDigit()
@@ -66,6 +73,7 @@ private struct PointerValue: ViewModifier {
   let steps: Int
   let text: (Int) -> String?
   @Environment(\.answerOfCharts) private var answer
+  @Environment(\.cardStandsUnder) private var isUnder
   @State private var place: Int?
 
   func body(content: Content) -> some View {
@@ -90,7 +98,7 @@ private struct PointerValue: ViewModifier {
             guard let place, place < steps, let text = text(place) else {
               return []
             }
-            return [ChartCard(text: text, answer: answer, step: step)]
+            return [ChartCard(text: text, answer: answer, step: step, isUnder: isUnder)]
           }
       }
     }
@@ -100,6 +108,7 @@ private struct PointerValue: ViewModifier {
 /// Puts its one card where `CardPlacement` says.
 private struct CardLayout: Layout {
   let thing: CGRect
+  let isUnder: Bool
 
   func sizeThatFits(
     proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
@@ -112,7 +121,7 @@ private struct CardLayout: Layout {
   ) {
     for card in subviews {
       let place = CardPlacement.origin(
-        of: card.sizeThatFits(.unspecified), for: thing, in: bounds.size)
+        of: card.sizeThatFits(.unspecified), for: thing, in: bounds.size, under: isUnder)
       card.place(
         at: CGPoint(x: bounds.minX + place.x, y: bounds.minY + place.y), proposal: .unspecified)
     }
