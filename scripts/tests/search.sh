@@ -301,6 +301,8 @@ last[1][1]["71:15909:0:false:0,1,1"] = (5, "PANIC in a thread")'
 # tag with no release, or with a draft, is no release that somebody has.
 case_the_plan_compares_with_the_last_published_release() {
   local repo="$fixture/repo" words
+  # A job that GitHub repeats has another number here.
+  export GITHUB_RUN_ATTEMPT=1
   export GITHUB_REPOSITORY=example/vapor GITHUB_RUN_ID=52000000001 VAPOR_SCOPE_GH="$fixture/gh" RELEASES="$fixture/releases"
   cat >"$fixture/gh" <<'GH'
 #!/usr/bin/env bash

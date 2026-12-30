@@ -735,6 +735,50 @@ CHAINS
   ! grep -q '^\[long\] [ab] ' "$here/out" || fail "a stopped part has a result: $(cat "$here/out")"
 }
 
+# The signal goes to each process of a part. The one that its shell waits for can end
+# before that shell has the signal. Here it ends alone, and with it the whole part.
+case_a_part_whose_process_ends_first_says_nothing() {
+  local script inner group status=0
+  prepare_chains first true true
+  sed -i.bak '/^vapor_side_by_side/,$d' "$here/chains.sh"
+  cat >>"$here/chains.sh" <<CHAINS
+long_a() { "$BASH" -c 'echo \$\$ >"$here/inner"; exec sleep 300'; }
+long_b() { echo >"$here/second"; sleep 300; }
+vapor_side_by_side long a b
+CHAINS
+  "$BASH" "$here/chains.sh" >"$here/out" 2>&1 &
+  script=$!
+  for ((i = 0; i < 1200; i++)); do [[ ! -s "$here/inner" || ! -s "$here/second" ]] || break; sleep 0.05; done
+  inner="$(cat "$here/inner")"
+  group="$(ps -o pgid= -p "$inner" | tr -d ' ')"
+  kill -TERM "$inner"
+  for ((i = 0; i < 1200; i++)); do kill -0 -- "-$group" 2>/dev/null || break; sleep 0.05; done
+  kill -TERM "$script"
+  ends_soon "$script"
+  wait "$script" || status=$?
+  [[ "$status" == 143 ]] || fail "status $status: $(cat "$here/out")"
+  ! grep -q '^\[long\] [ab] ' "$here/out" || fail "a stopped part has a result: $(cat "$here/out")"
+}
+
+# The signal comes when the shell of a part has one of its two traps.
+case_a_signal_between_the_traps_of_a_part_leaves_no_result() {
+  local script status=0
+  prepare_chains between true true
+  awk -v wait="      : >'$here/between'; sleep 1" \
+    '{ print } /^      trap / && !done { print wait; done = 1 }' "$ROOT_DIR/scripts/chains.sh" >"$here/slow.sh"
+  grep -q "between" "$here/slow.sh" || fail "the moment is not there"
+  sed -i.bak "s|^source .*|source '$here/slow.sh'|; /^vapor_side_by_side/,\$d" "$here/chains.sh"
+  printf 'long_a() { sleep 300; }\nlong_b() { sleep 300; }\nvapor_side_by_side long a b\n' >>"$here/chains.sh"
+  "$BASH" "$here/chains.sh" >"$here/out" 2>&1 &
+  script=$!
+  for ((i = 0; i < 1200; i++)); do [[ ! -e "$here/between" ]] || break; sleep 0.01; done
+  kill -TERM "$script"
+  ends_soon "$script"
+  wait "$script" || status=$?
+  [[ "$status" == 143 ]] || fail "status $status: $(cat "$here/out")"
+  ! grep -q '^\[long\] [ab] ' "$here/out" || fail "a stopped part has a result: $(cat "$here/out")"
+}
+
 cases=(
   case_each_file_has_its_parts
   case_with_no_list_of_crates_everything_runs
@@ -757,6 +801,8 @@ cases=(
   case_a_signal_reaches_a_part_that_just_started
   case_a_signal_that_got_lost_comes_again
   case_a_signal_ends_every_part
+  case_a_part_whose_process_ends_first_says_nothing
+  case_a_signal_between_the_traps_of_a_part_leaves_no_result
 )
 run_cases parts "$TEST_ROOT" "${cases[@]}"
 echo "[parts-test] OK"
