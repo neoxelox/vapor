@@ -315,8 +315,9 @@ git fetch origin main && git merge-base --is-ancestor origin/main HEAD; echo "up
 macOS, Ubuntu, and Windows. Count them. In a draft the three of macOS are
 missing, and three green ones say `macOS waits for "ready"` in their place.
 They are no pass. `test (macos-latest)` adds up the
-two macOS test jobs, and GitHub shows it only when both have ended. Until
-then the list holds eight green checks and looks complete, also in a
+two macOS test jobs, `test (windows-latest)` the two of Windows, and GitHub shows
+each one only when both have ended. Until
+then the list holds seven or eight green checks and looks complete, also in a
 message such as "all required checks passed". A job runs only what the change touches, so
 a check of a job with nothing to do is green in seconds
 (`scripts/scope.sh`). A push that keeps the code of a green run, such as

@@ -19,7 +19,7 @@
 
 vapor_parts_of_job() {
   case "$1:$2" in
-    test:macos) printf '%s\n' daemon others ;;
+    test:macos | test:windows) printf '%s\n' daemon others ;;
     *) printf '%s\n' "$1" ;;
   esac
 }
@@ -31,7 +31,12 @@ vapor_work_of() {
       printf '%s\n' "Compile the tests" "Run tests" "Install btrfs-progs (Linux)" "Run e2e verification" \
         "Run the service contract against systemd (Linux)"
       ;;
-    test:windows) printf '%s\n' "Compile the tests" "Run tests" "Run e2e verification" ;;
+    # `test (windows-latest)` adds these two up.
+    daemon:windows) printf '%s\n' "Compile the tests" "Run tests" ;;
+    others:windows)
+      printf '%s\n' "Compile the rest of the tests" "Run the rest of the tests of the daemon" \
+        "Run the tests of the other crates" "Run e2e verification"
+      ;;
     # `test (macos-latest)` adds these two up.
     daemon:macos)
       printf '%s\n' "Compile the tests" "Run tests" "Run the rest of the tests of the daemon" \
@@ -41,7 +46,7 @@ vapor_work_of() {
       printf '%s\n' "Run the tests of the app" "Compile the tests with real cards" \
         "Run the tests with real cards" "Run e2e verification"
       ;;
-    total:macos) printf '%s\n' "Add up the parts" ;;
+    total:macos | total:windows) printf '%s\n' "Add up the parts" ;;
     build:macos)
       printf '%s\n' "Run build" "Build the installer (macOS)" \
         "Install it and check the CLI on the PATH (macOS)"
