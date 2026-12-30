@@ -235,6 +235,258 @@ func filesThatOnlyTheCloudHasAreNamedAndTheMainAnswerIsLast() throws {
       == true)
 }
 
+private func bad(
+  _ name: String, to new: String? = "new", side: String = "cloud", why: String = "sign"
+) -> JSONValue {
+  var fields: [String: JSONValue] = [
+    "name": .string(name), "side": .string(side), "why": .string(why), "folder": .bool(false),
+    "id": .string("0a"),
+  ]
+  fields["newName"] = new.map(JSONValue.string) ?? .null
+  return .object(fields)
+}
+
+/// The title names this Mac only when its disk is what refuses the names, and
+/// the line under it says on which side the rename happens.
+@MainActor
+@Test(
+  arguments: [
+    (
+      [bad("a", why: "disk"), bad("b", why: "disk")],
+      "2 names in “plan.txt” can’t be saved on this Mac", "Vapor can rename them in Google Drive"
+    ),
+    (
+      [bad("a", why: "disk")],
+      "A name in “plan.txt” can’t be saved on this Mac", "Vapor can rename it in Google Drive"
+    ),
+    (
+      [bad("a", why: "disk"), bad("b")],
+      "2 names in “plan.txt” can’t sync", "Vapor can rename them in Google Drive"
+    ),
+    (
+      [bad("a", side: "local"), bad("b", side: "local")],
+      "2 names in “plan.txt” can’t sync", "Vapor can rename them on this Mac"
+    ),
+    (
+      [bad("a", side: "local"), bad("b")],
+      "2 names in “plan.txt” can’t sync", "Vapor can rename them for you"
+    ),
+    (
+      [bad("a", side: "local"), bad("b", to: nil)],
+      "2 names in “plan.txt” can’t sync", "Vapor can rename those on this Mac"
+    ),
+    (
+      [bad("a", to: nil, side: "local"), bad("b", to: nil)],
+      "2 names in “plan.txt” can’t sync", "Give them other names, or leave them out"
+    ),
+    (
+      [bad("a", to: nil)],
+      "A name in “plan.txt” can’t sync", "Rename it in Google Drive, or leave it out"
+    ),
+    (
+      [bad("a", to: nil, side: "local"), bad("b", to: nil, side: "local")],
+      "2 names in “plan.txt” can’t sync", "Rename them on this Mac, or leave them out"
+    ),
+  ])
+func theNamesOfAFolderSayWhereTheyAreAndWhoRefusesThem(
+  names: [JSONValue], title: String, detail: String
+) throws {
+  let viewModel = try viewModel(provider: "gdrive")
+  let asked = question(kinds.folderNames, evidence: ["names": .array(names)])
+
+  #expect(viewModel.words(for: asked) == QuestionWords(title: title, detail: detail))
+}
+
+@Test
+func theNamesOfAFolderStandAsTheFinderSortsThem() {
+  let names = ["Invoice 1/10", "Invoice 1/2", "invoice 1/3"]
+  let asked = question(kinds.folderNames, evidence: ["names": .array(names.map { bad($0) })])
+  #expect(asked.badNames.map(\.name) == ["Invoice 1/2", "invoice 1/3", "Invoice 1/10"])
+}
+
+@MainActor
+@Test
+func theRenameIsTheMainAnswerAndOneThatIsNotThereIsNoAnswer() throws {
+  let viewModel = try viewModel()
+  let rename = [option("rename", .nothing), option("skip", .nothing)]
+  func asked(_ kind: String, _ options: [OpenQuestion.Option]) -> OpenQuestion {
+    question(
+      kind, options: options,
+      evidence: ["names": .array([bad("a", side: "local")]), "newName": .string("plan 2.txt")])
+  }
+
+  for kind in [kinds.folderNames, kinds.unsyncableName] {
+    #expect(viewModel.answers(to: asked(kind, rename)).map(\.key) == ["skip", "rename"])
+    #expect(viewModel.mainAnswer(to: asked(kind, rename))?.key == "rename")
+  }
+  // The folder, where the user gives the names by hand.
+  #expect(
+    viewModel.filesToShow(of: asked(kinds.folderNames, [option("skip", .nothing)])).count == 1)
+  #expect(
+    viewModel.filesToShow(
+      of: question(kinds.folderNames, evidence: ["names": .array([bad("a")])])
+    ).isEmpty)
+}
+
+@MainActor
+@Test
+func aNameThatIsTakenThereShowsTheNewOne() throws {
+  let asked = question(
+    kinds.unsyncableName,
+    evidence: ["takenBy": .string("Plan.txt"), "newName": .string("plan 2.txt")])
+
+  #expect(
+    try viewModel().words(for: asked).detail == "Vapor can rename “plan.txt” to “plan 2.txt”")
+}
+
+@MainActor
+@Test
+func aNameWithTheEndOfALineStaysInItsLine() throws {
+  #expect(try viewModel().inOneLine("a\u{0}b\nc é.txt") == "a\\0b\\nc é.txt")
+}
+
+private func twins(
+  _ name: String, folders: [Bool] = [false, false], why: String? = nil, at times: [Int] = [2, 1]
+) -> JSONValue {
+  let objects = zip(folders, times).enumerated().map { index, object in
+    JSONValue.object([
+      "folder": .bool(object.0), "sizeBytes": .integer(3), "modifiedAtMs": .integer(object.1),
+      "newName": index == 0 ? .null : .string("\(name) (2)"),
+    ])
+  }
+  return .object([
+    "name": .string(name), "objects": .array(objects), "why": why.map(JSONValue.string) ?? .null,
+  ])
+}
+
+/// Two files of one name are two cards. Nothing is selected, because both can stay, and that is
+/// the main answer until a click selects one.
+@MainActor
+@Test
+func twoCloudFilesOfOneNameProposeToKeepBoth() throws {
+  let viewModel = try viewModel(provider: "gdrive")
+  let options = [
+    option("keep-both", .nothing), option("keep-1"), option("keep-2"), option("skip", .nothing),
+  ]
+  func asked(_ why: String?) -> OpenQuestion {
+    question(
+      kinds.folderTwins, options: options,
+      evidence: ["twins": .array([twins("notes.txt", why: why)])])
+  }
+
+  let one = asked(nil)
+  #expect(viewModel.choices(of: one).map(\.key) == ["keep-1", "keep-2"])
+  #expect(viewModel.proposal(of: one) == nil)
+  #expect(viewModel.answers(to: one).map(\.key) == ["skip", "keep-both"])
+  #expect(viewModel.mainAnswer(to: one)?.key == "keep-both")
+  #expect(options[1...2].map(viewModel.isOnThisMac) == [true, false])
+  #expect(
+    viewModel.words(for: one)
+      == QuestionWords(
+        title: "Two files are named “notes.txt”",
+        detail: "Both are in “plan.txt” in Google Drive"))
+  #expect(
+    viewModel.words(for: asked("shared")).detail
+      == "Both are in “plan.txt” in Google Drive. They are equal, but one is shared.")
+
+  // Each file says what the main button does with it.
+  func outcomes(_ question: OpenQuestion, _ selected: OpenQuestion.Option?) -> [String?] {
+    options[1...2].map { viewModel.outcome(ofTwinKeptBy: $0, selected: selected, in: question) }
+  }
+  #expect(outcomes(one, nil) == [nil, "Becomes “notes.txt (2)”"])
+  #expect(outcomes(one, options[1]) == [nil, "Goes to Trash in Google Drive"])
+  #expect(outcomes(one, options[2]) == ["Goes to Trash in Google Drive", nil])
+  #expect(!viewModel.asksAgain(for: options[1], in: one), "the card says where it goes")
+
+  // Google Drive lets only the owner put a file into the trash, so the other file says it.
+  #expect(
+    viewModel.words(for: asked("of-somebody-else")).detail
+      == "Both are in “plan.txt” in Google Drive. "
+      + "They are equal, but one belongs to somebody else.")
+  #expect(
+    viewModel.words(for: asked("refused")).detail
+      == "Both are in “plan.txt” in Google Drive. "
+      + "Google Drive didn’t let Vapor remove one of them.")
+  for why in ["of-somebody-else", "refused"] {
+    #expect(outcomes(asked(why), options[1]) == [nil, "Goes to Trash if you own it"])
+    #expect(outcomes(asked(why), options[2]) == ["Goes to Trash if you own it", nil])
+  }
+}
+
+/// Three of one name are not "twice", and not "both".
+@MainActor
+@Test
+func threeOfOneNameAreCounted() throws {
+  let viewModel = try viewModel(provider: "gdrive")
+  func asked(folders: [Bool]) -> OpenQuestion {
+    question(
+      kinds.folderTwins, options: [option("keep-both", .nothing), option("skip", .nothing)],
+      evidence: ["twins": .array([twins("notes.txt", folders: folders, at: [1, 2, 3])])])
+  }
+  #expect(
+    viewModel.words(for: asked(folders: [false, false, false]))
+      == QuestionWords(
+        title: "3 files are named “notes.txt”", detail: "All are in “plan.txt” in Google Drive"))
+  #expect(
+    viewModel.words(for: asked(folders: [true, true, true])).title
+      == "3 items are named “notes.txt”")
+}
+
+/// Several names are a list. The answer that removes a file of each asks one more time and says
+/// how many go.
+@MainActor
+@Test
+func theNewerOfEachNameSaysHowManyFilesGo() throws {
+  let viewModel = try viewModel(provider: "gdrive")
+  let options = [option("keep-both", .nothing), option("keep-newest"), option("skip", .nothing)]
+  let asked = question(
+    kinds.folderTwins, options: options,
+    evidence: [
+      "twins": .array([
+        twins("a.txt"), twins("b.txt", folders: [false, false, false], at: [1, 2, 3]),
+      ])
+    ])
+
+  #expect(viewModel.choices(of: asked).isEmpty)
+  #expect(viewModel.answers(to: asked).map(\.key) == ["skip", "keep-newest", "keep-both"])
+  #expect(
+    viewModel.words(for: asked)
+      == QuestionWords(
+        title: "2 names in “plan.txt” are used more than once",
+        detail: "Keep both of each in Google Drive, or only the newer one"))
+  #expect(viewModel.asksAgain(for: options[1], in: asked))
+  #expect(!viewModel.asksAgain(for: options[0], in: asked))
+  #expect(
+    viewModel.confirmation(of: .init(question: asked, option: options[1]))
+      == "3 older files go to Trash in Google Drive")
+  #expect(
+    viewModel.confirmTitle(of: .init(question: asked, option: options[1])) == "Keep Newer",
+    "it has to fit on the button")
+}
+
+/// With a folder in it no answer removes anything, and in a mirror none changes the cloud.
+@MainActor
+@Test
+func twoFoldersOfOneNameGetANumberAndAMirrorOnlyLeavesThem() throws {
+  let viewModel = try viewModel(provider: "gdrive")
+  let evidence = ["twins": JSONValue.array([twins("docs", folders: [true, true])])]
+  let two = question(
+    kinds.folderTwins, options: [option("keep-both", .nothing), option("skip", .nothing)],
+    evidence: evidence)
+  let mirror = question(
+    kinds.folderTwins, options: [option("skip", .nothing)], evidence: evidence)
+
+  #expect(viewModel.choices(of: two).isEmpty)
+  #expect(
+    viewModel.words(for: two)
+      == QuestionWords(
+        title: "Two folders are named “docs”", detail: "Both are in “plan.txt” in Google Drive"))
+  #expect(
+    viewModel.words(for: mirror).detail
+      == "Both are in “plan.txt” in Google Drive. "
+      + "Give each a name of its own there, or leave them out.")
+}
+
 /// A build that does not know the kind has no words for it and puts no
 /// answer before the others.
 @MainActor

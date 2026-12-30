@@ -5,7 +5,8 @@ import VaporCore
 import VaporShell
 
 /// What a question is about, to look at: the versions or the two sides, which
-/// a click selects, the two folders of the profile, or the one file.
+/// a click selects, the names of a folder, the two folders of the profile, or
+/// the one file.
 struct QuestionPicture: View {
   @ObservedObject var viewModel: AppShellViewModel
   let question: OpenQuestion
@@ -27,6 +28,23 @@ struct QuestionPicture: View {
       if let mirror = question.mirror {
         MirrorPicture(viewModel: viewModel, mirror: mirror)
       }
+    case VaporConstants.Decision.folderNames where !question.badNames.isEmpty:
+      NamesPicture(
+        viewModel: viewModel, number: question.number,
+        names: question.badNames.map { .init(old: $0.name, new: $0.newName, isFolder: $0.isFolder) }
+      )
+    case VaporConstants.Decision.folderTwins where !choices.isEmpty:
+      ChoiceGrid(count: choices.count) {
+        ForEach(choices) { twin(of: $0) }
+      }
+    case VaporConstants.Decision.folderTwins where !question.twins.isEmpty:
+      NamesPicture(
+        viewModel: viewModel, number: question.number,
+        names: question.twins.flatMap { twins in
+          twins.objects.dropFirst().map {
+            .init(old: twins.name, new: $0.newName, isFolder: $0.isFolder)
+          }
+        })
     case VaporConstants.Decision.rootMissing, VaporConstants.Decision.rootReplaced:
       if let places = viewModel.places(of: question) {
         RootPicture(viewModel: viewModel, question: question, places: places)
@@ -38,6 +56,26 @@ struct QuestionPicture: View {
           isFolder: question.kind == VaporConstants.Decision.cloudOnlyFiles,
           note: viewModel.side(ofKind: viewModel.kindOfTheSide(of: question)))
       }
+    }
+  }
+
+  @ViewBuilder private func twin(of option: OpenQuestion.Option) -> some View {
+    if let twin = question.twin(keptBy: option), let twins = question.twins.first {
+      let times = twins.objects.compactMap(\.modifiedAt)
+      let isNewest = twins.objects.count { $0.modifiedAt == times.max() } == 1
+      ChoiceCard(
+        name: twins.name, title: viewModel.inOneLine(twins.name),
+        detail: viewModel.facts(changed: twin.modifiedAt, among: times, size: twin.sizeBytes),
+        badge: isNewest && twin.modifiedAt == times.max()
+          ? viewModel.localized("decisions_newer") : nil,
+        file: ChoiceCard.OneOfAName(
+          place: viewModel.isOnThisMac(theTwinKeptBy: option)
+            ? viewModel.side(ofKind: nil) : nil,
+          outcome: viewModel.outcome(ofTwinKeptBy: option, selected: selected, in: question)),
+        isSelected: option.key == selected?.key,
+        identifier: AccessibilityID.Decisions.option(option.key, of: question.number),
+        detailID: AccessibilityID.Decisions.versionFacts(option.key, of: question.number)
+      ) { select(option) }
     }
   }
 
@@ -79,6 +117,80 @@ private struct RootPicture: View {
         ? viewModel.localized(isMissing ? "place_missing" : "place_replaced")
         : viewModel.side(ofKind: kind),
       isGone: isWrong && isMissing)
+  }
+}
+
+/// The names of a folder that cannot stay as they are, each next to the one
+/// that the main answer gives it.
+private struct NamesPicture: View {
+  struct Name {
+    let old: String
+    let new: String?
+    let isFolder: Bool
+  }
+
+  @ObservedObject var viewModel: AppShellViewModel
+  let number: Int64
+  let names: [Name]
+
+  /// More of them say nothing more. With these the buttons are in sight in the window at the
+  /// size that it opens with.
+  private static let shown = 6
+
+  var body: some View {
+    VStack(spacing: 0) {
+      ForEach(Array(names.prefix(Self.shown).enumerated()), id: \.offset) { index, name in
+        row(name)
+          .overlay(alignment: .top) {
+            if index > 0 {
+              Hairline().padding(.leading, FileRowMetrics.text)
+            }
+          }
+      }
+      if names.count > Self.shown {
+        Text(viewModel.localized("question_names_more_format", Int64(names.count - Self.shown)))
+          .font(Design.Font.note)
+          .foregroundStyle(Color.vaporSecondary)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.leading, FileRowMetrics.text)
+          .padding(.vertical, Design.Space.small)
+          .accessibilityIdentifier(AccessibilityID.Decisions.moreNames(number))
+      }
+    }
+    .padding(.horizontal, Design.Space.large)
+    .padding(.vertical, Design.Space.small)
+    .tile(Design.Radius.card)
+  }
+
+  private func row(_ one: Name) -> some View {
+    let name = viewModel.inOneLine(one.old)
+    let new = one.new.map(viewModel.inOneLine)
+    return HStack(spacing: FileRowMetrics.gap) {
+      FileIcon(name: one.old, isFolder: one.isFolder)
+        .padding(.leading, -FileRowMetrics.iconMargin)
+      text(name)
+      if let new {
+        IconImage(.to, size: 11)
+          .foregroundStyle(Color.vaporFaint)
+        text(new)
+      }
+    }
+    .padding(.vertical, 5)
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(
+      new.map { viewModel.localized("question_names_spoken_format", name, $0) } ?? name)
+  }
+
+  /// The two names of a row have the same room, so the arrows stand under
+  /// each other.
+  private func text(_ name: String) -> some View {
+    Text(name)
+      .font(Design.Font.rowTitle)
+      .foregroundStyle(Color.vaporText)
+      .lineLimit(1)
+      .truncationMode(.middle)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .help(name)
   }
 }
 
@@ -175,11 +287,20 @@ private struct ChoiceCard: View {
     let action: () -> Void
   }
 
+  /// One of several files with the same name.
+  struct OneOfAName {
+    /// "On this Mac", for the one that syncs.
+    let place: String?
+    /// What the main button does with it.
+    let outcome: String?
+  }
+
   let name: String
   var isFolder = false
   let title: String
   let detail: String
   var badge: String?
+  var file: OneOfAName?
   let isSelected: Bool
   let identifier: String
   var detailID = ""
@@ -187,7 +308,9 @@ private struct ChoiceCard: View {
   let select: () -> Void
 
   private static let icon: CGFloat = 48
-  private static let top: CGFloat = 14
+  /// Two tags have a line of their own over the file: a narrow card has no room for them next
+  /// to it.
+  private var top: CGFloat { file == nil ? 14 : 34 }
 
   var body: some View {
     Button(action: select) {
@@ -205,14 +328,26 @@ private struct ChoiceCard: View {
           .font(Design.Font.note)
           .foregroundStyle(Color.vaporSecondary)
           .accessibilityIdentifier(detailID)
+        if let file {
+          // With nothing to say the line stays, so no card changes its height at a click.
+          Text(file.outcome ?? " ")
+            .font(Design.Font.note.weight(.medium))
+            .foregroundStyle(Color.vaporText)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .minimumScaleFactor(0.8)
+            .padding(.top, 5)
+        }
       }
       .multilineTextAlignment(.center)
-      .padding(.top, Self.top)
+      .padding(.top, top)
       .padding([.horizontal, .bottom], Design.Space.medium)
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
     .buttonStyle(CardButtonStyle(radius: Design.Radius.card, isSelected: isSelected))
-    .accessibilityLabel([title, detail, badge].compactMap { $0 }.joined(separator: ", "))
+    .accessibilityLabel(
+      [title, detail, file?.place, badge, file?.outcome].compactMap { $0 }.joined(separator: ", ")
+    )
     .accessibilityAddTraits(isSelected ? .isSelected : [])
     .accessibilityIdentifier(identifier)
     .overlay(alignment: .top) {
@@ -228,15 +363,18 @@ private struct ChoiceCard: View {
           file.allowsHitTesting(false)
         }
       }
-      .padding(.top, Self.top)
+      .padding(.top, top)
     }
-    .overlay(alignment: .topTrailing) {
-      if let badge {
-        GlassTag(text: badge)
-          .padding(Design.Space.small)
-          .allowsHitTesting(false)
-          .accessibilityHidden(true)
-      }
+    .overlay(alignment: .topLeading) { tag(file?.place) }
+    .overlay(alignment: .topTrailing) { tag(badge) }
+  }
+
+  @ViewBuilder private func tag(_ text: String?) -> some View {
+    if let text {
+      GlassTag(text: text)
+        .padding(Design.Space.small)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
   }
 }

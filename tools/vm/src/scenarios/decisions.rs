@@ -11,7 +11,8 @@ use serde_json::Value;
 use vapor_e2e::wait::{wait_for, wait_until};
 use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::decision::{
-    KIND_TYPE_MISMATCH, OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD, OPTION_PREFER_LOCAL,
+    KIND_FOLDER_NAMES, KIND_FOLDER_TWINS, KIND_TYPE_MISMATCH, OPTION_KEEP_BOTH,
+    OPTION_KEEP_ONE_PREFIX, OPTION_PREFER_CLOUD, OPTION_PREFER_LOCAL, OPTION_RENAME, OPTION_SKIP,
 };
 use vapor_shared::constants::install::MACOS_BUNDLE_ID;
 use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
@@ -124,6 +125,13 @@ pub fn scenarios() -> Vec<Scenario> {
             run: type_mismatch_answers,
         },
         Scenario {
+            id: "V199",
+            name: "names-that-cannot-sync",
+            proves: "the names in a cloud folder that no device can hold are one card in Review, each next to its new name: three of them, and forty, of which six show with how many more there are and with the answers in sight; one click on Rename gives all of them the new names on both sides and the card goes; a name of this Mac is a card that says so, and Skip leaves it as it is and ends the question",
+            guest: GuestKind::Shared(Start::Profile),
+            run: names_that_cannot_sync,
+        },
+        Scenario {
             id: "V164",
             name: "answers-in-the-smallest-window",
             proves: "in the smallest main window every card and every button of a question stays inside the window, also with three versions of which one names a device with a long name",
@@ -146,7 +154,7 @@ fn questions(ctx: &Ctx) -> Option<Vec<Value>> {
 
 /// Waits until the daemon asks `count` questions of this kind about the
 /// profile.
-fn wait_questions(
+pub(super) fn wait_questions(
     ctx: &Ctx,
     profile: &str,
     kind: &str,
@@ -180,7 +188,7 @@ fn file_of(question: &Value) -> Result<&str, Failure> {
 }
 
 /// The selector of one part of the row of a question.
-fn part(name: &str, question: &Value) -> String {
+pub(super) fn part(name: &str, question: &Value) -> String {
     format!("id=decisions.{name}.{}", question["id"])
 }
 
@@ -243,7 +251,7 @@ fn two_profiles_with_a_question_of_home(ctx: &Ctx) -> Result<Value, Failure> {
 // -- The page ---------------------------------------------------------
 
 /// Opens Review. It is in the sidebar once the app knows of a question.
-fn open_decisions(ctx: &Ctx) -> Result<(), Failure> {
+pub(super) fn open_decisions(ctx: &Ctx) -> Result<(), Failure> {
     ctx.open_main_window()?;
     ctx.app().wait(
         SIDEBAR_DECISIONS,
@@ -306,7 +314,7 @@ fn wait_words(ctx: &Ctx, question: &Value, key: &str) -> Result<(), Failure> {
         .map(drop)
 }
 
-fn wait_message(ctx: &Ctx, key: &str) -> Result<(), Failure> {
+pub(super) fn wait_message(ctx: &Ctx, key: &str) -> Result<(), Failure> {
     ctx.wait_text(MESSAGE, Some(MAIN_WINDOW), key, READ_TIMEOUT)
         .map(drop)
 }
@@ -332,17 +340,23 @@ pub fn wait_count(ctx: &Ctx, count: usize, limit: Duration) -> Result<(), Failur
 
 /// Whether an answer keeps one of the cards of the question.
 fn is_on_a_card(question: &Value, key: &str) -> bool {
-    question["kind"] == CONFLICT || [OPTION_PREFER_LOCAL, OPTION_PREFER_CLOUD].contains(&key)
+    let keeps_one = |key: &str| {
+        let number = key.strip_prefix(OPTION_KEEP_ONE_PREFIX);
+        number.is_some_and(|number| number.parse::<usize>().is_ok())
+    };
+    question["kind"] == CONFLICT
+        || [OPTION_PREFER_LOCAL, OPTION_PREFER_CLOUD].contains(&key)
+        || question["kind"] == KIND_FOLDER_TWINS && keeps_one(key)
 }
 
-fn click(ctx: &Ctx, control: &str) -> Result<(), Failure> {
+pub(super) fn click(ctx: &Ctx, control: &str) -> Result<(), Failure> {
     ctx.reveal(control)?;
     ctx.app().click(control, Some(MAIN_WINDOW)).map(drop)
 }
 
 /// Clicks one answer of a question: its button, or its card and then the
 /// button that keeps the selected one.
-fn click_answer(ctx: &Ctx, question: &Value, key: &str) -> Result<(), Failure> {
+pub(super) fn click_answer(ctx: &Ctx, question: &Value, key: &str) -> Result<(), Failure> {
     click(ctx, &format!("{}.{key}", part("option", question)))?;
     if is_on_a_card(question, key) {
         click(ctx, &part("keep", question))?;
@@ -991,6 +1005,20 @@ fn open_a_type_mismatch(ctx: &Ctx) -> Result<Value, Failure> {
     Ok(question)
 }
 
+/// Fails when a control is not whole inside the window, where it stands now.
+fn is_whole_inside(ctx: &Ctx, control: &str) -> Result<(), Failure> {
+    let window = ctx.app().wait_for(MAIN_WINDOW, None)?.area()?;
+    let area = ctx.app().wait_for(control, Some(MAIN_WINDOW))?.area()?;
+    ensure!(
+        (0..2).all(|side| {
+            area[side] >= window[side]
+                && area[side] + area[side + 2] <= window[side] + window[side + 2]
+        }),
+        "`{control}` runs out of the window: {area:?} in {window:?}"
+    );
+    Ok(())
+}
+
 /// Fails when a card or a button of the question runs out of the window.
 fn everything_is_inside(ctx: &Ctx, question: &Value) -> Result<(), Failure> {
     let options = question["options"].as_array().cloned().unwrap_or_default();
@@ -998,7 +1026,6 @@ fn everything_is_inside(ctx: &Ctx, question: &Value) -> Result<(), Failure> {
         options.len() == 3,
         "the question must have three answers: {question}"
     );
-    let window = ctx.app().wait_for(MAIN_WINDOW, None)?.area()?;
     let mut controls = vec![part("keep", question)];
     for option in &options {
         controls.push(format!(
@@ -1009,14 +1036,7 @@ fn everything_is_inside(ctx: &Ctx, question: &Value) -> Result<(), Failure> {
     }
     for control in &controls {
         ctx.reveal(control)?;
-        let area = ctx.app().wait_for(control, Some(MAIN_WINDOW))?.area()?;
-        ensure!(
-            (0..2).all(|side| {
-                area[side] >= window[side]
-                    && area[side] + area[side + 2] <= window[side] + window[side + 2]
-            }),
-            "`{control}` runs out of the window: {area:?} in {window:?}"
-        );
+        is_whole_inside(ctx, control)?;
     }
     Ok(())
 }
@@ -1039,6 +1059,83 @@ fn type_mismatch_answers(ctx: &mut Ctx) -> Result<(), Failure> {
             ))
         },
     )
+}
+
+/// How many names the card shows, and how many the large folder has.
+const SHOWN_NAMES: usize = 6;
+const MANY_NAMES: usize = 40;
+
+/// Waits for the question about the names of a folder.
+fn wait_names_of(ctx: &Ctx, open: usize, folder: &str) -> Result<Value, Failure> {
+    wait_questions(ctx, DEFAULT, KIND_FOLDER_NAMES, open)?
+        .into_iter()
+        .find(|question| field(question, "path").is_ok_and(|path| path.ends_with(folder)))
+        .ok_or_else(|| Failure::new(format!("no question is about the names in {folder}")))
+}
+
+fn names_that_cannot_sync(ctx: &mut Ctx) -> Result<(), Failure> {
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    ctx.restart_daemon_on_neutral_inputs()?;
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    ctx.guest.sh_ok(&format!(
+        "cd ~/{CLOUD_ROOT} && mkdir Plans Invoices \
+         && for n in 'Garden 3\\4.pdf' 'Kitchen 1\\2.pdf' 'Roof\\Walls.key'; do \
+              printf '%s' \"$n\" > \"Plans/$n\"; done \
+         && for n in $(seq 1 {MANY_NAMES}); do echo $n > \"Invoices/Invoice 2026\\\\$n.pdf\"; done"
+    ))?;
+    ctx.vapor_ok("reconcile")?;
+    let few = wait_names_of(ctx, 2, "/Plans")?;
+    open_decisions(ctx)?;
+    wait_row(ctx, &few)?;
+    wait_words(ctx, &few, "question_names_rename_cloud")?;
+    ctx.shot("three-names")?;
+    click_answer(ctx, &few, OPTION_RENAME)?;
+
+    let many = wait_names_of(ctx, 1, "/Invoices")?;
+    wait_row(ctx, &many)?;
+    let more = part("more-names", &many);
+    let rest = MANY_NAMES - SHOWN_NAMES;
+    ctx.app().wait(
+        &more,
+        Some(MAIN_WINDOW),
+        READ_TIMEOUT,
+        "the card to say how many more names there are",
+        |node| node.text() == format!("and {rest} more"),
+    )?;
+    // In the window at its first size nobody has to scroll to the answers. The card
+    // moves up when the one above it goes.
+    for option in [OPTION_SKIP, OPTION_RENAME] {
+        let answer = format!("{}.{option}", part("option", &many));
+        wait_until(READ_TIMEOUT, "the answers inside the window", || {
+            is_whole_inside(ctx, &answer).is_ok()
+        })?;
+    }
+    ctx.shot("forty-names")?;
+    click_answer(ctx, &many, OPTION_RENAME)?;
+    wait_message(ctx, "decisions_empty_title")?;
+    wait_until(STATUS_TIMEOUT, "both sides to have the new names", || {
+        ctx.guest.succeeds(&format!(
+            "for root in ~/{LOCAL_ROOT} ~/{CLOUD_ROOT}; do \
+               test \"$(ls $root/Invoices | wc -l | tr -d ' ')\" = {MANY_NAMES} \
+                 && test \"$(cat \"$root/Invoices/Invoice 2026-7.pdf\")\" = 7 \
+                 && test \"$(cat \"$root/Plans/Garden 3-4.pdf\")\" = 'Garden 3\\4.pdf' || exit 1; \
+             done"
+        ))
+    })?;
+
+    ctx.guest.sh_ok(&format!(
+        "echo 'as it is' > ~/{LOCAL_ROOT}/Plans/'April\\May.pdf'"
+    ))?;
+    ctx.vapor_ok("reconcile")?;
+    let here = wait_names_of(ctx, 1, "/Plans")?;
+    wait_row(ctx, &here)?;
+    wait_words(ctx, &here, "question_names_rename_mac_one")?;
+    ctx.shot("a-name-on-this-mac")?;
+    click_answer(ctx, &here, OPTION_SKIP)?;
+    wait_message(ctx, "decisions_empty_title")?;
+    ctx.guest
+        .sh_ok(&format!("test -f ~/{LOCAL_ROOT}/Plans/'April\\May.pdf'"))
+        .map(drop)
 }
 
 fn answers_in_the_smallest_window(ctx: &mut Ctx) -> Result<(), Failure> {

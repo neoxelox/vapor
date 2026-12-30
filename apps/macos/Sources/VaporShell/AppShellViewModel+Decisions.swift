@@ -110,8 +110,7 @@ extension AppShellViewModel {
   /// runs only after `confirmAnswer`.
   public func answer(_ question: OpenQuestion, with option: OpenQuestion.Option) {
     let answer = DecisionsPane.Answer(question: question, option: option)
-    // The card of a mirror has its whole warning, so a click is the yes.
-    if option.loss == .permanent, question.mirror == nil {
+    if asksAgain(for: option, in: question) {
       decisions.unconfirmed = answer
     } else {
       run(answer)
