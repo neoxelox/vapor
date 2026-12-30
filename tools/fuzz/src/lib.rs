@@ -13,12 +13,14 @@
 pub mod allocation;
 mod config_file;
 mod event_path;
+mod git_files;
 mod ignore_rules;
 mod ipc_frame;
 
 pub use allocation::LargestAllocation;
 pub use config_file::config_file;
 pub use event_path::event_path;
+pub use git_files::git_files;
 pub use ignore_rules::ignore_rules;
 pub use ipc_frame::ipc_frame;
 
@@ -30,6 +32,7 @@ pub type Target = fn(&[u8]);
 pub const TARGETS: &[(&str, Target)] = &[
     ("config_file", config_file),
     ("event_path", event_path),
+    ("git_files", git_files),
     ("ignore_rules", ignore_rules),
     ("ipc_frame", ipc_frame),
 ];

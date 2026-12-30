@@ -222,6 +222,12 @@ fn event_path_survives_edits_of_its_corpus() {
 
 #[test]
 #[ignore = "the bounded run: ./scripts/fuzz.sh --stable"]
+fn git_files_survives_edits_of_its_corpus() {
+    run("git_files");
+}
+
+#[test]
+#[ignore = "the bounded run: ./scripts/fuzz.sh --stable"]
 fn ignore_rules_survives_edits_of_its_corpus() {
     run("ignore_rules");
 }

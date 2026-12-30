@@ -35,6 +35,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "git_files"
+path = "fuzz_targets/git_files.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ignore_rules"
 path = "fuzz_targets/ignore_rules.rs"
 test = false

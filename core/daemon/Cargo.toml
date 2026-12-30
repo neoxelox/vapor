@@ -6,6 +6,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Reads the objects of a git repository. `ureq` brings it into the build too.
+flate2 = "=1.1.9"
 md-5 = { workspace = true }
 # `hooks`: the commit hook that keeps a lost batch from landing in part.
 rusqlite = { workspace = true, features = ["hooks"] }

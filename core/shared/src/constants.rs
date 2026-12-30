@@ -1041,6 +1041,22 @@ pub mod intent {
     pub const STAGE_DOWNLOADING: &str = "downloading";
 }
 
+/// A git repository that Vapor reads itself.
+pub mod repository {
+    /// What a look at a history reads at most: commits, bytes of one object, and how many
+    /// changes of others make one.
+    pub const COMMITS_READ_AT_MOST: usize = 10_000;
+    pub const OBJECT_BYTES_AT_MOST: u64 = 16 * 1024 * 1024;
+    pub const CHANGES_OF_AN_OBJECT_AT_MOST: usize = 4_096;
+    /// How many packs one look opens, and how many trees.
+    pub const PACKS_OPENED_AT_MOST: usize = 100_000;
+    pub const TREES_READ_AT_MOST: usize = 100_000;
+    /// The bytes of an index, and of all its paths.
+    pub const INDEX_BYTES_AT_MOST: u64 = 256 * 1024 * 1024;
+    /// No system gives a file a longer path.
+    pub const PATH_BYTES_AT_MOST: usize = 4_096;
+}
+
 /// Decisions: the questions the daemon parks (`vapor decisions`). Each
 /// kind lists the option keys `vapor decisions resolve --choose`
 /// accepts for it.

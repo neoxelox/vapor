@@ -722,6 +722,7 @@ that reads input Vapor did not write:
 | Target | Parser | Entry |
 |---|---|---|
 | `ignore_rules` | the ignore rules: `preIgnoreRules`, `postIgnoreRules`, `.gitignore`, a nested `.vaporignore` | `EventPathFilter::for_watch_root` |
+| `git_files` | an object of a git repository, the list of a pack, a change of an object, and an index | `git_objects::loose_object_in`, `place_in`, `changed`, `commit_in`, `tree_in`, `git_index::index_in` |
 | `ipc_frame` | a frame on the socket and the request in it | `read_frame`, `serve_connection` |
 | `config_file` | `vapor.json` | `load_from` |
 | `event_path` | the path of a filesystem event | `normalize_event_path` |

@@ -10,7 +10,8 @@
 #                                       the cargo-fuzz named below
 #   ./scripts/fuzz.sh --seconds <n>     each target for n seconds
 #   ./scripts/fuzz.sh --target <name>   one target: config_file,
-#                                       event_path, ignore_rules, ipc_frame
+#                                       event_path, git_files, ignore_rules,
+#                                       ipc_frame
 #   ./scripts/fuzz.sh --stable          the bounded run on stable: proptest
 #                                       edits the corpus, 4 000 cases for
 #                                       each target (--cases <n> changes it)
@@ -42,7 +43,7 @@ STABLE_CASES=4000
 
 FUZZ_DIR="$ROOT_DIR/tools/fuzz/libfuzzer"
 SEED_DIR="$ROOT_DIR/tools/fuzz/corpus"
-TARGETS=(config_file event_path ignore_rules ipc_frame)
+TARGETS=(config_file event_path git_files ignore_rules ipc_frame)
 
 # The largest input of each target: bigger inputs explore no new code
 # and slow every run down.
@@ -50,6 +51,7 @@ max_len() {
   case "$1" in
     config_file) echo 16384 ;;
     event_path) echo 4096 ;;
+    git_files) echo 8192 ;;
     ignore_rules) echo 8192 ;;
     ipc_frame) echo 65536 ;;
   esac
