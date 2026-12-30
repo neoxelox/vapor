@@ -216,10 +216,45 @@ pub struct DurableIntentRecord {
 }
 
 impl DurableIntentRecord {
-    /// How many times the intent was put back so far, for a failure or
-    /// for a wait.
+    /// How many times the intent was put back so far, for a failure, for a
+    /// wait, or for a rate limit of the cloud.
     pub fn tries(&self) -> u32 {
+        self.looks().saturating_add(self.refusals())
+    }
+
+    /// How many times the intent was put back so far for what it found: a
+    /// failure, or something to wait for. A refusal for a rate limit found
+    /// nothing.
+    pub(crate) fn looks(&self) -> u32 {
         self.attempt_count.saturating_add(self.wait_count)
+    }
+
+    /// How many times in a row the cloud refused the intent for a rate
+    /// limit so far. The stored error says it, so each other failure and each
+    /// other wait ends the count.
+    fn refusals(&self) -> u32 {
+        let refused = (self.last_error.as_deref())
+            .and_then(|error| error.strip_prefix(constants::engine::RATE_LIMIT_WAIT_PREFIX));
+        refused.map_or(0, |rest| {
+            let times = rest.split_once(" times: ").map(|(times, _)| times.trim());
+            times.and_then(|times| times.parse().ok()).unwrap_or(1)
+        })
+    }
+}
+
+/// Whether a stored error says that the cloud refused the work for a rate limit.
+pub(crate) fn is_a_refusal(last_error: &str) -> bool {
+    last_error.starts_with(constants::engine::RATE_LIMIT_WAIT_PREFIX)
+}
+
+/// The stored error of work that the cloud refused so many times in a row
+/// ([`DurableIntentRecord::refusals`]).
+fn refused_error(refusals: u32, error: &str) -> String {
+    let prefix = constants::engine::RATE_LIMIT_WAIT_PREFIX;
+    let error = sanitize_persisted_error(error);
+    match refusals {
+        1 => format!("{prefix}: {error}"),
+        _ => format!("{prefix} {refusals} times: {error}"),
     }
 }
 
@@ -1927,16 +1962,21 @@ impl DurableStateDb {
         self.first_contacts
     }
 
-    /// The error that most of the files that wait have, of the first of them.
+    /// The error that most of the files that wait have, of the first of them. How
+    /// often the cloud refused one of them for a rate limit is left out.
     pub fn most_common_error(&self) -> Result<Option<String>, StateDbError> {
         Ok(self
             .connection
             .prepare_cached(&format!(
-                "SELECT last_error FROM (
-                     SELECT last_error FROM queue_intents
+                "SELECT error FROM (
+                     SELECT iif({}, last_error, '{}' || substr(last_error, instr(last_error, ': ')))
+                         AS error
+                     FROM queue_intents
                      WHERE state = ?1 AND kind <> ?2 AND ({}) IS NOT TRUE LIMIT 1000)
-                 WHERE last_error IS NOT NULL
-                 GROUP BY last_error ORDER BY COUNT(*) DESC, last_error LIMIT 1",
+                 WHERE error IS NOT NULL
+                 GROUP BY error ORDER BY COUNT(*) DESC, error LIMIT 1",
+                without_prefix(constants::engine::RATE_LIMIT_WAIT_PREFIX),
+                constants::engine::RATE_LIMIT_WAIT_PREFIX,
                 cannot_sync()
             ))?
             .query_row(
@@ -2233,8 +2273,12 @@ impl DurableStateDb {
     /// included: its work went on since the last failure.
     pub fn restart_try_count(&mut self, id: i64) -> Result<bool, StateDbError> {
         let changed = self.connection.execute(
-            "UPDATE queue_intents SET attempt_count = 0, wait_count = 0
-             WHERE id = ?1 AND state = ?2",
+            &format!(
+                "UPDATE queue_intents SET attempt_count = 0, wait_count = 0,
+                     last_error = iif({}, last_error, NULL)
+                 WHERE id = ?1 AND state = ?2",
+                without_prefix(constants::engine::RATE_LIMIT_WAIT_PREFIX)
+            ),
             params![id, STATE_LEASED],
         )?;
         Ok(changed > 0)
@@ -2485,8 +2529,9 @@ impl DurableStateDb {
     /// The profile takes another cloud folder, and what its work waited for in
     /// the one before is over: each upload that waits for room there, and all
     /// work that waits for its next try, is due at `now`. A row no longer says
-    /// that the cloud is full. Its tries stay. A folder with no room either
-    /// says so at the first upload.
+    /// that the cloud is full, or that it refused the work for a rate limit. Its
+    /// other tries stay. A folder with no room either says so at the first
+    /// upload.
     pub(crate) fn end_the_waits_for_the_cloud_before(
         &mut self,
         now: SystemTime,
@@ -2498,6 +2543,13 @@ impl DurableStateDb {
             params![prefix.len() as i64, prefix],
         )?;
         self.wake_all_retries(now)?;
+        self.connection.execute(
+            &format!(
+                "UPDATE queue_intents SET last_error = NULL WHERE NOT ({})",
+                without_prefix(constants::engine::RATE_LIMIT_WAIT_PREFIX)
+            ),
+            [],
+        )?;
         Ok(())
     }
 
@@ -2668,19 +2720,23 @@ impl DurableStateDb {
         last_error: &str,
         now: SystemTime,
     ) -> Result<Option<ScheduledRetryRecord>, StateDbError> {
-        self.schedule_retry_unless(id, failure_kind, last_error, now, |_| false)
+        self.schedule_retry_unless(id, failure_kind, last_error, now, |_, _| false)
     }
 
-    /// [`Self::schedule_retry`]. `is_one_refusal` gets the number of this try,
-    /// and says whether the provider refused it only because the requests of the
-    /// moment were too many ([`RetryPolicy::after_one_refusal`]).
+    /// [`Self::schedule_retry`]. `is_one_refusal` gets the kind of the work and
+    /// the number of this try, and says whether the provider refused it only
+    /// because the requests of the moment were too many
+    /// ([`RetryPolicy::after_one_refusal`]).
+    ///
+    /// A refusal for a rate limit costs no attempt. Its number of tries is that
+    /// of the refusals in a row.
     pub fn schedule_retry_unless(
         &mut self,
         id: i64,
         failure_kind: RetryFailureKind,
         last_error: &str,
         now: SystemTime,
-        is_one_refusal: impl FnOnce(u32) -> bool,
+        is_one_refusal: impl FnOnce(PendingIntentKind, u32) -> bool,
     ) -> Result<Option<ScheduledRetryRecord>, StateDbError> {
         let leased_intent = self
             .intent_record(id)?
@@ -2691,11 +2747,19 @@ impl DurableStateDb {
                 constants::state::MAX_ATTEMPT_COUNT
             )));
         }
-        let next_attempt_count = leased_intent.attempt_count.saturating_add(1);
+        let is_refused = matches!(failure_kind, RetryFailureKind::RateLimited { .. });
+        let (tries, attempts, stored_error) = if is_refused {
+            let refusals = leased_intent.refusals().saturating_add(1);
+            let error = refused_error(refusals, last_error);
+            (refusals, leased_intent.attempt_count, error)
+        } else {
+            let attempts = leased_intent.attempt_count.saturating_add(1);
+            (attempts, attempts, last_error.to_string())
+        };
         let policy = RetryPolicy::default();
-        let decision = match is_one_refusal(next_attempt_count) {
-            true => policy.after_one_refusal(leased_intent.id, next_attempt_count, now),
-            false => policy.decide(leased_intent.id, next_attempt_count, failure_kind, now),
+        let decision = match is_one_refusal(leased_intent.kind, tries) {
+            true => policy.after_one_refusal(leased_intent.id, tries, now),
+            false => policy.decide(leased_intent.id, tries, failure_kind, now),
         };
         if !decision.retryable {
             return Err(StateDbError::InvalidIntentState(format!(
@@ -2733,13 +2797,14 @@ impl DurableStateDb {
                  available_at_ms = ?,
                  leased_at_ms = NULL,
                  last_error = ?,
-                 attempt_count = attempt_count + 1,
+                 attempt_count = ?,
                  last_attempt_at_ms = ?
              WHERE id = ? AND state = ?",
             params![
                 STATE_PENDING,
                 available_at_ms,
-                Some(sanitize_persisted_error(last_error)),
+                Some(sanitize_persisted_error(&stored_error)),
+                attempts,
                 system_time_to_millis(now)?,
                 id,
                 STATE_LEASED
@@ -2751,9 +2816,10 @@ impl DurableStateDb {
             )));
         }
         // What was asked for meanwhile ends no pause that the provider wants.
-        let not_before = match failure_kind {
-            RetryFailureKind::RateLimited { .. } => available_at,
-            _ => now + Duration::from_millis(constants::state::RETRY_WAKE_GRACE_MILLIS),
+        let not_before = if is_refused {
+            available_at
+        } else {
+            now + Duration::from_millis(constants::state::RETRY_WAKE_GRACE_MILLIS)
         };
         let taken_in = take_in_what_was_asked_meanwhile(&transaction, id, Some(not_before))?;
         if let Some(slowdown_ms) = slowdown_value {
@@ -8184,20 +8250,21 @@ fn cannot_sync() -> String {
     // One that waits until the user repairs or ends something is.
     // Nor is a deletion that waits for the cloud to stop removing, for
     // a transfer of its size, or for a walk, nor work that waits for
-    // its folder: each wait ends by itself. A row that waits for its turn has
-    // no failure any more: what ended a wait, or another cloud folder, took it
-    // away.
+    // its folder, nor work that the cloud refused for a rate limit: each wait
+    // ends by itself. A row that waits for its turn has no failure any more:
+    // what ended a wait, or another cloud folder, took it away.
     format!(
         "last_error IS NOT NULL
          AND ({} OR {} OR (attempt_count + wait_count >= {tries}
                      AND (attempt_count >= {tries}
                           OR available_at_ms - enqueued_at_ms >= {})
-                     AND {}
+                     AND {} AND {}
                      AND last_error NOT IN ('{}')))",
         waits_for_unknown_rules(),
         is_blocked_by_its_reason(),
         constants::state::BLOCKED_AFTER_WAIT_SECONDS * 1_000,
         is_no_wait(),
+        without_prefix(constants::engine::RATE_LIMIT_WAIT_PREFIX),
         ADMISSION_WAITS.join("', '"),
         tries = constants::state::BLOCKED_AFTER_ATTEMPTS,
     )
@@ -8269,9 +8336,10 @@ fn waiting_retry_predicate() -> String {
         .collect();
     format!(
         "state = '{STATE_PENDING}' AND available_at_ms > ?1
-         AND (attempt_count + wait_count > 0 OR {})
+         AND (attempt_count + wait_count > 0 OR {} OR NOT ({}))
          AND (last_error IS NULL OR ({}))",
         waits_for_unknown_rules(),
+        without_prefix(constants::engine::RATE_LIMIT_WAIT_PREFIX),
         waits.join(" AND ")
     )
 }
@@ -13371,6 +13439,128 @@ mod tests {
             .expect("lease")
             .expect("the retry is due");
         assert_eq!(due.path, retried);
+    }
+
+    #[test]
+    fn a_refusal_for_a_rate_limit_costs_no_try_and_blocks_nothing_however_often_it_comes() {
+        let mut database = DurableStateDb::open_in_memory().expect("open");
+        let path = PathBuf::from("/tmp/vapor-root/photo.jpg");
+        let upload = PendingIntentKind::Upload;
+        (database.enqueue_intent(&path, upload, timestamp_ms(0))).expect("enqueue");
+        let hour = std::cell::Cell::new(0);
+        let fails = |database: &mut DurableStateDb, failure| {
+            hour.set(hour.get() + 1);
+            let at = timestamp_ms(hour.get() * 3_600_000);
+            let leased = database.lease_next_ready(at).expect("lease").expect("due");
+            let retry = database.schedule_retry(leased.id, failure, "Drive said no", at);
+            retry.expect("schedule").expect("a retry")
+        };
+        let refused = RetryFailureKind::RateLimited { retry_after: None };
+        let more_than_blocks = constants::state::BLOCKED_AFTER_ATTEMPTS + 2;
+        let mut delays = Vec::new();
+        for refusal in 1..=more_than_blocks {
+            let retry = fails(&mut database, refused);
+            let row = retry.intent;
+            assert_eq!((row.attempt_count, row.tries()), (0, refusal));
+            assert_eq!(database.blocked_depth().expect("blocked"), 0, "{refusal}");
+            delays.extend(retry.decision.delay);
+        }
+        assert!(
+            delays.is_sorted() && delays[2] >= 4 * Duration::from_secs(15),
+            "each refusal in a row waits longer: {delays:?}"
+        );
+        assert_eq!(
+            database.most_common_error().expect("an error").as_deref(),
+            Some("the cloud asked for fewer requests: Drive said no"),
+            "the status can say why nothing moves"
+        );
+
+        // Another failure is one of the file, and counts from the first. So does
+        // each way that puts the row back for another reason.
+        let failed = fails(&mut database, RetryFailureKind::Transient).intent;
+        assert_eq!((failed.attempt_count, failed.tries()), (1, 1));
+        assert_eq!(database.blocked_depth().expect("blocked"), 0);
+        let reason = "the sign-in ended";
+        for is_a_wait in [true, false] {
+            for _ in 0..more_than_blocks {
+                fails(&mut database, refused);
+            }
+            hour.set(hour.get() + 1);
+            let at = timestamp_ms(hour.get() * 3_600_000);
+            let leased = database.lease_next_ready(at).expect("lease").expect("due");
+            let waits = u32::from(!is_a_wait);
+            assert_eq!(leased.wait_count, waits, "no refusal is a wait");
+            let is_back = match is_a_wait {
+                true => database.defer_leased(leased.id, at, reason),
+                false => database.requeue_leased(leased.id, at, Some(reason)),
+            };
+            assert!(is_back.expect("back"));
+            let row = database.list_queue_intents(1).expect("rows").remove(0);
+            assert_eq!(row.tries() - row.wait_count, 1, "{row:?}");
+            assert_eq!(database.blocked_depth().expect("blocked"), 0);
+        }
+        let again = fails(&mut database, refused);
+        assert_eq!(again.intent.attempt_count, 1);
+        assert!(
+            again.decision.delay < Some(Duration::from_secs(20)),
+            "the refusals in a row begin again: {again:?}"
+        );
+        for _ in 1..constants::state::BLOCKED_AFTER_ATTEMPTS {
+            fails(&mut database, RetryFailureKind::Transient);
+        }
+        assert_eq!(database.blocked_depth().expect("blocked"), 1);
+    }
+
+    /// Three files, refused one, two, and three times, and two that fail
+    /// otherwise.
+    #[test]
+    fn refused_files_are_one_reason_wait_for_a_request_and_start_anew_in_another_cloud() {
+        let mut database = DurableStateDb::open_in_memory().expect("open");
+        let refused = RetryFailureKind::RateLimited { retry_after: None };
+        let mut at = 0;
+        for (file, times, failure, error) in [
+            ("a", 1, refused, "too many"),
+            ("b", 2, refused, "too many"),
+            ("c", 3, refused, "too many"),
+            ("d", 1, RetryFailureKind::Transient, "locked"),
+            ("e", 1, RetryFailureKind::Transient, "locked"),
+        ] {
+            let path = Path::new("/watch").join(file);
+            let upload = PendingIntentKind::Upload;
+            (database.enqueue_intent(&path, upload, timestamp_ms(at))).expect("queue");
+            for _ in 0..times {
+                at += 3_600_000;
+                let now = timestamp_ms(at);
+                let rows = database.lease_ready_batch(now, 10, now).expect("lease");
+                for row in rows {
+                    if row.path == path {
+                        let retry = database.schedule_retry(row.id, failure, error, now);
+                        retry.expect("retry");
+                    } else {
+                        let kept = row.last_error.as_deref();
+                        let far = timestamp_ms(at * 2);
+                        assert!(database.requeue_leased(row.id, far, kept).expect("back"));
+                    }
+                }
+            }
+        }
+        let tries = |database: &DurableStateDb| {
+            let mut rows = database.list_queue_intents(10).expect("rows");
+            rows.sort_by(|a, b| a.path.cmp(&b.path));
+            rows.iter().map(|row| row.tries()).collect::<Vec<_>>()
+        };
+        assert_eq!(tries(&database), [1, 2, 3, 1, 1]);
+        assert_eq!(
+            database.most_common_error().expect("an error").as_deref(),
+            Some("the cloud asked for fewer requests: too many")
+        );
+
+        // A request for a sync makes each of them due.
+        let now = timestamp_ms(at + 1);
+        assert_eq!(database.wake_all_retries(now).expect("wake"), 5);
+
+        (database.end_the_waits_for_the_cloud_before(now)).expect("another cloud folder");
+        assert_eq!(tries(&database), [0, 0, 0, 1, 1]);
     }
 
     #[test]

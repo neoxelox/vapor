@@ -7,6 +7,10 @@ use vapor_shared::constants;
 // working.
 pub use vapor_shared::RetryFailureKind;
 
+/// The refusals that come so soon after the first one are of requests that were
+/// under way together.
+const ONE_MOMENT: Duration = Duration::from_secs(1);
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RetryDecision {
     pub failure_kind: RetryFailureKind,
@@ -20,7 +24,8 @@ pub struct RetryDecision {
 /// The moments in which the provider refused requests of this profile for a
 /// rate limit and named no time, each with their number. A piece of work that
 /// was refused goes behind the work that waits, so with a long queue nothing is
-/// refused twice: the profile counts, and not only the work.
+/// refused twice: the profile counts, and not only the work. A refusal that made
+/// the lanes of small work narrower is not in here: they answered it.
 #[derive(Debug, Default)]
 pub struct RecentRefusals {
     moments: Vec<(SystemTime, usize)>,
@@ -34,9 +39,9 @@ impl RecentRefusals {
         self.slowed_until = self.slowed_until.max(Some(until));
     }
 
-    /// Takes a refusal at `now`, at the try number `tries` of its work. Says
-    /// whether the provider refuses again and again, and not only the requests
-    /// of one moment.
+    /// Takes a refusal at `now`, the one number `tries` in a row of its work.
+    /// Says whether the provider refuses again and again, and not only the
+    /// requests of one moment.
     pub fn note(&mut self, now: SystemTime, tries: u32) -> bool {
         let window = Duration::from_millis(constants::engine::REFUSALS_WINDOW_MILLIS);
         // The clock of the device can go back a little.
@@ -46,13 +51,19 @@ impl RecentRefusals {
         };
         self.moments.retain(|(at, _)| is_within(*at, window));
         match self.moments.last_mut() {
-            Some((at, refused)) if is_within(*at, crate::lane_pace::HALVING_GAP) => *refused += 1,
+            Some((at, refused)) if is_within(*at, ONE_MOMENT) => *refused += 1,
             _ => self.moments.push((now, 1)),
         }
         let refused: usize = self.moments.iter().map(|(_, refused)| refused).sum();
         self.moments.len() >= constants::engine::REFUSED_MOMENTS_THAT_SLOW
             || refused >= constants::engine::REFUSALS_THAT_SLOW
-            || tries as usize >= constants::engine::REFUSED_MOMENTS_THAT_SLOW
+            || self.goes_on_for(now, tries)
+    }
+
+    /// [`Self::note`] for a refusal that made the lanes of small work narrower.
+    /// It is answered, so it does not count for the next ones.
+    pub fn goes_on_for(&self, now: SystemTime, tries: u32) -> bool {
+        tries as usize >= constants::engine::REFUSED_MOMENTS_THAT_SLOW
             || (self.slowed_until).is_some_and(|until| now < until)
     }
 }

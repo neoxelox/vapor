@@ -733,6 +733,11 @@ impl ReconcileWalker {
         self.listings_in_flight = listings.max(1);
     }
 
+    /// Whether the walk compared a folder since it started or last stopped.
+    pub(crate) fn compared_since_stop(&self) -> bool {
+        self.compared_since_stop
+    }
+
     /// Whether the last step ended because the listing of the next
     /// folder was not in yet: the walk waits for the cloud, and has
     /// nothing to do on the calling thread until the answer wakes it.

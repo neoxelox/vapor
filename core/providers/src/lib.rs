@@ -282,11 +282,11 @@ pub struct ProviderCapabilities {
     /// Each request counts against a rate limit of the account that the
     /// provider signs in to, and the cloud answers with a rate limit
     /// when the account sends too many
-    /// ([`Provider::rate_limit_answers`]). The engine then runs small
+    /// ([`Provider::rate_limit_moments`]). The engine then runs small
     /// transfers and the probes that plan them in lanes whose width it
     /// sets from those answers: the slots of the throttle state at the
     /// start, wider while the account gets no rate-limit answer, half
-    /// as wide at one.
+    /// as wide after each moment with one.
     pub paced_small_lanes: bool,
     /// The changes feed reports each change that can move the cloud
     /// root: the root or a folder above it gone, in the trash, renamed,
@@ -1222,16 +1222,25 @@ pub trait Provider: Send + Sync {
         Vec::new()
     }
 
-    /// The rate-limit answers that the account of this provider got
-    /// since the daemon started, from every provider in this process
+    /// A job of the engine begins on this thread. The requests of this thread
+    /// are of that job until the next one begins. A backend with a rate limit
+    /// tells by it which work was under way together
+    /// ([`Self::rate_limit_moments`]). The default is for one with none.
+    fn a_job_begins(&self) {}
+
+    /// The moments in which the account of this provider got a rate-limit
+    /// answer since the daemon started, from every provider in this process
     /// that signs in to that account: a `403` for the rate limit or the
-    /// quota of the user, and a `429`. It never goes down while the
-    /// provider runs. The engine sets the width of its lanes of small
-    /// work from it ([`ProviderCapabilities::paced_small_lanes`]).
+    /// quota of the user, and a `429`. The answers to all jobs that were
+    /// under way at the first one are one moment, whenever they come: only a
+    /// job that began later begins another one ([`Self::a_job_begins`]). A
+    /// request that no job sends is its own job. The count never goes down
+    /// while the provider runs. The engine sets the width of its lanes of
+    /// small work from it ([`ProviderCapabilities::paced_small_lanes`]).
     ///
     /// The engine reads it on the tick thread: memory only. The default
     /// is for a backend that reports no rate limit.
-    fn rate_limit_answers(&self) -> u64 {
+    fn rate_limit_moments(&self) -> u64 {
         0
     }
 

@@ -90,8 +90,8 @@ Full checklist with acceptance criteria:
   drive covers the transfers of a moment, so the engine runs small
   transfers in a wider lane), `paced_small_lanes` (each request counts
   against a rate limit of the account, so the width of that lane
-  follows the rate-limit answers of the account, which the backend
-  counts in `rate_limit_answers`, from memory), and
+  follows the rate-limit answers of the account, whose moments the
+  backend counts in `rate_limit_moments`, from memory), and
   `changes_feed_reports_the_root` (the feed reports a change that can
   move the cloud root), and `cloud_on_device` (the cloud folder is a
   folder of this device, so a surface chooses it with the folder panel

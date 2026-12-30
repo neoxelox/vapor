@@ -1052,7 +1052,8 @@ change any of them:
   narrower. A change to a lower throttle state cuts it to the cap of
   that state at once. A rate-limit answer halves it, at most one time
   a second, and the daemon logs each halving at INFO (coordinator,
-  2026-12-07).
+  2026-12-07). Replaced for the halving by D17 of
+  `2026-12-29-the-first-sync-ends-soon.md`: one time for each moment.
 - The cap is the lane of a provider that shares a commit, six times
   the slots. It is a bound of the engine, and the documents say so and
   name the limit that Google documents with its source. The width

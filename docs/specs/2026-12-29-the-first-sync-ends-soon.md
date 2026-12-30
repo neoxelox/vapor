@@ -94,3 +94,12 @@ The owner answered two questions of the coordinator with "ok" (owner,
   the cloud folder itself, keeps the speed on while other files move.
 - A system clock that is set back while a first sync goes on lets the files of
   that time count for the first sync too.
+
+## When the cloud says "too fast"
+
+Status: built.
+
+| # | Decision |
+|---|---|
+| D17 | A refusal of the cloud for "too fast" makes the lanes of small work narrower and starts no pause. All jobs that were under way at that moment halve them one time. They grow back by one place in four rounds of their width. The pause of 15 seconds and more stays for a time that the cloud names, for refusals that go on with the lanes at the slots, for a refused listing, and for a provider with no paced lanes. It replaces the rule of 2026-12-07 of one halving a second and one place in each round (coordinator, 2026-12-30). |
+| D18 | A refusal for a rate limit costs a file no try, however often it comes, and never makes it count as blocked (coordinator, 2026-12-30). |

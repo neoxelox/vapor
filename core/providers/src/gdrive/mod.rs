@@ -364,8 +364,8 @@ struct TokenManager {
     refreshing: Mutex<()>,
     /// The requests sent to Drive, by the provider and its sessions.
     requests: RequestCounter,
-    /// The rate-limit answers of the account of the sign-in.
-    account: account::AccountAnswers,
+    /// The moments with a rate-limit answer of the account of the sign-in.
+    account: account::RefusedMoments,
 }
 
 impl TokenManager {
@@ -2526,7 +2526,7 @@ impl GoogleDriveProvider {
                 rejected_refresh_token: Mutex::new(None),
                 refreshing: Mutex::new(()),
                 requests: RequestCounter::default(),
-                account: account::AccountAnswers::default(),
+                account: account::RefusedMoments::default(),
             }),
             root_id: Mutex::new(None),
             root_chain: Mutex::new(RootChain::default()),
@@ -4852,9 +4852,9 @@ impl GoogleDriveProvider {
     }
 
     /// Reads which account the sign-in is for, so that the providers of
-    /// one account in this process share its rate-limit answers. One
+    /// one account in this process share its rate limit. One
     /// request, the first time a check of the root reaches this point.
-    /// When it fails the provider counts its own answers, and the next
+    /// When it fails the provider counts its own refusals, and the next
     /// check of the root reads again.
     fn learn_the_account(&self) {
         if self.tokens.account.knows_its_account() {
@@ -4872,7 +4872,7 @@ impl GoogleDriveProvider {
                 }
             }
             Err(error) => logging::debug(
-                "Could not read the account of the Google Drive sign-in; the profile counts its own rate-limit answers until the next check of the cloud root",
+                "Could not read the account of the Google Drive sign-in; the profile counts its own rate-limit refusals until the next check of the cloud root",
                 &[("error_kind", format!("{:?}", error.kind))],
             ),
         }
@@ -6240,7 +6240,11 @@ impl Provider for GoogleDriveProvider {
         self.tokens.requests.counts()
     }
 
-    fn rate_limit_answers(&self) -> u64 {
+    fn a_job_begins(&self) {
+        self.tokens.account.a_job_begins();
+    }
+
+    fn rate_limit_moments(&self) -> u64 {
         self.tokens.account.count()
     }
 
@@ -7872,6 +7876,8 @@ fn execute_authed_with(
         );
         let mut all_headers = headers.clone();
         all_headers.push(("Authorization".to_string(), format!("Bearer {token}")));
+        // After the token: reading it can end the join to an account.
+        let sent_by = tokens.account.sent_by();
         let result = tokens.transport.execute(HttpRequest {
             method,
             url: url.clone(),
@@ -7903,7 +7909,7 @@ fn execute_authed_with(
         match answer {
             // A request with no answer left above, as an error.
             RequestAnswer::Done | RequestAnswer::Unanswered => {}
-            RequestAnswer::RateLimited => tokens.account.record(),
+            RequestAnswer::RateLimited => sent_by.was_refused(),
             // A rate limit is counted, and the lanes slow down for it:
             // a line for each one would fill the log in a burst.
             RequestAnswer::Failed => logging::info(

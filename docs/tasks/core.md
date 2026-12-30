@@ -4022,3 +4022,17 @@ is not counted as open work (`README.md`).
       answer out of the rate: a request that carries no content shows it.
       Done when photos alone keep to the ceiling after a start, and files of
       200 KB are not slower than the ceiling asks. 2026-12-30.
+- [ ] P-397 (speed) Count a phase of refusals of Google Drive as one moment.
+      After its first refusal Google refuses nearly every upload for 1 to 4
+      seconds, until it gives new quota, and then it takes them all. An
+      upload that begins in this phase is refused too and counts as the next
+      moment today. So one phase can halve the lanes of small work two or
+      three times, down to the slots, and a pause of 15 seconds and more can
+      follow. That was so in 1 of 11 phases of the measured first syncs. The
+      first upload that Google takes again is the sign that the phase is
+      over: only a refusal after it would be another moment. Until then few
+      requests should go, and a cloud that refuses for long still needs the
+      pause. An estimate from the measured runs: 2 to 3 % less time for a
+      first sync of small files. Done when a phase of 4 seconds halves the
+      lanes one time and starts no pause, and a cloud that refuses for a
+      minute gets no more requests than today. 2026-12-30.
