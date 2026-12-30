@@ -2176,6 +2176,28 @@ Vapor's trash off, such a file is gone at once.
       holds this until the repair is there. Done when the `#[ignore]` of that test is gone,
       and the test is green in a loop next to the other tests, on macOS and on Linux: it was
       red in 185 of 412 such runs on macOS and in 57 of 874 on Linux. 2026-12-27.
+- [ ] P-386 (fault) Delete a file in the cloud whose name this device cannot hold.
+      Google Drive keeps a name with a NUL character, or one of 300 letters. A
+      deletion of such a file in the cloud first looks at its path here
+      (`a_link_in_the_way_of_a_deletion`, `keep_cloud_file_of_present_path` in
+      `core/daemon/src/executor.rs`). The disk refuses the look, and the
+      deletion takes that for a fault that passes. Two cases:
+      1. A `push-only` profile removes what only the cloud has, and cannot remove
+         such a file.
+      2. The user deletes a folder here, and its copy in the cloud holds such a
+         file. The folder stays in the cloud with that file.
+      In both Vapor tries for some minutes, shows a file that failed, and ends. In
+      case 1 the next scan of everything begins again. No file is lost.
+      The simple repair is wrong: to end each such deletion with nothing done.
+      `continue_plan_directory_delete` plans the folder again until each file in
+      it went, was asked for again, or has a failure on record. With none of these
+      it plans the folder with no end. A mirror has to delete the file, because
+      nothing here can have its name. In `two-way` the file never synced, so it
+      stays, and the folder with it (`stays` in that function).
+      Found by the review of the same fault in a removal on this device. After the
+      first release. Done when a `push-only` profile removes such a file, when a
+      `two-way` deletion of a folder that holds one ends with the file still in the
+      cloud, and when neither shows a file that failed. 2026-12-30.
 
 ### A change comes late, waits, or goes file by file
 

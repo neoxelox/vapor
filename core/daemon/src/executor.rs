@@ -9122,6 +9122,15 @@ fn plan_intent(
         return PlanOutcome::Noop("remote-to-local propagation is gated off in push-only mode");
     }
 
+    // Nothing that synced has a name that this disk refuses, so nothing is here to
+    // remove. A deletion in the cloud is another matter: it is about what is there.
+    if intent.kind == PendingIntentKind::ApplyRemoteDelete
+        && matches!(state_db.sync_index(&intent.path), Ok(None))
+        && no_entry_here_can_have_the_name(local_root, &intent.path)
+    {
+        return PlanOutcome::Noop("no file here can have this name");
+    }
+
     // The ignore rules decide for a transfer when it is planned too: it
     // can have been queued under other rules (a folder that moved in, a
     // rule added since, a queue that an earlier run left). A path that
@@ -9514,17 +9523,32 @@ fn a_name_that_the_disk_refuses(
     path: &Path,
     now: SystemTime,
 ) -> Option<PlanOutcome> {
+    let (folder, name) = the_first_refused_name(local_root, path)?;
+    let side = crate::folder_names::Side::Cloud;
+    let is_settled = crate::folder_names::was_told(state_db, &folder, side, name);
+    Some(compare_the_names_of(state_db, &folder, is_settled, now))
+}
+
+/// The first name on the way from `local_root` to `path`, `path` included, that the disk of
+/// this device refuses, with the folder that would hold it.
+fn the_first_refused_name<'a>(local_root: &Path, path: &'a Path) -> Option<(PathBuf, &'a str)> {
     let mut folder = local_root.to_path_buf();
     for name in path.strip_prefix(local_root).ok()?.iter() {
         let text = name.to_str()?;
         if crate::folder_names::the_disk_refuses(local_root, text) {
-            let side = crate::folder_names::Side::Cloud;
-            let is_settled = crate::folder_names::was_told(state_db, &folder, side, text);
-            return Some(compare_the_names_of(state_db, &folder, is_settled, now));
+            return Some((folder, text));
         }
         folder.push(name);
     }
     None
+}
+
+/// Whether no entry of this device can be at `path`, because the disk refuses its name or the
+/// name of a folder above it. The names are asked only when the look at the path itself fails
+/// for another reason than that nothing is there.
+fn no_entry_here_can_have_the_name(local_root: &Path, path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|error| !nothing_is_there(&error))
+        && the_first_refused_name(local_root, path).is_some()
 }
 
 fn compare_the_names_of(

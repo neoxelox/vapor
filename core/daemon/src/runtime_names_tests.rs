@@ -466,3 +466,41 @@ fn a_folder_with_a_bad_name_comes_down_after_the_answer() {
         assert_eq!(asked_about_names(&run), vec![], "{name}");
     }
 }
+
+/// The feed says that a file left a name that no file here can have, alone or in a folder of
+/// such a name. There is nothing to remove, no try fails, and no folder is compared for it.
+#[test]
+fn a_removal_of_a_name_that_the_disk_refuses_ends() {
+    for mode in [SyncMode::TwoWay, SyncMode::PullOnly] {
+        let mut run = Run::in_sync();
+        run.quits();
+        run.drive.gate.set_open(true);
+        run.device.stop();
+        run.device.sync_mode = mode;
+        run.start();
+        run.run_for(60_000);
+        let now = run.now();
+        let long = "y".repeat(300);
+        let gone = ["nul\0here.txt", "nul\0folder/inside.txt", &long].map(|name| {
+            let kind = PendingIntentKind::ApplyRemoteDelete;
+            (run.device.watch_root.join(name), kind, now)
+        });
+        let told_before = run.told.lock().expect("lines").len();
+        let database = run.device.running().runtime.state_db_mut();
+        database
+            .enqueue_intents_coalesced(&gone, crate::safeguards::IntentSource::Fresh)
+            .expect("the removals");
+        run.run_for(10_000);
+        let told = run.told.lock().expect("lines")[told_before..].to_vec();
+        for (path, ..) in &gone {
+            let queued = run.device.runtime().state_db().queued_kinds_at(path);
+            let case = format!("{mode:?}, {path:?}: {told:#?}");
+            assert_eq!(queued.expect("the queue"), [], "{case}");
+        }
+        let failed = run.device.runtime().state_db().failed_depth();
+        assert_eq!(failed.expect("the failures"), 0, "{mode:?}");
+        let lists = |line: &&String| line.contains("in parents and trashed");
+        assert_eq!(told.iter().find(lists), None, "{mode:?}: {told:#?}");
+        assert_eq!(open_questions(&run.device), [], "{mode:?}");
+    }
+}
