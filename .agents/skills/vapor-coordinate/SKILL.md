@@ -252,8 +252,29 @@ What you do to keep a stage short. What the worker does is in
   with its next push, and makes no push for the conflict alone. Only a
   PR that had no full round of CI yet rebases at once, because a PR in
   conflict gets no CI.
-- **The run of `main`.** Before each merge, read the run for the merge
-  before it. A red `main` gets its fix before the next merge. A merge
+- **Two PRs that change one workflow file** count as a conflict, also when
+  git finds none. The merged file is then on no branch, and GitHub refuses the
+  merge ("without `workflow` scope"). So after the merge of the first one, the
+  second one rebases and pushes before its own merge.
+- **The run of `main`.** It is the last net: a fault that shows on macOS only,
+  or now and then, can pass the checks of its pull request and your own run.
+  Two calls for each merge. Before it, every red run of the last merges, and
+  not only the last run, because a green run after a red one proves nothing
+  about a fault that comes now and then:
+
+  ```sh
+  gh run list --branch main --event push --limit 30 \
+    --json headSha,name,conclusion,databaseId --jq '.[] | select(.conclusion == "failure")'
+  ```
+
+  After it, in the background, so that its end wakes you:
+
+  ```sh
+  gh run watch <run of test.yml for the merge> --interval 90 --exit-status
+  ```
+
+  `gh run view <run> --log-failed` has the red names. A red `main` gets its fix
+  before the next merge. A merge
   does not wait for a run that did not end. GitHub cancels a waiting
   run of `main` for a newer one. The run that is left looks only at what
   its own merge changed, so when it changed less than the cancelled one
@@ -708,11 +729,11 @@ worker's claim is not evidence. Check it.
   later briefs and the spec agree. A decision that the owner left to you
   gets your mark, "(coordinator, <date>)" (`AGENTS.md` §1.2).
 - **After a merge:**
-  1. Check that `main` stays green for that commit (`gh run list
-     --branch main --limit 5`). If the merge broke something, start a
-     fix stage at once.
+  1. Start the look at the run of `main` for that commit ("The run of
+     `main`"). If the merge broke something, start a fix stage at once.
   2. Test each open branch against the new `main` ("Who gets a
-     conflict"). Call a worker only when its PR has a conflict. A
+     conflict"). Call a worker only when its PR has a conflict, or changes
+     a workflow file that the merge changed too. A
      worker with no PR yet rebases when it opens one.
   3. Start the stages that the merge unblocks. Tell each worker that
      builds on the merged PR that it merged, so that it rebases and
@@ -785,7 +806,8 @@ With the permission:
    merge_method=squash -f sha=<head SHA>`. This is for an outage, never
    for a refusal.
 4. Merge one PR at a time. Call a worker for its last rebase only when
-   its PR has a conflict: a worker that is ready in every other way
+   its PR has a conflict ("Two PRs that change one workflow file" is one
+   too): a worker that is ready in every other way
    says "ready except the last rebase" and waits for the call. A
    rebase that changes no code of the PR does not repeat `test` and
    `build` (`docs/ci/overview.md`), so its checks are green in a few

@@ -288,7 +288,10 @@ hold:
   a minute, run `gh pr ready --undo "$PR"` and `gh pr ready "$PR"`. GitHub makes the merge
   with `main` at a push and never at "ready", so without the push the Macs test
   an old `main`. When `main` moves after "ready", do nothing: "Conflicts and
-  base" below holds.
+  base" below holds, with one exception. When `main` changed a file under
+  `.github/workflows/` that the branch changes too, rebase and push, also when
+  git finds no conflict. The merged file is then on no branch, and GitHub
+  refuses the merge ("without `workflow` scope").
 
 It starts the three workflows again. The Mac jobs run in full. Linux and
 Windows repeat nothing when a run of the draft tested exactly this tree, and
@@ -355,7 +358,8 @@ runs again, and force-push with the command in step 3. CI compiles the
 rebased tree, and `main` tests it at the merge. `up to date: 1` with
 no conflict needs no rebase and no push: a pull request merges with
 its nine checks green on its own head, and it does not have to hold
-the newest `main` (owner, 2026-12-07). Step 7 says what you run
+the newest `main` (owner, 2026-12-07), except when both changed one
+workflow file ("From the draft to ready"). Step 7 says what you run
 before you call it ready.
 `mergeStateStatus: BLOCKED` is normal, at the end too. The ruleset
 asks for an approval a solo maintainer cannot give, and a merge goes

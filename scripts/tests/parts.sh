@@ -697,6 +697,12 @@ CHAINS
   [[ "$status" == 143 && -e "$here/first" ]] || fail "status $status: $(cat "$here/out")"
 }
 
+# Whether a process runs. One that has ended stays in the list as `Z` until its
+# parent collects it. After a part that is launchd, which can take a moment on a
+# busy Mac, and `kill -0` finds the process until then. A `ps` that says nothing
+# counts as a process that runs.
+runs() { [[ "$(ps -o stat= -p "$1")" != Z* ]] && kill -0 "$1" 2>/dev/null; }
+
 # A signal ends what the parts started, and not only their shells, and the
 # script ends after all of it.
 case_a_signal_ends_every_part() {
@@ -712,12 +718,13 @@ CHAINS
   script=$!
   for ((i = 0; i < 1200; i++)); do [[ ! -s "$here/child" ]] || break; sleep 0.05; done
   child="$(cat "$here/child")"
+  runs "$child" || fail "the process of the part does not run"
   kill -TERM "$script"
   ends_soon "$script"
   wait "$script" || status=$?
   [[ "$status" == 143 ]] || fail "status $status: $(cat "$here/out")"
   grep -qx last "$here/log" || fail "the script ended before a process of a part"
-  ! kill -0 "$child" 2>/dev/null || fail "a process of a part still runs"
+  ! runs "$child" || fail "a process of a part still runs"
   ! grep -q '^\[long\] [ab] ' "$here/out" || fail "a stopped part has a result: $(cat "$here/out")"
 }
 
