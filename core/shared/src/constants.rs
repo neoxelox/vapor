@@ -337,6 +337,15 @@ pub mod state {
         format!("{FILE_ASIDE_KEY_PREFIX}{:016x}", hash_of(aside))
     }
 
+    /// The git repositories whose state waits until one is the one of both
+    /// devices, one entry for each.
+    pub const REPOSITORY_KEY_PREFIX: &str = "repository.";
+
+    /// The key of the record of the git folder at `git`.
+    pub fn repository_key(git: &str) -> String {
+        format!("{REPOSITORY_KEY_PREFIX}{:016x}", hash_of(git))
+    }
+
     /// FNV-1a: stable across builds, with no dependency.
     fn hash_of(path: &str) -> u64 {
         path.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -1064,8 +1073,24 @@ pub mod intent {
     pub const STAGE_DOWNLOADING: &str = "downloading";
 }
 
-/// A git repository that Vapor reads itself.
+/// A git repository in which two devices worked before they synced.
 pub mod repository {
+    /// The name of the other device when no write of Vapor in the cloud says it.
+    pub const UNKNOWN_DEVICE: &str = "cloud";
+    /// When a worker looks at both sides: after a change of one, and with none.
+    pub const LOOKS_AFTER_A_CHANGE_SECONDS: u64 = 5;
+    pub const LOOKS_AGAIN_SECONDS: u64 = 60;
+    /// How often a `HEAD` waits for the empty folders that git needs next to it.
+    pub const TRIES_FOR_A_FOLDER_AT_MOST: u32 = 3;
+    /// How often a worker looks at a repository over which two devices clash, when nothing
+    /// changed on this one: it reads the state in the cloud each time.
+    pub const LOOKS_AT_AN_OPEN_ONE_SECONDS: u64 = 300;
+    /// How long a commit of the other device can stay away with no download of an
+    /// object in the queue, before Vapor goes on without it.
+    pub const OBJECTS_COME_WITHIN_SECONDS: u64 = 120;
+    /// How long the rest of what another device sends can stay away, when its branch
+    /// comes after its reflog: that device can go off in the middle.
+    pub const THE_REST_COMES_WITHIN_SECONDS: u64 = 600;
     /// What a look at a history reads at most: commits, bytes of one object, and how many
     /// changes of others make one.
     pub const COMMITS_READ_AT_MOST: usize = 10_000;
@@ -2444,6 +2469,9 @@ pub mod engine {
     /// How the reason starts when that other work cannot go on by itself. The
     /// rest names its file, and the row counts as blocked.
     pub const REPOSITORY_BLOCKED_PREFIX: &str = "waits for a file that cannot sync: ";
+    /// How the reason starts of the state of a repository that waits because two devices
+    /// changed it. The rest says how the user ends that, and the row counts as blocked.
+    pub const REPOSITORY_OPEN_PREFIX: &str = "waits for you: ";
     /// How long a branch, or another file that names objects, has to be
     /// the same before it goes: the watcher reported the objects that it
     /// names by then.
@@ -2452,6 +2480,9 @@ pub mod engine {
     /// while its files are in the queue, and while they are not yet.
     pub const REPOSITORY_LOOK_AGAIN_SECONDS: u64 = 30;
     pub const REPOSITORY_NOT_QUEUED_SECONDS: u64 = 5;
+    /// The same for the removal of an object that waited for long: there can be tens of
+    /// thousands, and nobody misses it.
+    pub const REPOSITORY_LOOK_LATER_SECONDS: u64 = 300;
     /// After this long a branch waits for no object any more that was queued in
     /// the last moments (`REPOSITORY_RECENT_SECONDS`): a program that commits
     /// without a pause must not keep it back for ever.

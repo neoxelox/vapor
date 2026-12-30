@@ -1013,16 +1013,15 @@ fn settle_queue(
     let timeout = timeout.mul_f64(f64::from(wait::deadline_scale_percent()) / 100.0);
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         ensure!(
-            !remaining.is_zero(),
+            std::time::Instant::now() < deadline,
             "{whose} did not settle within {}s (queue {:?}, enqueued {:?})",
             timeout.as_secs(),
             db.pending_intents(),
             db.enqueue_high_water()
         );
-        wait::wait_until(
-            remaining,
+        wait::wait_until_moment(
+            deadline,
             &format!("durable queue of {whose} to drain"),
             || db.queue_drained(),
         )?;

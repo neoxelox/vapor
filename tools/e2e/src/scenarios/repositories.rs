@@ -37,12 +37,18 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S327",
             name: "an-older-branch-in-the-cloud-does-not-come-back",
-            proves: "the same update while the cloud holds an older version of the hidden parts, which another program left there: the branch `build/first` on this device stays at its last commit",
+            proves: "the same update while the cloud holds an older version of the hidden parts, which another program left there, and git packed the branch here: the branch `build/first` on this device stays at its last commit, the cloud gets it and its reflog, and no conflict copy is made",
             needs: &[Need::NativeWatcher, Need::Filesystem],
-            expect: Expect::KnownGap(
-                "a branch that differs on both sides and that Vapor never synced keeps the version of the cloud, also an older one, and this device's becomes a conflict copy",
-            ),
+            expect: Expect::Pass,
             run: an_older_branch_in_the_cloud_does_not_come_back,
+        },
+        Scenario {
+            id: "S346",
+            name: "an-old-copy-of-a-repository-takes-the-newer-state",
+            proves: "a second device comes with an old copy of a repository, whose branches git had packed, while the cloud has newer commits and a new branch: the device gets the newer state, no conflict copy is made in its `.git`, and `git status` is clean there",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: an_old_copy_of_a_repository_takes_the_newer_state,
         },
         Scenario {
             id: "S328",
@@ -103,11 +109,9 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S338",
             name: "both-sides-had-a-commit",
-            proves: "both sides had a commit on one branch: git works here (`fsck`, `gc`, `log --all`), a ref leads to each of the two commits, no conflict copy is in the `.git`, and there is at most one question for the repository",
+            proves: "both sides had a commit on one branch: the repository waits, no branch moves, git works here (`fsck`, `gc`, `log --all`), a ref leads to each of the two commits, and no conflict copy is in the `.git`; `vapor blocked` names the project and the two commands that end it; other files sync meanwhile, and after these commands both sides have the merge",
             needs: &[Need::NativeWatcher, Need::Filesystem],
-            expect: Expect::KnownGap(
-                "files of a `.git` that differ on both sides get a conflict copy each, and git refuses the ones in `refs/`",
-            ),
+            expect: Expect::Pass,
             run: both_sides_had_a_commit,
         },
         Scenario {
@@ -116,7 +120,7 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "two devices with one cloud commit on one branch while Vapor is stopped: on each device a ref leads to all six commits, and git works",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::KnownGap(
-                "the device that syncs second loses its commits from every branch",
+                "the repository waits for the user, and no question asks which state goes on",
             ),
             run: two_devices_commit_offline,
         },
@@ -125,8 +129,18 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "each-device-stays-on-its-branch",
             proves: "two devices commit on two branches while Vapor is stopped: both branches are right on both devices, the second device is still on its own branch, and no conflict copy is in a `.git`",
             needs: &[Need::NativeWatcher, Need::Filesystem],
-            expect: Expect::KnownGap("the second device is put on the branch of the first one"),
+            expect: Expect::KnownGap(
+                "the repository waits for the user, and no question asks which state goes on",
+            ),
             run: each_device_stays_on_its_branch,
+        },
+        Scenario {
+            id: "S351",
+            name: "a-git-status-on-an-idle-device-asks-nothing",
+            proves: "somebody commits on one device, and on the other one an editor runs `git status` all the time, which writes the index again: both devices come to the same state each time, also when the second one was off meanwhile, no question is asked, and no conflict copy is in a `.git`; a `git reset` on the first device moves the branch on the second one too, and there a ref keeps the commit that was dropped",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: a_git_status_on_an_idle_device_asks_nothing,
         },
         Scenario {
             id: "S341",
@@ -163,6 +177,10 @@ fn if_there<T>(look: std::io::Result<T>) -> std::io::Result<Option<T>> {
         Err(error) => Err(error),
     }
 }
+
+/// How long the files of a repository take at most that name other ones. Each waits for the
+/// objects and the index of its commit, and asks again after a minute.
+const REPOSITORY_SYNCS_WITHIN: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// A git repository in the sandbox. Its git reads no setting of the
 /// person who runs the harness, and none of a hook that started it.
@@ -498,6 +516,10 @@ fn update_with_hidden_parts<'a>(
     cli.config_set("postIgnoreRules", "[]")?;
     write_file(&here.folder.join("main.c"), "int main2;\n")?;
     here.commit("third")?;
+    if already_there {
+        // Then the older version in the cloud is the only file of the branch.
+        here.git(&["pack-refs", "--all"])?;
+    }
 
     ctx.start_daemon()?;
     ctx.wait_same_content(
@@ -536,14 +558,65 @@ fn parts_of_a_repository_that_were_hidden_go_up(ctx: &mut Ctx) -> Result<(), Fai
 
 fn an_older_branch_in_the_cloud_does_not_come_back(ctx: &mut Ctx) -> Result<(), Failure> {
     let home = ctx.primary.clone();
-    ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
-    let (here, _) = update_with_hidden_parts(ctx, &home, true)?;
+    let (here, there) = update_with_hidden_parts(ctx, &home, true)?;
     let last = here.git(&["log", "-1", "--format=%s"])?;
     ensure!(
         last.trim() == "third",
         "the branch `build/first` went back to the commit {:?}: the older version of it in the cloud took its name on this device",
         last.trim()
     );
+    let copies = here.conflict_copies()?;
+    ensure!(
+        copies.is_empty(),
+        "conflict copies are in the `.git`: {copies:?}"
+    );
+    here.is_whole_in(&there, None)
+}
+
+fn an_old_copy_of_a_repository_takes_the_newer_state(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    let (here, there) = project_and_copy(&home)?;
+    let second = second_device(ctx)?;
+    let on_second = Repository::at(&second, second.local.join("project"));
+    copy_tree(&here.folder, &on_second.folder)?;
+    on_second.git(&["pack-refs", "--all"])?;
+    here.commit_files("three", 5)?;
+    here.git(&["switch", "--quiet", "--create", "topic"])?;
+    here.commit_files("four", 5)?;
+    let kind = ctx.paths.daemon_kind;
+    ctx.start_daemon()?;
+    ctx.wait_exists(&there.folder.join(".git/HEAD"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    ctx.start_daemon_in(&second, kind, true)?;
+    let refs = |of: &Repository| of.git(&["for-each-ref", "--format=%(refname) %(objectname)"]);
+    let newest = refs(&here)?;
+    ctx.wait_until(
+        CONVERGE_TIMEOUT * 2,
+        "the newer branches on the old copy",
+        || {
+            refs(&on_second).is_ok_and(|found| found == newest)
+                && on_second
+                    .git(&["status", "--porcelain"])
+                    .is_ok_and(|found| found.is_empty())
+        },
+    )?;
+    ctx.settle_home(&second, SETTLE_QUIET, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        refs(&here)? == newest && refs(&on_second)? == newest,
+        "a branch went back"
+    );
+    for repository in [&here, &on_second] {
+        let copies = repository.conflict_copies()?;
+        ensure!(
+            copies.is_empty(),
+            "conflict copies are in the `.git`: {copies:?}"
+        );
+        let checked = repository.git(&["fsck", "--full", "--strict"])?;
+        ensure!(checked.is_empty(), "git fsck says: {checked}");
+    }
     Ok(())
 }
 
@@ -1025,8 +1098,6 @@ fn git_works_with(repository: &Repository, commits: &[String]) -> Result<(), Fai
 fn both_sides_had_a_commit(ctx: &mut Ctx) -> Result<(), Failure> {
     let home = ctx.primary.clone();
     ctx.configure_scope(&home)?;
-    ctx.skip_oracle("the user has not chosen yet, and the two trees may differ");
-    ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
     let (here, copy) = project_and_copy(&home)?;
     let first = ctx.start_daemon()?;
     ctx.wait_exists(&copy.folder.join(".git/index"), CONVERGE_TIMEOUT)?;
@@ -1037,12 +1108,45 @@ fn both_sides_had_a_commit(ctx: &mut Ctx) -> Result<(), Failure> {
     let mine = here.commit_files("mine", 3)?;
     ctx.start_daemon()?;
     ctx.wait_exists(&here.folder.join("src/theirs-0.txt"), CONVERGE_TIMEOUT)?;
-    ctx.settle(CONVERGE_TIMEOUT)?;
-    git_works_with(&here, &[mine, elsewhere.id])?;
+    // The state of the repository waits, and the user reads what ends that.
+    const SAYS: &str =
+        "project was changed on two devices. Commit what is open in it, then run `git merge ";
+    let mut other = String::new();
+    ctx.wait_until(REPOSITORY_SYNCS_WITHIN, "the reason of the wait", || {
+        let list = ctx.cli().ok(&["blocked"]).unwrap_or_default();
+        let rest = list.split_once(SAYS).map(|(_, rest)| rest);
+        other = rest
+            .and_then(|rest| rest.split('`').next())
+            .unwrap_or_default()
+            .to_string();
+        !other.is_empty()
+    })?;
+    let commits = [mine.clone(), elsewhere.id];
+    git_works_with(&here, &commits)?;
+    let branch = |of: &Repository| of.git(&["rev-parse", "refs/heads/main"]);
+    ensure!(branch(&here)?.trim() == mine, "the branch here moved");
+    ensure!(
+        branch(&copy)?.trim() == commits[1],
+        "the branch in the cloud moved"
+    );
+    // Other files go on.
+    write_file(&home.local.join("notes.txt"), "a note")?;
+    ctx.wait_exists(&home.cloud.join("notes.txt"), CONVERGE_TIMEOUT)?;
+
+    here.commit("what is open")?;
+    here.git(&["merge", "--quiet", "--no-edit", &other])?;
+    let merged = branch(&here)?;
+    ctx.wait_until(REPOSITORY_SYNCS_WITHIN, "the merge in the cloud", || {
+        branch(&copy).is_ok_and(|found| found == merged)
+    })?;
+    ctx.settle(REPOSITORY_SYNCS_WITHIN)?;
+    git_works_with(&here, &commits)?;
+    ctx.settle(REPOSITORY_SYNCS_WITHIN)?;
+    here.is_whole_in(&copy, None)?;
     let questions = ctx.cli().json(&["decisions", "list", "--json"])?;
     let asked = questions["decisions"].as_array().map_or(0, Vec::len);
     ensure!(
-        asked <= 1,
+        asked == 0,
         "{asked} questions for one repository: {questions}"
     );
     Ok(())
@@ -1070,11 +1174,22 @@ fn two_stopped_devices(ctx: &mut Ctx, home: &Home) -> Result<Home, Failure> {
 fn sync_one_after_the_other(ctx: &mut Ctx, second: &Home) -> Result<(), Failure> {
     let kind = ctx.paths.daemon_kind;
     ctx.start_daemon()?;
-    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.settle(REPOSITORY_SYNCS_WITHIN)?;
     ctx.start_daemon_in(second, kind, true)?;
-    ctx.settle_home(second, SETTLE_QUIET, CONVERGE_TIMEOUT)?;
-    ctx.settle(CONVERGE_TIMEOUT)?;
-    ctx.settle_home(second, SETTLE_QUIET, CONVERGE_TIMEOUT)
+    // A repository that waits for the user never gets there.
+    let mut waits = false;
+    ctx.wait_until(
+        REPOSITORY_SYNCS_WITHIN,
+        "the second device to be done",
+        || {
+            let list = ctx.cli_for(second).ok(&["blocked"]).unwrap_or_default();
+            waits = list.contains("waits for you: ");
+            waits || (ctx.settle_home(second, SETTLE_QUIET, 2 * SETTLE_QUIET)).is_ok()
+        },
+    )?;
+    ensure!(!waits, "the repository waits for the user");
+    ctx.settle(REPOSITORY_SYNCS_WITHIN)?;
+    ctx.settle_home(second, SETTLE_QUIET, REPOSITORY_SYNCS_WITHIN)
 }
 
 fn two_devices_commit_offline(ctx: &mut Ctx) -> Result<(), Failure> {
@@ -1090,6 +1205,72 @@ fn two_devices_commit_offline(ctx: &mut Ctx) -> Result<(), Failure> {
     sync_one_after_the_other(ctx, &second)?;
     git_works_with(&here, &commits)?;
     git_works_with(&there, &commits)
+}
+
+fn a_git_status_on_an_idle_device_asks_nothing(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let (here, _) = project_and_copy(&home)?;
+    let second = two_stopped_devices(ctx, &home)?;
+    let there = Repository::at(&second, second.local.join("project"));
+    let index = || std::fs::read(there.folder.join(".git/index"));
+    // An editor lets git write the index again. No other command of a scenario does.
+    let status_of_an_editor = || there.git_with(&[("GIT_OPTIONAL_LOCKS", "1")], &["status"]);
+    let before = index()?;
+    // The second device was off while both wrote the index.
+    let mut commits = vec![here.commit_files("while-off", 3)?];
+    status_of_an_editor()?;
+    ensure!(index()? != before, "`git status` did not write the index");
+    sync_one_after_the_other(ctx, &second)?;
+    let commit_of = |of: &Repository| of.git(&["rev-parse", "refs/heads/main"]);
+    let follows = |ctx: &mut Ctx, commit: &str| {
+        ctx.wait_until(
+            REPOSITORY_SYNCS_WITHIN,
+            "the branch on the second device",
+            || {
+                let _ = status_of_an_editor();
+                commit_of(&there).is_ok_and(|found| found.trim() == commit)
+            },
+        )
+    };
+    follows(ctx, &commits[0])?;
+    for round in 0..4 {
+        commits.push(here.commit_files(&format!("round-{round}"), 3)?);
+        follows(ctx, &commits[round + 1])?;
+    }
+    here.git(&["reset", "--quiet", "--hard", "HEAD~1"])?;
+    follows(ctx, &commits[3])?;
+    ctx.settle(REPOSITORY_SYNCS_WITHIN)?;
+    ctx.settle_home(&second, SETTLE_QUIET, REPOSITORY_SYNCS_WITHIN)?;
+    for (home, repository) in [(&home, &here), (&second, &there)] {
+        let asked = open_questions(ctx, home)?;
+        ensure!(
+            asked.is_empty(),
+            "a question for a device that did nothing: {asked:?}"
+        );
+        let copies = repository.conflict_copies()?;
+        ensure!(
+            copies.is_empty(),
+            "conflict copies are in the `.git`: {copies:?}"
+        );
+        let status = repository.git(&["status", "--porcelain"])?;
+        ensure!(
+            status.is_empty(),
+            "the work tree differs from the last commit: {status}"
+        );
+        ensure!(
+            commit_of(repository)?.trim() == commits[3],
+            "a branch went on its own way"
+        );
+    }
+    git_works_with(&there, &commits)
+}
+
+/// The open questions on one device.
+fn open_questions(ctx: &Ctx, home: &Home) -> Result<Vec<serde_json::Value>, Failure> {
+    let list = ctx.cli_for(home).json(&["decisions", "list", "--json"])?;
+    let questions = list["decisions"].as_array().cloned().unwrap_or_default();
+    let is_one = |question: &serde_json::Value| question["choice"].is_null();
+    Ok(questions.into_iter().filter(is_one).collect())
 }
 
 fn each_device_stays_on_its_branch(ctx: &mut Ctx) -> Result<(), Failure> {

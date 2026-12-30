@@ -319,10 +319,14 @@ impl World {
             made.push(object);
         }
         self.number += 1;
+        // A ref whose commit is no object does not land. This one stays loose: the packs here
+        // are no real ones, and nobody could find it in them.
         let commit = format!("{:040x}", self.number);
+        self.write(&format!("{git}/{}", place_of(&commit)), &commit);
         let state = self.gits.entry(git).or_default();
         state.loose.extend(made.iter().cloned());
         state.needed.extend(made);
+        state.needed.extend([commit.clone()]);
         state.commits.insert(commit.clone());
         self.needs.insert(commit.clone(), state.needed.clone());
         let works_here = self.works_here;

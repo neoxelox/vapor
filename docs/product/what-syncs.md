@@ -57,6 +57,23 @@ reasons in engine terms, are in
   files this way too, and Vapor looks in each `.git` for the ones that
   git removed when the new pack is in the cloud. A bare repository, with
   no `.git`, waits for the scan.
+- You can work in one git repository on two devices. When both changed it
+  before they synced, Vapor keeps the later state, and each commit that
+  would lose its branch gets a name such as `mac-studio/main`. When both
+  have a new commit on one branch, there is no later state. Then the
+  branches of that repository wait on both devices, and nothing is
+  overwritten. `vapor blocked` and Home say what to do, for example
+  "Commit what is open in it, then run `git merge mac-studio/main`".
+  Your files and all other repositories go on.
+
+  Two things can come back that you removed. Both do no harm, and you can
+  remove them again:
+  - You run `git stash pop` on one device while you make a new stash on
+    the other one. The entry that you popped is in the list again.
+  - You deleted a branch, and an old copy of it is still in the cloud
+    from before Vapor synced it. It comes back one time. This can happen
+    after the update from `1.0.0-alpha.2`, for a branch whose name an
+    ignore rule covered, such as `build/first`.
 - After you take away a disk that was mounted inside a synced folder
   or inside a cloud folder, run `vapor reconcile` (Sync Now in the
   app). Nothing tells Vapor that a disk left, so the files under that

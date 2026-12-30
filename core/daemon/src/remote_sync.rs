@@ -71,6 +71,8 @@ pub struct RemotePollReport {
     /// The page holds a change that can move the cloud root
     /// ([`vapor_providers::RemoteChangesPage::root_changed`]).
     pub root_changed: bool,
+    /// What changed in git repositories, but for their objects.
+    pub read_by_git: Vec<PathBuf>,
     /// Why the provider says that the folder at the path of the cloud root
     /// is not the one that it works in.
     pub cloud_root_unavailable: Option<String>,
@@ -1638,6 +1640,9 @@ fn enqueue_remote_changes(
             ],
         );
     }
+    let of_git = batch.iter().map(|(path, ..)| path);
+    let of_git = of_git.filter(|path| crate::repository_order::is_read_by_git(path));
+    report.read_by_git.extend(of_git.cloned());
     if !batch.is_empty() {
         report.enqueued_intents +=
             state_db.enqueue_intents_coalesced(batch, crate::safeguards::IntentSource::Fresh)?;

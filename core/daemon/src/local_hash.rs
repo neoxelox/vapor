@@ -255,6 +255,10 @@ pub(crate) struct DisplacedRead {
     pub hash: Option<LocalFileHash>,
     /// A copy that a landing made of the same payload before the daemon ended.
     pub copy: Option<(PathBuf, LocalFileHash)>,
+    /// The payload is a ref of git, and `packed-refs` here has another commit for it.
+    pub is_packed_here: bool,
+    /// The payload is a ref of git, and its commit is not here.
+    pub lacks_its_commit: bool,
 }
 
 /// The local file a download is about to displace.
@@ -265,6 +269,36 @@ pub(crate) struct DisplacedFileCheck {
     /// The index row of the path when the download was dispatched.
     pub index: Option<SyncIndexEntry>,
     pub algorithm: HashAlgorithm,
+    pub git_ref: Option<ComingRef>,
+}
+
+/// A ref of git that comes down.
+#[derive(Clone, Debug)]
+pub(crate) struct ComingRef {
+    pub git: PathBuf,
+    pub name: String,
+    pub payload: PathBuf,
+}
+
+impl ComingRef {
+    /// Whether git keeps another commit for it in `packed-refs` here.
+    fn is_packed_with_another(&self) -> bool {
+        let read = |path: &Path| std::fs::read_to_string(path).unwrap_or_default();
+        let refs = read(&self.git.join("packed-refs"));
+        crate::repository_state::a_pack_has_another(&refs, &self.name, &read(&self.payload))
+    }
+
+    fn commit(&self) -> Option<String> {
+        let payload = std::fs::read_to_string(&self.payload).ok()?;
+        let id = payload.trim();
+        crate::git_objects::is_an_id(id).then(|| id.to_string())
+    }
+
+    /// git fails over a ref to a commit that it does not have.
+    fn lacks_its_commit(&self) -> bool {
+        let objects = crate::git_objects::Objects::of(&self.git);
+        (self.commit()).is_some_and(|id| !objects.has(&id) && !objects.are_at_another_place_too())
+    }
 }
 
 /// Only the content of a file can answer, and the throttle puts
@@ -301,6 +335,16 @@ impl DisplacedFileCheck {
             return Ok(None);
         }
         hash_in_steps(&self.local_path, self.algorithm, may_read)
+    }
+
+    /// Whether the payload would hide the commit that this device has for the ref.
+    pub fn is_packed_here(&self) -> bool {
+        let has_no_file = self.local_path.symlink_metadata().is_err();
+        has_no_file && (self.git_ref.as_ref()).is_some_and(ComingRef::is_packed_with_another)
+    }
+
+    pub fn lacks_its_commit(&self) -> bool {
+        (self.git_ref.as_ref()).is_some_and(ComingRef::lacks_its_commit)
     }
 
     /// The copy that a landing already made of the version of `outcome`. Its name
@@ -540,6 +584,7 @@ mod tests {
             local_path: behind,
             index: None,
             algorithm: HashAlgorithm::Sha256,
+            git_ref: None,
         }
         .run(size, &|| true);
         assert!(matches!(displaced, Ok(None)));
@@ -601,6 +646,7 @@ mod tests {
             local_path: file.clone(),
             index,
             algorithm: HashAlgorithm::Sha256,
+            git_ref: None,
         };
 
         let read = |check: DisplacedFileCheck, incoming| {
@@ -643,6 +689,7 @@ mod tests {
             local_path: file.clone(),
             index: Some(row),
             algorithm: HashAlgorithm::Sha256,
+            git_ref: None,
         };
         let opened = check(row(version.modified_at, earlier));
         let steps = std::cell::Cell::new(0);
@@ -677,6 +724,7 @@ mod tests {
             local_path: file.clone(),
             index,
             algorithm: HashAlgorithm::Sha256,
+            git_ref: None,
         };
 
         // Only the content can say, and nothing may be read.

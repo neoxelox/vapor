@@ -672,6 +672,8 @@ pub struct StagedExecutor {
     repository_waits: crate::repository_order::Waits,
     /// Those in which writes wait for git.
     git_waits: crate::git_at_work::GitWaits,
+    /// Those whose state waits until one side has the one of both.
+    pub(crate) repositories: crate::repositories::Repositories,
     /// The reads of the cloud root's identity, shared by the workers.
     root_identity: Arc<crate::provider_jobs::RootIdentityReads>,
     /// The transfer that the provider owes after a write and that runs
@@ -1260,6 +1262,9 @@ enum PlanOutcome {
     /// The intent is about to change something in a `.git` in which git works.
     /// Nothing changed, and the intent goes back to the queue.
     GitAtWork,
+    /// The file is of a state of a git repository that both sides changed. Nothing
+    /// changed, and the whole state waits.
+    WaitsWithItsRepository,
     /// A keep-both conflict was detected and resolved during planning:
     /// the local loser moved to its conflict-copy path, the follow-up
     /// intents are durably enqueued, and the original intent completes.
@@ -1319,6 +1324,7 @@ impl StagedExecutor {
             folder_moves_waiting: BTreeMap::new(),
             repository_waits: crate::repository_order::Waits::default(),
             git_waits: crate::git_at_work::GitWaits::default(),
+            repositories: crate::repositories::Repositories::default(),
             root_identity: Arc::default(),
             owed_transfer: None,
             owed_transfers_may_start: true,
@@ -1701,7 +1707,7 @@ impl StagedExecutor {
         self.repository_waits.end(
             state_db,
             &env.changes_not_queued,
-            &|path| self.git_waits.waits_alone(path),
+            &|path| self.git_waits.waits_alone(path) || self.repositories.holds(path),
             now,
         )?;
         self.ask_about_removed_folders(state_db, now)?;
@@ -2475,6 +2481,10 @@ impl StagedExecutor {
                     self.complete(state_db, &intent, report)?;
                     return Ok(None);
                 }
+                if self.waits_with_its_repository(state_db, env, &intent, now, report)? {
+                    app.release_work(permit);
+                    return Ok(None);
+                }
                 if self.waits_for_its_repository(state_db, env, &intent, now, report)? {
                     app.release_work(permit);
                     return Ok(None);
@@ -2887,6 +2897,10 @@ impl StagedExecutor {
             }
             PlanOutcome::GitAtWork => {
                 self.put_back_for_git(state_db, env, &intent, now, report)?;
+                Ok(None)
+            }
+            PlanOutcome::WaitsWithItsRepository => {
+                self.waits_with_its_repository(state_db, env, &intent, now, report)?;
                 Ok(None)
             }
             PlanOutcome::ConflictResolved => {
@@ -4822,6 +4836,33 @@ impl StagedExecutor {
                         let there = Some(id);
                         send_again_what_loses_its_object(state_db, &plan.local_path, there, now)?;
                     }
+                    let is_new_here = !read.is_packed_here
+                        && entry_here(env.local_root, &plan.local_path).is_err();
+                    if read.lacks_its_commit && is_new_here {
+                        discard_staged_payload(env.local_root, &plan);
+                        self.waits_for_its_commit(state_db, &intent, now, report)?;
+                        return Ok(None);
+                    }
+                    if was_changed_here_too(env, state_db, &plan, &outcome, &read)?
+                        || meets_a_state_with_work(env, state_db, &plan, &outcome, &read)?
+                    {
+                        (self.repositories).begin(state_db, &plan.local_path, now)?;
+                    }
+                    if self.waits_with_its_repository(state_db, env, &intent, now, report)? {
+                        discard_staged_payload(env.local_root, &plan);
+                        return Ok(None);
+                    }
+                    if read.lacks_its_commit {
+                        discard_staged_payload(env.local_root, &plan);
+                        self.waits_for_its_commit(state_db, &intent, now, report)?;
+                        return Ok(None);
+                    }
+                    self.repositories.has_its_commit(&plan.local_path);
+                    let is_the_same =
+                        (read.hash.as_ref()).is_some_and(|hash| hash.was(&outcome.content_hash));
+                    if !is_the_same {
+                        self.repositories.gives_another_name(&plan.local_path, now);
+                    }
                     // git can have begun since the plan. For a ref its own lock
                     // keeps it out until the new version is in place.
                     let git_works = git_works_at(env, state_db, &plan.local_path);
@@ -5256,6 +5297,10 @@ impl StagedExecutor {
             }
             PlanOutcome::GitAtWork => {
                 self.put_back_for_git(state_db, env, intent, now, report)?;
+                return Ok(None);
+            }
+            PlanOutcome::WaitsWithItsRepository => {
+                self.waits_with_its_repository(state_db, env, intent, now, report)?;
                 return Ok(None);
             }
             PlanOutcome::Noop(_) => {}
@@ -6159,7 +6204,7 @@ impl StagedExecutor {
                 cloud_root_identity_of: None,
                 folder_if_absent: None,
                 own_object,
-                makes_the_folder: false,
+                makes_folders: Vec::new(),
             }),
         );
         ActiveExecution {
@@ -6314,7 +6359,18 @@ impl StagedExecutor {
                 intent,
                 written: &written,
                 shown: &|path| shown_in_root(env, path),
-                waits_apart: &|other, path| self.git_waits.holds_apart(other, path),
+                waits_apart: &|other, path| {
+                    let is_apart = match intent.kind {
+                        PendingIntentKind::Download => self.git_waits.holds_apart(other, path),
+                        PendingIntentKind::Delete | PendingIntentKind::ApplyRemoteDelete => false,
+                        // The repository waits for this ref, and its other files wait with it.
+                        _ => {
+                            self.repositories.keeps_a_commit_at(path)
+                                && !crate::repository_order::is_an_object(other)
+                        }
+                    };
+                    is_apart || self.repositories.holds_apart(other, path, intent.kind)
+                },
             },
             now,
         )?;
@@ -6681,6 +6737,56 @@ impl StagedExecutor {
         // fails leaves the count and the waits of this intent right.
         self.folder_pairs
             .forget_answers_about(state_db, &intent.path)
+    }
+
+    /// Whether the file of `intent` belongs to a state of a git repository that waits
+    /// until one is the one of both sides ([`crate::repositories`]).
+    fn waits_with_its_repository(
+        &mut self,
+        state_db: &mut DurableStateDb,
+        env: &ExecutionEnv<'_>,
+        intent: &DurableIntentRecord,
+        now: SystemTime,
+        report: &mut StagedExecutorReport,
+    ) -> Result<bool, StateDbError> {
+        if env.sync_mode != vapor_shared::SyncMode::TwoWay {
+            return Ok(false);
+        }
+        let Some((until, reason)) = self.repositories.hold(&intent.path, now) else {
+            return Ok(false);
+        };
+        let reason = reason.to_string();
+        // A row that came to the queue since. One that waited goes back again and again.
+        let waited = intent.last_error.as_deref();
+        if !waited.is_some_and(crate::repositories::is_a_wait_for_a_state) {
+            self.repositories.changed(&intent.path, now);
+        }
+        state_db.requeue_leased(intent.id, until, Some(&reason))?;
+        report.retried += 1;
+        Ok(true)
+    }
+
+    /// The commit of the ref that `intent` brought is not here. With objects on their way it
+    /// comes, and else the ref ends and this device keeps what it has. The next scan asks again.
+    fn waits_for_its_commit(
+        &mut self,
+        state_db: &mut DurableStateDb,
+        intent: &DurableIntentRecord,
+        now: SystemTime,
+        report: &mut StagedExecutorReport,
+    ) -> Result<(), StateDbError> {
+        let waits = (self.repositories).waits_for_its_commit(state_db, &intent.path, now)?;
+        if let Some(until) = waits {
+            let reason = constants::engine::REPOSITORY_ORDER_WAIT_REASON;
+            state_db.requeue_leased(intent.id, until, Some(reason))?;
+            report.retried += 1;
+            return Ok(());
+        }
+        crate::logging::info(
+            "A ref of a git repository in the cloud names a commit that is not there; it stays in the cloud",
+            &[("path", intent.path.display().to_string())],
+        );
+        self.complete(state_db, intent, report)
     }
 
     /// Whether `intent` waits for git, which works in its repository. It goes
@@ -8784,6 +8890,127 @@ fn may_start(env: &ExecutionEnv<'_>, intent: &DurableIntentRecord) -> bool {
         .is_none_or(|filter| filter.may_start(&intent.path, intent.kind))
 }
 
+/// The ref of git that `plan` brings.
+fn ref_that_comes(
+    env: &ExecutionEnv<'_>,
+    plan: &TransferPlan,
+) -> Option<crate::local_hash::ComingRef> {
+    let is_two_way = env.sync_mode == vapor_shared::SyncMode::TwoWay;
+    let payload = plan.staging_path.clone().filter(|_| is_two_way)?;
+    let (git, name) = crate::repositories::ref_at(&plan.local_path)?;
+    Some(crate::local_hash::ComingRef { git, name, payload })
+}
+
+/// Whether `plan` brings another version of a file of a state of a git repository, and this
+/// device changed that file too since the last sync.
+fn was_changed_here_too(
+    env: &ExecutionEnv<'_>,
+    state_db: &DurableStateDb,
+    plan: &TransferPlan,
+    outcome: &vapor_providers::TransferOutcome,
+    read: &crate::local_hash::DisplacedRead,
+) -> Result<bool, StateDbError> {
+    if !brings_another_version_of_a_state(env, plan, outcome, read) {
+        return Ok(false);
+    }
+    // On a device where nobody worked, the file is a later version than the pack that came.
+    if read.is_packed_here
+        && (!the_pack_is_as_it_synced(state_db, &plan.local_path)?
+            || nothing_vouches_for_it(env, state_db, plan)?)
+    {
+        return Ok(true);
+    }
+    let row = state_db.synced_row(&plan.local_path)?;
+    if (row.as_ref()).is_some_and(|row| row.content_hash == outcome.content_hash) {
+        return Ok(false);
+    }
+    Ok(match entry_here(env.local_root, &plan.local_path) {
+        Ok(here) => row.as_ref().is_none_or(|row| {
+            let has_its_content =
+                (read.hash.as_ref()).is_some_and(|hash| hash.was(&row.content_hash));
+            !has_its_content && !row.is_the_file(&here)
+        }),
+        Err(_) => row.is_some(),
+    })
+}
+
+fn brings_another_version_of_a_state(
+    env: &ExecutionEnv<'_>,
+    plan: &TransferPlan,
+    outcome: &vapor_providers::TransferOutcome,
+    read: &crate::local_hash::DisplacedRead,
+) -> bool {
+    env.sync_mode == vapor_shared::SyncMode::TwoWay
+        && crate::repositories::is_of_a_state(&plan.local_path)
+        && crate::repositories::is_whole_here(&plan.local_path)
+        && !(read.hash.as_ref()).is_some_and(|hash| hash.was(&outcome.content_hash))
+}
+
+/// The folders next to the `HEAD` at `path` that git needs and that no file brings along.
+fn empty_folders_that_git_needs(
+    env: &ExecutionEnv<'_>,
+    state_db: &DurableStateDb,
+    path: &Path,
+) -> Vec<RemotePath> {
+    let Some(root) = env.local_root else {
+        return Vec::new();
+    };
+    let folders = crate::repository_removals::folders_next_to(path);
+    let mut folders: Vec<PathBuf> = folders.into_iter().flatten().collect();
+    folders.retain(|folder| {
+        let has_a_file = state_db.sync_index_has_unhidden_rows_under(folder);
+        folder.is_dir() && !has_a_file.unwrap_or(false)
+    });
+    let folders = folders.iter();
+    folders
+        .filter_map(|folder| RemotePath::from_local(root, folder))
+        .collect()
+}
+
+/// Whether the `packed-refs` next to the ref at `path` is the one of the last sync.
+fn the_pack_is_as_it_synced(state_db: &DurableStateDb, path: &Path) -> Result<bool, StateDbError> {
+    let Some((git, _)) = crate::repositories::ref_at(path) else {
+        return Ok(false);
+    };
+    let pack = git.join(crate::repository_state::PACKED_REFS);
+    let Ok(found) = pack.symlink_metadata() else {
+        return Ok(false);
+    };
+    let row = state_db.synced_row(&pack)?;
+    Ok(row.is_some_and(|row| row.is_the_file(&found)))
+}
+
+/// Whether the file of a state of a git repository that `plan` brings never synced, and no
+/// other device of Vapor sent it.
+fn nothing_vouches_for_it(
+    env: &ExecutionEnv<'_>,
+    state_db: &DurableStateDb,
+    plan: &TransferPlan,
+) -> Result<bool, StateDbError> {
+    let sender = plan.remote_op_id.as_deref().and_then(device_of_an_op_id);
+    Ok(env.sync_mode == vapor_shared::SyncMode::TwoWay
+        && crate::repositories::is_of_a_state(&plan.local_path)
+        && sender.is_none_or(|device| device == env.device_id)
+        && state_db.synced_content(&plan.local_path)?.is_none())
+}
+
+/// Whether another file of the state that `plan` brings a file of has still to go up. File by
+/// file the state would become a mix of two.
+fn meets_a_state_with_work(
+    env: &ExecutionEnv<'_>,
+    state_db: &DurableStateDb,
+    plan: &TransferPlan,
+    outcome: &vapor_providers::TransferOutcome,
+    read: &crate::local_hash::DisplacedRead,
+) -> Result<bool, StateDbError> {
+    if !brings_another_version_of_a_state(env, plan, outcome, read) {
+        return Ok(false);
+    }
+    let row = state_db.synced_row(&plan.local_path)?;
+    let is_the_last_one = row.is_some_and(|row| row.content_hash == outcome.content_hash);
+    Ok(!is_the_last_one && crate::repositories::has_work_to_send(state_db, &plan.local_path)?)
+}
+
 /// Whether `intent` is about a lock of git, and not about a folder with such a name: a
 /// submodule can be `dep.lock`.
 fn is_a_lock_of_git(
@@ -9506,6 +9733,7 @@ fn plan_intent(
                 {
                     PlanOutcome::Probe {
                         request: Box::new(ProbeRequest {
+                            makes_folders: vec![remote_path.clone()],
                             remote_path,
                             want_stat: true,
                             hidden: HiddenObject::Unasked,
@@ -9518,7 +9746,6 @@ fn plan_intent(
                             cloud_root_identity_of: None,
                             folder_if_absent: None,
                             own_object: None,
-                            makes_the_folder: true,
                         }),
                         pending: Box::new(PendingPlan::FolderForGit),
                     }
@@ -9670,7 +9897,7 @@ fn plan_intent(
                     cloud_root_identity_of: None,
                     folder_if_absent: None,
                     own_object: None,
-                    makes_the_folder: false,
+                    makes_folders: Vec::new(),
                 }),
                 pending: Box::new(PendingPlan::Download { plan }),
             }
@@ -9811,7 +10038,7 @@ fn plan_intent(
                         cloud_root_identity_of: env.cloud_root.map(str::to_owned),
                         folder_if_absent: None,
                         own_object: None,
-                        makes_the_folder: false,
+                        makes_folders: Vec::new(),
                     }),
                     pending: Box::new(PendingPlan::ApplyRemoteDelete),
                 };
@@ -9838,7 +10065,7 @@ fn plan_intent(
                     cloud_root_identity_of: env.cloud_root.map(str::to_owned),
                     folder_if_absent: None,
                     own_object: None,
-                    makes_the_folder: false,
+                    makes_folders: Vec::new(),
                 }),
                 pending: Box::new(PendingPlan::MirrorRemoteDelete),
             }
@@ -10101,7 +10328,7 @@ fn plan_delete(
             cloud_root_identity_of: None,
             folder_if_absent: None,
             own_object: None,
-            makes_the_folder: false,
+            makes_folders: Vec::new(),
         }),
         pending: Box::new(PendingPlan::Delete {
             plan,
@@ -11352,6 +11579,14 @@ fn plan_upload(
         None if mirror => hash_of_any_object(),
         None => ProbeHash::Never,
     };
+    // The first `HEAD` makes a repository of its folder, and git takes it for none without
+    // these. A folder with a synced file is there already. When the cloud makes none, the
+    // `HEAD` goes after some tries, and the next scan asks for the folder.
+    let tries = constants::repository::TRIES_FOR_A_FOLDER_AT_MOST;
+    let makes_folders = match index.is_none() && intent.attempt_count < tries {
+        true => empty_folders_that_git_needs(env, state_db, &plan.local_path),
+        false => Vec::new(),
+    };
     let request = Box::new(ProbeRequest {
         remote_path: plan.remote_path.clone(),
         want_stat: true,
@@ -11374,7 +11609,7 @@ fn plan_upload(
         cloud_root_identity_of: None,
         folder_if_absent: None,
         own_object: None,
-        makes_the_folder: false,
+        makes_folders,
     });
     let pending = if mirror {
         PendingPlan::MirrorUpload { plan, index }
@@ -12247,7 +12482,7 @@ fn wait_for_the_file_above(
                             cloud_root_identity_of: None,
                             folder_if_absent: None,
                             own_object: None,
-                            makes_the_folder: false,
+                            makes_folders: Vec::new(),
                         }),
                         pending: Box::new(PendingPlan::UnderAFile { file }),
                     },
@@ -12610,7 +12845,7 @@ fn continue_plan_download(
                         cloud_root_identity_of: None,
                         folder_if_absent: None,
                         own_object: None,
-                        makes_the_folder: false,
+                        makes_folders: Vec::new(),
                     }),
                     pending: Box::new(PendingPlan::DownloadOwnWriteCheck { plan, index }),
                 };
@@ -12649,7 +12884,7 @@ fn continue_plan_download(
                     cloud_root_identity_of: None,
                     folder_if_absent: None,
                     own_object: None,
-                    makes_the_folder: false,
+                    makes_folders: Vec::new(),
                 }),
                 pending: Box::new(PendingPlan::DownloadUnchangedCheck { plan, index }),
             },
@@ -12693,7 +12928,7 @@ fn continue_plan_download(
                 cloud_root_identity_of: None,
                 folder_if_absent: None,
                 own_object: None,
-                makes_the_folder: false,
+                makes_folders: Vec::new(),
             }),
             pending: Box::new(PendingPlan::DownloadMoveCheck { plan, candidate }),
         };
@@ -14592,6 +14827,38 @@ impl StagedExecutor {
         if git_works_at(env, state_db, &intent.path) {
             return PlanOutcome::GitAtWork;
         }
+        let is_two_way = env.sync_mode == vapor_shared::SyncMode::TwoWay;
+        if is_two_way && crate::repositories::is_of_a_state(&intent.path) {
+            // The state of a repository is one thing, and both whole states say more than
+            // this one file.
+            match self.repositories.begin(state_db, &intent.path, now) {
+                Ok(true) => return PlanOutcome::WaitsWithItsRepository,
+                Ok(false) => {}
+                Err(error) => {
+                    return PlanOutcome::Fail {
+                        failure: RetryFailureKind::Transient,
+                        message: format!("cannot note that a repository waits: {error}"),
+                    };
+                }
+            }
+        }
+        if is_two_way
+            && crate::repositories::is_of_a_fetch(&intent.path)
+            && entry_here(env.local_root, &intent.path).is_ok_and(|found| found.is_file())
+        {
+            // The next `git fetch` writes it again, so no version of it needs a copy. One that
+            // keeps a commit gets another name.
+            self.repositories.gives_another_name(&intent.path, now);
+            let download = [(intent.path.clone(), PendingIntentKind::Download, now)];
+            let source = crate::safeguards::IntentSource::Fresh;
+            return match state_db.enqueue_intents_coalesced(&download, source) {
+                Ok(_) => PlanOutcome::Noop("the version of the cloud comes down"),
+                Err(error) => PlanOutcome::Fail {
+                    failure: RetryFailureKind::Transient,
+                    message: format!("cannot queue the version of the cloud: {error}"),
+                },
+            };
+        }
         if is_a_first_contact(env, state_db, &intent.path).unwrap_or(false)
             && entry_here(env.local_root, &intent.path)
                 .is_ok_and(|here| is_a_newer_file(&here, written_there))
@@ -14959,6 +15226,7 @@ fn displaced_file_check(
         local_path: plan.local_path.clone(),
         index: state_db.synced_row(&plan.local_path).ok().flatten(),
         algorithm: env.hash_algorithm,
+        git_ref: ref_that_comes(env, plan),
     })
 }
 
@@ -15095,8 +15363,6 @@ fn record_upload_index(
     last_op_id: &str,
     now: SystemTime,
 ) {
-    let folders = crate::repository_removals::folders_next_to(&plan.local_path)
-        .filter(|_| matches!(state_db.synced_row(&plan.local_path), Ok(None)));
     write_sync_index_entry(
         state_db,
         plan,
@@ -15107,19 +15373,6 @@ fn record_upload_index(
         last_op_id,
         now,
     );
-    // No file brings an empty one along, and nobody reports it.
-    let folders = folders.into_iter().flatten().filter(|at| at.is_dir());
-    let folders: Vec<_> = folders
-        .map(|at| (at, PendingIntentKind::Upload, now))
-        .collect();
-    let source = crate::safeguards::IntentSource::Fresh;
-    if let Err(error) = state_db.enqueue_intents_coalesced(&folders, source) {
-        // The next scan finds a folder that is missing next to the `HEAD`.
-        crate::logging::warning(
-            "Could not queue the folders of a git repository",
-            &[("error", error.to_string())],
-        );
-    }
 }
 
 /// Adds the row of a file whose upload or move landed at an earlier try
@@ -15791,7 +16044,11 @@ fn looks_like_the_own_object(
 /// Records the id that the provider has for the cloud object of the
 /// synced file `local_path`, when it has one. A failure is logged and
 /// not fatal: the next scan that lists the file writes the id.
-fn record_remote_id(state_db: &mut DurableStateDb, local_path: &Path, remote_id: Option<&str>) {
+pub(crate) fn record_remote_id(
+    state_db: &mut DurableStateDb,
+    local_path: &Path,
+    remote_id: Option<&str>,
+) {
     let Some(remote_id) = remote_id else {
         return;
     };
@@ -16598,6 +16855,9 @@ impl StagedExecutor {
                 put_back_until_the_rules_are_known(state_db, env, intent, now, report)
             }
             PlanOutcome::GitAtWork => self.put_back_for_git(state_db, env, intent, now, report),
+            PlanOutcome::WaitsWithItsRepository => self
+                .waits_with_its_repository(state_db, env, intent, now, report)
+                .map(drop),
             PlanOutcome::Fail { failure, message } => {
                 self.resolve_failure(app, state_db, intent, failure, &message, now, report)
             }
@@ -17841,11 +18101,6 @@ fn apply_downloaded_payload(
         // lose, and one that holds anything stays.
         let _ = fs_ops::remove_empty_folder(&plan.local_path);
     }
-    #[cfg(test)]
-    hooks::run(&hooks::BEFORE_THE_LANDING);
-    rename(staging, &plan.local_path)?;
-    #[cfg(test)]
-    hooks::run(&hooks::AFTER_THE_LANDING);
     for folder in (crate::repository_removals::folders_next_to(&plan.local_path))
         .into_iter()
         .flatten()
@@ -17853,6 +18108,11 @@ fn apply_downloaded_payload(
         // One that is there is the usual case. git says what it lacks.
         let _ = fs::create_dir(folder);
     }
+    #[cfg(test)]
+    hooks::run(&hooks::BEFORE_THE_LANDING);
+    rename(staging, &plan.local_path)?;
+    #[cfg(test)]
+    hooks::run(&hooks::AFTER_THE_LANDING);
     // Tag after the rename: the side-file fallback must name the final
     // path, and the echo cache carries hash + size for the window
     // between rename and tag landing. A payload that came down
@@ -18003,6 +18263,7 @@ fn apply_downloaded_payload_keep_both(
         index: index.as_ref(),
         incoming_hash,
         displaced_hash,
+        is_of_a_fetch: crate::repositories::is_of_a_fetch(&plan.local_path),
     };
     let mut displaced = Displaced::Nothing;
     let mut kept_both = false;
@@ -18140,6 +18401,8 @@ struct JudgeOfTheSetAside<'a> {
     incoming_hash: &'a str,
     /// The hash of the local file that the download worker read.
     displaced_hash: Option<&'a LocalFileHash>,
+    /// The next `git fetch` writes the file again.
+    is_of_a_fetch: bool,
 }
 
 impl JudgeOfTheSetAside<'_> {
@@ -18165,6 +18428,9 @@ impl JudgeOfTheSetAside<'_> {
             .and_then(|hash| hash.of_file_with(size_bytes, version));
         if hash == Some(self.incoming_hash) {
             return Some(Displaced::SameBytes);
+        }
+        if self.is_of_a_fetch {
+            return Some(Displaced::OtherBytes);
         }
         let index = self.index?;
         (index.is_the_version(size_bytes, version) || hash == Some(index.content_hash.as_str()))
@@ -18366,6 +18632,13 @@ fn op_id_for(
         "{}{intent_id}-a{tries}-t{now_ms}",
         own_op_id_prefix(device_id, profile_id),
     )
+}
+
+/// The device that gave out `op_id`, by [`own_op_id_prefix`].
+pub(crate) fn device_of_an_op_id(op_id: &str) -> Option<&str> {
+    let (device_and_profile, _) = op_id.rsplit_once("-op")?;
+    let (device, _) = device_and_profile.rsplit_once('-')?;
+    (!device.is_empty()).then_some(device)
 }
 
 /// What every op-id that this device gives out for this profile starts
@@ -31992,6 +32265,7 @@ mod tests {
             local_path: local.clone(),
             index: None,
             algorithm: vapor_providers::HashAlgorithm::Sha256,
+            git_ref: None,
         }
         .run(10, &|| true)
         .expect("hashing is allowed")
@@ -35460,6 +35734,7 @@ mod tests {
             local_path: local.clone(),
             index: Some(index.clone()),
             algorithm: fixture.app.provider().content_hash_algorithm(),
+            git_ref: None,
         };
         let read = check.run(9, &|| true).expect("hashing is allowed");
         assert!(read.is_some(), "the worker reads a touched file");
@@ -44538,6 +44813,31 @@ mod tests {
         }
     }
 
+    /// A `HEAD` that comes down finds the folders that git needs, also the one of a submodule.
+    #[test]
+    fn the_folders_that_git_needs_are_there_before_the_head() {
+        for name in ["app/.git/HEAD", "app/.git/modules/lib/HEAD"] {
+            let mut fixture = Fixture::new();
+            let local = fixture.local_root.join(name);
+            let object = fixture.cloud_root.join(name);
+            std::fs::create_dir_all(object.parent().expect("a folder")).expect("folder");
+            std::fs::write(&object, b"ref: refs/heads/main").expect("cloud");
+            let head = local.clone();
+            hooks::set(&hooks::BEFORE_THE_LANDING, move || {
+                assert!(!head.exists());
+                for folder in ["objects", "refs"] {
+                    assert!(head.with_file_name(folder).is_dir(), "{folder}");
+                }
+            });
+            let intent = fixture.enqueue_and_lease(&local, PendingIntentKind::Download);
+            start(&mut fixture, intent);
+            let report = fixture.run_to_quiescence(12);
+            assert_eq!((report.completed, report.failed), (1, 0), "{name}");
+            assert!(local.is_file());
+            hooks::set(&hooks::BEFORE_THE_LANDING, || {});
+        }
+    }
+
     /// `git gc` threw an object away here, and its row stayed. Another device makes the same
     /// object again. It comes down, and the row does not say that it was removed here.
     #[test]
@@ -44578,8 +44878,15 @@ mod tests {
     /// index it begins a new one, and the staged work of the user is gone.
     #[test]
     fn a_file_that_git_reads_is_there_at_each_moment_of_a_landing() {
-        for name in ["index", "HEAD", "refs/heads/main", "packed-refs"] {
-            for edited_here in [false, true] {
+        // Of a file that belongs to no state, both versions stay.
+        for (name, edits) in [
+            ("index", &[false][..]),
+            ("HEAD", &[false]),
+            ("refs/heads/main", &[false]),
+            ("packed-refs", &[false]),
+            ("config", &[false, true]),
+        ] {
+            for edited_here in edits.iter().copied() {
                 let case = format!("{name}, edited: {edited_here}");
                 let mut fixture = Fixture::new();
                 let git_folder = fixture.local_root.join("app/.git");

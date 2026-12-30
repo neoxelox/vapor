@@ -34,6 +34,9 @@ pub(crate) enum Part {
     /// What git finds a pack by, or reads with it: its `.idx`, and the lists
     /// of all packs.
     OfAPack,
+    /// Where a ref was, line by line. git writes the line before the ref, so a line
+    /// of a later step than the ref says that the rest is on its way.
+    Reflog,
     /// The index of the project, or of a submodule. A branch that is there before
     /// it has a commit that the index lacks, and the next commit of the user takes
     /// that one back. The index of a linked worktree is none: a repository can have
@@ -46,15 +49,16 @@ pub(crate) enum Part {
     PackedRefs,
     /// A branch, a tag, or another ref in a file of its own.
     Ref,
-    /// A reflog, and all the rest.
+    /// All the rest.
     Other,
     /// `HEAD`, which names a branch.
     Head,
 }
 
-const PARTS: [Part; 7] = [
+const PARTS: [Part; 8] = [
     Part::Object,
     Part::OfAPack,
+    Part::Reflog,
     Part::Index,
     Part::PackedRefs,
     Part::Ref,
@@ -132,7 +136,7 @@ impl Place {
                     ["modules", ..] => place.folder,
                     _ => Some(Folder {
                         depth: 2,
-                        parts: &[Part::Ref, Part::Other, Part::Head],
+                        parts: &[Part::Reflog, Part::Ref, Part::Other, Part::Head],
                         has_submodules: true,
                     }),
                 };
@@ -156,7 +160,7 @@ impl Place {
             ["reftable", table] if table.ends_with(".ref") => alone(Part::OfAPack),
             // The folder itself too: `HEAD` waits until it is there.
             ["refs", ..] => inside(Part::Ref, &[Part::Ref]),
-            ["logs", _, ..] => inside(Part::Other, &[Part::Other]),
+            ["logs", _, ..] => inside(Part::Reflog, &[Part::Reflog]),
             ["index" | "shallow"] => alone(Part::Index),
             ["packed-refs"] => alone(Part::PackedRefs),
             ["HEAD"] => alone(Part::Head),
@@ -215,6 +219,12 @@ fn in_a_repository(path: &Path) -> Option<(PathBuf, Part)> {
         path.iter().take(git).collect(),
         Place::of(names.get(git..)?).part,
     ))
+}
+
+/// Whether the file at `path` is the `HEAD` of a repository, of a submodule, or of a linked
+/// worktree, by the names alone.
+pub(crate) fn is_a_head(path: &Path) -> bool {
+    in_a_repository(path).is_some_and(|(_, part)| part == Part::Head)
 }
 
 /// Whether the file or folder at `path` is a `.git`, or is in one.
@@ -322,7 +332,9 @@ impl Work {
             Some(Who::Name) => match self.part {
                 Part::Object => false,
                 Part::OfAPack => other.part == Part::Object,
-                Part::Index | Part::Other => other.part <= Part::OfAPack,
+                Part::Reflog => other.part <= Part::OfAPack,
+                Part::Other => other.part <= Part::OfAPack,
+                Part::Index => other.part <= Part::Reflog,
                 Part::PackedRefs | Part::Ref => other.part <= Part::Index,
                 Part::Head => other.part <= Part::Ref,
             },
@@ -331,7 +343,7 @@ impl Work {
 }
 
 /// All the kinds of work with a file, those that bring one first.
-const KINDS: [PendingIntentKind; 6] = [
+pub(crate) const KINDS: [PendingIntentKind; 6] = [
     PendingIntentKind::Upload,
     PendingIntentKind::Rename,
     PendingIntentKind::CompareContent,
@@ -503,9 +515,9 @@ struct Wait {
 /// A repository, whether the work comes down from the cloud, and which work.
 type Key = (PathBuf, bool, Who);
 
-/// Whether git holds the first file back in a place of its own, for days with an open rebase:
-/// a name such as the second one does not wait for it
-/// ([`crate::git_at_work::GitWaits::holds_apart`]).
+/// Whether the first file waits for something that can last for days, and work at the second one
+/// goes on without it: an open rebase ([`crate::git_at_work::GitWaits::holds_apart`]), or two
+/// devices that worked in one repository ([`crate::repositories::Repositories::holds_apart`]).
 pub(crate) type WaitsApart<'a> = &'a dyn Fn(&Path, &Path) -> bool;
 
 /// The intent that asks whether it may go.
@@ -572,7 +584,7 @@ impl Waits {
         };
         if who == Who::OldRef
             && is_a_branch(&intent.path)
-            && a_head_comes_first(state_db, &git_folder, intent, work, now)?
+            && a_head_comes_first(state_db, &git_folder, intent, work, waits_apart, now)?
         {
             let waits = engine::REPOSITORY_ORDER_WAIT_REASON.to_string();
             return Ok(Some((now + LOOK_AGAIN, waits)));
@@ -588,9 +600,7 @@ impl Waits {
         }
         let is_old = who == Who::Name && age(intent.enqueued_at).is_some_and(|age| age > LONGEST);
         let key = (git_folder, work.comes_down, who);
-        let is_apart = |file: &Path, path: &Path| {
-            who == Who::Name && work.comes_down && waits_apart(file, path)
-        };
+        let is_apart = |file: &Path, path: &Path| who != Who::OldObject && waits_apart(file, path);
         if let Some(wait) = self.by_repository.get_mut(&key)
             && now < wait.until
             && wait.holds_since <= intent.enqueued_at
@@ -666,10 +676,17 @@ impl Waits {
             Some(file) => format!("{}{}", engine::REPOSITORY_BLOCKED_PREFIX, shown(file)),
             None => engine::REPOSITORY_ORDER_WAIT_REASON.to_string(),
         };
+        // git can remove tens of thousands of objects while something waits for days, such as an
+        // open rebase, and each look writes all their rows.
+        let is_long =
+            who == Who::OldObject && age(intent.enqueued_at).is_some_and(|age| age > LONGEST);
         let mut wait = Wait {
             for_part: found.part,
             file: found.file,
-            until: found.until,
+            until: match is_long {
+                true => now + LOOK_LATER,
+                false => found.until,
+            },
             reason,
             holds_since,
             rest: Some((0, key.0.clone())),
@@ -807,6 +824,7 @@ impl Wait {
 
 const SETTLES: Duration = Duration::from_millis(engine::REPOSITORY_SETTLES_MILLIS);
 const LOOK_AGAIN: Duration = Duration::from_secs(engine::REPOSITORY_LOOK_AGAIN_SECONDS);
+const LOOK_LATER: Duration = Duration::from_secs(engine::REPOSITORY_LOOK_LATER_SECONDS);
 const NOT_QUEUED: Duration = Duration::from_secs(engine::REPOSITORY_NOT_QUEUED_SECONDS);
 const LONGEST: Duration = Duration::from_secs(engine::REPOSITORY_LONGEST_WAIT_SECONDS);
 const RECENT: Duration = Duration::from_secs(engine::REPOSITORY_RECENT_SECONDS);
@@ -821,6 +839,7 @@ fn a_head_comes_first(
     git_folder: &Path,
     intent: &DurableIntentRecord,
     work: Work,
+    waits_apart: WaitsApart<'_>,
     now: SystemTime,
 ) -> Result<bool, StateDbError> {
     let look = Look {
@@ -830,7 +849,7 @@ fn a_head_comes_first(
             let is_a_new_one = !other.is_a_removal && other.comes_down == work.comes_down;
             other.part == Part::Head && is_a_new_one
         },
-        waits_apart: &|_| false,
+        waits_apart: &|head| waits_apart(head, &intent.path),
         waited_since: None,
         written_at: None,
         now,
@@ -1113,8 +1132,9 @@ mod tests {
             ("refs/heads/objects/one", Part::Ref),
             ("refs/heads/logs/packed-refs", Part::Ref),
             ("modules/one/refs/heads/objects/one", Part::Ref),
-            ("logs/refs/heads/objects/one", Part::Other),
-            ("logs/HEAD", Part::Other),
+            ("logs/refs/heads/objects/one", Part::Reflog),
+            ("logs/HEAD", Part::Reflog),
+            ("worktrees/wt/logs/HEAD", Part::Reflog),
             ("index", Part::Index),
             ("shallow", Part::Index),
             ("modules/lib/index", Part::Index),
@@ -1154,7 +1174,7 @@ mod tests {
             ("modules/services/logs/objects/ab/cdef", Part::Object),
             ("modules/services/logs/refs/heads/main", Part::Ref),
             ("modules/services/logs/refs/jj/keep/ab", Part::Ref),
-            ("modules/services/logs/logs/HEAD", Part::Other),
+            ("modules/services/logs/logs/HEAD", Part::Reflog),
             ("modules/one/refs/config", Part::Other),
             ("modules/one/lfs/objects/ab/cdef", Part::Object),
             ("modules/one/lfs/HEAD", Part::Head),
@@ -1237,7 +1257,8 @@ mod tests {
                 Some(Part::Object),
             ),
             ("/s/app/.git/refs/heads", None, Some(Part::Ref)),
-            ("/s/app/.git/logs", None, None),
+            ("/s/app/.git/logs", Some(Part::Reflog), Some(Part::Reflog)),
+            ("/s/app/.git/info", None, None),
         ] {
             assert_eq!(first(folder, branch), for_a_branch, "{folder}");
             assert_eq!(first(folder, head), for_head, "{folder}");
@@ -1519,11 +1540,13 @@ mod tests {
                 kind,
                 &["HEAD", "index", "refs/heads/one", "objects/pack/pack-1.idx"],
             );
+            queue.add(kind, &["logs/refs/heads/one", "logs/HEAD"]);
             queue.add(kind, &["objects/pack/pack-1.pack", "objects/ab/cdef"]);
             queue.later(3);
             // Each step begins in the moment in which the one before ended.
             queue.goes(&["objects/ab/cdef", "objects/pack/pack-1.pack"]);
             queue.goes(&["objects/pack/pack-1.idx"]);
+            queue.goes(&["logs/HEAD", "logs/refs/heads/one"]);
             queue.goes(&["index"]);
             queue.goes(&["refs/heads/one"]);
             queue.goes(&["HEAD"]);
@@ -1742,13 +1765,17 @@ mod tests {
                 let other = queue.start();
                 assert_eq!(other.len(), 1);
                 queue.add(removal, &["objects/ab/cdef", "objects/pack/pack-1.pack"]);
-                // git can hold it back for hours.
+                // git can hold it back for hours. The looks come less often then.
                 for _ in 0..50 {
                     assert_eq!(queue.start(), [], "{removal:?} waits for {kind:?} {name}");
                     queue.later(engine::REPOSITORY_LONGEST_WAIT_SECONDS);
                 }
+                assert_eq!(queue.start(), []);
+                queue.later(engine::REPOSITORY_LOOK_LATER_SECONDS - 1);
+                let due = queue.state_db.lease_next_ready(queue.now);
+                assert_eq!(due.expect("the queue"), None);
                 queue.end(&other[0]);
-                queue.later(engine::REPOSITORY_LOOK_AGAIN_SECONDS);
+                queue.later(1);
                 queue.goes(&["objects/ab/cdef", "objects/pack/pack-1.pack"]);
             }
         }
@@ -1961,7 +1988,7 @@ mod tests {
             queue.later(1);
         }
         assert!(went.len() >= 3, "{went:?}");
-        assert!(went[0] > longest && went[0] < longest + 240, "{went:?}");
+        assert!(went[0] > longest && went[0] < longest + 300, "{went:?}");
         let pauses = went.windows(2).map(|pair| pair[1] - pair[0]);
         assert!(pauses.max() < Some(longest + 240), "{went:?}");
     }
@@ -2133,7 +2160,7 @@ mod tests {
         queue.later(engine::REPOSITORY_LONGEST_WAIT_SECONDS);
         assert_eq!(queue.start(), []);
         queue.end(&topic[0]);
-        queue.later(engine::REPOSITORY_LOOK_AGAIN_SECONDS);
+        queue.later(engine::REPOSITORY_LOOK_LATER_SECONDS);
         queue.goes(&["objects/ab/cdef"]);
     }
 
