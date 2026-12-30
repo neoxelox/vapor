@@ -3366,6 +3366,37 @@ impl Run {
         }
     }
 
+    /// Makes `steps` with the ignore files here, and waits until their rules are in force.
+    /// Vapor reads these files on a thread of its own, and it asks the feed nothing
+    /// meanwhile. The first tick is longer than the time between two polls, so one is due
+    /// when the rules come, on a slow machine as on a fast one. It goes out in that tick or,
+    /// after an answer that is still to be taken, in the next one. Its news counts before
+    /// what a scan finds.
+    fn changes_the_rules_with_a_poll(&mut self, steps: &[Step]) {
+        let filter = self.device.runtime().path_filter.clone().expect("a filter");
+        let landed = filter.rebuilds_landed();
+        for step in steps {
+            self.step(Who::Here, step);
+        }
+        self.tick(120_000);
+        crate::test_wait::until("the new rules", || {
+            let are_in_force = filter.rebuilds_landed() > landed && !filter.rebuild_pending();
+            if !are_in_force {
+                self.tick(1);
+            }
+            are_in_force
+        });
+    }
+
+    /// The feed tells of the object at `path` now, and of nothing else that it kept back.
+    fn the_feed_tells_of(&mut self, path: &str) {
+        let mut book = self.drive.book();
+        let (now, id) = (book.now_ms, book.at(path).expect("the object"));
+        book.lag_ms = 0;
+        book.log.retain(|(at, _)| *at <= now);
+        book.note(&id);
+    }
+
     /// Lets everything happen that a late write leads to. The check for it gives the
     /// engine a minute.
     fn run_past_the_check(&mut self) {
@@ -12096,18 +12127,26 @@ fn a_new_file_goes_up_when_the_file_left_before_its_removal() {
 
 /// A rule of a folder hides a synced file, and another device gives the object of the file a
 /// place in another folder, where a rule can hide it too. Then the rules go, and each folder
-/// gets a scan of its own. When the feed told of the new place, the file is there and
-/// nowhere else. When it is silent for hours, Vapor can take the two names for two files.
+/// gets a scan of its own. When the feed tells of the new place as the rules go, the file is
+/// there and nowhere else. When it tells before, or while the file goes up under its old name,
+/// or not for hours, Vapor can take the two names for two files.
 /// The text is at the new place in each order, and the two sides are equal, with no conflict
 /// copy.
 #[test]
 #[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
 fn a_file_that_a_rule_frees_is_at_the_place_that_the_cloud_gave_it() {
     let rule = |folder: &str| format!("{folder}/.vaporignore");
-    let mut wrong = String::new();
+    let orders = [
+        "the feed",
+        "the feed before",
+        "the feed during the upload",
+        "a scan before",
+        "a scan after",
+    ];
+    let (mut wrong, mut during_an_upload) = (String::new(), 0);
     for (from, to) in [("lib", "src"), ("src", "lib")] {
         for hides_the_new_name in [false, true] {
-            for found_by in ["the feed", "a scan before", "a scan after"] {
+            for found_by in orders {
                 let mut run = Run::in_sync();
                 let (old, new) = (format!("{from}/x.txt"), format!("{to}/x.txt"));
                 run.step(Who::Here, &write(&old, "own h00001"));
@@ -12117,18 +12156,41 @@ fn a_file_that_a_rule_frees_is_at_the_place_that_the_cloud_gave_it() {
                     run.step(Who::Here, &write(&rule(to), "x.txt\n"));
                 }
                 run.rest("the rule");
-                if found_by != "the feed" {
+                if !["the feed", "the feed before"].contains(&found_by) {
                     run.drive.book().lag_ms = 36_000_000;
                 }
                 run.step(Who::Cloud, &Step::Rename(old.clone(), new.clone()));
                 if found_by == "a scan before" {
                     run.asks_for_a_scan();
+                }
+                if ["the feed before", "a scan before"].contains(&found_by) {
                     run.run_out(60_000);
                 }
                 run.told.lock().expect("lines").clear();
-                run.step(Who::Here, &write(&rule(from), "another.txt\n"));
+                let mut others = vec![write(&rule(from), "another.txt\n")];
                 if hides_the_new_name {
-                    run.step(Who::Here, &write(&rule(to), "another.txt\n"));
+                    others.push(write(&rule(to), "another.txt\n"));
+                }
+                run.changes_the_rules_with_a_poll(&others);
+                if found_by == "the feed during the upload" {
+                    let upload = "POST files name x.txt";
+                    let is_held = |_, words: &str| words.contains(upload);
+                    let goes_up = |run: &Run| !run.all_waiting(upload).is_empty();
+                    for _ in 0..20 {
+                        if goes_up(&run) {
+                            break;
+                        }
+                        run.passes(1_000, &is_held);
+                    }
+                    run.the_feed_tells_of(&new);
+                    for _ in 0..10 {
+                        run.passes(1_000, &is_held);
+                    }
+                    let is_the_news = |line: &String| {
+                        line.contains("Enqueuing remote change") && line.contains("x.txt")
+                    };
+                    let news_came = run.told.lock().expect("lines").iter().any(is_the_news);
+                    during_an_upload += usize::from(goes_up(&run) && news_came);
                 }
                 run.run_out(60_000);
                 let told = run.told.lock().expect("lines").join("\n");
@@ -12151,6 +12213,9 @@ fn a_file_that_a_rule_frees_is_at_the_place_that_the_cloud_gave_it() {
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
+    // When both names are hidden and the new one is in `lib`, the scan of `lib` is first and
+    // finds it. Then nothing goes up under the old name.
+    assert_eq!(during_an_upload, 3, "how often the news met the upload");
 }
 
 /// An ignore rule hides the older file that has the name of a folder, and not the folder. The user is

@@ -320,9 +320,11 @@ The full list is `DEFAULT_PRE_IGNORE_RULES` in
   cloud comes down when the rule goes, and it is a conflict copy only
   when you edited the file here too. A file that got another name in the
   cloud is two files then: the new name comes down, and the old one goes
-  up. Vapor does not compare them. With Google Drive it can stay one file:
-  when the rule hid the new name too, Vapor knows the file by its id and
-  gives it the new name here.
+  up. Vapor does not compare them. With Google Drive it can stay one file,
+  because Vapor knows a file by its id there: when it learns of the new name
+  as the rule goes, before it looks into the folder of the old one, it gives
+  the file the new name here. That is a matter of seconds, so do not count on
+  it.
 - In a one-way mode, one side decides when the rule goes. In `pull-only`,
   a file that the cloud no longer has goes to the trash of this device.
   In `push-only`, a file that you removed here leaves the cloud.
