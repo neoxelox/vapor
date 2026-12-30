@@ -3915,3 +3915,14 @@ is not counted as open work (`README.md`).
       120 000 files in 27 000 folders. With the rest of the daemon, the
       memory budget ends at about 600 000 files, which is a calculation
       and no measurement.
+- [ ] P-367 (speed) Read the list of the mounted disks less often with a
+      cloud folder on a disk. The provider reads it again before each of
+      its steps, so that it never works on another disk
+      (`mounts_inside` in `core/providers/src/filesystem/mod.rs`).
+      On Linux that is a file which the kernel writes anew at each read.
+      A sync of 10 000 files of 1 KB on a Linux machine, 2026-12-30: 21
+      percent of all the work of the daemon went into this list. For each
+      file it made 99 `statx` calls, 91 `readlink` calls, 66 reads, and 15
+      opens. The idea: the kernel marks an open copy of the list when a
+      mount comes or leaves, and the watcher waits for that already. A Mac
+      was not measured. The provider for Google Drive has no such list.

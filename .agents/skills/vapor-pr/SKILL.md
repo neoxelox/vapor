@@ -288,7 +288,10 @@ hold:
   a minute, run `gh pr ready --undo "$PR"` and `gh pr ready "$PR"`. GitHub makes the merge
   with `main` at a push and never at "ready", so without the push the Macs test
   an old `main`. When `main` moves after "ready", do nothing: "Conflicts and
-  base" below holds.
+  base" below holds, with one exception. When `main` changed a file under
+  `.github/workflows/` that the branch changes too, rebase and push, also when
+  git finds no conflict. The merged file is then on no branch, and GitHub
+  refuses the merge ("without `workflow` scope").
 
 It starts the three workflows again. The Mac jobs run in full. Linux and
 Windows repeat nothing when a run of the draft tested exactly this tree, and

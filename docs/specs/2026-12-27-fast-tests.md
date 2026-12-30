@@ -66,6 +66,35 @@ Measured on 2026-12-27, unless a line says estimate.
 | D11 | Before each upload a check looks for private words, such as an address or the name of a folder. The list of the words stays on the Mac and is never in the repository. |
 | D12 | No test goes unless the owner saw what takes its place. At least one long endurance run stays, for the memory. |
 
+### Round 2 (owner, 2026-12-29)
+
+The owner: "i would like for you to [...] fully review the whole development
+and testing process and try to make more efficient the whole system/process
+without losing any quality, robustness or confidence on our changes".
+
+| # | Decision |
+|---|---|
+| D13 | A pull request opens as a draft as soon as the change compiles. The review, Linux, and Windows start at once. The Macs start when both are done and the pull request is "ready for review". |
+| D14 | Readers have one `CHANGELOG.md`. Until a release, each pull request writes its line into a file of its own under `.changelogs/`. The pull request of the release puts these files into the version and removes them. |
+| D15 | In a coordinated build the coordinator removes the finished tasks from `docs/tasks/`, one time a day. A pull request names the ones that it closes. |
+| D16 | An agent that may push a branch may also push `<branch>-try`, only for a run of `./scripts/try.sh`. |
+| D17 | The limit of 300 s for the tests of a job stays, and no test goes to meet it (coordinator, 2026-12-29). A system whose tests come near it gets two jobs at the same time, as macOS has. |
+
+### Facts of round 2
+
+Measured over the 38 merges of 2026-12-29:
+
+- From the opening to the merge a pull request took 101 minutes (mean), and
+  92 (median). It ran 2.7 rounds of checks.
+- 75 percent of that time went into rounds that did not merge. A round fell
+  because of a finding of the review, a fault that one system alone shows, or a
+  conflict in `CHANGELOG.md` or `docs/tasks/`.
+- After a review it took 24 minutes to the push of the repair. 71 percent of
+  them were a wait for the build queue of the contributor's Mac.
+- 38 percent of the Mac minutes went into heads that never merged.
+- From 24 to 29 December 68 pushes were red. 21 of them were red on Windows
+  alone.
+
 ## Design
 
 1. **One proof for one tree.** A workflow with no inputs, started by hand
@@ -156,6 +185,30 @@ Measured on 2026-12-27, unless a line says estimate.
   which the scenarios no longer wait for the timer of the app. The two shared
   guests ended within 12 seconds of each other. `./scripts/vm.sh --look` runs
   the scenarios for a change of the look alone, in about 6 minutes.
+- **Tests of a branch with no pull request, 2026-12-29 (#414, #430).**
+  `./scripts/try.sh` runs tests and scenarios of a pushed branch on Linux and
+  Windows machines of GitHub, 1 to 20 times, and prints only what is red. With
+  `--changed` it takes what the branch changes, and with `--all` everything.
+  60 rounds of all 216 Linux scenarios on `main` had no red one.
+- **A file for each line of the changelog (D14), 2026-12-29 (#418).**
+- **A draft first (D13), 2026-12-29 (#419, #427).** "Ready" repeats nothing on
+  Linux and Windows when a green run of the same head worked on the same tree.
+  When "ready" comes in the second of a push, GitHub starts only the runs of the
+  push, with a message that says "draft". So the first job asks GitHub what the
+  pull request is.
+- **The tests of the other crates in the shorter Mac job, 2026-12-30 (#427).**
+- **Two jobs on Windows (D17), 2026-12-30 (#432).** Three pull requests were red
+  with 303 to 333 s and no failed test. The machines of GitHub have different
+  processors, and the same 2,584 tests of the daemon took 129 s on the fastest
+  and 280 s on the slowest one. More threads, another volume, and a Dev Drive
+  changed nothing.
+- **Less work in the tests of the daemon, 2026-12-30 (#434).** A profile on
+  Windows showed that SQLite compiled the same questions again at each use, and
+  that the tests opened each file of a device after each tick. Without both, the
+  tests need 19 percent less of the processor there.
+- **Measured and not taken: compiler level 1 for the tests, 2026-12-30.** On a
+  slow Windows machine the tests of the daemon took 197 s and not 247 to 280,
+  and the compile of the crates 444 s and not 98 to 109.
 
 ### From push to green
 
