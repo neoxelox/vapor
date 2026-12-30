@@ -67,7 +67,9 @@ here.
   rests for a moment again and again, and there can be tens of thousands of these rows.
 - A look costs the same in a small repository and in one with 30,000 rows: it is a
   few steps in an index of the queue, and passes a folder in which nothing counts
-  in one of them. A long list of waiting rows is put off, and made due again, in
+  in one of them. Two queries also pass each row that their time leaves out, with
+  some steps of SQLite for each: the one that puts off what waits for the same, and
+  the look for a branch that waited for long. A long list of waiting rows is put off, and made due again, in
   steps of 1,000.
 - A scan lists a `.git` in one go, before the folders that it found earlier, so a
   branch waits only while the scan is in its repository. The scan of each day and

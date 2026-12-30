@@ -37,12 +37,16 @@ vapor_heavy_script build "${BASH_SOURCE[0]}" "$@"
 MANIFEST="$ROOT_DIR/Cargo.toml"
 
 # The tests of the daemon that have a step alone, so that no step comes near its
-# limit on a slow machine. Each one is a part of the full name of tests. One
-# step runs what they name, and the other one leaves out the same names, so
-# each test is in one of the two, whatever the list holds.
+# limit on a slow machine. On Windows this step is in the job of the other crates,
+# and the tests of the two jobs take about the same time (docs/ci/overview.md).
+# Each name is a part of the full name of tests. One step runs what the names
+# match, and the other one leaves it out, so each test is in one of the two,
+# whatever the list holds.
 REST_OF_THE_DAEMON=(
-  runtime::cloud_rename_tests::drive_model::a_
+  runtime::cloud_rename_tests::drive_model::
   runtime::cloud_rename_tests::put_back::
+  runtime::cloud_rename_tests::rule_orders::
+  runtime::tests::repository_orders::
 )
 
 crates=()

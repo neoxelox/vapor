@@ -963,6 +963,22 @@ impl DurableStateDb {
             .expect("a trigger that fails the write");
     }
 
+    /// Counts the steps of the database engine from now on. A test that says how much a look
+    /// reads takes this count and no time, because a busy machine changes every time.
+    #[cfg(test)]
+    pub(crate) fn count_the_steps(&mut self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        let steps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&steps);
+        let count = move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            false
+        };
+        (self.connection)
+            .progress_handler(1, Some(count))
+            .expect("count the steps");
+        steps
+    }
+
     #[cfg(test)]
     pub(crate) fn clear_write_faults(&mut self) {
         let names: Vec<String> = self
@@ -14472,8 +14488,7 @@ mod tests {
 
     #[test]
     fn the_look_for_another_spelling_of_a_folder_reads_none_of_the_rows_under_it() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::Ordering;
         let mut database = DurableStateDb::open_in_memory().expect("open");
         let root = PathBuf::from("/tmp/vapor-root");
         let seed = |database: &mut DurableStateDb, path: &Path| {
@@ -14489,18 +14504,7 @@ mod tests {
             }
         }
         database.commit_batch().expect("commit");
-        let steps = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&steps);
-        database
-            .connection
-            .progress_handler(
-                1,
-                Some(move || {
-                    counter.fetch_add(1, Ordering::Relaxed);
-                    false
-                }),
-            )
-            .expect("count the steps");
+        let steps = database.count_the_steps();
         let look = |database: &DurableStateDb, path: &Path| {
             database
                 .sync_index_row_spelled_otherwise(path)

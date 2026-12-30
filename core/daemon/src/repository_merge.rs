@@ -981,9 +981,16 @@ mod tests {
         fn new(last: Option<&str>, here: &str, there: &str) -> Self {
             let temp = tempfile::TempDir::new().expect("temp dir");
             let at = |name: &str, entries: &str| state(&temp.path().join(name), entries);
+            let last = last.map(|last| at("last", last));
+            let sides = [at("here", here), at("there", there)];
+            Self::of(temp, last, sides)
+        }
+
+        /// A case of states that are on the disk. It writes into `temp` alone.
+        fn of(temp: tempfile::TempDir, last: Option<Side>, sides: [Side; 2]) -> Self {
             Self {
-                last: last.map(|last| at("last", last)),
-                sides: [at("here", here), at("there", there)],
+                last,
+                sides,
                 unsaid: Unsaid::default(),
                 same_index: BTreeSet::new(),
                 temp,
@@ -1022,12 +1029,15 @@ mod tests {
         }
 
         fn merged(&self, choice: Option<Which>) -> Result<Merged, Clash> {
+            self.merged_of(&mut self.both(), choice)
+        }
+
+        fn merged_of(&self, both: &mut Both<'_>, choice: Option<Which>) -> Result<Merged, Clash> {
             let files = self.last.as_ref().map(hashes).unwrap_or_default();
             let last = Last {
                 files: &files,
                 hash_of: &|bytes| String::from_utf8_lossy(bytes).into_owned(),
             };
-            let mut both = self.both();
             both.answer = choice;
             let merged = both.merged(&last, &history, choice);
             merged.expect("a merge")
@@ -1036,7 +1046,15 @@ mod tests {
         /// The names that both sides get, each with the first letter of its commit, and the
         /// side whose work tree goes on.
         fn gets(&self, choice: Option<Which>) -> Result<(String, Which), Clash> {
-            let merged = self.merged(choice)?;
+            self.gets_of(&mut self.both(), choice)
+        }
+
+        fn gets_of(
+            &self,
+            both: &mut Both<'_>,
+            choice: Option<Which>,
+        ) -> Result<(String, Which), Clash> {
+            let merged = self.merged_of(both, choice)?;
             let after = self.temp.path().join(format!("after-{choice:?}"));
             for (name, content) in &merged.files {
                 let text = match content {
@@ -1059,7 +1077,6 @@ mod tests {
                 assert_eq!(of.chars().next(), head.and_then(|head| head.chars().next()));
             }
             // No commit is without a name.
-            let both = self.both();
             for refs in &both.refs {
                 let kept = kept_after("device", refs, &merged.refs, led_to);
                 for commit in refs.all() {
@@ -1978,18 +1995,32 @@ mod tests {
     /// names, the index, and the commits of what both sides get.
     #[test]
     fn no_commit_is_without_a_name_whatever_the_states_are() {
+        // Each side has each state on the disk one time, and the three answers of a case share
+        // what it read of its sides. To write the states for each of the 576 cases, and to read
+        // the sides six times in each, takes most of the time.
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let [last, here, there] = ["last", "here", "there"].map(|side| {
+            let folder = temp.path().join(side);
+            let mut number = 0;
+            STATES.map(|entries| {
+                number += 1;
+                state(&folder.join(number.to_string()), entries)
+            })
+        });
         let mut clashes = 0;
-        for last in std::iter::once(None).chain(STATES.map(Some)) {
-            for here in STATES {
-                for there in STATES {
-                    let case = Case::new(last, here, there);
-                    clashes += usize::from(case.gets(None).is_err());
+        for last in std::iter::once(None).chain(last.iter().map(Some)) {
+            for (at, here) in here.iter().enumerate() {
+                for (other, there) in there.iter().enumerate() {
+                    let own = tempfile::TempDir::new().expect("temp dir");
+                    let case = Case::of(own, last.cloned(), [here.clone(), there.clone()]);
+                    let mut both = case.both();
+                    let is_clash = case.gets_of(&mut both, None).is_err();
+                    clashes += usize::from(is_clash);
                     for choice in [Which::Here, Which::There] {
-                        case.gets(Some(choice)).expect("an answer ends each clash");
+                        case.gets_of(&mut both, Some(choice))
+                            .expect("an answer ends each clash");
                     }
-                    if here == there {
-                        assert!(case.gets(None).is_ok(), "{here}");
-                    }
+                    assert!(at != other || !is_clash, "{}", STATES[at]);
                 }
             }
         }
