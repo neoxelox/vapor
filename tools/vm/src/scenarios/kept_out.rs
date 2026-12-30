@@ -23,12 +23,13 @@ pub fn scenarios() -> Vec<Scenario> {
     vec![Scenario {
         id: "V219",
         name: "a-folder-that-macos-keeps-from-vapor",
-        proves: "when macOS keeps the daemon out of the synced folder in Documents, Home, the menu, `vapor status`, and `vapor doctor` all name macOS, and the button of Home and of the menu opens Files and Folders in System Settings; when the permissions of the folder refuse it, they name these and no System Settings; no question comes, nothing is deleted or replaced on either side, a new file of the cloud waits, and with the folder readable again sync goes on by itself; a cloud folder on a disk that macOS refuses is named the same way",
+        proves: "when macOS keeps the daemon out of the synced folder in Documents, Home, the menu, `vapor status`, and `vapor doctor` all name macOS, and the button of Home and of the menu opens Files and Folders in System Settings; when the permissions of the folder refuse it, they name these and no System Settings; no question comes, nothing is deleted or replaced on either side, a new file of the cloud waits, and with the folder readable again sync goes on by itself; a cloud folder on a disk that macOS refuses is named the same way, at the first contact and later",
         guest: GuestKind::Fresh,
         run: a_folder_that_macos_keeps_from_vapor,
     }]
 }
 
+const DOCUMENTS: &str = "Documents";
 const SYNCED: &str = "Documents/Vapor";
 const FILES: usize = 12;
 /// The daemon looks at a folder that it cannot read each 15 seconds.
@@ -76,7 +77,7 @@ fn refuse(ctx: &Ctx, folder: &str) -> Result<(), Failure> {
 
 /// Puts a script in the place of the daemon that starts the real one in the
 /// sandbox, with the name that the supervisor looks for.
-fn keep_the_daemon_out(ctx: &Ctx) -> Result<(), Failure> {
+fn keep_the_daemon_out(ctx: &Ctx, folder: &str) -> Result<(), Failure> {
     let daemon = format!("{APP_PATH}/Contents/MacOS/vapord");
     let start = format!(
         "#!/bin/bash\n\
@@ -90,7 +91,7 @@ fn keep_the_daemon_out(ctx: &Ctx) -> Result<(), Failure> {
     ctx.guest.sh_ok(&format!(
         "chmod 755 ~/kept-out/start && sudo cp ~/kept-out/start '{daemon}'"
     ))?;
-    refuse(ctx, "Documents")
+    refuse(ctx, folder)
 }
 
 fn let_the_daemon_in(ctx: &Ctx) -> Result<(), Failure> {
@@ -138,7 +139,9 @@ fn holds(ctx: &mut Ctx, cause: &str, why: &str, waits: &str) -> Result<(), Failu
     );
 
     let status = ctx.vapor_ok("status")?;
-    for (what, text) in [("vapor status", status), ("vapor doctor", doctor_row(ctx)?)] {
+    let (state, doctor) = doctor_row(ctx)?;
+    ensure!(state == "failure", "the doctor says {state}: {doctor}");
+    for (what, text) in [("vapor status", status), ("vapor doctor", doctor)] {
         let line = text.lines().find(|line| line.contains(cause));
         let other = if is_macos { PERMISSIONS } else { MACOS };
         ensure!(
@@ -187,8 +190,58 @@ fn holds(ctx: &mut Ctx, cause: &str, why: &str, waits: &str) -> Result<(), Failu
     ctx.close_menu()
 }
 
-/// What the doctor says of the profile. The row has to fail.
-fn doctor_row(ctx: &Ctx) -> Result<String, Failure> {
+/// Home, the menu, `vapor status`, and the doctor name the cloud folder that
+/// macOS refuses, and no question comes.
+fn names_the_cloud_folder(ctx: &mut Ctx, step: &str) -> Result<(), Failure> {
+    let cloud = CLOUD_ROOT.rsplit('/').next().unwrap_or(CLOUD_ROOT);
+    let why = ctx.copy.get("headline_kept_out_format")?;
+    let why = why.replacen("%@", cloud, 1);
+    ctx.open_main_window()?;
+    let mut said = String::new();
+    wait_until(
+        STATUS_TIMEOUT,
+        "Home to name the cloud folder on the disk",
+        || {
+            let detail = ctx.app().find(OVERVIEW_STATUS_DETAIL, Some(MAIN_WINDOW));
+            said = detail
+                .ok()
+                .flatten()
+                .map(|node| node.text().to_string())
+                .unwrap_or_default();
+            said == why
+        },
+    )
+    .map_err(|failure| Failure::new(format!("{failure}; Home says \"{said}\"")))?;
+    ctx.shot(step)?;
+    ctx.open_menu()?;
+    ensure!(
+        ctx.app().says(&why, Some(MENU)) && !ctx.app().lacks(MENU_STATE_ACTION, Some(MENU)),
+        "the menu does not say \"{why}\" with a button"
+    );
+    ctx.close_menu()?;
+
+    let home = ctx.guest.sh_ok("printf %s \"$HOME\"")?;
+    let folder = serde_json::json!({ "path": format!("{home}/{CLOUD_ROOT}"), "by": "macos" });
+    let status = ctx.status().unwrap_or_default();
+    ensure!(
+        status["profiles"][0]["refusedFolder"] == folder,
+        "`vapor status --json` has {}",
+        status["profiles"][0]
+    );
+    let (state, detail) = doctor_row(ctx)?;
+    ensure!(
+        state == "failure" && detail.contains(MACOS),
+        "the doctor says {state}: {detail}"
+    );
+    ensure!(
+        open_questions(ctx)? == 0,
+        "a question about a cloud folder that is there"
+    );
+    Ok(())
+}
+
+/// What the doctor says of the profile: how the check ended, and why.
+fn doctor_row(ctx: &Ctx) -> Result<(String, String), Failure> {
     let report: serde_json::Value = serde_json::from_slice(&ctx.vapor("doctor --json")?.stdout)?;
     let name = format!("profile:{DEFAULT}");
     let checks = report["checks"].as_array().cloned().unwrap_or_default();
@@ -196,8 +249,8 @@ fn doctor_row(ctx: &Ctx) -> Result<String, Failure> {
         .iter()
         .find(|check| check["name"] == name.as_str())
         .ok_or_else(|| Failure::new(format!("the doctor has no row {name}: {report}")))?;
-    ensure!(row["status"] == "failure", "the row of the doctor is {row}");
-    Ok(row["detail"].as_str().unwrap_or_default().to_string())
+    let text = |field: &str| row[field].as_str().unwrap_or_default().to_string();
+    Ok((text("status"), text("detail")))
 }
 
 /// The button of Home and the one of the menu each open the page.
@@ -248,10 +301,8 @@ fn goes_on(ctx: &Ctx, waited: &str) -> Result<(), Failure> {
         open_questions(ctx)? == 0,
         "a question after the folder came back"
     );
-    ensure!(
-        doctor_row(ctx).is_err(),
-        "the doctor still says that the folder is out of reach"
-    );
+    let (state, detail) = doctor_row(ctx)?;
+    ensure!(state == "ok", "the doctor still says {state}: {detail}");
     let waits = ctx.copy.get("headline_cannot_read")?;
     wait_until(STATUS_TIMEOUT, "Home to say it no more", || {
         !ctx.app().says(waits, Some(MAIN_WINDOW))
@@ -266,8 +317,18 @@ fn a_folder_that_macos_keeps_from_vapor(ctx: &mut Ctx) -> Result<(), Failure> {
     ))?;
     ctx.vapor_ok(&format!("config set localRoot \"$HOME/{SYNCED}\""))?;
     ctx.vapor_ok(&format!("config set cloudRoot \"$HOME/{CLOUD_ROOT}\""))?;
+    // At the first contact macOS keeps the daemon out of the cloud folder.
+    keep_the_daemon_out(ctx, CLOUD_ROOT)?;
     ctx.launch_app()?;
     ctx.wait_service_running()?;
+    names_the_cloud_folder(ctx, "home-at-the-first-contact")?;
+    ensure!(
+        files(ctx, CLOUD_ROOT)?.is_empty() && files(ctx, SYNCED)?.len() == FILES,
+        "a file moved before the first contact"
+    );
+    stop_the_daemon(ctx)?;
+    let_the_daemon_in(ctx)?;
+    ctx.vapor_ok("service start")?;
     wait_until(STATUS_TIMEOUT * 2, "the letters to reach the cloud", || {
         files(ctx, CLOUD_ROOT).is_ok_and(|there| there.len() >= FILES) && is_quiet(ctx)
     })?;
@@ -275,37 +336,18 @@ fn a_folder_that_macos_keeps_from_vapor(ctx: &mut Ctx) -> Result<(), Failure> {
 
     let first = "came-while-macos-kept-vapor-out.txt";
     stop_the_daemon(ctx)?;
-    keep_the_daemon_out(ctx)?;
+    keep_the_daemon_out(ctx, DOCUMENTS)?;
     ctx.vapor_ok("service start")?;
     let kept_out = ctx.copy.get("headline_kept_out_format")?;
     let kept_out = kept_out.replacen("%@", "Documents", 1);
     holds(ctx, MACOS, &kept_out, first)?;
     each_button_opens_the_page(ctx)?;
 
-    // The cloud folder is on a disk too, and its reason has more words around.
+    // The adopted cloud folder on a disk.
     stop_the_daemon(ctx)?;
     refuse(ctx, CLOUD_ROOT)?;
     ctx.vapor_ok("service start")?;
-    let cloud = CLOUD_ROOT.rsplit('/').next().unwrap_or(CLOUD_ROOT);
-    let kept_out = ctx.copy.get("headline_kept_out_format")?;
-    let kept_out = kept_out.replacen("%@", cloud, 1);
-    ctx.open_main_window()?;
-    let mut said = String::new();
-    wait_until(
-        STATUS_TIMEOUT,
-        "Home to name the cloud folder on the disk",
-        || {
-            let detail = ctx.app().find(OVERVIEW_STATUS_DETAIL, Some(MAIN_WINDOW));
-            said = detail
-                .ok()
-                .flatten()
-                .map(|node| node.text().to_string())
-                .unwrap_or_default();
-            said == kept_out
-        },
-    )
-    .map_err(|failure| Failure::new(format!("{failure}; Home says \"{said}\"")))?;
-    ctx.shot("home-cloud-folder")?;
+    names_the_cloud_folder(ctx, "home-cloud-folder")?;
 
     stop_the_daemon(ctx)?;
     let_the_daemon_in(ctx)?;

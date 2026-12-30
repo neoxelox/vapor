@@ -2055,10 +2055,16 @@ impl Refusal {
     /// when it also refuses the list of the folder.
     pub fn of_a_change(error: &io::Error, folder: &Path) -> Option<Self> {
         if error.kind() == io::ErrorKind::PermissionDenied && is_not_permitted(error) {
-            let list = std::fs::read_dir(folder).err()?;
-            return Self::of_a_read(&list);
+            return Self::of_a_list(folder);
         }
         Self::of_a_read(error)
+    }
+
+    /// The refusal of a list of `folder`, which this asks for.
+    pub fn of_a_list(folder: &Path) -> Option<Self> {
+        std::fs::read_dir(folder)
+            .err()
+            .and_then(|error| Self::of_a_read(&error))
     }
 
     /// The one that `cause` names ([`Self::cause`]).

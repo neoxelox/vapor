@@ -3124,9 +3124,12 @@ impl MultiProfileRuntime {
                     let scope = &slot.profile.scope;
                     let provider = slot.runtime.app().provider();
                     let cloud = provider.root_on_this_device(&scope.cloud_root);
+                    // A runtime knows the folder with its links resolved, as
+                    // the reason names it. A profile that waits has none.
+                    let local = slot.runtime.sync_scope().local_root.as_deref();
                     refused_folder(
                         &reason,
-                        scope.local_root.as_deref(),
+                        local.or(scope.local_root.as_deref()),
                         (&scope.cloud_root, cloud.ok().flatten().as_deref()),
                     )
                 })
@@ -5638,8 +5641,18 @@ mod tests {
 
                 let status = run_status(&mut multi);
                 let asked = questions();
+                let row = &multi.aggregate_status(clock.now_system()).profiles[0];
                 permit_new_folders_in(&home);
                 assert_eq!(status.run_state, RunState::Error, "{case}");
+                let folder = row.refused_folder.as_ref().expect(&case);
+                assert_eq!(folder.by, "permissions", "{case}");
+                // A runtime has its links resolved, and so has its reason.
+                assert!(
+                    folder.path.ends_with(&local_root.display().to_string())
+                        && status.reason.contains(&format!(" {}", folder.path)),
+                    "{case}: {folder:?} in {:?}",
+                    status.reason
+                );
                 assert!(
                     status.reason.contains("cannot read")
                         && status.reason.contains(&local_root.display().to_string())
