@@ -297,9 +297,19 @@ Two rules of git do not fit a sync of files (`core/daemon/src/repository_removal
    that it has no digest for, is worked file by file. A folder pairs
    only while each folder above it is still the folder that held it. A poll reads a
    bounded number of folders and names for the digests, and the feed
-   keeps a bounded number of them (`core/providers/README.md`). A path that
-   cannot be read while it waits is reported as it is, and the engine
-   looks at the object before it acts. A change that waits at a poll with no cursor is left to the
+   keeps a bounded number of them (`core/providers/README.md`). A folder
+   that goes as a whole, such as to the trash of another program, gives no
+   event for what it held. When a folder is at its path again before the
+   feed reports the removal, the feed asks the engine to walk that one
+   folder, and the walk finds what is gone. It does so when an event says
+   that something left the path, when a poll saw the path free, and when the
+   digest is of a folder with another inode. A folder that only got a file
+   asks for nothing. The watcher of a Mac says of a folder that leaves and
+   comes back only that it was renamed. When that is the same folder with a
+   file less, and it happens between two polls, the file waits for the next
+   scan of everything.
+   A path that cannot be read while it waits is reported as it is, and the
+   engine looks at the object before it acts. A change that waits at a poll with no cursor is left to the
    scan that follows such a poll. A scan can still ask for the download
    of a file that changes: the provider refuses it while the file
    changes (`SourceChanged`, step 12 of §Local to remote), and the

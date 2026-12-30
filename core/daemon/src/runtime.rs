@@ -20116,6 +20116,74 @@ mod tests {
         );
     }
 
+    /// Another device moves a folder of a cloud folder on a disk to a trash, and makes one with
+    /// its name again, with a new file and one of the old ones. The watcher names the folder,
+    /// as gone or as renamed, and none of the files that went with it. No scan of everything
+    /// comes, and the files that are not in the new folder leave this device.
+    #[test]
+    fn a_cloud_folder_that_was_removed_and_made_again_leaves_none_of_its_old_files_here() {
+        use vapor_platform::fs_watch::WatchEventKind::{Removed, Renamed};
+        // The watcher of a Mac says "renamed" for both ends of a move, and the number of the
+        // folder tells the two apart. The others name the end that it left as removed, and
+        // Windows gives no number.
+        let kinds = [Removed, Renamed];
+        let kinds = if cfg!(unix) { &kinds[..] } else { &kinds[..1] };
+        for (kind, ticks_between) in
+            (kinds.iter()).flat_map(|kind| [0, 4, 8, 40].map(|ticks| (*kind, ticks)))
+        {
+            let case = format!("{kind:?}, {ticks_between} ticks between");
+            let mut fixture = BidirectionalFixture::new();
+            // A feed with a native watcher reads the clock at each poll.
+            let run = |fixture: &mut BidirectionalFixture, step_ms: u64, steps: usize| {
+                for _ in 0..steps {
+                    let now = timestamp_ms(fixture.now_ms + step_ms);
+                    fixture.feed.set_poll_time(now);
+                    fixture.tick(step_ms);
+                    fixture.runtime.wait_for_the_workers();
+                }
+            };
+            run(&mut fixture, 1_000, 10);
+            let docs = fixture.cloud_root.join("docs");
+            std::fs::create_dir_all(docs.join("sub")).expect("folder");
+            let old = ["old.txt", "part.txt", "sub/deep.txt"];
+            for name in old {
+                std::fs::write(docs.join(name), name).expect("write");
+            }
+            let now = timestamp_ms(fixture.now_ms);
+            fixture.feed.emit_created(docs.clone(), now);
+            let here = |fixture: &BidirectionalFixture, name: &str| {
+                fixture.watch_root.join("docs").join(name).is_file()
+            };
+            run(&mut fixture, 1_000, 60);
+            assert!(old.iter().all(|name| here(&fixture, name)), "{case}");
+
+            let trash = fixture._temp.path().join("a trash");
+            std::fs::rename(&docs, &trash).expect("it goes");
+            let now = timestamp_ms(fixture.now_ms);
+            fixture.feed.emit(docs.clone(), kind, now);
+            run(&mut fixture, 250, ticks_between);
+            std::fs::create_dir_all(&docs).expect("folder");
+            std::fs::write(docs.join("new.txt"), b"new").expect("write");
+            std::fs::rename(trash.join("part.txt"), docs.join("part.txt")).expect("a part");
+            for name in ["", "new.txt", "part.txt"] {
+                let now = timestamp_ms(fixture.now_ms);
+                fixture.feed.emit_created(docs.join(name), now);
+            }
+            run(&mut fixture, 1_000, 120);
+            let left = ["new.txt", "part.txt", "old.txt", "sub/deep.txt"];
+            assert_eq!(
+                left.map(|name| here(&fixture, name)),
+                [true, true, false, false],
+                "{case}"
+            );
+            assert_eq!(
+                fixture.runtime.state_db.failed_depth().expect("failures"),
+                0,
+                "{case}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_folder_renamed_in_a_cloud_folder_on_a_disk_is_one_rename_of_the_folder() {
