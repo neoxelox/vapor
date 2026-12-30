@@ -751,7 +751,9 @@ jobs:
     # In a draft it waits under another name, as in lint.yml.
     name: ${{ needs.scope.outputs.macos-latest-mode == 'later' && 'test (macOS waits for "ready")' || 'test (macos-latest)' }}
     needs: [scope, daemon, others]
-    if: ${{ always() }}
+    # A sum that only waits for "ready" is required by nobody. "Ready" right after
+    # a push cancels the run of the push, and a red name of it looks like a fault.
+    if: ${{ always() && !(cancelled() && needs.scope.outputs.macos-latest-mode == 'later') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
 

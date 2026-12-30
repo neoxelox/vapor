@@ -980,8 +980,9 @@ case_a_mac_that_waits_has_another_name() {
     grep -Fxq '          VAPOR_SCOPE_PULL: ${{ github.event.pull_request.number }}' "$file" || fail "$workflow.yml does not name the pull request"
     grep -Fxq '          VAPOR_SCOPE_ACTION: ${{ github.event.action }}' "$file" || fail "$workflow.yml does not say what happened"
     grep -Fxq '          VAPOR_SCOPE_HEAD_REF: ${{ github.head_ref }}' "$file" || fail "$workflow.yml does not name the branch"
-    # No step works for a mode that this test does not know.
-    if grep -n "mode == 'later'" "$file" | grep -vE '    (name|runs-on): '; then fail "a step of $workflow.yml works in a draft"; fi
+    # No step works for a mode that this test does not know. The sum of a run that
+    # "ready" replaced is left out.
+    if grep -n "mode == 'later'" "$file" | grep -vE '^[0-9]+:    (name|runs-on): |^[0-9]+:    if: \$\{\{ always\(\) && !\(cancelled\(\) && '; then fail "a step of $workflow.yml works in a draft"; fi
   done
 }
 
@@ -1220,8 +1221,11 @@ case_the_check_of_macos_adds_its_parts_up() {
     grep -vx total | tr '\n' ' ')"
   [[ "$parts" == "daemon others " ]] || fail "the jobs of macOS are: $parts"
   grep -Fxq "    needs: [scope, daemon, others]" <<<"$total" || fail "the check does not wait for each part: $total"
-  # A check that a condition leaves out counts as green.
-  grep -Fxq '    if: ${{ always() }}' <<<"$total" || fail "the check can be left out: $total"
+  # A check that a condition leaves out counts as green. Only the sum of a draft
+  # may be left out. It has another name than the required one
+  # (case_a_mac_that_waits_has_another_name).
+  grep -Fxq "    if: \${{ always() && !(cancelled() && needs.scope.outputs.macos-latest-mode == 'later') }}" <<<"$total" ||
+    fail "the check can be left out: $total"
   grep -Fxq '          DAEMON: ${{ needs.daemon.result }}' <<<"$total" || fail "it does not read the tests of the daemon: $total"
   grep -Fxq '          OTHERS: ${{ needs.others.result }}' <<<"$total" || fail "it does not read the other tests: $total"
   # No step before it, and no way to go on after a red one. Only the record

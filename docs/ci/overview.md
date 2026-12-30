@@ -291,7 +291,8 @@ is green only when both parts of its system are green. A part that is red, cance
 
 - It starts whatever the parts did (`always()`). GitHub counts a check that
   a condition leaves out as green, so a condition such as `!cancelled()`
-  would let a cancelled run pass.
+  would let a cancelled run pass. The sum of a draft on macOS has another name,
+  which nobody requires, so it is left out when "ready" replaces its run.
 - It writes the record of a pass ("A push with the same code", below),
   because only it knows that both parts passed.
 - For a merge into `main`, `scripts/scope.sh` looks at the two parts and not
