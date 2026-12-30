@@ -4,7 +4,8 @@
 //! start with the sysctl to raise, and a full kernel queue reaches the
 //! engine as an `Other` event on the root (a whole-scope reconcile).
 //! inotify refuses a watch on a folder that the user may not read: the
-//! backend leaves that folder out and watches the rest.
+//! backend leaves that folder out and watches the rest. A folder that goes
+//! away while the watches are added is passed over in the same way.
 //!
 //! inotify watches the folder that is at a path when the watch is
 //! added, and `notify` drops the event of an unmount. So a folder whose

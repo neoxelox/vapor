@@ -670,6 +670,22 @@ Vapor's trash off, such a file is gone at once.
       in the same functions, and its repair needs this one.
       From reading the code: nobody reproduced it, and it needs a rare order. Done when a
       test with eight such uploads ends the join. 2026-12-30.
+- [ ] P-372 (fault) Watch every folder of a new tree on Linux, also when a folder in it goes
+      at once. When a folder appears, `notify` 8.2.0 walks it by itself to add the watches
+      (`src/inotify.rs`, `handle_inotify`). A folder in it that goes during that walk ends
+      the walk, and `notify` reports nothing, except when the host has no watches left. The
+      folders that it did not reach have no watch until the next start of Vapor. The scan of
+      each 24 hours finds what changes in them, and no file is lost. A `git clone` or an
+      unpack into the local folder is the likely moment. The walk at the start of the
+      watcher goes on after such a folder (`what_stopped` in
+      `core/platform/src/fs_watch/notify_backend.rs`).
+      A folder that moves can lose its watch too, also at the start. The walk watches `a/x`,
+      another program moves it to `b/x`, and the walk watches it again there. inotify gives
+      the same number for both, because it is the same folder. Then `notify` reads that
+      `a/x` moved away and removes that number.
+      Linux only, and from reading the code: nobody saw it. Done when a test makes a new
+      tree in which one folder goes during the walk, and a new file in each other folder of
+      it is reported, and one with such a move. 2026-12-30.
 - [ ] P-181 (fault) Give each row a note of the disk also when the disk is
       silent right after the take of the cloud folder. The write that
       adopts the folder holds the note. When the disk answers the take,

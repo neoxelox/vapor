@@ -79,6 +79,16 @@ logs one INFO line with the count. The scans tell the user about the
 folder. When a change of its permissions makes it readable, the
 watcher adds its watch.
 
+Another program can remove folders while the watcher starts on Linux, as
+git does all the time. `notify` ends its walk at such a folder, and when
+the folder goes right after it got its watch, the error names none. The
+watcher then goes on one level down with the folders that are left, so
+each of them has its watch, and it reports the root as `Other`, which
+brings a whole-scope reconcile. The start still fails for a root that the
+user may not read, a host with no watches left, and any other error of the
+system. When the root itself goes during the start, the profile waits for
+it, as for any root that is missing.
+
 A disk that leaves a folder inside the root is reported as `Created` at
 that folder, on both systems, and what happens in the folder after that
 is reported too. FSEvents does both by itself. inotify does neither: it

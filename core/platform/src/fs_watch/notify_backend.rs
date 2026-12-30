@@ -17,6 +17,11 @@
 //! about a folder that they cannot read. When the folder can be read
 //! again, the attribute event of the change gives it its watch.
 //!
+//! Another program can remove folders while the watches are added, as git
+//! does all the time. `notify` stops its walk there, and it does not always
+//! say at which folder. The watcher goes on with the folders that are left.
+//! At its start it then reports the root as one where something changed.
+//!
 //! On Linux the watcher also waits for a disk that leaves a folder of
 //! the tree (`linux.rs` says why), and it leaves out what a disk holds:
 //! nothing there syncs, and a disk with many folders would use up the
@@ -87,16 +92,17 @@ impl NativeFsWatcher {
         sender: Sender<WatchEvent>,
         on_error: Option<WatchErrorHandler>,
     ) -> Result<Self, FsWatcherError> {
-        Self::start_beside(watch_root, sender, on_error, disks_inside)
+        Self::start_beside(watch_root, sender, on_error, disks_inside, Watcher::watch)
     }
 
     /// Starts the watcher beside the disks that `disks` names inside the
-    /// root, each time that it adds watches.
+    /// root, each time that it adds watches. `watch` adds the first ones.
     fn start_beside(
         watch_root: PathBuf,
         sender: Sender<WatchEvent>,
         on_error: Option<WatchErrorHandler>,
         disks: fn(&Path) -> Vec<PathBuf>,
+        watch: Watch,
     ) -> Result<Self, FsWatcherError> {
         let watch_root = canonical_watch_root(watch_root)?;
         let callback_sender = sender;
@@ -105,6 +111,7 @@ impl NativeFsWatcher {
         let callback_by_hand = Arc::clone(&by_hand);
         let (to_watch, to_watch_rx) = std::sync::mpsc::channel();
         let (helper_sender, helper_on_error) = (callback_sender.clone(), on_error.clone());
+        let callback_sender_of_the_start = callback_sender.clone();
         #[cfg(target_os = "linux")]
         let (mounts, mount_sender, mount_on_error) = (
             super::linux::MountsInside::read(&watch_root)
@@ -126,13 +133,13 @@ impl NativeFsWatcher {
         .map_err(|error| FsWatcherError::Backend(Box::new(error)))?;
 
         let mut added = Adding::new(&by_hand, disks(&watch_root));
+        added.watch = watch;
         let mode = added.mode_of(&watch_root);
-        let go_below = match watcher.watch(&watch_root, mode) {
+        let go_below = match watch(&mut watcher, &watch_root, mode) {
             Ok(()) => mode == RecursiveMode::NonRecursive,
-            Err(error) => match refused_or_gone(&error) {
-                Some(Refusal { folder, .. })
-                    if !folder.as_os_str().is_empty() && folder != watch_root =>
-                {
+            Err(error) => match what_stopped(&error, &watch_root) {
+                Some(Stopped::Below { gone }) if is_a_folder(&watch_root) => {
+                    added.missed |= gone;
                     true
                 }
                 _ => return Err(watch_failure(error, &watch_root)),
@@ -141,6 +148,13 @@ impl NativeFsWatcher {
         if go_below {
             watch_below(&mut watcher, &watch_root, &mut added)
                 .map_err(|error| watch_failure(error, &watch_root))?;
+        }
+        if added.missed {
+            LOGGER.info(
+                "Folders went away while the watcher started; it watches the ones that are left",
+                &[("watch_root", watch_root.display().to_string())],
+            );
+            let _ = callback_sender_of_the_start.send(something_changed_in(&watch_root));
         }
         let watcher = Arc::new(Mutex::new(watcher));
         #[cfg(target_os = "linux")]
@@ -198,11 +212,18 @@ impl NativeFsWatcher {
     }
 }
 
-/// A folder that inotify refused a watch for, or that went away while
-/// the watches were added.
-struct Refusal {
-    folder: PathBuf,
-    gone: bool,
+/// [`Watcher::watch`], or what a test puts in its place.
+type Watch = fn(&mut RecommendedWatcher, &Path, RecursiveMode) -> notify::Result<()>;
+
+/// Why a `watch` call for a folder ended before it had watched the tree.
+enum Stopped {
+    /// The user may not read the folder of the call.
+    Refused,
+    /// The folder of the call is gone.
+    Gone,
+    /// A folder below it went away or may not be read, or `notify` does not
+    /// say which one it was. The rest of the tree has no watch yet.
+    Below { gone: bool },
 }
 
 /// The folders for which `notify` alone is not enough.
@@ -222,6 +243,9 @@ struct Adding<'a> {
     by_hand: &'a Mutex<ByHand>,
     disks: Vec<PathBuf>,
     refused: Vec<PathBuf>,
+    /// A folder went away while the walk went on.
+    missed: bool,
+    watch: Watch,
 }
 
 impl ByHand {
@@ -237,6 +261,8 @@ impl<'a> Adding<'a> {
             by_hand,
             disks,
             refused: Vec::new(),
+            missed: false,
+            watch: Watcher::watch,
         }
     }
 
@@ -264,19 +290,31 @@ fn lock(by_hand: &Mutex<ByHand>) -> std::sync::MutexGuard<'_, ByHand> {
     by_hand.lock().expect("folders by hand mutex poisoned")
 }
 
-/// The folder that a failed `watch` call stopped at, when it stopped
-/// because the folder may not be read or is gone. `notify` names the
-/// folder, except for the folder of the call itself when that one is
-/// gone.
-fn refused_or_gone(error: &notify::Error) -> Option<Refusal> {
-    let gone = match &error.kind {
-        notify::ErrorKind::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied => false,
-        notify::ErrorKind::PathNotFound => true,
+/// Why a `watch` call for `folder` failed, when a folder that may not be read
+/// or that is gone is the reason. `notify` finds that a folder is gone at
+/// two moments. Before it adds the watch, the error is `PathNotFound`, and it
+/// names the folder except when it is the one of the call. Right after that,
+/// it is an error of the system with no name.
+fn what_stopped(error: &notify::Error, folder: &Path) -> Option<Stopped> {
+    use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
+    let (gone, no_name_is_the_folder) = match &error.kind {
+        notify::ErrorKind::PathNotFound => (true, true),
+        notify::ErrorKind::Io(io) => match io.kind() {
+            PermissionDenied => (false, false),
+            // A file can have taken the place of a folder.
+            NotFound | NotADirectory => (true, false),
+            _ => return None,
+        },
         _ => return None,
     };
-    Some(Refusal {
-        folder: error.paths.first().cloned().unwrap_or_default(),
-        gone,
+    let is_the_folder = match error.paths.first() {
+        Some(path) => path == folder,
+        None => no_name_is_the_folder,
+    };
+    Some(match (is_the_folder, gone) {
+        (true, true) => Stopped::Gone,
+        (true, false) => Stopped::Refused,
+        (false, gone) => Stopped::Below { gone },
     })
 }
 
@@ -285,8 +323,8 @@ fn refused_or_gone(error: &notify::Error) -> Option<Refusal> {
 /// `notify` walks the tree and stops at the first folder that inotify
 /// refuses; the watches that it added before stay, each one recursive,
 /// so `notify` also watches the folders that are made in them later.
-/// After a refusal below `folder`, and in a folder above a disk, the walk
-/// goes on one level down.
+/// After a stop below `folder`, and in a folder above a disk, the walk goes
+/// on one level down.
 fn watch_tree(
     watcher: &mut RecommendedWatcher,
     folder: &Path,
@@ -300,22 +338,28 @@ fn watch_tree(
         return Ok(());
     }
     let mode = added.mode_of(folder);
-    let Err(error) = watcher.watch(folder, mode) else {
+    let Err(error) = (added.watch)(watcher, folder, mode) else {
         return match mode {
             RecursiveMode::Recursive => Ok(()),
             RecursiveMode::NonRecursive => watch_below(watcher, folder, added),
         };
     };
-    let Some(refusal) = refused_or_gone(&error) else {
-        return Err(error);
-    };
-    if refusal.folder.as_os_str().is_empty() || refusal.folder == folder {
-        if !refusal.gone {
-            added.refuse(folder);
+    match what_stopped(&error, folder) {
+        None => Err(error),
+        Some(Stopped::Gone) => {
+            added.missed = true;
+            Ok(())
         }
-        return Ok(());
+        Some(Stopped::Refused) => {
+            added.refuse(folder);
+            Ok(())
+        }
+        // When this folder is the one that is gone, nothing is below it.
+        Some(Stopped::Below { gone }) => {
+            added.missed |= gone;
+            watch_below(watcher, folder, added)
+        }
     }
-    watch_below(watcher, folder, added)
 }
 
 /// Whether a folder is at `path`, and no link to one.
@@ -473,6 +517,16 @@ fn report_a_folder(sender: &Sender<WatchEvent>, folder: &Path) {
     });
 }
 
+/// The report that something under `root` changed, and nobody knows what: the
+/// engine answers it with a scan of everything.
+fn something_changed_in(root: &Path) -> WatchEvent {
+    WatchEvent {
+        path: root.to_path_buf(),
+        kind: WatchEventKind::Other,
+        observed_at: SystemTime::now(),
+    }
+}
+
 impl FsWatcher for NativeFsWatcher {
     fn watch_root(&self) -> &Path {
         &self.watch_root
@@ -548,11 +602,7 @@ fn forward_event(
     if event.need_rescan() || (event.paths.is_empty() && matches!(event.kind, EventKind::Other)) {
         // The backend dropped events (a full kernel queue): the only
         // honest report is "something under the root changed".
-        let _ = sender.send(WatchEvent {
-            path: watch_root.to_path_buf(),
-            kind: WatchEventKind::Other,
-            observed_at: SystemTime::now(),
-        });
+        let _ = sender.send(something_changed_in(watch_root));
         return;
     }
 
@@ -705,9 +755,14 @@ mod tests {
             std::fs::create_dir_all(folder).expect("folder");
         }
         let (tx, rx) = mpsc::channel();
-        let _watcher =
-            NativeFsWatcher::start_beside(root.clone(), tx, None, |root| vec![root.join("a/disk")])
-                .expect("start watcher");
+        let _watcher = NativeFsWatcher::start_beside(
+            root.clone(),
+            tx,
+            None,
+            |root| vec![root.join("a/disk")],
+            Watcher::watch,
+        )
+        .expect("start watcher");
 
         std::fs::write(disk.join("x.txt"), b"x").expect("a file of the disk");
         std::fs::write(disk.join("deep/y.txt"), b"x").expect("a file of the disk");
@@ -759,11 +814,13 @@ mod tests {
         let root = base.join("root");
         std::fs::create_dir_all(root.join("a/disk")).expect("folder");
         let (tx, rx) = mpsc::channel();
-        let watcher = NativeFsWatcher::start_beside(root.clone(), tx.clone(), None, |root| {
+        let disks = |root: &Path| {
             let mounted = root.with_file_name("mounted").exists();
             mounted.then(|| root.join("a/disk")).into_iter().collect()
-        })
-        .expect("start watcher");
+        };
+        let watcher =
+            NativeFsWatcher::start_beside(root.clone(), tx.clone(), None, disks, Watcher::watch)
+                .expect("start watcher");
 
         std::fs::write(base.join("mounted"), b"").expect("the disk comes");
         take_back_a_folder(
@@ -774,6 +831,94 @@ mod tests {
             &root.join("a"),
         );
         a_new_folder_gets_its_watch(&root.join("a/made"), &rx);
+    }
+
+    /// Another program removes folders while the watcher starts. `notify` stops in each
+    /// folder that holds a `busy` one, with the watch of that folder only, and names no
+    /// folder. Each other folder still has to report its changes, and the root is
+    /// reported, so that a scan follows.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_that_goes_while_the_watcher_starts_costs_no_other_folder_its_watch() {
+        use std::time::{Duration, Instant};
+        fn stops_where_folders_go(
+            watcher: &mut RecommendedWatcher,
+            folder: &Path,
+            mode: RecursiveMode,
+        ) -> notify::Result<()> {
+            if !folder.join("busy").is_dir() {
+                return watcher.watch(folder, mode);
+            }
+            watcher.watch(folder, RecursiveMode::NonRecursive)?;
+            Err(notify::Error::io(std::io::ErrorKind::NotFound.into()))
+        }
+        let temp_dir = TempDir::new().expect("temp dir");
+        let root = vapor_shared::paths::canonicalize(temp_dir.path()).expect("canonical");
+        for folder in ["busy", "a/busy", "a/next/deep", "b/deep"] {
+            std::fs::create_dir_all(root.join(folder)).expect("folder");
+        }
+        let (tx, rx) = mpsc::channel();
+        let _watcher = NativeFsWatcher::start_beside(
+            root.clone(),
+            tx,
+            None,
+            |_| Vec::new(),
+            stops_where_folders_go,
+        )
+        .expect("the watcher starts");
+        let first = rx.recv_timeout(Duration::from_secs(10)).expect("a report");
+        assert_eq!(
+            (first.path, first.kind),
+            (root.clone(), WatchEventKind::Other)
+        );
+
+        for file in ["z.txt", "a/z.txt", "a/next/deep/z.txt", "b/deep/z.txt"] {
+            let file = root.join(file);
+            std::fs::write(&file, b"x").expect("a file");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let event = rx.recv_timeout(left).expect("an event of the file");
+                if event.path == file {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stop_of_the_walk_is_of_the_folder_or_of_one_below() {
+        use std::io::ErrorKind::{NotADirectory, NotFound, Other, PermissionDenied};
+        let folder = Path::new("/w/a");
+        let below = Path::new("/w/a/b");
+        let io = |kind: std::io::ErrorKind| notify::Error::io(kind.into());
+        let named = |error: notify::Error, path: &Path| error.add_path(path.to_path_buf());
+        for (error, stopped) in [
+            (notify::Error::path_not_found(), "gone"),
+            (named(notify::Error::path_not_found(), folder), "gone"),
+            (named(notify::Error::path_not_found(), below), "below: gone"),
+            // The one that names no folder can be of each folder of the tree.
+            (io(NotFound), "below: gone"),
+            (io(NotADirectory), "below: gone"),
+            (named(io(NotADirectory), below), "below: gone"),
+            (named(io(PermissionDenied), folder), "refused"),
+            (named(io(PermissionDenied), below), "below: refused"),
+            (io(PermissionDenied), "below: refused"),
+            (io(Other), "another reason"),
+            (
+                notify::Error::new(notify::ErrorKind::MaxFilesWatch),
+                "another reason",
+            ),
+        ] {
+            let found = match what_stopped(&error, folder) {
+                Some(Stopped::Gone) => "gone",
+                Some(Stopped::Refused) => "refused",
+                Some(Stopped::Below { gone: true }) => "below: gone",
+                Some(Stopped::Below { gone: false }) => "below: refused",
+                None => "another reason",
+            };
+            assert_eq!(found, stopped, "{error:?}");
+        }
     }
 
     #[test]
