@@ -210,7 +210,7 @@ private struct WaitingTile: View {
   }
 }
 
-/// Is everything fine? The largest words of the app, what to do when it is
+/// The health of the sync. The largest words of the app, what to do when it is
 /// not, and how each day was.
 private struct VerdictTile: View {
   @ObservedObject var viewModel: AppShellViewModel

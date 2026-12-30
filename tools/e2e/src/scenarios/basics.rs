@@ -13,6 +13,7 @@ use crate::logs;
 use crate::sandbox::Home;
 use crate::scenario::{CONVERGE_TIMEOUT, Ctx, Expect, Scenario, write_file};
 use crate::scenarios::cli::refusal_code;
+use crate::wait::hold_for;
 use crate::{Failure, ensure};
 
 pub fn scenarios() -> Vec<Scenario> {
@@ -48,6 +49,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: pause_resume,
+        },
+        Scenario {
+            id: "S364",
+            name: "a-pause-lasts-over-a-restart",
+            proves: "a pause holds at the next start of the daemon, after a stop and after a kill: a file saved meanwhile stays here until resume, and vapor status and the answer of vapor pause say no problem; after a resume the next start syncs",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: a_pause_lasts,
         },
         Scenario {
             id: "S05",
@@ -844,6 +853,45 @@ fn pause_resume(ctx: &mut Ctx) -> Result<(), Failure> {
     cli.wait_run_state("running", Duration::from_secs(10))?;
     ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
     ctx.wait_exists(&home.cloud.join("e2e-paused.txt"), CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+fn a_pause_lasts(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let kind = ctx.paths.daemon_kind;
+    ctx.configure_scope(&home)?;
+    let first = ctx.start_daemon()?;
+    let cli = ctx.cli();
+    let answer = cli.ok(&["pause"])?;
+    ensure!(
+        !answer.contains("cannot save"),
+        "the pause is not saved: {answer}"
+    );
+    cli.wait_run_state("paused", Duration::from_secs(10))?;
+    let status = cli.status().ok_or_else(|| Failure::new("no status"))?;
+    ensure!(
+        status.pause_problem.is_none(),
+        "the status says that the pause is not saved: {:?}",
+        status.pause_problem
+    );
+    ctx.daemon(first).kill()?;
+    write_file(&home.local.join("while-paused.txt"), "saved in a pause\n")?;
+
+    let second = ctx.start_daemon_in(&home, kind, false)?;
+    cli.wait_run_state("paused", Duration::from_secs(20))?;
+    hold_for(
+        Duration::from_secs(8),
+        "the file to stay on this device",
+        || !home.cloud.join("while-paused.txt").exists(),
+    )?;
+    ctx.daemon(second).terminate(Duration::from_secs(20))?;
+
+    let third = ctx.start_daemon_in(&home, kind, false)?;
+    cli.wait_run_state("paused", Duration::from_secs(20))?;
+    cli.resume()?;
+    ctx.wait_exists(&home.cloud.join("while-paused.txt"), CONVERGE_TIMEOUT)?;
+    ctx.daemon(third).terminate(Duration::from_secs(20))?;
+    ctx.start_daemon()?;
     Ok(())
 }
 

@@ -149,6 +149,7 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   "decisions": 1,
   "mirror": { "reverts": 0, "deletes": 0 },
   "waitingForWriter": { "local": 1, "cloud": 0 },
+  "pauseProblem": null,
   "restartRequired": null,
   "keepsAwake": false,
   "resources": {

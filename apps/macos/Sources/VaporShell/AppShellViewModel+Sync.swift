@@ -65,12 +65,42 @@ extension AppShellViewModel {
     }
   }
 
-  /// Ends the pause, with the same choice.
+  /// Ends the pause, with the same choice. A profile that is off in
+  /// `vapor.json` is switched on. One that Vapor refuses to switch on keeps no
+  /// other one in the pause.
   public func resumeSync(profile: String? = nil) {
     logger.info("Requesting a resume", metadata: ["profile": profile ?? "all"])
-    perform(.resume, profile: profile, until: Self.isPaused(false, profile: profile)) {
-      try $0.resume(profile: profile)
+    let off = (profileSelection.profiles ?? [])
+      .filter { !$0.isEnabled && (profile == nil || $0.id == profile) }.map(\.id)
+    perform(.resume, profile: profile, until: Self.isPaused(false, profile: profile)) { daemon in
+      if profile == nil {
+        try daemon.resume(profile: nil)
+      }
+      let switchedOn = off.map { id in
+        Result { try daemon.setEnabled(true, profile: id) }
+      }
+      for result in switchedOn {
+        _ = try result.get()
+      }
+      if let profile {
+        try daemon.resume(profile: profile)
+      }
     }
+  }
+
+  /// Every profile is paused, so the menu Profile offers to resume them all.
+  public var everythingIsPaused: Bool {
+    state.profiles.isEmpty ? state.isPaused : state.profiles.allSatisfy(\.isPaused)
+  }
+
+  /// What is wrong with the pause, for a person.
+  public func pauseText(of problem: String) -> String {
+    if problem.hasPrefix(VaporConstants.pauseUnread) {
+      return localized("pause_unread")
+    }
+    return localized(
+      problem.hasPrefix(VaporConstants.earlierPauseReturns)
+        ? "earlier_pause_returns" : "pause_not_saved")
   }
 
   /// The buttons of Home.

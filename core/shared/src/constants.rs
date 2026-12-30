@@ -55,6 +55,17 @@ pub mod runtime {
     pub const STATE_DIRECTORY_NAME: &str = "state";
     /// Under the state directory: one directory per named profile.
     pub const PROFILES_DIRECTORY_NAME: &str = "profiles";
+    /// Under the state directory: what the user paused, until they resume.
+    pub const PAUSE_FILE_NAME: &str = "pause.json";
+    /// How the status begins when that file cannot be read. Every surface
+    /// tells this case from a pause that is not saved by these words.
+    pub const PAUSE_UNREAD: &str = "Vapor cannot read what you paused";
+    /// How it begins when what the user said is not in the file: the next start
+    /// syncs again, or pauses again.
+    pub const PAUSE_NOT_SAVED: &str =
+        "Vapor cannot save what you paused, so it syncs again after its next start";
+    pub const EARLIER_PAUSE_RETURNS: &str =
+        "Vapor cannot save this, so an earlier pause returns after its next start";
     /// Under the state directory: one `<profile id>.json` for each
     /// profile whose removal was ordered and is not over.
     pub const REMOVALS_DIRECTORY_NAME: &str = "removals";

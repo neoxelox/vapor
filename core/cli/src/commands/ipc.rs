@@ -393,6 +393,9 @@ pub fn render_status(status: &StatusResponse) -> String {
             count_text(status.mirror.deletes)
         ));
     }
+    if let Some(problem) = &status.pause_problem {
+        rendered.push_str(&format!("\nPause: {problem}"));
+    }
     if let Some(notice) = &status.restart_required {
         rendered.push_str(&format!("\nRestart required: {notice}"));
     }
@@ -1003,6 +1006,7 @@ mod tests {
     "local": 0,
     "cloud": 0
   },
+  "pauseProblem": null,
   "restartRequired": null,
   "keepsAwake": false,
   "resources": {

@@ -338,6 +338,48 @@ func theMenuSaysWhyTheLastClickDidNotWorkUnderTheItemOfTheClick() throws {
   #expect(app.viewModel.menuContent.items[.pause]?.isEnabled == false)
 }
 
+/// A pause that nobody asked for ends with a click. One that is not saved holds
+/// what the person said, and a click must not change that.
+@MainActor
+@Test
+func theNoticeOfAPauseSaysWhatIsWrongAndChangesNoOtherPause() async throws {
+  let app = try AppFixture()
+  let paused = VaporConstants.RunState.paused
+  let cases: [(problem: String, words: String, title: String, asks: [String])] = [
+    (
+      VaporConstants.pauseUnread, "Vapor can’t read what you paused", "Resume Sync",
+      ["resume(all)"]
+    ),
+    ("Vapor cannot save what you paused, so", "Vapor can’t save this pause", "See Why", []),
+    (VaporConstants.earlierPauseReturns, "Vapor can’t save this", "See Why", []),
+  ]
+  for (problem, words, title, asks) in cases {
+    var status = DaemonStatusSnapshot.sample(profiles: [
+      .sample(id: "home"), .sample(id: "work", runState: paused),
+    ])
+    status.pauseProblem = problem
+    app.controller.statuses = [status]
+    app.viewModel.healthMonitor.readNow()
+    await app.settle()
+    let notice = try #require(app.viewModel.menuContent.items[.notice])
+    #expect(notice.title == title)
+    #expect(notice.detail?.hasPrefix(words) == true, "\(notice.detail ?? "")")
+    #expect(notice.hint == problem)
+    #expect(app.viewModel.helpDetail == problem)
+    app.controller.operations = []
+    app.viewModel.choose(.notice)
+    await app.settle()
+    #expect(app.controller.operations.filter { $0.contains("(all)") } == asks)
+  }
+
+  // A resume of all that did not work says so where the user asked for it.
+  app.viewModel.state.pauseProblem = VaporConstants.pauseUnread
+  app.viewModel.state.actionFailure = ActionFailure(
+    action: .resume, profileId: nil, reason: "launchd said no")
+  let notice = app.viewModel.menuContent.items[.notice]
+  #expect(notice?.detail?.contains("launchd said no") == true)
+}
+
 @MainActor
 @Test
 func aClickOnAMenuItemDoesWhatItSays() async throws {

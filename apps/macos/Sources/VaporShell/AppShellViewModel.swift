@@ -272,6 +272,10 @@ public final class AppShellViewModel: ObservableObject {
   /// sentence of the app. In any other one the words of the daemon say what
   /// is wrong and what to do.
   public var helpDetail: String {
+    // The place of the file and the reason, with a pause that is not saved.
+    if let problem = state.pauseProblem {
+      return problem.asSubtitle
+    }
     if state.cause == .cloudIsAway, state.syncState != .filesCannotSync {
       return statusReason
     }
@@ -281,7 +285,7 @@ public final class AppShellViewModel: ObservableObject {
     return switch state.syncState {
     case .idle:
       localized("help_watching")
-    case .syncing, .throttled, .suspended, .checking, .paused, .notSetUp, .turnedOff,
+    case .syncing, .throttled, .suspended, .checking, .paused, .notSetUp,
       // Each file has its reason in the list.
       .filesCannotSync:
       headline.detail ?? localized(state.syncState.detailLocalizationKey)
@@ -339,8 +343,9 @@ public final class AppShellViewModel: ObservableObject {
     localization.has(key)
   }
 
+  /// The words of the daemon in it can bring a full stop along.
   public func localized(_ key: String, _ arguments: CVarArg...) -> String {
-    localization.formatted(key, arguments)
+    localization.formatted(key, arguments).asSubtitle
   }
 
   /// A count alone, as a person reads it: "31,310" or "122k".
@@ -362,7 +367,7 @@ public final class AppShellViewModel: ObservableObject {
     let place = CloudPlace(providerKind: kind)
     return arguments.isEmpty
       ? localization.text(key, about: place)
-      : localization.formatted(key, about: place, arguments)
+      : localization.formatted(key, about: place, arguments).asSubtitle
   }
 
   public func localized(_ sentence: CatalogSentence, forKind kind: String?) -> String {

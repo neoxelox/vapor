@@ -63,7 +63,7 @@ public enum MarkMood: Equatable, Sendable, CaseIterable {
     case .needsYou, .notSetUp: self = .needsYou
     case .error, .folderNotFound: self = .error
     case .paused, .suspended: self = .still
-    case .turnedOff, .stopped: self = .off
+    case .stopped: self = .off
     }
   }
 }
@@ -106,7 +106,6 @@ extension AppShellViewModel {
     switch state.syncState {
     case .paused: return .resume
     case .error, .filesCannotSync: return .showHelp
-    case .turnedOff: return .openSettings
     case .folderNotFound, .needsYou, .suspended, .checking, .throttled, .syncing, .idle,
       .notSetUp, .stopped:
       return nil
@@ -213,7 +212,6 @@ extension AppShellViewModel {
     case .paused: return words("sync_state_paused")
     case .suspended: return words("sync_state_suspended")
     case .notSetUp: return words("headline_welcome")
-    case .turnedOff: return words("sync_state_turned_off")
     case .stopped:
       guard cause == .startAtLoginIsOff else {
         return words("sync_state_stopped")

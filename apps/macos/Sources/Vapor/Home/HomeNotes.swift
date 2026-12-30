@@ -20,6 +20,7 @@ struct HomeNotes: View {
             identifier: AccessibilityID.Overview.configurationIssueReason)
         }
         RestartNote(viewModel: viewModel)
+        PauseNote(viewModel: viewModel)
         LoginItemNote(viewModel: viewModel)
         if let text = otherVolumeText {
           HomeNote(

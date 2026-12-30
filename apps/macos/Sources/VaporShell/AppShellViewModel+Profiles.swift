@@ -16,16 +16,15 @@ extension AppShellViewModel {
 
   /// What a place that is about one profile shows as its state.
   func shownState(of profile: SyncProfile) -> AppShellState {
-    guard profile.isEnabled else {
-      var off = state
-      if !state.hasConfigurationIssue, state.daemonIsReachable {
-        off.syncState = .turnedOff
-        off.cause = nil
-        off.profiles = []
-      }
-      return off
+    var shown = state.narrowed(to: profile.id)
+    // One that is off has no row, and an error of the whole install stays.
+    if !profile.isEnabled, shown.profiles.isEmpty, shown.daemonIsReachable,
+      !shown.hasConfigurationIssue, !shown.crashLoopPaused, shown.syncState != .error
+    {
+      shown.syncState = .paused
+      shown.cause = nil
     }
-    return state.narrowed(to: profile.id)
+    return shown
   }
 
   /// The profile that an action of Home is for: the one that it shows, and
@@ -63,8 +62,8 @@ extension AppShellViewModel {
       state.syncState == .checking ? "sync_state_checking_label" : "profile_switcher_unknown")
   }
 
-  /// What the app shows for a profile of the list. `nil` for a disabled
-  /// one, which the daemon does not run.
+  /// What the app shows for a profile of the list. `nil` for one that is off
+  /// in `vapor.json`, which the daemon does not run: it counts as paused.
   public func state(of profile: SyncProfile) -> ProfileState? {
     guard profile.isEnabled else {
       return nil
@@ -81,9 +80,15 @@ extension AppShellViewModel {
     return state?.syncState == .idle && state?.cause != .cloudIsAway
   }
 
-  /// The name of that state.
+  /// The name of that state. With no daemon nothing runs, so nothing is paused
+  /// either.
   public func stateText(of profile: SyncProfile) -> String {
-    state(of: profile).map(stateLabel(of:)) ?? localized("profile_disabled")
+    if let state = state(of: profile) {
+      return stateLabel(of: state)
+    }
+    return state.daemonIsReachable
+      ? localized("sync_state_paused_label")
+      : label(of: state.unnamedProfileState, blockedFiles: nil)
   }
 
   /// A read with no list says nothing about the profiles, so the last

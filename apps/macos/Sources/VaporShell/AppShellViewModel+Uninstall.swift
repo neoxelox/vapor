@@ -46,7 +46,7 @@ extension AppShellViewModel {
     case .success(let report) where report.code == nil:
       show(.asking(report))
     case .success(let report):
-      show(.refused(report.message ?? report.code ?? ""))
+      show(.refused(report.message?.asSubtitle ?? report.code ?? ""))
     case .failure(let error):
       show(.refused(localization.reason(for: error)))
     }
@@ -127,7 +127,7 @@ extension AppShellViewModel {
       goOn(hadLoginItem: hadLoginItem)
       show(
         report.code == VaporConstants.Uninstall.administratorCancelled
-          ? .idle : .refused(report.message ?? report.code ?? ""))
+          ? .idle : .refused(report.message?.asSubtitle ?? report.code ?? ""))
     case .failure(let error):
       // The command did not end with a report: a part can be gone.
       show(.partly(localization.reason(for: error)))

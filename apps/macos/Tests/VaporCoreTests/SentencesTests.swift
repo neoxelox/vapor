@@ -8,6 +8,8 @@ import Testing
   #expect(
     ["Nothing is deleted", "Is “Work” the right folder?", "It asks again. And again."].asParagraph()
       == "Nothing is deleted. Is “Work” the right folder? It asks again. And again.")
+  #expect(["Up to date", "It says “done.”"].asParagraph() == "Up to date. It says “done.”")
+  #expect(["Open “Work”", "It waits"].asParagraph() == "Open “Work”. It waits.")
   #expect(["The files stay", "Still"].asParagraph(separator: "\n") == "The files stay.\nStill.")
 }
 

@@ -51,6 +51,7 @@ pub mod git_index;
 pub mod git_objects;
 pub mod ipc_server;
 pub mod ipc_service;
+pub mod kept_pause;
 pub mod lane_pace;
 mod left_cloud_folders;
 pub(crate) mod local_hash;

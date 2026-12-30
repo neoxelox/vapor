@@ -293,7 +293,8 @@ struct InstallState: Equatable {
     }
     switch status.runState {
     case VaporConstants.RunState.unconfigured:
-      return (reading.everyProfileIsOff ? .turnedOff : .notSetUp, status.runReason, nil)
+      // The words of the daemon name a command, and Resume does the same.
+      return reading.everyProfileIsOff ? (.paused, nil, nil) : (.notSetUp, status.runReason, nil)
     default:
       // A profile that takes new settings has no row for a moment.
       return (.checking, status.runReason, nil)

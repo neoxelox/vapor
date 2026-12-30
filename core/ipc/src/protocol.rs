@@ -403,6 +403,11 @@ pub struct StatusResponse {
     /// Files that wait for their writer, across profiles.
     #[serde(default)]
     pub waiting_for_writer: WriterWait,
+    /// What the user paused is not saved, so it does not last over a
+    /// restart, or the pause of before could not be read, so every profile is
+    /// paused until they resume.
+    #[serde(default)]
+    pub pause_problem: Option<String>,
     /// Set when a restart-required key of `vapor.json` changed under the
     /// running daemon; names the keys and the command to run.
     #[serde(default)]

@@ -23,8 +23,6 @@ public enum ShellAction: String, CaseIterable, Codable, Sendable {
   case limits
   case trashSettings
   case renameProfile
-  /// A profile switched on or off.
-  case switchProfile
   case changeMode
   /// The folder on this device or in the cloud of a profile.
   case changeFolder
@@ -66,8 +64,6 @@ public enum ShellAction: String, CaseIterable, Codable, Sendable {
       return "action_failed_setting_format"
     case .renameProfile:
       return "action_failed_rename_profile_format"
-    case .switchProfile:
-      return "action_failed_switch_profile_format"
     case .changeMode:
       return "action_failed_change_mode_format"
     case .changeFolder:

@@ -145,6 +145,7 @@ extension AppShellViewModel {
     state.showStates(of: reading, copy: localization)
     state.scanIsRunning = status?.scanIsRunning ?? false
     state.restartRequired = status?.restartRequired
+    state.pauseProblem = status?.pauseProblem
     state.otherVolumeFolders = status?.otherVolumeFolders ?? .none
     state.filesStillWritten = status?.filesStillWritten ?? 0
     clearFailuresThatEnded(by: reading)
@@ -200,7 +201,11 @@ extension AppShellViewModel {
     if Self.shows(pause: true, of: profile, in: status) {
       clearFailure(of: .pause)
     }
-    if Self.shows(pause: false, of: profile, in: status) {
+    // The daemon has no row for a profile that Vapor did not switch on.
+    let isStillOff = (reading.profiles ?? profileSelection.profiles ?? []).contains {
+      !$0.isEnabled && (profile == nil || $0.id == profile)
+    }
+    if !isStillOff, Self.shows(pause: false, of: profile, in: status) {
       clearFailure(of: .resume)
     }
   }

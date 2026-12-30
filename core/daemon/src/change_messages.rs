@@ -58,6 +58,7 @@ impl Seen {
             run_reason,
             throttle_state,
             provider,
+            pause_problem,
             restart_required,
             blocked_files,
             profiles,
@@ -69,6 +70,8 @@ impl Seen {
             reconcile: _,
             mirror: _,
             waiting_for_writer: _,
+            // `settings` tells of a change of these.
+            profiles_with_no_row: _,
             // Its figures move with the load.
             throttle_reason: _,
             resources: _,
@@ -87,6 +90,7 @@ impl Seen {
             // Any other pace shows only next to work (`send_due`).
             *throttle_state == ThrottleState::Suspended,
             provider,
+            pause_problem,
             restart_required,
         )
             .hash(&mut state);

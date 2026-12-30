@@ -289,14 +289,10 @@ fn home_of_each_profile(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.shot("home-of-home")?;
 
     ctx.vapor_ok(&format!("profiles disable {}", HOME.0))?;
-    expect_home(ctx, HOME.0, "sync_state_turned_off_label")?;
-    ensure!(
-        ctx.app().lacks(OVERVIEW_PAUSE, Some(MAIN_WINDOW))
-            && ctx.app().lacks(OVERVIEW_RESUME, Some(MAIN_WINDOW)),
-        "a profile that is off has a pause"
-    );
+    expect_home(ctx, HOME.0, "sync_state_paused_label")?;
+    ctx.app().wait_for(OVERVIEW_RESUME, Some(MAIN_WINDOW))?;
     open_switcher(ctx)?;
-    wait_listed(ctx, HOME, "profile_disabled")?;
+    wait_listed(ctx, HOME, "sync_state_paused_label")?;
     ctx.shot("one-disabled")?;
     choose_profile(ctx, WORK)
 }

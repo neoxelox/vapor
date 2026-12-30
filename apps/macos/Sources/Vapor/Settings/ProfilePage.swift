@@ -45,14 +45,6 @@ struct ProfilePage: View {
           .disabled(changesProvider)
         ModeRows(viewModel: viewModel, profile: profile)
           .disabled(changesProvider)
-        SwitchRow(
-          title: viewModel.localized("profiles_settings_enabled"),
-          caption: profile.isEnabled
-            ? nil : viewModel.localized("profiles_settings_disabled_caption"),
-          captionID: AccessibilityID.Settings.profileDisabled,
-          identifier: AccessibilityID.Settings.profileEnabled, isOn: enabledBinding
-        )
-        .disabled(changesProvider)
       }
       RowGroup {
         Button(viewModel.localized("profiles_settings_remove"), role: .destructive) {
@@ -63,7 +55,7 @@ struct ProfilePage: View {
         ActionFailureNotice(
           viewModel: viewModel,
           actions: [
-            .renameProfile, .switchProfile, .changeMode, .changeFolder, .signOut, .removeProfile,
+            .renameProfile, .changeMode, .changeFolder, .signOut, .removeProfile,
           ],
           profile: profile.id)
       } footer: {
@@ -133,12 +125,6 @@ struct ProfilePage: View {
   private func name(of path: String?) -> String {
     path.map(AppShellViewModel.name(of:))
       ?? viewModel.localized("profiles_settings_folder_not_set")
-  }
-
-  private var enabledBinding: Binding<Bool> {
-    Binding(
-      get: { profile.isEnabled },
-      set: { viewModel.setEnabled($0, of: profile) })
   }
 
   private var provider: ProviderChoice? {

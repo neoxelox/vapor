@@ -331,10 +331,10 @@ func aYoungDayLeadsBackToTheWeek() async throws {
 @Test
 func theLimitNamesTheHigherOneForAMacThatNobodyUses() throws {
   let app = try AppFixture(vaporJSON: #"{"idleBoost": {"cpuPercent": 60}}"#)
-  #expect(app.viewModel.limitText(15) == "Up to 15%, 60% when you’re away")
-  #expect(app.viewModel.limitText(80) == "Up to 80%", "the other one is lower")
+  #expect(app.viewModel.limitText(15) == "Limit 15%, 60% when you’re away")
+  #expect(app.viewModel.limitText(80) == "Limit 80%", "the other one is lower")
   let off = try AppFixture(vaporJSON: #"{"idleBoost": {"enabled": false}}"#)
-  #expect(off.viewModel.limitText(15) == "Up to 15%")
+  #expect(off.viewModel.limitText(15) == "Limit 15%")
 }
 
 /// A profile that only takes files has no save, so its speed is the one from

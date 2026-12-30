@@ -19,7 +19,6 @@ func eachStateHasItsFace() {
     .syncing: .syncing,
     .idle: .inSync,
     .notSetUp: .needsYou,
-    .turnedOff: .notRunning,
     .stopped: .notRunning,
   ]
   #expect(Set(faces.keys) == Set(SyncSurfaceState.allCases))

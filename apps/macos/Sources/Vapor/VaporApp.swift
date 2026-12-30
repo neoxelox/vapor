@@ -126,8 +126,7 @@ struct VaporApp: App {
         Button(viewModel.localized("setup_add_profile")) { viewModel.openSetup() }
         // Home and the menu bar item pause the profile that they show.
         if profiles.count > 1 {
-          let states = viewModel.state.profiles
-          let isPaused = !states.isEmpty && states.allSatisfy(\.isPaused)
+          let isPaused = viewModel.everythingIsPaused
           Button(viewModel.localized(isPaused ? "menubar_resume_all" : "menubar_pause_all")) {
             if isPaused {
               viewModel.resumeSync()

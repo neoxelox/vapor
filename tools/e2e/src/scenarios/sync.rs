@@ -1983,7 +1983,9 @@ fn write_with_the_old_date_before_a_move(ctx: &mut Ctx) -> Result<(), Failure> {
     // From here on only the index can say that the content is another one.
     ctx.stop_daemon(first)?;
     fs::rename(home.local.join("lib"), home.local.join("other/lib"))?;
-    ctx.start_daemon()?;
+    // The pause lasts over the start.
+    ctx.start_daemon_in(&home, ctx.paths.daemon_kind, false)?;
+    ctx.cli().wait_run_state("paused", CONVERGE_TIMEOUT)?;
     ctx.cli().resume()?;
 
     let there = home.cloud.join("other/lib/package/index.js");

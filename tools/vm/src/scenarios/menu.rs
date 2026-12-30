@@ -77,10 +77,10 @@ pub fn scenarios() -> Vec<Scenario> {
         },
         Scenario {
             id: "V53",
-            name: "menu-turned-off",
-            proves: "with every profile switched off the menu says that sync is off because of the profile, with the reason of the daemon under the pointer, and offers no pause",
+            name: "menu-profile-off",
+            proves: "with every profile switched off in vapor.json the menu says that sync is paused, and its Resume switches the profile on",
             guest: GuestKind::Shared(Start::Profile),
-            run: turned_off,
+            run: profile_off_is_paused,
         },
         Scenario {
             id: "V54",
@@ -631,17 +631,15 @@ fn restart_from_help(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_run_state(ctx, "running")
 }
 
-fn turned_off(ctx: &mut Ctx) -> Result<(), Failure> {
+fn profile_off_is_paused(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_run_state(ctx, "running")?;
     ctx.vapor_ok(&format!("profiles disable {DEFAULT_PROFILE_ID}"))?;
     wait_run_state(ctx, "unconfigured")?;
-    let detail = ctx.copy.get("sync_state_turned_off_detail")?.to_string();
-    expect_status(ctx, "sync_state_turned_off_label", &detail, "turned-off")?;
-    expect_reason(ctx, &daemon_reason(ctx)?)?;
-    expect_disabled(ctx, MENU_PAUSE)?;
-    expect_no_item(ctx, MENU_RESUME)?;
-    expect_no_item(ctx, MENU_STATE_ACTION)?;
-    ctx.close_menu()
+    let detail = ctx.copy.get("sync_state_paused_detail")?.to_string();
+    expect_status(ctx, "sync_state_paused_label", &detail, "paused")?;
+    expect_no_item(ctx, MENU_PAUSE)?;
+    ctx.click_menu_item(MENU_RESUME)?;
+    wait_run_state(ctx, "running")
 }
 
 fn start_sync(ctx: &mut Ctx) -> Result<(), Failure> {

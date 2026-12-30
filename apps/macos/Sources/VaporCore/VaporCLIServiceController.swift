@@ -268,6 +268,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       queued: response.queued ?? 0,
       failed: response.failed ?? 0,
       restartRequired: response.restartRequired,
+      pauseProblem: response.pauseProblem,
       decisions: response.decisions ?? 0,
       runReason: runReason.isEmpty ? nil : runReason,
       reconcileState: response.reconcile?.state ?? "",
@@ -1024,6 +1025,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     let failed: UInt64?
     let decisions: UInt64?
     let restartRequired: String?
+    let pauseProblem: String?
     let reconcile: Reconcile?
     let waitingForWriter: WriterWait?
     let profiles: [ProfileResponse]?

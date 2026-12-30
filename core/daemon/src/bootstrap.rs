@@ -246,6 +246,8 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
     // deterministic single-threaded ticks.
     runtime.enable_transfer_workers();
     runtime.collect_statistics();
+    // Before the first tick, so nothing syncs against a pause.
+    runtime.keep_the_pause_in(&vapor_shared::runtime_paths::state_directory());
     runtime.set_config_problems(config_problems);
     runtime.watch_config(&config_path, config.clone(), loaded_stamp);
     runtime.share_user_activity(

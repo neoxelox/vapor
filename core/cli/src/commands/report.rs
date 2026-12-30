@@ -179,6 +179,16 @@ pub fn write_support_report(
         artifacts.push(config_name.to_string());
     }
 
+    // What the user paused: ids of profiles, and no path. One that nobody can
+    // read is no reason for no report, and the status says it too.
+    let pause_name = vapor_shared::constants::runtime::PAUSE_FILE_NAME;
+    let pause = vapor_dir
+        .join(vapor_shared::constants::runtime::STATE_DIRECTORY_NAME)
+        .join(pause_name);
+    if pause.is_file() && fs::copy(&pause, path.join(pause_name)).is_ok() {
+        artifacts.push(pause_name.to_string());
+    }
+
     // Daemon/CLI logs (written through the redacting logger).
     if logs_dir.is_dir() {
         let report_logs = path.join(vapor_shared::constants::runtime::LOGS_DIRECTORY_NAME);
@@ -405,6 +415,27 @@ mod tests {
         assert_eq!(parsed["daemonReachable"], serde_json::Value::Bool(false));
         assert_eq!(parsed["createdAtMs"], serde_json::json!(1_234));
         assert!(parsed["artifacts"].as_array().expect("array").len() >= 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pause_that_nobody_can_read_is_no_reason_for_no_report() {
+        use std::os::unix::fs::PermissionsExt;
+        let vapor_dir = TempDir::new().expect("vapor dir");
+        let output = TempDir::new().expect("output dir");
+        seed_vapor_dir(vapor_dir.path());
+        let state = vapor_dir.path().join("state");
+        fs::create_dir_all(&state).expect("state dir");
+        let pause = state.join("pause.json");
+        fs::write(&pause, "{\"all\":true,\"profiles\":[]}").expect("pause");
+        let made = |at| {
+            write_support_report(vapor_dir.path(), output.path(), None, at, Paths::Keep)
+                .expect("report collects")
+                .artifacts
+        };
+        assert!(made(1).contains(&"pause.json".to_string()));
+        fs::set_permissions(&pause, fs::Permissions::from_mode(0o000)).expect("closed");
+        assert!(!made(2).contains(&"pause.json".to_string()));
     }
 
     #[test]

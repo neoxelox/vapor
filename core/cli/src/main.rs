@@ -97,7 +97,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Pause syncing. Changes are still recorded and sync on resume.
+    /// Pause syncing until `vapor resume`, also over a restart of the daemon
+    /// and of the device. Changes are still recorded and sync on resume.
     Pause {
         /// Pause this profile only. Without it, every profile pauses.
         #[arg(long)]
