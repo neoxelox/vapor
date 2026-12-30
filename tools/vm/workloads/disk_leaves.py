@@ -51,16 +51,25 @@ def wait_for(what, deadline, check):
     raise SystemExit(f"FAIL: {what} within {deadline} s")
 
 
+def hdiutil(*arguments):
+    done = subprocess.run(["hdiutil", *arguments], capture_output=True, text=True)
+    if done.returncode != 0:
+        raise SystemExit(f"FAIL: hdiutil {arguments[0]}: {done.stderr.strip()}")
+    return done.stdout
+
+
 def attach(image, at):
-    out = subprocess.run(
-        ["hdiutil", "attach", "-nobrowse", "-noautoopen", "-mountpoint", at, image],
-        capture_output=True, text=True, check=True,
-    ).stdout
+    out = hdiutil("attach", "-nobrowse", "-noautoopen", "-mountpoint", at, image)
     return next(line.split()[0] for line in out.splitlines() if line.startswith("/dev/disk"))
 
 
 def detach(device):
-    subprocess.run(["hdiutil", "detach", "-quiet", device], check=True)
+    """Another program of macOS can hold a disk for a moment, a new one above all."""
+    for _ in range(10):
+        if subprocess.run(["hdiutil", "detach", "-quiet", device]).returncode == 0:
+            return
+        time.sleep(0.5)
+    hdiutil("detach", device)
 
 
 def run(side):
@@ -75,8 +84,7 @@ def run(side):
 
     scratch = tempfile.mkdtemp(prefix="disk-leaves-")
     image = os.path.join(scratch, "over-docs.dmg")
-    subprocess.run(["hdiutil", "create", "-quiet", "-size", "16m", "-fs", "APFS",
-                    "-volname", "overdocs", image], check=True)
+    hdiutil("create", "-size", "16m", "-fs", "APFS", "-volname", "overdocs", image)
     device = attach(image, covered)
     print(f"[{side}] a disk is mounted over {covered}")
     try:
@@ -93,6 +101,9 @@ def run(side):
         on_disk = [name for name in os.listdir(covered) if not name.startswith(".")]
         if on_disk:
             raise SystemExit(f"FAIL: the disk holds {on_disk}")
+    except SystemExit as failure:
+        print(failure)
+        raise
     finally:
         detach(device)
         shutil.rmtree(scratch, ignore_errors=True)

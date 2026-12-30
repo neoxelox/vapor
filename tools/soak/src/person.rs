@@ -35,6 +35,15 @@ pub struct Text {
 }
 
 impl Text {
+    #[cfg(test)]
+    pub fn for_a_test(label: &str, version: u64) -> Self {
+        Self {
+            label: label.to_string(),
+            version,
+            size: 200,
+        }
+    }
+
     pub fn bytes(&self, seed: u64) -> Vec<u8> {
         content_for(seed, &self.label, self.version, self.size)
     }
@@ -48,6 +57,8 @@ pub struct Paper {
     places: Vec<String>,
     /// What must be in it. Two after both devices saved it at the same time.
     texts: Vec<Text>,
+    /// What was in it before that.
+    earlier: Vec<Text>,
     /// The two devices worked on this file at the same time: each text must
     /// exist one time, wherever it is.
     any_place: bool,
@@ -336,6 +347,7 @@ impl Desk {
             Paper {
                 places: vec![path.to_string()],
                 texts,
+                earlier: Vec::new(),
                 any_place: false,
                 may_stay: None,
                 saved_while_it_moved: false,
@@ -462,6 +474,7 @@ impl Desk {
                                 self.left.remove(place);
                             }
                         }
+                        old.earlier.extend(old.texts.iter().cloned());
                         if old.any_place {
                             old.texts.retain(|there| Some(there) != met);
                             old.texts.push(text.clone());
@@ -818,6 +831,37 @@ pub fn old_texts(desk: &Desk, tree: &Tree, hash_of: &dyn Fn(&Text) -> String) ->
     papers
         .filter(|paper| old_text_at(paper, hash_of, there).is_some())
         .count()
+}
+
+/// Whether `copy` is a conflict copy, the same on both sides, that holds an earlier text
+/// of a file which has its newest text at its name there.
+pub fn is_a_copy_from_before(
+    desk: &Desk,
+    seed: u64,
+    trees: &[Tree; 2],
+    copy: &str,
+    hash_of: &dyn Fn(&[u8]) -> String,
+) -> bool {
+    let Some((stem, rest)) = copy.rsplit_once("~conflict-") else {
+        return false;
+    };
+    let extension = rest.rfind('.').map_or("", |dot| &rest[dot..]);
+    let name = compose_name(&format!("{stem}{extension}"));
+    let trees = trees.each_ref().map(|tree| -> BTreeMap<String, &String> {
+        let files = tree.iter();
+        files
+            .map(|(path, hash)| (compose_name(path), hash))
+            .collect()
+    });
+    let hold = |path: &str, text: &Text| {
+        let (path, hash) = (compose_name(path), hash_of(&text.bytes(seed)));
+        (trees.iter()).all(|tree| tree.get(&path).is_some_and(|there| **there == hash))
+    };
+    desk.papers.values().any(|paper| {
+        matches!(&paper.texts[..], [newest] if hold(&name, newest) && !hold(copy, newest))
+            && paper.places.iter().any(|place| compose_name(place) == name)
+            && paper.earlier.iter().any(|text| hold(copy, text))
+    })
 }
 
 fn violation(kind: &str, path: &str, detail: impl Into<String>) -> Violation {

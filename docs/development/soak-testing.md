@@ -376,6 +376,14 @@ the story and the log. A round with nothing else is not red, the report
 names the fault, and the exit code stays 0. So a new kind stands out. The
 rule goes when the fault is repaired.
 
+A change that shows some rounds later is red, with one exception: the
+conflict copy of an old version that Vapor had set aside. It is known
+there too when the daemon log names this very copy after the end of the
+round, when the copy is the same on both sides and holds an earlier text
+of the file, and when the file has its newest text at its name on both.
+The last line of a run says how many files were excused as known, in
+which rounds, and for which fault.
+
 **What the first release does not wait for.** One rule decides it: after
 the scan, each file that the person has is at its name with its newest
 text, on both sides. What is there next to it is counted, and the round

@@ -5405,7 +5405,8 @@ mod volume_tests {
     #[cfg(target_os = "macos")]
     mod in_a_guest {
         use super::*;
-        use std::process::Command;
+        use std::ffi::OsStr;
+        use vapor_virtual_mac::{detach_disk, hdiutil};
 
         /// A disk image attached over a folder, with a file on it,
         /// detached and removed on drop.
@@ -5420,29 +5421,19 @@ mod volume_tests {
             }
 
             fn with(image: &Path, at: &Path, filesystem: &str, size: &str) -> Self {
-                assert_eq!(
-                    vapor_virtual_mac::refusal(),
-                    None,
-                    "attaches disk images: runs in a virtual machine only"
-                );
-                let made = Command::new("hdiutil")
-                    .args(["create", "-quiet", "-size", size, "-fs", filesystem])
-                    .args(["-volname", "VAPORTEST"])
-                    .arg(image)
-                    .status()
-                    .expect("hdiutil");
-                assert!(made.success(), "hdiutil create");
-                let attached = Command::new("hdiutil")
-                    .args(["attach", "-nobrowse", "-noautoopen", "-mountpoint"])
-                    .arg(at)
-                    .arg(image)
-                    .output()
-                    .expect("hdiutil");
-                assert!(attached.status.success(), "hdiutil attach");
+                let make = ["create", "-size", size, "-fs", filesystem];
+                let make = make.into_iter().chain(["-volname", "VAPORTEST"]);
+                let make: Vec<&OsStr> = make.map(OsStr::new).chain([image.as_os_str()]).collect();
+                hdiutil(&make).expect("the image is made");
+                let attach = ["attach", "-nobrowse", "-noautoopen", "-mountpoint"];
+                let places = [at.as_os_str(), image.as_os_str()];
+                let attach: Vec<&OsStr> =
+                    attach.map(OsStr::new).into_iter().chain(places).collect();
+                let attached = hdiutil(&attach).expect("the disk is attached");
                 std::fs::write(at.join("of-the-disk.txt"), b"disk").expect("a file of the disk");
                 Self {
                     image: image.to_path_buf(),
-                    device: String::from_utf8_lossy(&attached.stdout)
+                    device: attached
                         .lines()
                         .filter_map(|line| line.split_whitespace().next())
                         .find(|word| word.starts_with("/dev/disk"))
@@ -5454,16 +5445,10 @@ mod volume_tests {
                 let Some(device) = self.device.take() else {
                     return;
                 };
-                let detached = Command::new("hdiutil")
-                    .args(["detach", "-quiet"])
-                    .arg(&device)
-                    .status()
-                    .is_ok_and(|status| status.success());
-                if !detached {
-                    let _ = Command::new("hdiutil")
-                        .args(["detach", "-quiet", "-force"])
-                        .arg(&device)
-                        .status();
+                let detached = detach_disk(&device);
+                // A second panic would end the program with no word about the first.
+                if !std::thread::panicking() {
+                    detached.expect("the disk is detached");
                 }
             }
         }

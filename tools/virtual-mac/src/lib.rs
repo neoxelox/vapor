@@ -4,7 +4,10 @@
 //! can be thrown away and the machine of a contributor cannot, so all of
 //! them ask here, and nothing sets the answer from outside.
 
+use std::ffi::OsStr;
+use std::process::Command;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 /// Why this machine is no virtual one, or `None` for a virtual Mac and
 /// for a Linux in a virtual machine, such as a GitHub-hosted runner.
@@ -41,7 +44,7 @@ fn judge_linux(container: Option<&str>, vm: Option<&str>) -> Option<String> {
 
 fn detected(kind: &str) -> Option<String> {
     // It exits with an error for `none`, so only its word counts.
-    let output = std::process::Command::new("systemd-detect-virt")
+    let output = Command::new("systemd-detect-virt")
         .arg(kind)
         .output()
         .ok()?;
@@ -66,6 +69,37 @@ pub fn refusal() -> Option<String> {
         judge(os, hypervisor.as_deref(), model.as_deref())
     };
     ANSWER.get_or_init(ask).clone()
+}
+
+/// Runs `hdiutil` one time, in a virtual Mac only, and gives what it printed.
+/// The error is the message of macOS.
+pub fn hdiutil(arguments: &[&OsStr]) -> Result<String, String> {
+    if let Some(reason) = refusal() {
+        return Err(format!("a disk image needs a virtual Mac, and {reason}"));
+    }
+    let done = Command::new("hdiutil")
+        .args(arguments)
+        .output()
+        .map_err(|error| format!("hdiutil did not start: {error}"))?;
+    if done.status.success() {
+        return Ok(String::from_utf8_lossy(&done.stdout).into_owned());
+    }
+    let said = String::from_utf8_lossy(&done.stderr);
+    Err(format!("hdiutil {arguments:?}: {}", said.trim()))
+}
+
+/// Detaches the disk `device`. Another program of macOS can hold a disk for a
+/// moment, a new one above all, so a refusal gets ten more tries in five
+/// seconds, the last one by force. Only a detach may be tried again: a refused
+/// attach can leave the disk there with no volume.
+pub fn detach_disk(device: &str) -> Result<(), String> {
+    for _ in 0..10 {
+        if hdiutil(&["detach".as_ref(), device.as_ref()]).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    hdiutil(&["detach".as_ref(), "-force".as_ref(), device.as_ref()]).map(drop)
 }
 
 /// `hypervisor` is `kern.hv_vmm_present`, which the kernel sets to 1
@@ -93,7 +127,7 @@ fn judge(os: &str, hypervisor: Option<&str>, model: Option<&str>) -> Option<Stri
 }
 
 fn sysctl(name: &str) -> Option<String> {
-    let output = std::process::Command::new("/usr/sbin/sysctl")
+    let output = Command::new("/usr/sbin/sysctl")
         .args(["-n", name])
         .output()
         .ok()?;
@@ -105,7 +139,16 @@ fn sysctl(name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{judge, judge_linux};
+    use super::{hdiutil, judge, judge_linux, refusal};
+
+    #[test]
+    fn a_machine_that_is_no_virtual_mac_runs_no_hdiutil() {
+        let Some(reason) = refusal() else {
+            return;
+        };
+        let said = hdiutil(&["info".as_ref()]).expect_err("refused");
+        assert!(said.contains(&reason), "{said}");
+    }
 
     #[test]
     fn only_a_virtual_mac_is_one() {

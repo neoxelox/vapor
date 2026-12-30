@@ -453,12 +453,23 @@ Vapor's trash off, such a file is gone at once.
          alpha.2. The test gives the rename to the cloud 6 seconds late and holds three
          requests: the upload until the rename is there, and then for 15 seconds its last
          question (about the folders `b` and `lib`) and each look for the name `b-h0`.
-         The smallest repair, tried on that day and not built: 11 lines at that one
-         place. The record of an upload stays at the old name when its file is there and
-         not at the new one. The file is safe then in each of 3 runs, in the renamed
-         folder (P-292). When the last question gets no answer either, the file is in
-         both folders. `finish_respelling` in `core/daemon/src/executor.rs` moves the
-         records of a folder in the same way and needs the same look (read, not run).
+         The smallest repair is not enough, and it is not built. It was tried on that
+         day: the record of an upload stays at the old name when its file is there and
+         not at the new one (11 lines at that place). Three orders, each forced with the
+         rename 6 seconds late:
+         - The new file has a new name, and the renamed folder stays. Without the repair
+           the file is lost. With it the file is in the renamed folder (P-292).
+         - The same, and the user removes the renamed folder 2 or 20 seconds later, as a
+           package tool does. The file is lost without the repair and with it.
+         - The new file has the name of an old one (P-330). It is lost without the repair
+           and with it.
+         In the last two the end is another one: the cloud object of the new file is in
+         the renamed folder, and Vapor takes that for a removal ("Cloud copy is gone and
+         the local copy is unchanged since the last sync"). The file is in the trash of
+         the device.
+         An idea for one rule for this order, P-292, and P-330, not tried: when a late
+         rename of this device moves a folder, a file that the user has in the new
+         folder does not follow it, and goes up again under its own name.
       3. 18081144, order 20567710. Only this device works. The user moves the folder
          `lib/b` to `src/h0`. The request goes out, its answer never comes, and the
          device sleeps. The user gives `src` the name `src-h1`. Vapor forgets the
@@ -2056,11 +2067,17 @@ Vapor's trash off, such a file is gone at once.
       asked whether a program has it open, and it moves along with the folder.
       `FileAside::end` (`core/daemon/src/files_aside.rs`) then finds the other
       folder at the old path, answers `End::Gone`, and Vapor forgets the file.
-      After a plain rename nothing is at the old path. The answer is
-      `End::Missing`, Vapor looks for 10 minutes, and no copy comes. So a test
-      can force it: a file waits, its folder changes names with another one, a
-      pass runs, and then a scan. Done when a forced rename at that moment
-      leaves no copy, for two files and for two folders, and a version that
+      A plain move of the folder is enough too, when a scan comes soon after it.
+      Seen on 2026-12-30 (seed 528166881920610, round 7, on a disk, `30ce9a8ac`):
+      the new texts of two files came down, this device moved their folder in
+      that moment, and a scan 90 seconds later made two copies. With no scan
+      Vapor looks at the old path for 10 minutes (`End::Missing`), and no copy
+      comes. So a test can force it: a file waits, its folder moves or changes
+      names with another one, a pass runs, and then a scan. The judge of the soak
+      excuses such a copy (`OLD_VERSION_MOVED` in
+      `tools/soak/src/driver/rounds.rs`); that rule goes with the repair. Done when
+      a forced rename at that moment leaves no copy, for two files, for two
+      folders, and for one folder that moves, and a version that
       was set aside before a real crash still becomes one. 2026-12-25.
 - [ ] P-250 (fault) Make no copy of a text that the other device had seen
       when it saved over it, in Google Drive. This device saves a file. The
@@ -2238,7 +2255,7 @@ Vapor's trash off, such a file is gone at once.
       follows the objects ("Renamed the local file instead of downloading a moved cloud
       object", from `lib/b/index.js` to `lib/b.old-h4/index.js`).
       Close to the second order of P-280, where the file is deleted in place of moved.
-      The forced order of P-280 ends here as soon as its repair keeps the file.
+      Repair it together with the second order of P-280 and P-330. The idea is in P-280.
       Seen in 1 of 1 785 458 new random programs, one of four writes gets no answer.
       The words: `247019135:247019135:8000:true4:all`.
       Done when a test holds that rename until the new files are up, and at the end
@@ -2456,6 +2473,36 @@ Vapor's trash off, such a file is gone at once.
       2026-12-30). Done when that test is green, and red without the repair, when an edited
       `old.md` stays, and when S375 has no marker and no check for a look that failed.
       2026-12-30.
+- [ ] P-412 (fault) Keep the name for a save in a folder that was moved right before a
+      crash. The user makes a folder, moves a file into it, and moves that folder into
+      another one. Vapor sends the move, the cloud makes it, and the daemon ends before
+      it has the answer: a crash, or a power cut. The user saves the file, before Vapor
+      starts again or in its first seconds.
+      What a user sees: the file has its old text, on both sides. The save is whole in a
+      conflict copy next to it. With Google Drive Vapor asks which of the two stays. No
+      text is lost.
+      Why: the index has no record of the moved folder yet. A move records no folder
+      that it makes. The next scan does. Without that record Vapor knows the folder
+      again only by its files, and the save changed one. So it gives the move up ("the
+      folder under the new name is no longer what the index describes",
+      `folder_is_still_the_renamed_one` in `core/daemon/src/executor.rs`) and goes file
+      by file. At the new path the index has no row, the cloud has the old text, and the
+      device has the save: two versions with nothing in common.
+      A folder that a scan recorded is safe. On a disk that does not tell its folders
+      apart, no folder is.
+      Seen in the soak of 2026-12-30 (`two-way-coding-crash`, seed 528166881920806, a
+      cloud folder on a disk, Linux, `30ce9a8ac`). Forced on that day on `main` and on
+      alpha.2, 36 orders on each, with the same end in each order: 24 have the save in a
+      copy, and the 12 with a recorded folder are right. One stop is enough.
+      The order for a test: the cloud makes the move and its answer waits, the daemon
+      stops with no further tick, the user saves the file, and the daemon starts.
+      Two ideas, not tried. A move records the folder that it makes, as an upload does
+      (`record_folder_ids`); today its answer names no folder. Or the row at the old
+      path and the record of the open move say that the cloud has the text of the last
+      sync there, so the save is a change on one side only.
+      Done when a forced test has the save under its name on both sides and no copy,
+      with Google Drive and with a cloud folder on a disk, and a text that another
+      device saved there in that time still gives two versions. 2026-12-30.
 
 ### A change comes late, waits, or goes file by file
 
