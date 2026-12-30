@@ -10914,9 +10914,24 @@ fn continue_plan_directory_delete(
                 .removed_again(&plan.local_path, intent.enqueued_at)
         })
         .flatten();
+    let below = work_under_a_deleted_folder(state_db, &plan.local_path, intent.id);
+    let (queued_below, waiting_downloads) = match below {
+        Ok(below) => below,
+        Err(error) => {
+            return PlanOutcome::Fail {
+                failure: RetryFailureKind::Transient,
+                message: format!("cannot inspect queued work under a deleted directory: {error}"),
+            };
+        }
+    };
     if subtree.is_empty() && !holds_hidden {
         if local_folder_present {
             return PlanOutcome::Noop("the folder is on this device again; nothing to delete");
+        }
+        // No list has a file that is in the trash. Its removal can still take it out again,
+        // when another device saved it in that moment.
+        if queued_below > 0 {
+            return folder_delete_wait(queued_below);
         }
         let id = plan
             .delete_only
@@ -10931,16 +10946,6 @@ fn continue_plan_directory_delete(
         // Nothing underneath: the provider removes the empty directory.
         return PlanOutcome::RemoteDelete(plan);
     }
-    let below = work_under_a_deleted_folder(state_db, &plan.local_path, intent.id);
-    let (queued_below, waiting_downloads) = match below {
-        Ok(below) => below,
-        Err(error) => {
-            return PlanOutcome::Fail {
-                failure: RetryFailureKind::Transient,
-                message: format!("cannot inspect queued work under a deleted directory: {error}"),
-            };
-        }
-    };
     if queued_below > 0 {
         return folder_delete_wait(queued_below);
     }
