@@ -92,7 +92,9 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   many orders. A red run goes on. Each red one comes out as a file of the
   `search-<machine>` artifact, with a line in the summary of the job. How to read
   one: `docs/development/runbook.md`. By hand (`workflow_dispatch`) it is no gate:
-  the large search between two releases starts this way. `prove.yml` calls it as a
+  the large search between two releases starts this way. With `programs` it searches
+  nothing, and compares these red programs with the last published release.
+  `prove.yml` calls it as a
   gate, and `./scripts/search.sh` has its size: 18 machines for 25 minutes, about
   300 000 programs with new seeds. Each red program then runs 2 000 times more, here
   and on the last published release, and the job `verdict` is red when a fault came

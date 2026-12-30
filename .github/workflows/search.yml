@@ -8,7 +8,8 @@ name: search
 # (docs/development/runbook.md, "A red run of the random work on Google Drive").
 # prove.yml calls it for each release. Its size is fixed then
 # (scripts/search.sh), each red program runs again here and on the last release,
-# and the job `verdict` is red when a fault came since then.
+# and the job `verdict` is red when a fault came since then. By hand, `programs` starts
+# the same comparison for the red programs of other searches, with no new search.
 on:
   workflow_call:
   workflow_dispatch:
@@ -53,6 +54,10 @@ on:
         description: "Count a file as lost also when it is in the trash of the device"
         type: boolean
         default: true
+      programs:
+        description: "Search nothing: compare these programs with the last release. Their words, with a space between. Only machines counts then: 2 or more, 4 programs for each"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -69,6 +74,8 @@ concurrency:
 env:
   CARGO_PROFILE_RELEASE_LTO: "off"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  VAPOR_SEARCH_PROGRAMS: ${{ inputs.programs }}
+  VAPOR_SEARCH_LIST_MACHINES: ${{ inputs.machines }}
 
 jobs:
   plan:
@@ -84,19 +91,19 @@ jobs:
     steps:
       # A called workflow has no inputs.
       - name: Checkout
-        if: inputs.minutes == ''
+        if: inputs.minutes == '' || inputs.programs != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - name: Plan the search of a release
         id: release
-        if: inputs.minutes == ''
+        if: inputs.minutes == '' || inputs.programs != ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           # A search by hand with no minutes is none of a release.
-          IS_BY_HAND: ${{ github.workflow == 'search' }}
+          IS_BY_HAND: ${{ github.workflow == 'search' && inputs.programs == '' }}
         run: |
           set -euo pipefail
           [[ "$IS_BY_HAND" == "false" ]] || { echo "minutes is no number" >&2; exit 1; }
@@ -132,6 +139,7 @@ jobs:
   search:
     name: search (${{ matrix.machine }})
     needs: plan
+    if: inputs.programs == ''
     runs-on: ubuntu-latest
     # The search and its build. A release searches for 25 minutes.
     timeout-minutes: ${{ inputs.minutes != '' && 345 || 60 }}
@@ -220,8 +228,9 @@ jobs:
 
   words:
     name: words
-    needs: search
-    if: ${{ inputs.minutes == '' }}
+    needs: [plan, search]
+    # A job that needs a skipped one is skipped too, unless it says when it runs.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (inputs.programs != '' || inputs.minutes == '' && needs.search.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -231,6 +240,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download the red runs
+        if: inputs.programs == ''
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: search-*
@@ -241,6 +251,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p found
           ./scripts/search.sh words found red-programs.txt | tee -a "$GITHUB_OUTPUT"
 
       - name: Upload the red programs
@@ -253,6 +264,7 @@ jobs:
   again:
     name: again (${{ matrix.side }}, ${{ matrix.machine }})
     needs: [plan, words]
+    if: ${{ !cancelled() && needs.words.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -314,7 +326,7 @@ jobs:
     name: verdict
     needs: again
     # Also when a machine before it failed: it says which one, and why it matters.
-    if: ${{ !cancelled() && inputs.minutes == '' }}
+    if: ${{ !cancelled() && (inputs.minutes == '' || inputs.programs != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
