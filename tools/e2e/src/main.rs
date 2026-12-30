@@ -70,6 +70,11 @@ enum Cmd {
         /// count so a loaded host does not read as a failure.
         #[arg(long)]
         jobs: Option<usize>,
+        /// For the scenarios that draw their steps (default: the same steps
+        /// each time for the whole suite, and other ones in each run that
+        /// names its scenarios). The run says its seed.
+        #[arg(long)]
+        seed: Option<u64>,
     },
     /// List scenarios with their needs.
     List {
@@ -166,9 +171,11 @@ fn main() -> ExitCode {
             daemon,
             json,
             jobs,
+            seed,
         } => {
             let options = RunOptions {
                 repo_root,
+                seed: seed.unwrap_or_else(|| runner::default_seed_for(&only)),
                 only,
                 keep,
                 skip_build,

@@ -5,9 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 
 use vapor_shared::constants;
+
+mod busy;
 
 use crate::host::Need;
 use crate::process::InTurn;
@@ -59,6 +61,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: a_pack_that_git_replaced_leaves_the_cloud,
         },
         Scenario {
+            id: "S350",
+            name: "random-work-of-git-keeps-each-copy-whole",
+            proves: "in three repositories with a submodule and a linked worktree each, random steps of git at one time, such as commits, rebases, merges, stashes, and `git gc`, while other files change and the daemon is stopped and killed: the copies are whole at each look and in the end the same, no conflict copy is made, no question is asked, Vapor writes nothing into a `.git` of this device, and the same steps outside of the synced folder give the same commits; in some runs that name it a second device gets everything, and its copies are whole at each look too",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: busy::run,
+        },
+        Scenario {
             id: "S334",
             name: "the-copy-of-a-repository-is-whole-at-each-moment",
             proves: "while five commits of fifteen files go up and come down on a second device, the copy in the cloud and the one of that device are repositories that `git fsck` takes at each look: no branch, reflog, or index is there before its objects",
@@ -81,6 +91,16 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: a_branch_waits_for_its_pack,
+        },
+        Scenario {
+            id: "S373",
+            name: "a-new-head-comes-before-its-old-branch-goes",
+            proves: "in a repository whose branches git packed, the user merges a branch and removes it: at each moment the copy is on a branch that is there",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::KnownGap(
+                "the list of branches that lost the old one goes up before the new `HEAD`",
+            ),
+            run: a_new_head_comes_before_the_branch_goes,
         },
         Scenario {
             id: "S337",
@@ -167,11 +187,27 @@ fn if_there<T>(look: std::io::Result<T>) -> std::io::Result<Option<T>> {
 struct Repository<'a> {
     folder: PathBuf,
     home: &'a Home,
+    /// The folder is the one in which git keeps a submodule, and it is asked with no
+    /// working files: in a copy they can be missing still.
+    is_of_a_submodule: bool,
 }
 
 impl<'a> Repository<'a> {
     fn at(home: &'a Home, folder: PathBuf) -> Self {
-        Self { folder, home }
+        Self {
+            folder,
+            home,
+            is_of_a_submodule: false,
+        }
+    }
+
+    /// The folder in which git keeps the submodule `name` of this repository.
+    fn submodule(&self, name: &str) -> Self {
+        Self {
+            folder: self.folder.join(".git/modules").join(name),
+            home: self.home,
+            is_of_a_submodule: true,
+        }
     }
 
     fn init(home: &'a Home, folder: PathBuf) -> Result<Self, Failure> {
@@ -186,6 +222,21 @@ impl<'a> Repository<'a> {
     }
 
     fn git_with(&self, variables: &[(&str, &str)], args: &[&str]) -> Result<String, Failure> {
+        let (status, said) = self.run(variables, args)?;
+        ensure!(
+            status.success(),
+            "git {args:?} in {} ended with {status}: {said}",
+            self.folder.display()
+        );
+        Ok(said)
+    }
+
+    /// Runs git and gives what it said, word for word.
+    fn run(
+        &self,
+        variables: &[(&str, &str)],
+        args: &[&str],
+    ) -> Result<(ExitStatus, String), Failure> {
         let mut command = Command::new("git");
         if let Some(user_home) = &self.home.user_home {
             pin_home(&mut command, user_home);
@@ -195,7 +246,7 @@ impl<'a> Repository<'a> {
                 command.env_remove(name);
             }
         }
-        let output = command
+        command
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_OPTIONAL_LOCKS", "0")
             // A folder that is no repository is not one of the checkout around it.
@@ -209,43 +260,59 @@ impl<'a> Repository<'a> {
             .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
             .args(["-c", "protocol.file.allow=always"])
             // No upkeep of git starts by itself and changes files later.
-            .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
-            .args(args)
-            .output_in_turn()?;
+            .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"]);
+        if self.is_of_a_submodule {
+            command.args(["--git-dir", ".", "--work-tree", "."]);
+        }
+        let output = command.args(args).output_in_turn()?;
         let said = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        ensure!(
-            output.status.success(),
-            "git {args:?} in {} ended with {}: {said}",
-            self.folder.display(),
-            output.status
-        );
-        Ok(said)
+        Ok((output.status, said))
     }
 
     /// Runs git and gives what it said, whatever its end.
     fn asked(&self, args: &[&str]) -> Result<(bool, String), Failure> {
-        Ok(match self.git(args) {
-            Ok(said) => (true, said),
-            Err(failure) => (false, failure.to_string()),
-        })
+        let (status, said) = self.run(&[], args)?;
+        Ok((status.success(), said))
     }
 
-    /// What git finds wrong with the repository; `None` for a whole one. The
-    /// files that Vapor is writing are not a part of it.
+    /// Whether the repository is there. Vapor sends its `HEAD` last.
+    fn is_there(&self) -> bool {
+        match self.is_of_a_submodule {
+            true => self.folder.join("HEAD").exists(),
+            false => self.folder.join(".git/HEAD").exists(),
+        }
+    }
+
+    /// What is damaged in the repository, in some lines; `None` for one that `git fsck` takes.
+    fn damage(&self) -> Result<Option<String>, Failure> {
+        let faults = self.faults()?;
+        Ok((!faults.is_empty()).then(|| faults[..faults.len().min(4)].join("; ")))
+    }
+
+    fn has_ref(&self, name: &str) -> Result<bool, Failure> {
+        Ok(self.asked(&["show-ref", "--verify", "--quiet", name])?.0)
+    }
+
+    /// The branch that `HEAD` names, when it is not there.
+    fn lost_branch(&self) -> Result<Option<String>, Failure> {
+        let (is_on_one, name) = self.asked(&["symbolic-ref", "--quiet", "HEAD"])?;
+        let name = name.trim();
+        Ok((is_on_one && !self.has_ref(name)?).then(|| name.to_string()))
+    }
+
+    /// What is wrong with the repository; `None` for a whole one. `git fsck` takes one that
+    /// lost its branch, so `HEAD` has to lead to a commit too.
     fn fault(&self) -> Result<Option<String>, Failure> {
-        let (_, said) = self.asked(&["fsck", "--connectivity-only", "--no-dangling"])?;
-        let is_a_fault = |line: &&str| {
-            ["error", "fatal", "missing", "broken"]
-                .iter()
-                .any(|word| line.contains(word))
-                && !line.contains(constants::provider::TEMP_FILE_PREFIX)
-                && !line.starts_with("git [")
-        };
-        Ok(said.lines().find(is_a_fault).map(str::to_string))
+        let damage = self.damage()?;
+        if damage.is_some() {
+            return Ok(damage);
+        }
+        let (is_one, said) = self.asked(&["rev-parse", "--verify", "HEAD^{commit}"])?;
+        Ok((!is_one).then(|| format!("HEAD leads to no commit: {}", said.trim())))
     }
 
     /// The commits of `ids` that no ref leads to.
@@ -284,7 +351,8 @@ impl<'a> Repository<'a> {
 
     /// Each file of `.git` with its bytes, by its path under `.git`. A file that
     /// Vapor writes, and an old version that it is about to remove, have a name of
-    /// Vapor and are no part of the repository.
+    /// Vapor and are no part of the repository. So has the tag of an object in the
+    /// cloud: git makes its objects read-only, and a move cannot tag the file itself.
     fn files(&self) -> Result<BTreeMap<String, Vec<u8>>, Failure> {
         let root = self.folder.join(".git");
         let mut files = BTreeMap::new();
@@ -298,8 +366,10 @@ impl<'a> Repository<'a> {
                 let entry = entry?;
                 let path = entry.path();
                 let name = entry.file_name();
-                let prefix = constants::provider::TEMP_FILE_PREFIX;
-                if name.to_string_lossy().starts_with(prefix) {
+                let name = name.to_string_lossy();
+                if name.starts_with(constants::provider::TEMP_FILE_PREFIX)
+                    || name.ends_with(constants::provider::OP_ID_SIDE_FILE_SUFFIX)
+                {
                     continue;
                 }
                 if path.is_dir() {
@@ -314,6 +384,42 @@ impl<'a> Repository<'a> {
             }
         }
         Ok(files)
+    }
+
+    /// What `git fsck` finds wrong, line by line. A rebase leaves commits that no branch
+    /// names, and that is no fault. Nor is a tag of Vapor next to an object, a file that
+    /// Vapor is writing, or the temporary file of a daemon that was killed, which stays in
+    /// the cloud for a day. And git keeps a list of commits, the commit graph, that can name
+    /// one which it threw away.
+    fn faults(&self) -> Result<Vec<String>, Failure> {
+        let (is_whole, said) = self.asked(&["fsck", "--full", "--strict", "--no-dangling"])?;
+        let is_of_vapor = |line: &str| {
+            line.split(['/', ' ', ':', '\'']).any(|name| {
+                name.ends_with(constants::provider::OP_ID_SIDE_FILE_SUFFIX)
+                    || name.starts_with(constants::provider::TEMP_FILE_PREFIX)
+            })
+        };
+        let thrown_away: Vec<&str> = (said.lines())
+            .filter_map(|line| {
+                line.strip_prefix("failed to parse commit ")?
+                    .strip_suffix(" from object database for commit-graph")
+            })
+            .collect();
+        let is_of_the_graph = |line: &str| {
+            thrown_away.iter().any(|id| {
+                line.ends_with(" from object database for commit-graph") && line.contains(id)
+                    || line == format!("error: Could not read {id}")
+            })
+        };
+        let is_a_fault =
+            |line: &&str| !line.trim().is_empty() && !is_of_vapor(line) && !is_of_the_graph(line);
+        let folder = self.folder.display().to_string();
+        let faults = said.lines().filter(is_a_fault);
+        let mut faults: Vec<String> = faults.map(|line| line.replace(&folder, "")).collect();
+        if !is_whole && said.trim().is_empty() {
+            faults.push("git fsck failed and said nothing".to_string());
+        }
+        Ok(faults)
     }
 
     /// Fails unless `copy` has each file of this `.git` and no other one,
@@ -339,8 +445,10 @@ impl<'a> Repository<'a> {
             too_many.is_empty(),
             "the copy of the repository has files that it must not have: {too_many:?}"
         );
-        let checked = copy.git(&["fsck", "--full", "--strict"])?;
-        ensure!(checked.is_empty(), "git fsck says of the copy: {checked}");
+        for (whose, repository) in [("the repository", self), ("the copy", copy)] {
+            let faults = repository.faults()?;
+            ensure!(faults.is_empty(), "git fsck says of {whose}: {faults:?}");
+        }
         for list in [
             ["for-each-ref"].as_slice(),
             &["log", "--walk-reflogs", "--all"],
@@ -721,20 +829,28 @@ fn second_device(ctx: &mut Ctx) -> Result<Home, Failure> {
 }
 
 /// Looks at the copies until they have the files of `here`. The first fault
-/// ends the look.
-fn whole_until_equal(here: &Repository, copies: &[&Repository]) -> Result<(), Failure> {
+/// ends the look. While a look runs, no daemon writes.
+fn whole_until_equal(
+    ctx: &mut Ctx,
+    here: &Repository,
+    copies: &[&Repository],
+) -> Result<(), Failure> {
     let deadline = std::time::Instant::now() + CONVERGE_TIMEOUT * 2;
     loop {
+        std::thread::sleep(crate::wait::POLL_INTERVAL);
+        ctx.hold_daemons()?;
         for copy in copies {
-            if copy.folder.join(".git/HEAD").exists()
+            if copy.is_there()
                 && let Some(fault) = copy.fault()?
             {
+                ctx.kill_daemons()?;
                 return Err(Failure::new(format!(
                     "for a moment {} was no whole repository: {fault}",
                     copy.folder.display()
                 )));
             }
         }
+        ctx.let_daemons_go()?;
         let files = here.files()?;
         let mut differ = Vec::new();
         for copy in copies {
@@ -764,10 +880,10 @@ fn the_copy_is_whole_at_each_moment(ctx: &mut Ctx) -> Result<(), Failure> {
     let kind = ctx.paths.daemon_kind;
     ctx.start_daemon()?;
     ctx.start_daemon_in(&second, kind, true)?;
-    whole_until_equal(&here, &[&copy, &on_second])?;
+    whole_until_equal(ctx, &here, &[&copy, &on_second])?;
     for round in 0..5 {
         here.commit_files(&format!("round-{round}"), 15)?;
-        whole_until_equal(&here, &[&copy, &on_second])?;
+        whole_until_equal(ctx, &here, &[&copy, &on_second])?;
     }
     Ok(())
 }
@@ -825,6 +941,59 @@ fn a_stop_in_a_commit_leaves_a_whole_copy(ctx: &mut Ctx) -> Result<(), Failure> 
     Ok(())
 }
 
+/// The branch that the user leaves and removes is only a line in `packed-refs`, as after a
+/// `git gc`. The copy still has the old `HEAD` when the new list of branches comes.
+fn a_new_head_comes_before_the_branch_goes(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    let (here, copy) = project_and_copy(&home)?;
+    ctx.start_daemon()?;
+    whole_until_equal(ctx, &here, &[&copy])?;
+    for name in ["one", "two", "three"] {
+        here.git(&["switch", "--quiet", "-c", name])?;
+        here.commit_files(name, 3)?;
+        here.git(&["pack-refs", "--all"])?;
+        whole_until_equal(ctx, &here, &[&copy])?;
+        // The usual end of the work on a branch.
+        here.git(&["switch", "--quiet", "main"])?;
+        here.git(&["merge", "--quiet", "--ff-only", name])?;
+        here.git(&["branch", "--quiet", "-d", name])?;
+        has_its_branch_until_equal(&here, &copy)?;
+        whole_until_equal(ctx, &here, &[&copy])?;
+    }
+    Ok(())
+}
+
+/// Reads the copy again and again until it has the `HEAD` of this device. A look with git takes
+/// longer than a branch can be away.
+fn has_its_branch_until_equal(here: &Repository, copy: &Repository) -> Result<(), Failure> {
+    let read =
+        |side: &Repository, name| std::fs::read_to_string(side.folder.join(".git").join(name));
+    let deadline = std::time::Instant::now() + CONVERGE_TIMEOUT;
+    let new = read(here, "HEAD")?;
+    loop {
+        let old = read(copy, "HEAD")?;
+        if old == new {
+            return Ok(());
+        }
+        let name = old.trim().trim_start_matches("ref: ");
+        let list = read(copy, "packed-refs")?;
+        let is_there = copy.folder.join(".git").join(name).exists()
+            || list
+                .lines()
+                .any(|line| line.split(' ').nth(1) == Some(name));
+        ensure!(
+            is_there || read(copy, "HEAD")? != old,
+            "`HEAD` of the copy names {name}, which is gone"
+        );
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "the new `HEAD` did not come"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 fn a_branch_waits_for_its_pack(ctx: &mut Ctx) -> Result<(), Failure> {
     let home = ctx.primary.clone();
     ctx.configure_scope(&home)?;
@@ -833,10 +1002,10 @@ fn a_branch_waits_for_its_pack(ctx: &mut Ctx) -> Result<(), Failure> {
     here.commit("photo")?;
     here.git(&["gc", "--quiet"])?;
     ctx.start_daemon()?;
-    whole_until_equal(&here, &[&copy])?;
+    whole_until_equal(ctx, &here, &[&copy])?;
     here.commit_files("after", 3)?;
     here.git(&["repack", "-a", "-d", "-f", "-q"])?;
-    whole_until_equal(&here, &[&copy])
+    whole_until_equal(ctx, &here, &[&copy])
 }
 
 /// A commit that another device made on the state of the copy, not sent yet.
@@ -1196,4 +1365,147 @@ fn an_object_stays_when_it_leaves_the_cloud(ctx: &mut Ctx) -> Result<(), Failure
     let fault = here.fault()?;
     ensure!(fault.is_none(), "git finds a fault here: {fault:?}");
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A repository with two commits, after `act` in it.
+    fn after(act: impl Fn(&Repository)) -> Option<String> {
+        let folder = tempfile::tempdir().expect("a folder");
+        let home = Home {
+            label: "test".to_string(),
+            dir: folder.path().join("vapor"),
+            local: folder.path().join("local"),
+            cloud: folder.path().join("cloud"),
+            user_home: Some(folder.path().to_path_buf()),
+            extra_env: BTreeMap::new(),
+            removed_env: Vec::new(),
+        };
+        let repository = Repository::init(&home, home.local.join("project")).expect("git");
+        for message in ["one", "two"] {
+            repository.commit_files(message, 2).expect("a commit");
+        }
+        act(&repository);
+        repository.fault().expect("git answers")
+    }
+
+    fn object(repository: &Repository, name: &str) -> PathBuf {
+        let id = repository.git(&["rev-parse", name]).expect("an object");
+        let (folder, file) = id.trim().split_at(2);
+        repository
+            .folder
+            .join(".git/objects")
+            .join(folder)
+            .join(file)
+    }
+
+    #[test]
+    fn a_look_finds_each_damage_of_a_repository() {
+        let gone = |path: PathBuf| fs::remove_file(path).expect("remove");
+        let file = "HEAD:src/two-0.txt";
+        type Act<'a> = &'a dyn Fn(&Repository);
+        let damages: [(&str, Act, &str); 9] = [
+            (
+                "a file has no content",
+                &|at| gone(object(at, file)),
+                "missing blob",
+            ),
+            (
+                "the newest commit is missing",
+                &|at| gone(object(at, "HEAD")),
+                "invalid",
+            ),
+            (
+                "only the index names the content",
+                &|at| {
+                    fs::write(at.folder.join("new.txt"), "new").expect("write");
+                    at.git(&["add", "new.txt"]).expect("add");
+                    gone(object(at, ":new.txt"));
+                },
+                "missing blob",
+            ),
+            (
+                "the content of a file is cut",
+                &|at| {
+                    let object = object(at, file);
+                    set_mode(&object, 0o644).expect("mode");
+                    fs::write(&object, "").expect("write");
+                },
+                "corrupt or missing",
+            ),
+            (
+                "a branch without its commit",
+                &|at| {
+                    let id = format!("{}\n", "1".repeat(40));
+                    fs::write(at.folder.join(".git/refs/heads/other"), id).expect("write");
+                },
+                "invalid",
+            ),
+            (
+                "the branch is lost",
+                &|at| gone(at.folder.join(".git/refs/heads/main")),
+                "No default references",
+            ),
+            (
+                "the branch is lost, and there is another one",
+                &|at| {
+                    at.git(&["branch", "other"]).expect("branch");
+                    gone(at.folder.join(".git/refs/heads/main"));
+                },
+                "HEAD leads to no commit",
+            ),
+            (
+                "no `HEAD`",
+                &|at| gone(at.folder.join(".git/HEAD")),
+                "not a git repository",
+            ),
+            (
+                "no `refs`",
+                &|at| fs::remove_dir_all(at.folder.join(".git/refs")).expect("remove"),
+                "not a git repository",
+            ),
+        ];
+        for (damage, act, word) in damages {
+            let said = after(act);
+            assert!(
+                said.as_ref().is_some_and(|said| said.contains(word)),
+                "{damage}: {said:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_look_finds_nothing_in_a_whole_repository() {
+        assert_eq!(after(|_| {}), None);
+        let with_files_of_vapor = after(|at| {
+            let object = object(at, "HEAD").display().to_string();
+            let folder = Path::new(&object).parent().expect("a folder");
+            let tag = format!("{object}{}", constants::provider::OP_ID_SIDE_FILE_SUFFIX);
+            fs::write(tag, "{}").expect("write");
+            let half = format!("{}7-1", constants::provider::TEMP_FILE_PREFIX);
+            fs::write(folder.join(half), "half").expect("write");
+        });
+        assert_eq!(with_files_of_vapor, None);
+        let with_an_old_commit_graph = after(|at| {
+            for args in [
+                &["commit-graph", "write", "--reachable"][..],
+                &["commit", "--quiet", "--amend", "-m", "another"],
+                &[
+                    "reflog",
+                    "expire",
+                    "--expire=now",
+                    "--expire-unreachable=now",
+                    "--all",
+                ],
+                &["prune", "--expire=now"],
+            ] {
+                at.git(args).expect("git");
+            }
+            let (_, said) = at.asked(&["fsck", "--full"]).expect("git");
+            assert!(said.contains("for commit-graph"), "{said}");
+        });
+        assert_eq!(with_an_old_commit_graph, None);
+    }
 }

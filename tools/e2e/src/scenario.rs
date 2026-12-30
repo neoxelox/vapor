@@ -14,7 +14,7 @@ use vapor_shared::constants;
 
 use crate::cli::Cli;
 use crate::cloud::CloudSide;
-use crate::daemon::{Daemon, DaemonKind};
+use crate::daemon::{Daemon, DaemonKind, Signal};
 use crate::db::StateDb;
 use crate::drive::DriveRun;
 use crate::host::{Host, Need};
@@ -94,6 +94,8 @@ pub struct RunPaths {
     pub vapord_bin: PathBuf,
     /// The daemon flavour scenarios start by default.
     pub daemon_kind: DaemonKind,
+    /// For a scenario that draws its steps. The same seed gives the same steps.
+    pub seed: u64,
 }
 
 pub struct Ctx {
@@ -110,6 +112,8 @@ pub struct Ctx {
     oracle_mode: OracleMode,
     oracle_options: OracleOptions,
     pub notes: Vec<String>,
+    /// Whether the scenario drew its steps with the seed of the run.
+    has_read_the_seed: bool,
     /// Resources (disk images) that must outlive the daemons and are
     /// released after the epilogue.
     keep_alive: Vec<Box<dyn std::any::Any>>,
@@ -142,6 +146,7 @@ impl Ctx {
                 compare_mode: cfg!(unix),
             },
             notes: Vec::new(),
+            has_read_the_seed: false,
             keep_alive: Vec::new(),
             drive: None,
             cloud_sides: BTreeMap::new(),
@@ -528,6 +533,44 @@ impl Ctx {
     /// Simulated crash.
     pub fn kill_daemon(&mut self, index: usize) -> Result<(), Failure> {
         self.daemons[index].kill().map(|_| ())
+    }
+
+    /// Holds each daemon that runs, so that a look sees one moment: a program that lists some
+    /// files and then reads others would miss what comes in between.
+    pub fn hold_daemons(&mut self) -> Result<(), Failure> {
+        self.signal_all(Signal::Stop)
+    }
+
+    pub fn let_daemons_go(&mut self) -> Result<(), Failure> {
+        self.signal_all(Signal::Cont)
+    }
+
+    fn signal_all(&mut self, signal: Signal) -> Result<(), Failure> {
+        let mut running = self.daemons.iter_mut().filter_map(|daemon| {
+            let runs = daemon.is_alive();
+            runs.then_some(daemon)
+        });
+        running.try_for_each(|daemon| daemon.signal(signal))
+    }
+
+    /// Kills each daemon that runs, held or not, so that nothing changes what a look found.
+    pub fn kill_daemons(&mut self) -> Result<(), Failure> {
+        for daemon in &mut self.daemons {
+            if daemon.is_alive() {
+                daemon.kill()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The seed for a scenario that draws its steps. When it fails, the run says the seed.
+    pub fn seed(&mut self) -> u64 {
+        self.has_read_the_seed = true;
+        self.paths.seed
+    }
+
+    pub fn seed_that_was_read(&self) -> Option<u64> {
+        self.has_read_the_seed.then_some(self.paths.seed)
     }
 
     // ----- waiting -----

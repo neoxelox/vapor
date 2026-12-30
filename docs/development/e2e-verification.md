@@ -163,6 +163,7 @@ Two obligations when Tier E2E applies:
 ./scripts/e2e.sh                       # build + every scenario the host can run
 ./scripts/e2e.sh --skip-build          # reuse target/debug binaries
 ./scripts/e2e.sh --only S16,S23        # a subset, by id or name
+./scripts/e2e.sh --only S350 --seed 7  # the random steps of a run that said this seed
 ./scripts/e2e.sh --keep                # preserve the sandboxes after a green run
 ./scripts/e2e.sh --json out.json       # write the report here (default: in the run root)
 ./scripts/e2e.sh --daemon vapord       # start the shipped vapord binary instead of `vapor run`
@@ -854,6 +855,8 @@ expected to fail until the named work lands (`docs/tasks/core.md`).
 | S334 | while five commits of fifteen files go up and come down on a second device, the copy in the cloud and the one of that device are repositories that `git fsck` takes at each look: no branch, reflog, or index is there before its objects |
 | S335 | the daemon is killed at the moment in which the cloud took no object of a commit yet, and could take everything else: the copy is a repository that `git fsck` takes, and a second device that gets that state can commit in it |
 | S336 | in the first sync of a repository with a large pack, and after a `git repack`, no branch is in the cloud before the pack that holds its objects |
+| S350 | in three repositories with a submodule and a linked worktree each, 450 random steps of git (150 in the whole suite), such as commits, rebases, merges, stashes, and `git gc`, while other files change and the daemon is stopped and killed: the copies are whole at each look and in the end the same, no conflict copy is made, no question is asked, Vapor writes nothing into a `.git` of this device, and the same steps outside of the synced folder give the same commits. a run that names it draws other steps and says its seed, and `--seed` repeats them; in a quarter of these a second device gets everything, and its copies are whole at each look too |
+| S373 | in a repository whose branches git packed, the user merges a branch and removes it: at each moment the copy is on a branch that is there |
 | S337 | another device sends a commit of the branch while `git rebase` runs here: Vapor writes nothing that git works with until the rebase ended, and the rebase ends with no error |
 | S345 | a rebase stops at a conflict on this device, and its files come to a second device; when this device ends the rebase, the second one follows and has the same `.git`, also when it was off from the open rebase until after its end and a commit on top: a copy of an open rebase holds nothing there |
 | S341 | after a `git gc` that left `.git/refs` with no file, and for a repository with no commit, git takes the copy as a repository |
