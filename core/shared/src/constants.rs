@@ -356,6 +356,15 @@ pub mod state {
         format!("{FILE_ASIDE_KEY_PREFIX}{:016x}", hash_of(aside))
     }
 
+    /// The git repositories whose state waits until this device and an old copy in the cloud
+    /// have one, one entry for each.
+    pub const REPOSITORY_KEY_PREFIX: &str = "repository.";
+
+    /// The key of the record of the git folder at `git`.
+    pub fn repository_key(git: &str) -> String {
+        format!("{REPOSITORY_KEY_PREFIX}{:016x}", hash_of(git))
+    }
+
     /// FNV-1a: stable across builds, with no dependency.
     fn hash_of(path: &str) -> u64 {
         path.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -1077,8 +1086,24 @@ pub mod intent {
     pub const STAGE_DOWNLOADING: &str = "downloading";
 }
 
-/// A git repository that Vapor reads itself.
+/// A git repository that Vapor reads itself, and one with an old copy in the cloud.
 pub mod repository {
+    /// The name of the other side for the commits that it alone names, when no device of Vapor
+    /// wrote them.
+    pub const UNKNOWN_DEVICE: &str = "cloud";
+    /// When a worker looks at both sides: after a change of one, and with none.
+    pub const LOOKS_AFTER_A_CHANGE_SECONDS: u64 = 5;
+    pub const LOOKS_AGAIN_SECONDS: u64 = 60;
+    /// How often a `HEAD` waits for the empty folders that git needs next to it.
+    pub const TRIES_FOR_A_FOLDER_AT_MOST: u32 = 3;
+    /// For how long the files of a repository go one by one, before a worker looks again
+    /// whether it can decide over them.
+    pub const GOES_FILE_BY_FILE_SECONDS: u64 = 600;
+    /// How often a ref that keeps a commit gets another name, when the cloud takes it under none.
+    pub const NAMES_FOR_A_REF_AT_MOST: usize = 3;
+    /// How long a commit that the cloud names can stay away with no download of an object in
+    /// the queue, before Vapor goes on without it.
+    pub const OBJECTS_COME_WITHIN_SECONDS: u64 = 120;
     /// What a look at a history reads at most: commits, bytes of one object, and how many
     /// changes of others make one.
     pub const COMMITS_READ_AT_MOST: usize = 10_000;

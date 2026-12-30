@@ -2675,6 +2675,34 @@ Vapor's trash off, such a file is gone at once.
       log, the log keeps its bound, and a daemon with a slow disk
       (`tools/e2e/src/slow_disk.rs`) goes on with its ticks. 2026-12-30.
 
+- [ ] P-395 (fault) Let one state of a git repository win as a whole when two devices of Vapor
+      changed it. Today each file of the `.git` goes for itself. So a branch or the index can get a
+      conflict copy, git refuses one in `refs/`, and `git status` in an editor is enough for one of
+      the index. Known gaps: S338 (both have a commit on one branch), S339 (six commits on two
+      devices that were off), and S340 (a branch on each device). Two more scenarios are written: a
+      second device with an old copy of a repository, and `git status` all the time next to the
+      commits of another device. The decision is in `core/daemon/src/repository_merge.rs` and
+      tested; only an old copy that another program left starts it
+      (`Work::decides_over_devices`). The wait for the user with its texts, the wait for a device
+      in the middle of its upload, and the one question for a repository exist too, outside of
+      `main`. What random orders found in that form, each time while somebody removes a project
+      and a commit of another device comes: (1) a new repository in the place of the old one got
+      the old index back, while its objects went; this is repaired; (2) a reflog that the other
+      device removed went up again; (3) a branch stayed in the cloud alone, although its commit
+      came down; the cause is not known. Three more orders are red on `main` too, each time
+      (`Step::ACommitMeetsAnother` in `runtime/tests/repository_orders.rs`, with the flag that says
+      who works): (4) `SlowOrFast, ACommitMeetsAnother(0, 2), RemoveTheProject(0, true),
+      Ticks(4, 1_000)`, false: the objects of a project that another device removed stay here;
+      (5) `ACommitMeetsAnother(3, 3), Gc(3, false), Restart(false)`, true, and (6)
+      `ACommitMeetsAnother(1, 3), Restart(false), Gc(1, false)`, true: a branch of another device
+      comes down before its commit, whose folder git throws away here. Done when these scenarios pass and some thousand random
+      orders are green, a third of them with a repository that waits. 2026-12-30.
+- [ ] P-398 (fault) Send the objects again that another device threw away and that this one still
+      names. A device removes a project while this one has work in it, and stops in the middle,
+      for example to sleep. This device sends its state again. Then the other one goes on and
+      removes the old objects from the cloud, and nobody sends them again: their rows say that
+      they were sent. The copy in the cloud is not whole then, and this device keeps everything.
+      After P-395, which makes that order possible. 2026-12-30.
 - [ ] P-384 (fault) Send no half-written file from a queue that is slow. An upload
       can wait in the queue for a while, as in a first sync. The order:
       1. A file is quiet, and its upload goes into the queue.

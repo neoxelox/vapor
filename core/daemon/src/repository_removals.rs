@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use crate::event_intents::PendingIntentKind;
 use crate::git_at_work::{Asker, git_dir_of, small_file};
-use crate::repository_order::{is_an_object, is_of_a_repository};
+use crate::repository_order::{is_a_head, is_an_object, is_of_a_repository};
 use crate::state_db::{DurableStateDb, StateDbError};
 
 /// Whether something of a `.git` that left the cloud goes here too.
@@ -105,10 +105,10 @@ pub(crate) fn is_a_folder_that_git_needs(path: &Path) -> bool {
 
 /// The folders that git needs next to the `HEAD` at `path`.
 pub(crate) fn folders_next_to(path: &Path) -> Option<[PathBuf; 2]> {
-    let is_a_head = path.file_name() == Some(OsStr::new("HEAD"));
-    let git_dir = git_dir_of(path).filter(|_| is_a_head)?;
-    // A linked worktree has none of its own, and a reflog has the name too.
-    let is_its_own = path.parent() == Some(&git_dir) && !git_dir.join("commondir").exists();
+    let git_dir = path.parent().filter(|_| is_a_head(path))?;
+    // A linked worktree has none of its own.
+    let of_a_worktree = git_dir.parent().and_then(Path::file_name) == Some(OsStr::new("worktrees"));
+    let is_its_own = !of_a_worktree && !git_dir.join("commondir").exists();
     is_its_own.then(|| ["objects", "refs"].map(|name| git_dir.join(name)))
 }
 
@@ -395,7 +395,20 @@ mod tests {
         fs::write(git.join("worktrees/one/commondir"), "../..").expect("write");
         let two = Some(["objects", "refs"].map(|name| git.join(name)));
         assert_eq!(folders_next_to(&git.join("HEAD")), two);
-        for other in ["index", "logs/HEAD", "worktrees/one/HEAD"] {
+        // Its `HEAD` is still to come.
+        let of_a_submodule =
+            Some(["objects", "refs"].map(|name| git.join("modules/lib").join(name)));
+        assert_eq!(
+            folders_next_to(&git.join("modules/lib/HEAD")),
+            of_a_submodule
+        );
+        for other in [
+            "index",
+            "logs/HEAD",
+            "worktrees/one/HEAD",
+            "worktrees/new/HEAD",
+            "refs/remotes/origin/HEAD",
+        ] {
             assert_eq!(folders_next_to(&git.join(other)), None, "{other}");
         }
         assert_eq!(folders_next_to(&temp.path().join("app/HEAD")), None);

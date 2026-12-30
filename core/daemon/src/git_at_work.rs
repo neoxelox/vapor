@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use vapor_shared::constants::engine;
@@ -514,6 +515,107 @@ fn name_of(branch: &Path) -> Vec<u8> {
     names.join("/").into_bytes()
 }
 
+/// The locks that this process holds now. Each other lock of Vapor is one that a
+/// killed daemon left.
+static HELD_NOW: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The files whose locks each command takes that changes the state.
+const LOCKED_BY_A_COMMAND: [&str; 3] = ["index.lock", "HEAD.lock", "packed-refs.lock"];
+
+/// The locks that keep git out of a repository and of its linked worktrees while a
+/// worker puts another state in its place.
+pub(crate) struct GitLocks(Vec<PathBuf>);
+
+impl GitLocks {
+    /// `AlreadyExists` when a git command holds one of them.
+    pub(crate) fn take(git_dir: &Path) -> std::io::Result<Self> {
+        let mut held = Self(Vec::new());
+        let worktrees = std::fs::read_dir(git_dir.join("worktrees"));
+        let worktrees = worktrees.into_iter().flatten().flatten();
+        let folders = std::iter::once(git_dir.to_path_buf()).chain(worktrees.map(|one| one.path()));
+        for folder in folders.filter(|folder| folder.join("HEAD").is_file()) {
+            for name in LOCKED_BY_A_COMMAND {
+                let lock = folder.join(name);
+                remove_a_lock_that_stayed(&lock);
+                make_a_lock(git_dir, &lock)?;
+                held.0.push(lock);
+            }
+        }
+        Ok(held)
+    }
+}
+
+/// The end of the process, for a test.
+#[cfg(test)]
+pub(crate) fn forget_what_is_held(git_dir: &Path) {
+    let mut held = HELD_NOW.lock().unwrap_or_else(PoisonError::into_inner);
+    held.retain(|lock| !lock.starts_with(git_dir));
+}
+
+/// Removes the locks that a run in `git_dir` left which was killed.
+pub(crate) fn remove_the_locks_that_stayed_in(git_dir: &Path) {
+    let worktrees = std::fs::read_dir(git_dir.join("worktrees"));
+    let worktrees = worktrees.into_iter().flatten().flatten();
+    let folders = std::iter::once(git_dir.to_path_buf()).chain(worktrees.map(|one| one.path()));
+    let mut of_refs = Vec::new();
+    for folder in folders {
+        for name in LOCKED_BY_A_COMMAND {
+            remove_a_lock_that_stayed(&folder.join(name));
+        }
+        of_refs.push(folder.join("refs"));
+    }
+    while let Some(folder) = of_refs.pop() {
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            match entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                true => of_refs.push(entry.path()),
+                false => drop(remove_a_lock_that_stayed(&entry.path())),
+            }
+        }
+    }
+}
+
+/// Waits until this process holds no lock in `git_dir`, for `at_most`.
+pub(crate) fn wait_for_the_locks_of(git_dir: &Path, at_most: Duration) {
+    let ends = std::time::Instant::now() + at_most;
+    let is_held = || {
+        let held = HELD_NOW.lock().unwrap_or_else(PoisonError::into_inner);
+        held.iter().any(|lock| lock.starts_with(git_dir))
+    };
+    while is_held() && std::time::Instant::now() < ends {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+impl Drop for GitLocks {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|lock| give_back(lock));
+    }
+}
+
+/// Makes `lock` with the content that says whose it is. The content comes before the name.
+/// A lock with no content would count as one of git after a kill, and git would refuse the
+/// branch until the user removes it.
+fn make_a_lock(git_dir: &Path, lock: &Path) -> std::io::Result<()> {
+    static NUMBER: AtomicU64 = AtomicU64::new(0);
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+    let staged = git_dir.join(format!("{TEMP_FILE_PREFIX}lock-{number}"));
+    std::fs::write(&staged, OWN_LOCK)?;
+    // Another thread that looks at the lock has to know at once that it is held.
+    let mut held = HELD_NOW.lock().unwrap_or_else(PoisonError::into_inner);
+    let made = vapor_platform::fs_ops::noclobber_rename_on_this_device(&staged, lock);
+    match &made {
+        Ok(()) => held.push(lock.to_path_buf()),
+        Err(_) => drop(std::fs::remove_file(&staged)),
+    }
+    made
+}
+
+fn give_back(lock: &Path) {
+    let mut held = HELD_NOW.lock().unwrap_or_else(PoisonError::into_inner);
+    let _ = std::fs::remove_file(lock);
+    held.retain(|one| one != lock);
+}
+
 impl RefLock {
     /// `Ok(None)` for a path that is no ref, or whose folder is not here yet.
     /// `AlreadyExists` when git holds the lock.
@@ -524,29 +626,19 @@ impl RefLock {
         let Some(git_dir) = git_dir_of(path) else {
             return Ok(None);
         };
-        // The content comes before the name. A lock with no content would count as one of
-        // git after a kill, and git would refuse the branch until the user removes it.
-        static NUMBER: AtomicU64 = AtomicU64::new(0);
-        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
-        let staged = git_dir.join(format!("{TEMP_FILE_PREFIX}lock-{number}"));
-        std::fs::write(&staged, OWN_LOCK)?;
         let lock = lock_of(path);
-        match vapor_platform::fs_ops::noclobber_rename_on_this_device(&staged, &lock) {
+        remove_a_lock_that_stayed(&lock);
+        match make_a_lock(&git_dir, &lock) {
             Ok(()) => Ok(Some(Self(lock))),
-            Err(error) => {
-                let _ = std::fs::remove_file(&staged);
-                match error.kind() {
-                    std::io::ErrorKind::NotFound => Ok(None),
-                    _ => Err(error),
-                }
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
         }
     }
 }
 
 impl Drop for RefLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        give_back(&self.0);
     }
 }
 
@@ -573,23 +665,23 @@ fn lock_against(path: &Path, git_dir: &Path) -> Option<PathBuf> {
     is_held.then_some(own).or_else(|| lock_in(git_dir))
 }
 
-/// Removes the lock of a ref that a daemon left which ended while it held it. Only the tick
-/// thread takes such a lock, and it asks here only when it holds none.
+/// Removes a lock of Vapor that a daemon left which ended while it held it.
 pub(crate) fn remove_a_lock_that_stayed(lock: &Path) -> bool {
     let size = OWN_LOCK.len() as u64;
-    is_a_ref(&lock.with_extension(""))
-        && small_file(lock, size..=size).is_some_and(|content| content == OWN_LOCK)
-        && std::fs::remove_file(lock).is_ok()
+    let is_own = || small_file(lock, size..=size).is_some_and(|content| content == OWN_LOCK);
+    if !is_a_lock(lock) || !is_own() {
+        return false;
+    }
+    let held = HELD_NOW.lock().unwrap_or_else(PoisonError::into_inner);
+    !held.iter().any(|one| one == lock) && is_own() && std::fs::remove_file(lock).is_ok()
 }
-
-/// The files whose locks each command takes that changes the state.
-const LOCKED_BY_A_COMMAND: [&str; 3] = ["index.lock", "HEAD.lock", "packed-refs.lock"];
 
 /// The lock of a command that works on the whole of `git_dir`.
 fn lock_in(git_dir: &Path) -> Option<PathBuf> {
     LOCKED_BY_A_COMMAND
         .map(|name| git_dir.join(name))
         .into_iter()
+        .filter(|lock| !remove_a_lock_that_stayed(lock))
         .find(|lock| lock.symlink_metadata().is_ok())
 }
 
@@ -633,7 +725,7 @@ fn a_lock_is_below(folder: &Path) -> bool {
             let path = entry.path();
             match entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 true => a_lock_is_below(&path),
-                false => is_the_lock_of_a_ref(&path),
+                false => is_the_lock_of_a_ref(&path) && !remove_a_lock_that_stayed(&path),
             }
         })
 }
@@ -1275,6 +1367,9 @@ mod tests {
             let lock = lock_of(&device.at(name));
             std::mem::forget(RefLock::take(&device.at(name)).expect("take"));
             assert!(lock.is_file(), "{name}");
+            let mut held = HELD_NOW.lock().expect("the list");
+            held.retain(|one| *one != lock);
+            drop(held);
             assert!(remove_a_lock_that_stayed(&lock), "{name}");
         }
     }
@@ -1343,6 +1438,10 @@ mod tests {
 
         // The daemon was killed while it held one, and git has one.
         std::mem::forget(RefLock::take(&main).expect("take"));
+        HELD_NOW
+            .lock()
+            .expect("the list")
+            .retain(|held| *held != lock);
         assert_eq!(device.at_work("refs/heads/main"), None);
         assert!(!lock.exists());
         fs::write(&lock, "3f3c943a586866ec97152cee049cf6cc").expect("git takes it");

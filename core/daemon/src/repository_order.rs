@@ -217,6 +217,12 @@ fn in_a_repository(path: &Path) -> Option<(PathBuf, Part)> {
     ))
 }
 
+/// Whether the file at `path` is the `HEAD` of a repository, of a submodule, or of a linked
+/// worktree, by the names alone.
+pub(crate) fn is_a_head(path: &Path) -> bool {
+    in_a_repository(path).is_some_and(|(_, part)| part == Part::Head)
+}
+
 /// Whether the file or folder at `path` is a `.git`, or is in one.
 pub(crate) fn is_of_a_repository(path: &Path) -> bool {
     path.iter().any(|name| name.eq_ignore_ascii_case(".git"))
@@ -331,7 +337,7 @@ impl Work {
 }
 
 /// All the kinds of work with a file, those that bring one first.
-const KINDS: [PendingIntentKind; 6] = [
+pub(crate) const KINDS: [PendingIntentKind; 6] = [
     PendingIntentKind::Upload,
     PendingIntentKind::Rename,
     PendingIntentKind::CompareContent,
@@ -589,9 +595,7 @@ impl Waits {
         }
         let is_old = who == Who::Name && age(intent.enqueued_at).is_some_and(|age| age > LONGEST);
         let key = (git_folder, work.comes_down, who);
-        let is_apart = |file: &Path, path: &Path| {
-            who == Who::Name && work.comes_down && waits_apart(file, path)
-        };
+        let is_apart = |file: &Path, path: &Path| who == Who::Name && waits_apart(file, path);
         if let Some(wait) = self.by_repository.get_mut(&key)
             && now < wait.until
             && wait.holds_since <= intent.enqueued_at

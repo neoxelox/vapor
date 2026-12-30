@@ -2439,6 +2439,7 @@ impl DaemonRuntime {
         self.apply_resolved_decisions(now)?;
         self.settle_equal_twins(now)?;
         self.sync_conflict_decisions(now)?;
+        self.tend_repositories(now)?;
         if let Some(side) = self.one_way_question_owed {
             self.ask_for_the_mirror_again(side, now);
         }
@@ -4571,6 +4572,59 @@ impl DaemonRuntime {
             .is_none_or(|filter| filter.may_touch(&a_file_in_it, PendingIntentKind::Upload))
     }
 
+    /// The git repositories of which the cloud has an old copy: looks at both sides, and makes
+    /// one state the one of both.
+    fn tend_repositories(&mut self, now: SystemTime) -> Result<(), DaemonRuntimeError> {
+        use crate::repositories::{Around, Event};
+        if self.staged_executor.repositories.is_idle() {
+            return Ok(());
+        }
+        let Some(local_root) = self.sync_scope.local_root.clone() else {
+            return Ok(());
+        };
+        let may_work = self.cloud_root_ready
+            && self.sync_scope.sync_mode == vapor_shared::SyncMode::TwoWay
+            && !self.admits_no_work()
+            && !self.waits_for_a_root()
+            && !self.sign_in_hold
+            && self.app.snapshot().throttle_state != vapor_shared::ThrottleState::Suspended;
+        let filter = self.path_filter.clone();
+        let is_ignored = |path: &Path| match &filter {
+            Some(filter) if filter.should_ignore(path) => Some(true),
+            Some(filter) if !filter.may_start(path, PendingIntentKind::Upload) => None,
+            _ => Some(false),
+        };
+        let around = Around {
+            is_ignored: &is_ignored,
+            local_root: &local_root,
+            provider: &self.app.provider_arc(),
+            mode: &self.provider_call_mode,
+            algorithm: self.app.provider().content_hash_algorithm(),
+            device_id: &self.device_id,
+            trash: self.trash.as_ref(),
+            may_work,
+            now,
+        };
+        let repositories = &mut self.staged_executor.repositories;
+        for event in repositories.tick(&mut self.state_db, &around)? {
+            match event {
+                Event::FileByFile(git) => logging::info(
+                    "Another device changed a git repository too, so its files go one by one",
+                    &[("path", git.display().to_string())],
+                ),
+                Event::Passed(git) => logging::info(
+                    "One state of a git repository goes to both sides",
+                    &[("path", git.display().to_string())],
+                ),
+                Event::Gone(git) => logging::info(
+                    "A git repository that waited is not on both sides any more",
+                    &[("path", git.display().to_string())],
+                ),
+            }
+        }
+        Ok(())
+    }
+
     /// The conflict over `original` as the adopted local folder has it,
     /// with the question about it. The root is looked at after both were
     /// read, so a disk that left before or during that is an error, never
@@ -5437,6 +5491,8 @@ impl DaemonRuntime {
             decision_rounds: 0,
             reconcile_boost_until_inst: None,
         };
+        runtime.staged_executor.repositories =
+            crate::repositories::Repositories::load(&runtime.state_db, now)?;
         if cloud_root_is_another_folder {
             runtime.forget_the_outage()?;
         }
@@ -39198,8 +39254,8 @@ mod tests {
         }
         let there = fixture.cloud_root.join("app");
         assert!(fixture.tick_until(1_000, |_| there.join(".git/HEAD").is_file()));
+        assert!(there.join(".git/refs").is_dir(), "it comes before `HEAD`");
         (0..60).for_each(|_| drop(fixture.tick(1_000)));
-        assert!(there.join(".git/refs").is_dir(), "git needs it there");
 
         std::fs::remove_dir_all(&there).expect("somebody removes it");
         let mut fixture = fixture.restarted(|provider| Box::new(provider));
@@ -39216,6 +39272,239 @@ mod tests {
             "a rest stays here: {:?}",
             files_and_folders_in(&here)
         );
+    }
+
+    /// Somebody else put a branch into the cloud whose commit is nowhere. git fails over it, so
+    /// it does not come here, and nothing waits for it for ever.
+    #[test]
+    fn a_branch_with_a_commit_that_nobody_has_stays_in_the_cloud() {
+        use crate::repository_work::tests::id;
+        let mut fixture = BidirectionalFixture::new();
+        fixture.converge(10);
+        for folder in ["app/.git/objects", "app/.git/refs/heads"] {
+            std::fs::create_dir_all(fixture.watch_root.join(folder)).expect("folder");
+        }
+        let git = fixture.watch_root.join("app/.git");
+        crate::git_objects::for_tests::write_commit(&git, &id('a'), &[]);
+        let there = fixture.cloud_root.join("app/.git");
+        fixture.write_local("app/.git/HEAD", b"ref: refs/heads/main");
+        fixture.write_local("app/.git/refs/heads/main", id('a').as_bytes());
+        assert!(fixture.tick_until(1_000, |_| there.join("HEAD").is_file()));
+        (0..30).for_each(|_| drop(fixture.tick(1_000)));
+        for (name, commit) in [("new", 'a'), ("gone", 'e')] {
+            std::fs::write(there.join("refs/heads").join(name), id(commit)).expect("write");
+        }
+        let mut fixture = fixture.restarted(|provider| Box::new(provider));
+        let least = vapor_shared::constants::repository::OBJECTS_COME_WITHIN_SECONDS;
+        (0..3 * least).for_each(|_| drop(fixture.tick(1_000)));
+        let branches = git.join("refs/heads");
+        assert!(branches.join("new").is_file());
+        assert!(!branches.join("gone").exists());
+        assert!(there.join("refs/heads/gone").is_file());
+        let queued = fixture.runtime.state_db().list_queue_intents(4);
+        assert_eq!(queued.expect("the queue"), []);
+    }
+
+    /// The old copy of a branch is no commit of the line here, because the user amended it. So it
+    /// gets a ref first. The other files of the repository wait for that ref, and it does not
+    /// wait for them.
+    #[test]
+    fn a_ref_that_keeps_a_commit_waits_for_no_file_of_its_repository() {
+        use crate::git_index::for_tests::index_with;
+        use crate::git_objects::for_tests::{write_commit, write_tree};
+        use crate::repository_work::tests::{id, reflog};
+        let mut fixture = BidirectionalFixture::new();
+        fixture.converge(10);
+        for folder in ["app/.git/objects", "app/.git/refs/heads", "app/.git/logs"] {
+            std::fs::create_dir_all(fixture.watch_root.join(folder)).expect("folder");
+        }
+        let git = fixture.watch_root.join("app/.git");
+        let content = id('1');
+        write_tree(&git, &id('9'), &[(0o100_644, "a.txt", &content)]);
+        for (commit, parents) in [('a', vec![]), ('b', vec![id('a')]), ('d', vec![id('a')])] {
+            write_commit(&git, &id(commit), &parents);
+        }
+        let index = |version| index_with(version, &[(0o100_644, "a.txt", '1', 0)], None);
+        let branch = |commit| format!("{}\n", id(commit));
+        let there = fixture.cloud_root.join("app/.git");
+        fixture.write_local("app/.git/HEAD", b"ref: refs/heads/main\n");
+        fixture.write_local("app/.git/index", &index(2));
+        fixture.write_local("app/.git/refs/heads/main", branch('a').as_bytes());
+        fixture.write_local("app/.git/logs/HEAD", reflog("a").as_bytes());
+        assert!(fixture.tick_until(1_000, |_| there.join("HEAD").is_file()));
+        (0..30).for_each(|_| drop(fixture.tick(1_000)));
+
+        std::fs::write(there.join("refs/heads/topic"), branch('b')).expect("the old copy");
+        let mut fixture = fixture.restarted(|provider| Box::new(provider));
+        fixture.write_local("app/.git/refs/heads/topic", branch('d').as_bytes());
+        fixture.write_local("app/.git/index", &index(3));
+        fixture.write_local("app/.git/logs/HEAD", reflog("ad").as_bytes());
+        (0..240).for_each(|_| drop(fixture.tick(1_000)));
+        let at = |name: &str| std::fs::read_to_string(there.join(name)).unwrap_or_default();
+        assert_eq!(at("refs/remotes/cloud/topic").trim(), id('b'));
+        assert_eq!(at("refs/heads/topic").trim(), id('d'), "it goes up");
+        let own = std::fs::read(git.join("index")).expect("the index");
+        assert_eq!(own[7], 3, "the index here stays");
+        assert_eq!(
+            std::fs::read(there.join("index")).expect("the index"),
+            index(3)
+        );
+        let queued = fixture.runtime.state_db().list_queue_intents(8);
+        assert_eq!(queued.expect("the queue"), []);
+    }
+
+    /// A new device takes a repository whose branch git packed and somebody moved after that. Its
+    /// half of the files is no state of its own: it asks nobody, waits for nothing, and
+    /// changes nothing in the cloud.
+    #[test]
+    fn a_new_device_takes_a_repository_as_it_is() {
+        use crate::repository_work::tests::{id, reflog};
+        let mut fixture = BidirectionalFixture::new();
+        fixture.converge(10);
+        let there = fixture.cloud_root.join("app/.git");
+        let line = |commit: char, name: &str| format!("{} refs/heads/{name}\n", id(commit));
+        for commit in ['a', 'b', 'c'] {
+            crate::git_objects::for_tests::write_commit(&there, &id(commit), &[]);
+        }
+        let files = [
+            ("index", "an index".to_string()),
+            ("packed-refs", line('a', "main") + &line('b', "work")),
+            ("logs/HEAD", reflog("a")),
+            ("logs/refs/heads/work", reflog("bc")),
+            // These two come when the pack is here.
+            ("refs/heads/work", format!("{}\n", id('c'))),
+            ("HEAD", "ref: refs/heads/main\n".to_string()),
+        ];
+        let caps = vapor_platform::NativeFilesystemCapabilities::for_current_host();
+        let tags = vapor_providers::tags::OpIdTagStore::new(Arc::new(caps));
+        let send = |(name, text): &(&str, String)| {
+            let path = there.join(name);
+            std::fs::create_dir_all(path.parent().expect("a folder")).expect("folder");
+            std::fs::write(&path, text).expect("write");
+            tags.write_op_id(&path, "desktop-p01020304-op7-a0-t1")
+                .expect("tag");
+            path
+        };
+        let (first, last) = files.split_at(files.len() - 2);
+        first.iter().for_each(|file| drop(send(file)));
+        let mut fixture = fixture.restarted(|provider| Box::new(provider));
+        let git = fixture.watch_root.join("app/.git");
+        assert!(fixture.tick_until(1_000, |_| git.join("packed-refs").is_file()));
+        for file in last {
+            let now = timestamp_ms(fixture.now_ms);
+            fixture.feed.emit_created(send(file), now);
+        }
+        let is_whole = (0..200).any(|_| {
+            fixture.tick(1_000);
+            git.join("HEAD").is_file()
+        });
+        assert!(is_whole, "`HEAD` waits");
+        (0..60).for_each(|_| drop(fixture.tick(1_000)));
+        for (name, text) in &files {
+            for side in [&git, &there] {
+                let found = std::fs::read_to_string(side.join(name)).expect("the file");
+                assert_eq!(found, *text, "{}", side.join(name).display());
+            }
+            let sent_by = tags.read_op_id(&there.join(name));
+            assert_eq!(
+                sent_by.as_deref(),
+                Some("desktop-p01020304-op7-a0-t1"),
+                "{name}"
+            );
+        }
+        assert!(!git.join("refs/remotes").exists() && !there.join("refs/remotes").exists());
+        assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
+    }
+
+    /// The case of the update from a version whose rules hid parts of a `.git`. This device sent
+    /// everything else of the repository, and next to it is the old copy of the hidden parts that
+    /// another program left there. git packed the branch here since. The newer state of this
+    /// device stays and goes up, and nobody is asked.
+    #[test]
+    fn an_old_copy_next_to_what_this_device_sent_does_not_win() {
+        use crate::git_index::for_tests::index_with;
+        use crate::repository_work::tests::{id, reflog};
+        let mut fixture = BidirectionalFixture::new();
+        fixture.converge(10);
+        let git = fixture.watch_root.join("app/.git");
+        let there = fixture.cloud_root.join("app/.git");
+        for (commit, parents) in [('a', vec![]), ('b', vec![id('a')])] {
+            crate::git_objects::for_tests::write_commit(&git, &id(commit), &parents);
+        }
+        let index = index_with(2, &[(0o100_644, "a.txt", '1', 0)], None);
+        let main = format!("{}\n", id('b'));
+        for folder in ["refs/heads", "logs"] {
+            std::fs::create_dir_all(git.join(folder)).expect("folder");
+        }
+        for (name, content) in [
+            ("config", b"[core]\n".as_slice()),
+            ("index", &index),
+            ("refs/heads/main", main.as_bytes()),
+            ("HEAD", b"ref: refs/heads/main\n"),
+        ] {
+            fixture.write_local(&format!("app/.git/{name}"), content);
+        }
+        assert!(fixture.tick_until(1_000, |_| there.join("HEAD").is_file()));
+        fixture.converge(30);
+        let caps = vapor_platform::NativeFilesystemCapabilities::for_current_host();
+        let tags = vapor_providers::tags::OpIdTagStore::new(Arc::new(caps));
+        let sent_by = tags.read_op_id(&there.join("refs/heads/main"));
+        let sent_by = sent_by.expect("this device sent it");
+        assert!(sent_by.starts_with(&fixture.runtime.device_id), "{sent_by}");
+
+        // What the rules hid, on both sides: the names on this device, and the old copy.
+        let packed = format!("{} refs/heads/build/first\n", id('b'));
+        let (new, old) = (reflog("ab"), reflog("a"));
+        let log = "logs/refs/heads/build/first";
+        let write = |side: &Path, name: &str, text: &str| {
+            let path = side.join(name);
+            std::fs::create_dir_all(path.parent().expect("a folder")).expect("folder");
+            std::fs::write(path, text).expect("write");
+        };
+        for (name, text) in [("packed-refs", &packed), ("logs/HEAD", &new), (log, &new)] {
+            write(&git, name, text);
+        }
+        let old_branch = format!("{}\n", id('a'));
+        for (name, text) in [
+            ("refs/heads/build/first", &old_branch),
+            ("logs/HEAD", &old),
+            (log, &old),
+            // The user popped that stash here long ago.
+            ("logs/refs/stash", &old),
+        ] {
+            write(&there, name, text);
+        }
+
+        let mut fixture = fixture.restarted(|provider| Box::new(provider));
+        let mut did_start = false;
+        for _ in 0..900 {
+            fixture.tick(1_000);
+            fixture.runtime.wait_for_the_workers();
+            did_start |= !fixture.runtime.staged_executor.repositories.is_idle();
+        }
+        assert!(did_start, "the worker decides");
+        for side in [&git, &there] {
+            for (name, text) in [
+                ("packed-refs", &packed),
+                ("logs/HEAD", &new),
+                (log, &new),
+                ("refs/heads/main", &main),
+            ] {
+                let found = std::fs::read_to_string(side.join(name)).expect("the file");
+                assert_eq!(found, *text, "{}", side.join(name).display());
+            }
+            let branch = side.join("refs/heads/build/first");
+            assert!(!branch.exists(), "it would hide the newer commit");
+            assert!(
+                !side.join("logs/refs/stash").exists(),
+                "nor does the old list come"
+            );
+            let marker = vapor_shared::constants::conflict::COPY_MARKER;
+            let files = files_and_folders_in(side);
+            let is_a_copy = |path: &PathBuf| path.to_string_lossy().contains(marker);
+            assert!(!files.iter().any(is_a_copy), "{files:?}");
+        }
+        assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
     }
 
     fn files_and_folders_in(folder: &Path) -> Vec<PathBuf> {

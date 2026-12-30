@@ -36,6 +36,13 @@ enum Step {
     /// Another device commits on a branch of its own. The object goes into a folder that this
     /// side has too.
     ACommitComes(usize),
+    /// The same some moments after a commit here, which in a first sync is on its way then.
+    /// Only in the fixed orders: in the random ones it finds faults of two devices in one
+    /// repository.
+    ACommitMeetsAnother(usize, usize),
+    /// Another program puts an old copy of some refs into the cloud, with their commits: a list
+    /// in which `main` is at another commit, and one branch more.
+    AnOldCopy(usize),
     /// `vapor reconcile`, or Sync Now.
     TheUserAsksForAScan,
     /// The feed of the cloud lost its place, and asks for a scan.
@@ -60,6 +67,7 @@ fn step() -> impl Strategy<Value = Step> {
         2 => (0..GIT_FOLDERS.len()).prop_map(Step::ANewBranch),
         2 => (0..PROJECTS.len(), any::<bool>()).prop_map(|(at, whole)| Step::RemoveTheProject(at, whole)),
         2 => (0..GIT_FOLDERS.len()).prop_map(Step::ACommitComes),
+        6 => (0..GIT_FOLDERS.len()).prop_map(Step::AnOldCopy),
         2 => Just(Step::TheUserAsksForAScan),
         1 => Just(Step::AGapInTheFeed),
         1 => (1..6usize).prop_map(Step::LoseEvents),
@@ -99,14 +107,16 @@ struct World {
     /// download brings what the cloud has at that moment, so the branch of such a commit can
     /// be here until the next look at the changes of the cloud, and its objects after that.
     early: BTreeSet<String>,
-    /// The files of a project that another device moved to the trash as one folder. When it
-    /// makes the project again at once, nobody names the ones of before.
-    can_stay: BTreeSet<String>,
+    /// The files of a project that another device moved to the trash as one folder. None of
+    /// them comes back, also when that device makes the project again at once.
+    went: BTreeSet<String>,
     /// The projects that were moved to the trash as one folder and that are still on the other
     /// side, each with its commits.
     leaving: BTreeMap<&'static str, BTreeSet<String>>,
     /// The branches of another device, each with its repository and its one object.
     from_another: Vec<(&'static str, String, String)>,
+    /// The same for the branches of an old copy, which no device sent.
+    of_an_old_copy: Vec<(&'static str, String, String)>,
     /// The files of these that were not here when the project was removed here. Nobody removed
     /// them, so they come.
     still_come: BTreeSet<String>,
@@ -192,9 +202,10 @@ impl World {
             needs: BTreeMap::new(),
             packs: BTreeMap::new(),
             early: BTreeSet::new(),
-            can_stay: BTreeSet::new(),
+            went: BTreeSet::new(),
             leaving: BTreeMap::new(),
             from_another: Vec::new(),
+            of_an_old_copy: Vec::new(),
             still_come: BTreeSet::new(),
             number: 0,
             to_lose: 0,
@@ -247,7 +258,7 @@ impl World {
     }
 
     fn write(&mut self, name: &str, content: &str) {
-        self.can_stay.remove(name);
+        self.went.remove(name);
         let path = self.sides()[0].join(name);
         let folder = path.parent().expect("a folder");
         std::fs::create_dir_all(folder).expect("a folder");
@@ -287,7 +298,15 @@ impl World {
             return;
         }
         std::fs::create_dir_all(folder.join("refs/heads")).expect("a folder");
-        std::fs::write(folder.join(&branch), &object).expect("a branch");
+        std::fs::write(folder.join(&branch), format!("{object}\n")).expect("a branch");
+        if self.works_here {
+            let caps = vapor_platform::NativeFilesystemCapabilities::for_current_host();
+            let tags = vapor_providers::tags::OpIdTagStore::new(Arc::new(caps));
+            for name in [place_of(&object), branch.clone()] {
+                let op_id = format!("desktop-p01020304-op{}-a0-t1", self.number);
+                (tags.write_op_id(&folder.join(name), &op_id)).expect("the tag of that device");
+            }
+        }
         let works_here = self.works_here;
         let device = self.device();
         let now = timestamp_ms(device.now_ms);
@@ -298,6 +317,44 @@ impl World {
             }
         }
         self.from_another.push((git, branch, object));
+    }
+
+    /// Another program puts an old copy of some refs into the cloud, next to the ones of this
+    /// device. Only this device works then.
+    fn an_old_copy(&mut self, git: &'static str) {
+        let folder = self.sides()[1].join(git);
+        let list = folder.join("packed-refs");
+        if !self.works_here || list.exists() {
+            return;
+        }
+        if !self.gits.contains_key(git) {
+            self.commit(git, 1);
+        }
+        let mut commits = Vec::new();
+        for _ in 0..2 {
+            self.number += 1;
+            commits.push(format!("0a{:038x}", self.number));
+        }
+        let branch = format!("refs/heads/old-{}", self.number);
+        let files = [
+            (place_of(&commits[0]), commits[0].clone()),
+            (place_of(&commits[1]), commits[1].clone()),
+            (branch.clone(), commits[0].clone() + "\n"),
+            (
+                "packed-refs".to_string(),
+                format!("{} refs/heads/main\n", commits[1]),
+            ),
+            ("logs/refs/heads/main".to_string(), commits[1].clone()),
+        ];
+        for (name, content) in files {
+            let path = folder.join(name);
+            std::fs::create_dir_all(path.parent().expect("a folder")).expect("a folder");
+            std::fs::write(&path, content).expect("write");
+            let device = self.device();
+            let now = timestamp_ms(device.now_ms);
+            device.feed.emit_created(&path, now);
+        }
+        self.of_an_old_copy.push((git, branch, commits.remove(0)));
     }
 
     /// Writes what git writes, in the order of git.
@@ -319,10 +376,14 @@ impl World {
             made.push(object);
         }
         self.number += 1;
+        // A ref whose commit is no object does not land. This one stays loose: the packs here
+        // are no real ones, and nobody could find it in them.
         let commit = format!("{:040x}", self.number);
+        self.write(&format!("{git}/{}", place_of(&commit)), &commit);
         let state = self.gits.entry(git).or_default();
         state.loose.extend(made.iter().cloned());
         state.needed.extend(made);
+        state.needed.extend([commit.clone()]);
         state.commits.insert(commit.clone());
         self.needs.insert(commit.clone(), state.needed.clone());
         let works_here = self.works_here;
@@ -332,7 +393,7 @@ impl World {
         }
         self.write(&format!("{git}/index"), &commit);
         self.write(&format!("{git}/logs/HEAD"), &commit);
-        self.write(&format!("{git}/refs/heads/main"), &commit);
+        self.write(&format!("{git}/refs/heads/main"), &format!("{commit}\n"));
     }
 
     fn gc(&mut self, git: &'static str, packs_the_refs: bool) {
@@ -352,7 +413,8 @@ impl World {
         let branch = format!("{git}/refs/heads/main");
         let commit = std::fs::read_to_string(self.sides()[0].join(&branch));
         if let (true, Ok(commit)) = (packs_the_refs, commit) {
-            self.write(&format!("{git}/packed-refs"), &commit);
+            let line = format!("{} refs/heads/main\n", commit.trim_end());
+            self.write(&format!("{git}/packed-refs"), &line);
             self.remove(&branch);
         }
         for pack in old.keys() {
@@ -404,7 +466,7 @@ impl World {
         self.leaving.entry(project).or_default().extend(commits);
         if !self.works_here {
             let names = files_under(&folder).into_keys();
-            self.can_stay
+            self.went
                 .extend(names.map(|name| format!("{project}/{name}")));
         }
         if folder.exists() {
@@ -436,9 +498,16 @@ impl World {
     /// Each branch and each index on the other side has the objects that it needs there, and
     /// each branch of another device has its own on both sides.
     fn look(&self) -> Result<(), String> {
-        for (git, branch, object) in &self.from_another {
-            for side in self.sides() {
+        for (git, branch, object) in self.from_another.iter().chain(&self.of_an_old_copy) {
+            // With its project it leaves the cloud in any order.
+            let is_old = self.of_an_old_copy.iter().any(|(_, old, _)| old == branch);
+            let sides = self.sides();
+            for side in &sides[..if is_old { 1 } else { 2 }] {
                 let git = side.join(git);
+                // What an old copy left of a project that the user removed is no repository.
+                if is_old && !git.join("HEAD").is_file() {
+                    continue;
+                }
                 if git.join(branch).exists() && !git.join(place_of(object)).is_file() {
                     return Err(format!("{branch} of {} misses its object", git.display()));
                 }
@@ -448,8 +517,7 @@ impl World {
         for git in GIT_FOLDERS {
             let git = there.join(git);
             let text = |name: &str| std::fs::read_to_string(git.join(name)).ok();
-            let branch = text("refs/heads/main").or_else(|| text("packed-refs"));
-            for (name, commit) in [("the branch", branch), ("the index", text("index"))] {
+            for (name, commit) in [("the branch", main_of(&git)), ("the index", text("index"))] {
                 // A project on its way out leaves the other side in any order.
                 let is_leaving =
                     |commit: &String| self.leaving.values().any(|of| of.contains(commit));
@@ -495,7 +563,10 @@ impl World {
             && let Some(commit) = main_of(&folder)
         {
             self.number += 1;
-            self.write(&format!("{git}/refs/heads/new-{}", self.number), &commit);
+            self.write(
+                &format!("{git}/refs/heads/new-{}", self.number),
+                &format!("{commit}\n"),
+            );
         }
     }
 
@@ -517,8 +588,7 @@ impl World {
         let [here, there] = self.sides();
         self.leaving
             .retain(|project, _| there.join(project).exists());
-        // What stays here of a removed project does not go up again.
-        if let Some(name) = self.can_stay.iter().find(|name| here.join(name).exists()) {
+        if let Some(name) = self.went.iter().find(|name| here.join(name).exists()) {
             return Err(format!("{name} is in the cloud again"));
         }
         self.look()?;
@@ -571,6 +641,14 @@ impl World {
             Step::RemoveTheProject(project, false) => self.remove_the_project(PROJECTS[project]),
             Step::RemoveTheProject(project, true) => self.trash_the_project(PROJECTS[project]),
             Step::ACommitComes(git) => self.a_commit_comes(GIT_FOLDERS[git]),
+            Step::AnOldCopy(git) => self.an_old_copy(GIT_FOLDERS[git]),
+            Step::ACommitMeetsAnother(git, ticks) => {
+                self.commit(GIT_FOLDERS[git], 1);
+                for _ in 0..ticks {
+                    self.tick(500)?;
+                }
+                self.a_commit_comes(GIT_FOLDERS[git]);
+            }
             Step::TheUserAsksForAScan => self.control.request_reconcile(),
             Step::AGapInTheFeed => self.ask_for_a_scan_after_a_gap(),
             Step::LoseEvents(events) => self.to_lose = events,
@@ -614,24 +692,6 @@ impl World {
         self.a_file_that_fails(Some(false));
         self.transfers_last(false);
         self.end_all_work()?;
-        // The folder is there again when its removal comes, and what was in it stays here until
-        // the next scan of everything. That one takes it away.
-        let [there, here] = self.sides();
-        let is_made_again = |name: &str| {
-            let of = PROJECTS.iter().find(|project| name.starts_with(**project));
-            of.is_some_and(|project| there.join(project).is_dir())
-        };
-        let stays = |name: &String| {
-            self.can_stay.contains(name)
-                && is_made_again(name)
-                && here.join(name).is_file()
-                && !there.join(name).exists()
-        };
-        let differs = self.what_differs();
-        if !differs.is_empty() && differs.iter().all(stays) {
-            self.control.request_reconcile();
-            self.end_all_work()?;
-        }
         let is_gone = |name: &&String| self.sides().iter().any(|side| !side.join(name).is_file());
         if let Some(name) = self.still_come.iter().find(is_gone) {
             return Err(format!(
@@ -656,8 +716,21 @@ impl World {
                 && !here.contains_key(name)
                 && git.is_some_and(|head| there.contains_key(&head))
         };
+        // The user removed its commit here with the project, so it does not come, and neither does
+        // the reflog next to it.
+        let has_no_commit = |name: &str| {
+            let mut old = self.of_an_old_copy.iter();
+            old.any(|(git, branch, commit)| {
+                let commit = format!("{git}/{}", place_of(commit));
+                let is_of_it = [branch.as_str(), "logs/refs/heads/main"]
+                    .iter()
+                    .any(|of_it| name == format!("{git}/{of_it}"));
+                is_of_it && !here.contains_key(&commit)
+            })
+        };
         (here.keys().chain(there.keys()))
-            .filter(|name| here.get(*name) != there.get(*name) && !threw_away(name))
+            .filter(|name| here.get(*name) != there.get(*name))
+            .filter(|name| !threw_away(name) && !has_no_commit(name))
             .cloned()
             .collect()
     }
@@ -713,8 +786,11 @@ impl World {
 }
 
 fn main_of(git: &Path) -> Option<String> {
-    let text = |name: &str| std::fs::read_to_string(git.join(name)).ok();
-    text("refs/heads/main").or_else(|| text("packed-refs"))
+    // A commit, and in the list its name after it.
+    ["refs/heads/main", "packed-refs"].iter().find_map(|name| {
+        let text = std::fs::read_to_string(git.join(name)).ok()?;
+        text.split_whitespace().next().map(str::to_string)
+    })
 }
 
 fn run(steps: &[Step], works_here: bool) -> Result<(), String> {
@@ -843,6 +919,100 @@ fn the_orders_that_showed_a_fault_are_right() {
         (
             vec![Commit(0, 1), Ticks(4, 6_000), Gc(0, true), ANewBranch(0)],
             false,
+        ),
+        // A commit of another device comes before the `HEAD` of a new repository is there.
+        (vec![Commit(0, 1), Ticks(1, 1_000), ACommitComes(0)], true),
+        (vec![Commit(3, 1), Ticks(1, 1_000), ACommitComes(3)], true),
+        (
+            vec![LargeCommit(1), SlowOrFast, Ticks(2, 6_000), ACommitComes(1)],
+            true,
+        ),
+        // The object of such a commit comes after the removal of the folder that it is in, and
+        // its branch before.
+        (
+            vec![
+                Commit(0, 1),
+                Ticks(10, 250),
+                ACommitComes(0),
+                Restart(false),
+                RemoveTheProject(0, false),
+            ],
+            true,
+        ),
+        // Somebody removes a project while such a commit comes, and some make it again at once.
+        (
+            vec![
+                ACommitMeetsAnother(2, 4),
+                RemoveTheProject(1, false),
+                ACommitMeetsAnother(3, 4),
+            ],
+            true,
+        ),
+        (
+            vec![
+                ACommitMeetsAnother(2, 2),
+                Ticks(1, 1_000),
+                RemoveTheProject(1, false),
+            ],
+            true,
+        ),
+        (
+            vec![
+                ACommitMeetsAnother(0, 2),
+                ACommitMeetsAnother(0, 2),
+                RemoveTheProject(0, false),
+            ],
+            true,
+        ),
+        (
+            vec![
+                ACommitMeetsAnother(2, 5),
+                LargeCommit(2),
+                ACommitMeetsAnother(3, 8),
+                LoseEvents(3),
+                Ticks(6, 60_000),
+                AGapInTheFeed,
+                RemoveTheProject(1, true),
+                Commit(3, 3),
+            ],
+            true,
+        ),
+        (
+            vec![
+                ACommitMeetsAnother(0, 2),
+                Ticks(2, 250),
+                Commit(0, 1),
+                RemoveTheProject(0, false),
+                LargeCommit(1),
+            ],
+            true,
+        ),
+        (
+            vec![
+                LargeCommit(2),
+                Ticks(4, 60_000),
+                ACommitMeetsAnother(2, 1),
+                RemoveTheProject(1, true),
+                Commit(3, 3),
+                Gc(3, false),
+            ],
+            false,
+        ),
+        // Another program left an old copy of some refs in the cloud, also in a first sync.
+        (vec![Commit(0, 1), Ticks(9, 6_000), AnOldCopy(0)], true),
+        (
+            vec![Commit(0, 1), Ticks(2, 1_000), AnOldCopy(0), Commit(0, 1)],
+            true,
+        ),
+        (
+            vec![
+                Commit(2, 2),
+                Ticks(9, 6_000),
+                AnOldCopy(2),
+                Ticks(1, 1_000),
+                Gc(2, true),
+            ],
+            true,
         ),
         // The project goes to the trash as one folder while such a commit comes.
         (

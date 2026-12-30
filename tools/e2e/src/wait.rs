@@ -57,10 +57,18 @@ pub fn scaled(timeout: Duration) -> Duration {
 pub fn wait_until(
     timeout: Duration,
     description: &str,
+    probe: impl FnMut() -> bool,
+) -> Result<(), Failure> {
+    wait_until_moment(Instant::now() + scaled(timeout), description, probe)
+}
+
+/// [`wait_until`] for a caller that waits several times within one scaled time.
+pub fn wait_until_moment(
+    deadline: Instant,
+    description: &str,
     mut probe: impl FnMut() -> bool,
 ) -> Result<(), Failure> {
-    let timeout = scaled(timeout);
-    let deadline = Instant::now() + timeout;
+    let timeout = deadline.saturating_duration_since(Instant::now());
     loop {
         if probe() {
             return Ok(());
@@ -70,8 +78,8 @@ pub fn wait_until(
         }
         if Instant::now() >= deadline {
             return Err(Failure::new(format!(
-                "timed out after {}s waiting for: {description}",
-                timeout.as_secs()
+                "timed out after {:.0}s waiting for: {description}",
+                timeout.as_secs_f64()
             )));
         }
         thread::sleep(POLL_INTERVAL);
