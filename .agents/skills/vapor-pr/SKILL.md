@@ -358,7 +358,8 @@ runs again, and force-push with the command in step 3. CI compiles the
 rebased tree, and `main` tests it at the merge. `up to date: 1` with
 no conflict needs no rebase and no push: a pull request merges with
 its nine checks green on its own head, and it does not have to hold
-the newest `main` (owner, 2026-12-07). Step 7 says what you run
+the newest `main` (owner, 2026-12-07), except when both changed one
+workflow file ("From the draft to ready"). Step 7 says what you run
 before you call it ready.
 `mergeStateStatus: BLOCKED` is normal, at the end too. The ruleset
 asks for an approval a solo maintainer cannot give, and a merge goes

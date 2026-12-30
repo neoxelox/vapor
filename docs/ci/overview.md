@@ -254,7 +254,7 @@ run before the end-to-end tests.
 Windows has two jobs too, because of its machines. They have different
 processors, and the tests keep them busy for 80 to 90 percent. On 2026-12-29 the
 same 2,584 tests of the daemon took 129 s on an AMD EPYC 9V45, 191 and 196 s on
-an Intel Xeon 8573C, and 247 and 269 s on an AMD EPYC 7763. More threads, a volume
+an Intel Xeon 8573C, and 247 to 280 s on an AMD EPYC 7763. More threads, a volume
 in a file, and a Dev Drive changed nothing. With the other crates after them,
 three pull requests were red with 303 to 333 s and no failed test. In the one with
 303 s the tests of the daemon took 271 s.
@@ -291,8 +291,9 @@ is green only when both parts of its system are green. A part that is red, cance
 
 - It starts whatever the parts did (`always()`). GitHub counts a check that
   a condition leaves out as green, so a condition such as `!cancelled()`
-  would let a cancelled run pass. The sum of a draft on macOS has another name,
-  which nobody requires, so it is left out when "ready" replaces its run.
+  would let a cancelled run pass. In a draft the sum of macOS has another name,
+  which nobody requires, and it is green whatever the parts did: "ready" right
+  after a push cancels the run of the push, and that is no fault.
 - It writes the record of a pass ("A push with the same code", below),
   because only it knows that both parts passed.
 - For a merge into `main`, `scripts/scope.sh` looks at the two parts and not

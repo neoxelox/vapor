@@ -980,9 +980,8 @@ case_a_mac_that_waits_has_another_name() {
     grep -Fxq '          VAPOR_SCOPE_PULL: ${{ github.event.pull_request.number }}' "$file" || fail "$workflow.yml does not name the pull request"
     grep -Fxq '          VAPOR_SCOPE_ACTION: ${{ github.event.action }}' "$file" || fail "$workflow.yml does not say what happened"
     grep -Fxq '          VAPOR_SCOPE_HEAD_REF: ${{ github.head_ref }}' "$file" || fail "$workflow.yml does not name the branch"
-    # No step works for a mode that this test does not know. The sum of a run that
-    # "ready" replaced is left out.
-    if grep -n "mode == 'later'" "$file" | grep -vE '^[0-9]+:    (name|runs-on): |^[0-9]+:    if: \$\{\{ always\(\) && !\(cancelled\(\) && '; then fail "a step of $workflow.yml works in a draft"; fi
+    # No step works for a mode that this test does not know.
+    if grep -n "mode == 'later'" "$file" | grep -vE '    (name|runs-on): '; then fail "a step of $workflow.yml works in a draft"; fi
   done
 }
 
@@ -1215,19 +1214,17 @@ case_the_check_of_windows_adds_its_parts_up() {
 # test.yml: it waits for every other job of macOS, starts whatever they did,
 # and is green only when each one is.
 case_the_check_of_macos_adds_its_parts_up() {
-  local file="$ROOT_DIR/.github/workflows/test.yml" total parts step answer daemon others status
+  local file="$ROOT_DIR/.github/workflows/test.yml" total parts step answer mode daemon others status
   total="$(awk '/^  total:$/ { on = 1; next } on && /^  [a-z]/ { exit } on' "$file")"
   parts="$(awk '/^  [a-z0-9]+:$/ { job = $1; sub(/:/, "", job) } /^    name: .*\(macos-latest\)$/ { print job }' "$file" |
     grep -vx total | tr '\n' ' ')"
   [[ "$parts" == "daemon others " ]] || fail "the jobs of macOS are: $parts"
   grep -Fxq "    needs: [scope, daemon, others]" <<<"$total" || fail "the check does not wait for each part: $total"
-  # A check that a condition leaves out counts as green. Only the sum of a draft
-  # may be left out. It has another name than the required one
-  # (case_a_mac_that_waits_has_another_name).
-  grep -Fxq "    if: \${{ always() && !(cancelled() && needs.scope.outputs.macos-latest-mode == 'later') }}" <<<"$total" ||
-    fail "the check can be left out: $total"
+  # A check that a condition leaves out counts as green.
+  grep -Fxq '    if: ${{ always() }}' <<<"$total" || fail "the check can be left out: $total"
   grep -Fxq '          DAEMON: ${{ needs.daemon.result }}' <<<"$total" || fail "it does not read the tests of the daemon: $total"
   grep -Fxq '          OTHERS: ${{ needs.others.result }}' <<<"$total" || fail "it does not read the other tests: $total"
+  grep -Fxq '          MODE: ${{ needs.scope.outputs.macos-latest-mode }}' <<<"$total" || fail "it does not know a draft: $total"
   # No step before it, and no way to go on after a red one. Only the record
   # that comes after the sum may fail.
   [[ "$(grep -m 1 '^      - name: ' <<<"$total")" == "      - name: Add up the parts" ]] || fail "another first step: $total"
@@ -1236,15 +1233,19 @@ case_the_check_of_macos_adds_its_parts_up() {
 
   step="$(awk '/^        run: \|$/ { on = 1; next } on && !/^          / { exit } on { sub(/^          /, ""); print }' <<<"$total")"
   [[ -n "$step" ]] || fail "the check runs nothing: $total"
-  for daemon in success failure cancelled skipped ""; do
-    for others in success failure cancelled skipped ""; do
-      status=0
-      # GitHub starts the bash of a step this way.
-      DAEMON="$daemon" OTHERS="$others" bash --noprofile --norc -eo pipefail -c "$step" >/dev/null || status=$?
-      answer=red
-      [[ "$status" != 0 ]] || answer=green
-      [[ "$answer" == "$([[ "$daemon$others" == successsuccess ]] && echo green || echo red)" ]] ||
-        fail "the daemon [$daemon] and the others [$others] give $answer"
+  # Only the mode of a draft needs no part. There the check has another name
+  # than the required one (case_a_mac_that_waits_has_another_name).
+  for mode in full passed tested skip docs "" later; do
+    for daemon in success failure cancelled skipped ""; do
+      for others in success failure cancelled skipped ""; do
+        status=0
+        # GitHub starts the bash of a step this way.
+        MODE="$mode" DAEMON="$daemon" OTHERS="$others" bash --noprofile --norc -eo pipefail -c "$step" >/dev/null || status=$?
+        answer=red
+        [[ "$status" != 0 ]] || answer=green
+        [[ "$answer" == "$([[ "$mode" == later || "$daemon$others" == successsuccess ]] && echo green || echo red)" ]] ||
+          fail "in the mode [$mode] the daemon [$daemon] and the others [$others] give $answer"
+      done
     done
   done
 }

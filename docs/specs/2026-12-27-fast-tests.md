@@ -77,12 +77,12 @@ without losing any quality, robustness or confidence on our changes".
 | D13 | A pull request opens as a draft as soon as the change compiles. The review, Linux, and Windows start at once. The Macs start when both are done and the pull request is "ready for review". |
 | D14 | Readers have one `CHANGELOG.md`. Until a release, each pull request writes its line into a file of its own under `.changelogs/`. The pull request of the release puts these files into the version and removes them. |
 | D15 | In a coordinated build the coordinator removes the finished tasks from `docs/tasks/`, one time a day. A pull request names the ones that it closes. |
-| D16 | An agent that may push a branch may also push `<branch>-try`, only for a run of `./scripts/try.sh`. |
-| D17 | The limit of 300 s for the tests of a job stays, and no test goes to meet it (coordinator, 2026-12-29). A system whose tests come near it gets two jobs at the same time, as macOS has. |
+| D16 | An agent that may push a branch may also push `<branch>-try`, only for a run of `./scripts/try.sh`. The agent removes it after the run. |
+| D17 | The limit of 300 s stays, and no test goes to meet it (coordinator, 2026-12-29). A system whose tests come near it gets two jobs at the same time, as macOS has. |
 
 ### Facts of round 2
 
-Measured over the 38 merges of 2026-12-29:
+Measured over the 38 merges of 2026-12-29 between 09:36 and 21:13:
 
 - From the opening to the merge a pull request took 101 minutes (mean), and
   92 (median). It ran 2.7 rounds of checks.
@@ -109,7 +109,8 @@ Measured over the 38 merges of 2026-12-29:
    parts up. The tests of the daemon have a job alone, in two steps with a
    limit of 300 s each, because a slow Mac runner of GitHub takes 1.6 times
    as long as most. The other tests go with Tier E2E (coordinator,
-   2026-12-29). Two jobs of the same length were tried on the same day and
+   2026-12-29). Since 2026-12-30 only the tests of the app do, and those of
+   the other crates come after the ones of the daemon. Two jobs of the same length were tried on the same day and
    taken back (below).
 3. **Tier VM.** Both guest places take shared scenarios (40.9 min,
    measured). Then the installed app on GitHub runners, when the trial
@@ -200,7 +201,7 @@ Measured over the 38 merges of 2026-12-29:
 - **Two jobs on Windows (D17), 2026-12-30 (#432).** Three pull requests were red
   with 303 to 333 s and no failed test. The machines of GitHub have different
   processors, and the same 2,584 tests of the daemon took 129 s on the fastest
-  and 280 s on the slowest one. More threads, another volume, and a Dev Drive
+  and 247 to 280 s on the slowest one. More threads, another volume, and a Dev Drive
   changed nothing.
 - **Less work in the tests of the daemon, 2026-12-30 (#434).** A profile on
   Windows showed that SQLite compiled the same questions again at each use, and

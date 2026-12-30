@@ -751,9 +751,7 @@ jobs:
     # In a draft it waits under another name, as in lint.yml.
     name: ${{ needs.scope.outputs.macos-latest-mode == 'later' && 'test (macOS waits for "ready")' || 'test (macos-latest)' }}
     needs: [scope, daemon, others]
-    # A sum that only waits for "ready" is required by nobody. "Ready" right after
-    # a push cancels the run of the push, and a red name of it looks like a fault.
-    if: ${{ always() && !(cancelled() && needs.scope.outputs.macos-latest-mode == 'later') }}
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
@@ -761,12 +759,15 @@ jobs:
       - name: Add up the parts
         shell: bash
         env:
+          MODE: ${{ needs.scope.outputs.macos-latest-mode }}
           DAEMON: ${{ needs.daemon.result }}
           OTHERS: ${{ needs.others.result }}
         run: |
           echo "daemon (macos-latest): ${DAEMON:-no result}"
           echo "others (macos-latest): ${OTHERS:-no result}"
-          [[ "$DAEMON" == success && "$OTHERS" == success ]]
+          # In a draft no part has work, and this job has another name. "Ready"
+          # cancels the run of a push before it, which is no fault.
+          [[ "$MODE" == later || ("$DAEMON" == success && "$OTHERS" == success) ]]
 
       - name: Write the record of this pass
         if: needs.scope.outputs.macos-latest-mode == 'full' && needs.scope.outputs.macos-latest-record != ''
