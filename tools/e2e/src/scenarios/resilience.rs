@@ -372,7 +372,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S354",
             name: "a-file-that-is-always-written-lets-the-device-sleep",
-            proves: "a program changes a large file during each of its uploads, so its bytes go up again and again and the file never arrives: the device stays awake for the other files of the first sync and not for that one, which arrives once the program stops",
+            proves: "a program changes a large file during each of its uploads, so its bytes go up again and again and the file never arrives: the device stays awake for the other files of the first sync, and for that one only until a try found that it changed; it arrives once the program stops",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: a_file_that_is_always_written_lets_the_device_sleep,
@@ -3457,13 +3457,15 @@ fn a_file_that_is_always_written_lets_the_device_sleep(ctx: &mut Ctx) -> Result<
                 database.write_all(&[writes])?;
                 written_at = Some(Instant::now());
             }
-            let status = cli.status().unwrap_or_default();
-            let round = status.profiles.first().and_then(|row| row.round.as_ref());
-            if looks(
-                status.keeps_awake,
-                round.map_or(0, |round| round.bytes_left),
-            ) {
-                return Ok(true);
+            // A status that does not come says nothing.
+            if let Some(status) = cli.status() {
+                let round = status.profiles.first().and_then(|row| row.round.as_ref());
+                if looks(
+                    status.keeps_awake,
+                    round.map_or(0, |round| round.bytes_left),
+                ) {
+                    return Ok(true);
+                }
             }
             std::thread::sleep(wait::POLL_INTERVAL);
         }
@@ -3479,7 +3481,21 @@ fn a_file_that_is_always_written_lets_the_device_sleep(ctx: &mut Ctx) -> Result<
         held == can_hold,
         "the hold for the other files: {held}, wanted {can_hold}"
     );
-    let ended = write_while(Duration::from_secs(90), &mut |awake, _| !awake)?;
+    // Until a try found that the database changed, it is work as any other.
+    // When no write meets the first look at it, that takes one whole upload,
+    // about 67 seconds, and never two.
+    let marked = format!(
+        "SELECT COUNT(*) FROM queue_intents WHERE path_text LIKE '%database.txt'
+         AND last_error LIKE '{}%';",
+        constants::engine::SOURCE_CHANGED_WAIT_PREFIX
+    );
+    let queue = ctx.db();
+    let a_try_failed = write_while(Duration::from_secs(100), &mut |_, _| {
+        queue.scalar_i64(&marked).is_some_and(|rows| rows > 0)
+    })?;
+    ensure!(a_try_failed, "no try of the database found that it changed");
+    // The hold stays about 50 seconds after the last work.
+    let ended = write_while(Duration::from_secs(75), &mut |awake, _| !awake)?;
     ensure!(ended, "the device stays awake for the database alone");
     // The bytes of the database go up again and again.
     let mut seen = std::collections::BTreeSet::new();

@@ -1127,11 +1127,12 @@ the memory of the daemon.
   every few seconds. Work that waits for something else is no old work
   (`DurableStateDb::has_old_work`): for room in the cloud or here, for other
   work, or for a program to stop writing the file. Such a program can write
-  for days, and each upload of its file ends with nothing in the cloud. The
-  look for old work runs every 5 seconds at most. It reads the rows that run,
-  and 1,000 of the due ones at most, those that were due first. After its last
-  old work a sync stays a long one for 45 seconds, so that the last files of a
-  scan come of age.
+  for days, and each upload of its file ends with nothing in the cloud. Until
+  a first try ended that way the file counts as any other, so its first upload
+  can hold the device. The look for old work runs every 5 seconds at most. It
+  reads the rows that run, and 1,000 of the due ones at most, those that were
+  due first. After its last old work a sync stays a long one for 45 seconds, so
+  that the last files of a scan come of age.
 - **It has to get further.** In the last 3 minutes a file ended, or a byte
   moved. In a first sync a folder that a scan compared counts too, because a
   scan of a large folder in the cloud can take many minutes until it finds the
