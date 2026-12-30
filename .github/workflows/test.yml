@@ -385,14 +385,14 @@ jobs:
           export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP"
           ./scripts/test.sh --daemon
 
-      # These two steps share the 300 s. The second one runs also after a red
-      # first one, so one run shows every fault.
+      # These two steps share the 300 s, by what they take. The second one runs
+      # also after a red first one, so one run shows every fault.
       - name: Run the rest of the tests of the daemon
         if: steps.scope.outputs.mode == 'full' && matrix.part == 'others'
         shell: bash
         timeout-minutes: 10
         env:
-          VAPOR_TEST_MAX_SECONDS: "150"
+          VAPOR_TEST_MAX_SECONDS: "220"
         run: |
           export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP"
           ./scripts/test.sh --daemon-rest
@@ -402,7 +402,7 @@ jobs:
         shell: bash
         timeout-minutes: 10
         env:
-          VAPOR_TEST_MAX_SECONDS: "150"
+          VAPOR_TEST_MAX_SECONDS: "80"
         run: |
           export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP"
           ./scripts/test.sh --others

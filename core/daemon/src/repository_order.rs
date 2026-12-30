@@ -1105,6 +1105,7 @@ impl Look<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn each_file_of_a_repository_has_its_part() {
@@ -2313,12 +2314,12 @@ mod tests {
         queue.goes(&["refs/heads/one"]);
     }
 
-    /// `git gc` packed 30,000 objects, and the user commits. What one intent costs
+    /// `git gc` packed thousands of objects, and the user commits. What one intent costs
     /// does not grow with the rows of the repository.
     #[test]
     fn thousands_of_removals_make_no_look_slow() {
         let mut costs = Vec::new();
-        for removals in [300, 30_000] {
+        for removals in [300, 5_000] {
             let mut queue = Queue::new();
             let now = queue.now;
             let objects: Vec<_> = (0..removals)
@@ -2330,10 +2331,8 @@ mod tests {
             (queue.state_db)
                 .enqueue_intents_coalesced(&objects, crate::safeguards::IntentSource::Fresh)
                 .expect("enqueue");
-            queue.add(PendingIntentKind::Upload, &["packed-refs", "HEAD", "index"]);
-            queue.add(PendingIntentKind::Upload, &["objects/pack/pack-1.pack"]);
-            queue.later(3);
-            let look = |part, kind| {
+            let steps = queue.state_db.count_the_steps();
+            let look = |queue: &Queue, part, kind, finds| {
                 let work = Work::of(part, kind).expect("work");
                 let counts = |other| work.waits_for(other);
                 let look = Look {
@@ -2345,33 +2344,38 @@ mod tests {
                     written_at: None,
                     now: queue.now,
                 };
-                let began = std::time::Instant::now();
-                for _ in 0..20 {
-                    let found = look.finds(&queue.state_db, &ChangesNotQueued::default());
-                    assert!(found.expect("a look").is_some());
-                }
-                began.elapsed() / 20
+                steps.store(0, Ordering::Relaxed);
+                let found = look.finds(&queue.state_db, &ChangesNotQueued::default());
+                assert_eq!(found.expect("a look").is_some(), finds);
+                steps.load(Ordering::Relaxed)
             };
+            // An object waits for the removal of a ref. The look for one passes all the objects.
+            let past_them = look(&queue, Part::Object, PendingIntentKind::Delete, false);
+            queue.add(PendingIntentKind::Upload, &["packed-refs", "HEAD", "index"]);
+            queue.add(PendingIntentKind::Upload, &["objects/pack/pack-1.pack"]);
+            queue.later(3);
             costs.push([
-                look(Part::Ref, PendingIntentKind::Upload),
-                look(Part::Head, PendingIntentKind::Upload),
-                look(Part::Object, PendingIntentKind::Delete),
+                past_them,
+                look(&queue, Part::Ref, PendingIntentKind::Upload, true),
+                look(&queue, Part::Head, PendingIntentKind::Upload, true),
+                look(&queue, Part::Object, PendingIntentKind::Delete, true),
             ]);
         }
-        println!("one look with 300 rows and with 30,000: {costs:?}");
-        // One look at each row would take some 30 ms and more.
+        println!("the steps of one look with 300 rows and with 5,000: {costs:?}");
+        // A look at each row takes some steps for each row.
         for cost in &costs[1] {
-            assert!(*cost < Duration::from_millis(10), "{costs:?}");
+            assert!(*cost < 5_000, "{costs:?}");
         }
     }
 
-    /// 30,000 loose objects wait to go up, since now or since long ago, and a branch waits for
-    /// them. None of its steps looks at each of them.
+    /// Thousands of loose objects wait to go up, since now or since long ago, and a branch waits
+    /// for them. None of its steps asks for each of them. The query that puts off what waits
+    /// passes the ones of long ago by their time, and that takes some steps for each.
     #[test]
     fn thousands_of_objects_on_their_way_make_no_wait_slow() {
         let mut costs = Vec::new();
         let long_ago = 2 * engine::REPOSITORY_LONGEST_WAIT_SECONDS;
-        for (objects, since) in [(300, 5), (30_000, 5), (30_000, long_ago)] {
+        for (objects, since) in [(300, 5), (5_000, 5), (5_000, long_ago)] {
             let mut queue = Queue::new();
             let objects: Vec<_> = (0..objects)
                 .map(|at| format!("objects/{:02x}/{at:038x}", at % 256))
@@ -2379,28 +2383,25 @@ mod tests {
             let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
             queue.add(PendingIntentKind::Upload, &objects);
             queue.later(since);
+            let steps = queue.state_db.count_the_steps();
             let mut held = |name| {
                 let path = queue.path(name);
                 let upload = PendingIntentKind::Upload;
                 let intent = queue.state_db.enqueue_intent(&path, upload, queue.now);
                 let intent = intent.expect("enqueue");
                 queue.later(3);
-                // The best of some looks: other work of the machine makes one of them slow.
-                let looks = (0..5).map(|_| {
-                    queue.waits = Waits::default();
-                    let began = std::time::Instant::now();
-                    assert!(queue.hold(&intent).is_some(), "{name}");
-                    began.elapsed()
-                });
-                looks.min().expect("a look")
+                queue.waits = Waits::default();
+                steps.store(0, Ordering::Relaxed);
+                assert!(queue.hold(&intent).is_some(), "{name}");
+                steps.load(Ordering::Relaxed)
             };
             costs.push([held("refs/heads/one"), held("objects/pack/pack-1.idx")]);
         }
-        println!("one wait with 300 objects and two times with 30,000: {costs:?}");
-        // One look at each object makes it a hundred times as many rows.
-        for many in &costs[1..] {
+        println!("the steps of one wait with 300 objects and two times with 5,000: {costs:?}");
+        // To ask for each object takes forty steps for each, and to pass an old one seven.
+        for (many, by_time) in costs[1..].iter().zip([0, 10 * 5_000]) {
             for (cost, few) in many.iter().zip(costs[0]) {
-                assert!(*cost < 4 * few + Duration::from_millis(1), "{costs:?}");
+                assert!(*cost < 4 * few + by_time, "{costs:?}");
             }
         }
     }

@@ -279,12 +279,16 @@ same 2,584 tests of the daemon took 129 s on an AMD EPYC 9V45, 191 and 196 s on
 an Intel Xeon 8573C, and 247 to 280 s on an AMD EPYC 7763. More threads, a volume
 in a file, and a Dev Drive changed nothing. With the other crates after them,
 three pull requests were red with 303 to 333 s and no failed test. In the one with
-303 s the tests of the daemon took 271 s.
+303 s the tests of the daemon took 271 s. On 2026-12-30 the job `daemon` was red
+with 311 s on `main`: the same tests of the daemon took 116 s on one machine and
+293 s on that one, and the job next to it had 39 s of tests. Since then the
+tests of the two jobs take about the same time. By calculation, all of them take
+about 390 s on a machine as slow as that one.
 
 | Job | Its steps, one after the other |
 |---|---|
 | `daemon (windows-latest)` | most tests of `vapor-daemon` (`--daemon`) |
-| `others (windows-latest)` | the rest of them (`--daemon-rest`), then those of every other crate (`--others`), 150 s for each, so 300 s together, then Tier E2E |
+| `others (windows-latest)` | the rest of them (`--daemon-rest`), then those of every other crate (`--others`), 220 s and 80 s, so 300 s together, then Tier E2E |
 
 Which tests of the daemon are in the second step is a list of names in
 `scripts/rust/test.sh` (`REST_OF_THE_DAEMON`). `--daemon-rest` runs what the
@@ -296,7 +300,8 @@ GitHub's Mac runners differ a lot with the same tests. All the tests of the
 daemon took 129 to 211 s in eight runs of 2026-12-29, most of them about 205 s,
 and 328 s in another one. So a step that takes 180 s in most runs is too long
 for a slow runner, and one run says little. The line `Tier 1 ran in` of a run
-has the time. To shorten a step, move a name.
+has the time. To shorten a step, move a name. On Windows a name that moves is in
+the other job, so look at both sums.
 
 The tests of the app stay before the end-to-end tests, in the same job. On
 2026-12-29 nine runs had the scenarios with no tests of the app before them,
