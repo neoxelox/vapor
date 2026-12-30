@@ -1,3 +1,3 @@
 ### Added
 
-- A switch in Settings, Performance, turns off that Vapor keeps the Mac awake while files sync.
+- Settings, Performance, has the switch "Keep this Mac awake" for the time in which files sync.

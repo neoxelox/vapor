@@ -13,38 +13,33 @@ are in files of their own under `.changelogs/` until the next version.
 ### Added
 
 - A click on the Google Drive card in the Mac app opens the folder in your browser. `vapor profiles link` prints its address.
+- A file whose name one side cannot save gets a new one with one click, and all of a folder with the same click: `plan 3/4.pdf` in Google Drive becomes `plan 3-4.pdf`. The question shows each old and new name first, and nothing is ever replaced. It also comes now for a name that is too long or has a letter that this device does not know yet. Such a file waited without a word before.
+- A long sync goes on through the night. A Mac on its charger went to sleep in the middle of it. Vapor now keeps it awake while files move. The screen still turns off, a closed lid still means sleep, and on battery nothing changes. `vapor config set keepAwake false` turns it off.
+
+### Changed
+
+- The Mac app shows a change within about a second: a file that synced, a new state, a question. It could take half a minute.
+- A folder named `vendor` syncs, because it often holds code that a person wrote. What only one device can use stays on it: Python's `site-packages`, the worktrees that coding agents make inside a project, and the lock file of an open Office document. The rules for the cache of Yarn work in each project, and not only at the top of your folder.
+- Vapor needs much less memory for a folder with many projects. Each `.gitignore` and `.vaporignore` in it cost memory, and a few hundred of them took hundreds of megabytes.
+- A change in a `.gitignore` scans only its folder. It scanned everything, which took minutes with Google Drive and many folders.
+- The Mac app and `vapor stats` say a long time as "2 h 5 min" and a large count as "122k". The exact number of files is under the pointer and in `--json`. "Files at once" says that a number there is only a limit.
+- A short text under a title in the Mac app has no full stop at its end, and the logo of Vapor has smooth edges.
 
 ### Fixed
 
 - When the cloud folder of a profile is full and you give it another one, Vapor stops saying that there is no room, and sends the waiting files at once.
 - The log and `vapor report` no longer hold the ids of folders and files in Google Drive.
-- The Mac app shows a change within about a second: a file that synced, a new state, a question. It could take half a minute.
-- `vapor status` says how far a sync is: the files that are done, all of them, and the bytes and the time that are left. The numbers of a first sync go on after a restart. When nothing moves for 3 minutes, it says why. A change that waits some seconds for another one is no longer called stuck.
-- While a long sync goes on, Home and the window of the menu bar say how far it is: "78,204 of 121,599 files", what is left, and about how long. A question from Vapor stands under these numbers and no longer hides them. Before the first file is there, the lists show that files are on their way. With no room left, they say what is full.
 - Each place in the Mac app opens at the click, also in a large sync, and the value over a bar of a chart is never cut.
-- The Mac app and `vapor stats` say a long time as "2 h 5 min" and a large count as "122k". The exact number of files is under the pointer and in `--json`. "Files at once" says that a number there is only a limit.
-- A short text under a title in the Mac app has no full stop at its end, and the logo of Vapor has smooth edges.
 - An edit in a folder whose name you just changed from `docs` to `Docs` keeps its place. It could become a conflict copy next to the old text, and a file that you removed there could come back.
 - A file whose folder cannot be read for a moment comes down some seconds later. Its download could fail for good, and the file came with the next scan of everything.
-- Many small files go up to Google Drive faster and with fewer requests, when their folders are there already. Vapor no longer looks for the way to a folder again for each file, and in `two-way` a file that did not change since its upload asks nothing when macOS reports it again. In new folders the gain is small.
 - A folder that another device removed goes here within seconds, also while this device is busy. It could stay, empty, for a quarter of an hour.
-- Files that you save in a renamed folder, while a large file in it still goes up, no longer hold a first sync back. The other files stood still until the large one was done.
 - A file or a folder that you remove in a folder that came back a moment ago leaves the cloud at once. It could stay there until the next scan of everything.
-- One refusal of Google Drive for too many requests costs about two seconds. Each one slowed the whole sync down for 15 seconds or more, and a large first sync gets many of them.
-- Files keep going up while Vapor scans folders. In a large first sync with somebody at the device, nothing moved for many minutes while the scans of many folders waited for each other. A scan that waits says so, and no longer shows as "Retrying".
-- Vapor needs much less memory for a folder with many projects. Each `.gitignore` and `.vaporignore` in it cost memory, and a few hundred of them took hundreds of megabytes.
 - Sync no longer stops for a moment, with a warning about `deviceId` in the log, when another program saves `vapor.json` at the moment that Vapor reads it.
 - A file that cannot sync stands in `vapor blocked` one time. It could stand there two times, once for your save and once for a scan, and Vapor tried both.
 - A file that an ignore rule hides stays in the cloud also when you move its folder under that rule and remove it a moment later. It went to the trash of the cloud.
 - A new one-way profile with an empty folder asks one question. It asked two, one after the other.
-- An empty folder in the cloud stays when nobody removed it. After a sleep of the device, Vapor could take its own removal or rename at that path for one of yours, and put the folder in the cloud into the trash.
-- A file whose name one side cannot save gets a new one with one click, and all of a folder with the same click: `plan 3/4.pdf` in Google Drive becomes `plan 3-4.pdf`. The question shows each old and new name first, and nothing is ever replaced. It also comes now for a name that is too long or has a letter that this device does not know yet. Such a file waited without a word before.
 - The copy of a git repository in the cloud is whole. An ignore rule such as `logs/` or `build/` also hid the reflogs and a branch `build/x` in `.git`. These parts go up after the update. So does the whole `.git` of a project whose `.gitignore` has `*`. A rule that names `.git` still counts, and `*` in a `.vaporignore` too.
-- A change in a `.gitignore` scans only its folder. It scanned everything, which took minutes with Google Drive and many folders.
-- A folder named `vendor` syncs, because it often holds code that a person wrote. What only one device can use stays on it: Python's `site-packages`, the worktrees that coding agents make inside a project, and the lock file of an open Office document. The rules for the cache of Yarn work in each project, and not only at the top of your folder.
-- Quitting Vapor no longer waits up to 5 seconds for an answer of macOS that Vapor does not need.
 - Old packs leave the cloud soon after a `git gc` or a `git repack` on a Mac. macOS does not report that git removed them, so they stayed there until the next scan of everything.
-- A long sync goes on through the night. A Mac on its charger went to sleep in the middle of it. Vapor now keeps it awake while files move. The screen still turns off, a closed lid still means sleep, and on battery nothing changes. `vapor config set keepAwake false` turns it off.
 - Sync goes on about half a minute after the network is back, or sooner. After a long break a file could wait another quarter of an hour, all waiting files counted as ones that cannot sync, and a first sync ended too early.
 
 ## [1.0.0-alpha.2] - 2026-12-27

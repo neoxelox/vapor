@@ -23,35 +23,6 @@ The order is in `README.md` ("What the first real sync found"). A task that
 says "design first" has more than one good answer: it goes through the
 `vapor-design` skill with the owner.
 
-- [ ] P-346 (improvement) Keep a repository of a version control system whole, on this device and
-      in the cloud: review it from end to end, find the faults, and repair them, git first (owner,
-      2026-12-29: "I don't want Vapor to break my repositories because of its syncing"; the owner
-      works in git repositories all day, with many coding agents that act on them). Today Vapor
-      has no idea of a repository. Each file in `.git` is a file of its own, goes in any order,
-      and gets a conflict copy of its own. What to answer, each with a forced case before a
-      repair: (1) Can Vapor write into a `.git` on this device while git runs there, or while
-      `index.lock` is held? A download, a rename from the cloud, a removal, and a conflict copy
-      are the four ways. Can Vapor hold a file open or take a name in the moment in which git
-      renames over it? (2) Is the copy in the cloud a repository at each moment? A branch can
-      arrive before the objects that it names, and a stop in between leaves it so. A second device
-      gets that state. (3) Two devices work in one repository: a mix of `HEAD`, `index`, and
-      `packed-refs` from two sides must not happen. One question for the repository, and none for
-      each of its files. At a first contact the newer version keeps the name, but not in a `.git`:
-      no time of one file can decide there, and the version of the cloud stays. So a branch can go
-      back to an older commit when an update shows parts of a `.git` that a rule hid before. S327
-      of Tier E2E is the known gap for it, and it holds `1.0.0-alpha.3`. (4) `git gc`, `repack`, and `pack-refs` replace many
-      files at once, and an old pack must not leave the cloud before the new one is there. An
-      empty folder that git needs is missing in the copy (P-343). (5) Linked worktrees,
-      submodules, and a `.git` that is a file. (6) A bare repository (`project.git/`): the ignore
-      rules count in it, and `HEAD`, `objects/`, and `refs/` in it tell what it is. (7) The
-      checkpoints of coding agents (`refs/t3/`, `refs/conductor-*/`) and `.git/worktrees/` sync,
-      and thousands of small refs cost work: when the old ones go, or `git pack-refs` takes them
-      into one file, Vapor scans `.git/refs`. No rule may hide them while their objects sync: a
-      `git gc` on another device then removes the objects, and Vapor carries that here. Design
-      with the owner: whether Vapor treats a repository as one thing that it sends when it is at
-      rest, as a snapshot, or file by file with a fixed order. Look at Mercurial, Jujutsu, and
-      Subversion after git. It takes TR-39 as its proof. Done when each point has its answer in
-      the spec, each fault that was found has a test, and TR-39 is green. 2026-12-29.
 - [ ] TR-39 (test) Prove that very active git repositories survive the sync (owner, 2026-12-29).
       In a Tier VM guest with the installed product, against a cloud folder on a disk and against
       Google Drive with the test account, with a user at the device and idle, with one device and
@@ -79,9 +50,10 @@ says "design first" has more than one good answer: it goes through the
       what it can touch, and no run changes, loads, or litters the Mac of a contributor. Decided
       on 2026-12-29: a trial of the app tests on throwaway Macs of GitHub (it is over, and the
       owner decides if the suite moves there), a commit runs no test on the Mac, the daemon
-      tells the app what changed, and the large random search is a fixed step between
-      releases. The Google Drive tests stay off GitHub, because its logs are public, and a
-      check looks for private words before each upload. The decisions and what is built are in
+      tells the app what changed, each release gets a random search of 300,000 programs on
+      GitHub, and the large search is a fixed step between releases. The Google Drive tests
+      stay off GitHub, because its logs are public, and a check looks for private words before
+      each upload. The decisions and what is built are in
       `docs/specs/2026-12-27-fast-tests.md`: a commit runs no test, and no full local run
       comes before a pull request. A pull request needed 29.7 minutes of work before
       2026-12-29, and about 14 after it, without the wait for a free Mac. The app tests use
@@ -101,48 +73,6 @@ says "design first" has more than one good answer: it goes through the
       update by hand keeps everything but the sign-in of Google Drive, which a version with no
       signature asks for again, and the scenarios V169 to V172 prove it. Done when a Tier VM guest updates from the prerelease before with one button, keeps its folders,
       settings, and sync index, and installs nothing when the signature is wrong. 2026-12-29.
-- [ ] P-348 (improvement) Give the supervisor a process name of its own, `vapors` (owner,
-      2026-12-29), next to the app `Vapor`, the CLI `vapor`, and the daemon `vapord`. Today it is
-      the CLI that stays (`vapor service check --loop`), so Activity Monitor shows a process
-      "vapor" after Quit, and it looks as if Vapor still ran. The label `sh.arn.vapor.supervisor`
-      and the log file keep their names. It adds an executable to the bundle, so `AGENTS.md` §2.2
-      and §7.2, the packaging, the seal, and the uninstall change with it. An update has to hold:
-      the job file of `1.0.0-alpha.2` starts the CLI with the old arguments, and the new build
-      must work under it until the next ordinary start of the app writes the new job file
-      (`docs/operations/macos/launchagent-policy.md`). On the way back to an older build the job
-      names a program that is not there, so nothing watches the daemon until the app starts: find
-      an answer to that. Done when a Tier VM guest updates from `1.0.0-alpha.2` with one
-      supervisor at each moment, shows `vapors` after the next start of the app, restarts a
-      killed daemon before and after it, and goes back to the older build with a supervisor that
-      runs. 2026-12-29.
-- [ ] P-335 (improvement) Offer to fix a name that cannot sync. A file in Google Drive with a `/`
-      in its name gets a question with one answer, "Skip This Name". The owner wants an answer
-      that gives the file a name that works, with common replacements, such as `plan 3-4.pdf` for
-      `plan 3/4.pdf` (owner, 2026-12-28). Each such file of a folder made a question of its own,
-      so one answer has to fix them all. Design first: the replacements, and what happens when the new
-      name is taken. It never replaces a file. Done when one answer renames all such files of a
-      folder in the cloud, they come down, and the question shows each old and new name before
-      the answer. 2026-12-28.
-- [ ] P-342 (fault) Offer another name, and not a removal, for two files whose names differ only
-      in capitals. Google Drive held `start.S` and `start.s`, a source and what a compiler made
-      of it. A Mac cannot hold both names, so one came down as a `~conflict-` copy. The question
-      says that the names differ only in case or accents, but its one answer is "Keep Only",
-      which sends the other file to the trash and deletes it in the cloud (`question` in
-      `core/daemon/src/conflict.rs`). Done when the first answer gives one of the two another
-      name, both files stay, and the answer that removes one says that it is another file. Two
-      equal files whose names differ only in the form of an accent belong here too.
-      2026-12-28.
-- [ ] P-383 (gap) Say in Activity that one of two equal files of one name went. Google Drive lets
-      two files have one name, and Vapor puts the later one of two equal files into the trash
-      there with no question. Only the log says so. Done when Activity and `vapor` show the file
-      and the reason one time. 2026-12-30.
-- [ ] P-343 (gap) A git repository in the cloud can miss a folder that git needs. After `git gc`
-      put each branch into `packed-refs`, `.git/refs` holds no file, and Vapor syncs no empty
-      folder. Whoever gets the copy reads "not a git repository" until the folder is made again.
-      The commits are all there. `docs/product/what-syncs.md` names only a repository with no
-      commit. Done when that page says it with the command that helps, or when an empty folder in
-      `.git` syncs. 2026-12-28.
-
 - [ ] D-3 (decision) The owner reviews the root `README.md`. The owner finds it a little strange
       and wants to read it again (owner, 2026-12-29). No agent does it in the owner's place, and
       an agent that prepares a release reminds the owner of it. What stands out in a first look:
@@ -490,27 +420,197 @@ device and in a cloud folder on a disk, keeps one for 7 days by default
 (`trash.retentionDays`), and for less time when the disk is full. With
 Vapor's trash off, such a file is gone at once.
 
+- [ ] P-280 (fault) Delete an upload of this device that was never recorded only
+      when the user really removed its file. Vapor finds an object in the cloud
+      at a path where this device has no file, and the object is exactly what an
+      upload of this device sent. It takes that for a removal by the user and
+      deletes the object ("Deleting a cloud file that an upload of this device
+      sent and never recorded", in the plan of a deletion in
+      `core/daemon/src/executor.rs`). But the file of the user stands at another
+      path, and only its name or its folder changed. A moment later the feed
+      reports the deletion, and Vapor removes the file of the user as well
+      ("Moved a file Vapor removed on this device to the trash", reason
+      `cloud-delete`).
+      What a user sees: a new file is gone on both sides, with no word about it.
+      It is in the trash of the device and in the trash of Google Drive.
+      Three orders:
+      1. 165031803. The user makes a folder with two files. The request of the
+         second upload is on its way when Vapor restarts, and the user renames
+         the folder. After the start Vapor deletes that object under the old name
+         of the folder, and the answer comes late. In between it moves the folder
+         in the cloud, with the object in it, and drops the upload under the new
+         name because the cloud holds the file. Then the deletion takes effect.
+      2. 168012067 and 2201042584. The user renames `lib/b` and makes a new `lib/b`
+         with a new file. The rename in the cloud gets no answer and takes effect some
+         seconds later, so the upload of the new file lands in the old folder. The feed
+         tells of the new name before the upload has its last answer. Vapor moves the
+         index rows of the folder to the new name then, and with them the record of the
+         upload (`move_rows` in `core/daemon/src/remote_move.rs`). The file itself is
+         still at the old name. Vapor finds a record and no file at the new name, takes
+         the file for removed, and deletes its object. The last answer gives the file a
+         row at the old name. Its object is gone, so the file goes on the device too.
+         Forced on 2026-12-30: red in each of 3 runs on `main`, and in each of 3 on
+         alpha.2. The test gives the rename to the cloud 6 seconds late and holds three
+         requests: the upload until the rename is there, and then for 15 seconds its last
+         question (about the folders `b` and `lib`) and each look for the name `b-h0`.
+         The smallest repair, tried on that day and not built: 11 lines at that one
+         place. The record of an upload stays at the old name when its file is there and
+         not at the new one. The file is safe then in each of 3 runs, in the renamed
+         folder (P-292). When the last question gets no answer either, the file is in
+         both folders. `finish_respelling` in `core/daemon/src/executor.rs` moves the
+         records of a folder in the same way and needs the same look (read, not run).
+      3. 18081144, order 20567710. Only this device works. The user moves the folder
+         `lib/b` to `src/h0`. The request goes out, its answer never comes, and the
+         device sleeps. The user gives `src` the name `src-h1`. Vapor forgets the
+         open move ("the folder under the new name is no longer what the index
+         describes") and works file by file. The folder had moved in the cloud after
+         all, so the object that Vapor deletes under the old name ("Removed from the
+         cloud", "it was deleted on this device") is `src-h1/h0/index.js`, which the
+         user still has. The words: `18081144:20567710:8000:true4:all:3-72-Asleep-kept`.
+      `main` of 2026-12-25 (`9adf73678`) still has the first order. This one is red
+      each time, so it is the program to try a repair with:
+      `165031803:165031803:0:true4:all`. The second order did not come again in
+      5 000 orders of its program, and one time in the list of old red programs
+      (`10040682:24286963:0:true4:all`). The third one is 1 of 1 177 orders there.
+      Seen in 2 of 2 553 621 new random programs, both in the 679 621 where one of
+      four writes gets no answer. No program of the usual share has it.
+      Again on 2026-12-30 (`8e55156bf`): the second order one time in 691 309 programs where
+      one of four writes gets no answer (program 2201042584), and never in 1 033 047 programs
+      of the usual share.
+      An idea for the other two orders, from the logs only: before such a
+      deletion, look for the file of that upload at another path on this device,
+      by its number on the volume or by the record of the upload, and move the
+      record there instead.
+      Done when a forced test for each order keeps the file on both sides, and
+      another test removes the file for real and the object still goes. 2026-12-25.
+- [ ] P-405 (fault) Give no name to a commit that the user took back. The order:
+      1. This device sent a branch, and a `git reset` moves it back here.
+      2. The worker for an old copy starts before the branch went up. The cloud still has it as
+         it synced last, so this device wins, which is right (`side_of` with `last.had`).
+      3. The old commit gets the ref `refs/remotes/cloud/<name>`, although the reflog here names
+         it. `side_in_doubt` looks into the reflog for that, and this way does not.
+      A branch that the user deleted in step 1 leaves such a name too, and then only the reflog
+      of `HEAD` still has its commit (found in the code, not seen in a run).
+      What a user sees: one branch `cloud/<name>` too many, which they can remove. Nothing is
+      lost. Seen in 2 of 9 rounds of an update while git worked (V216), with 5 or 6 repositories
+      each. In doubt a commit keeps its name, so the repair needs the reflog as evidence. Done
+      when a forced test has a commit in the reflog and one that is nowhere, and only the second
+      one gets a ref. 2026-12-30.
+- [ ] P-322 (fault) Let no transfer of a one-way mirror land after the user paused it.
+      A pause stops new work only. A transfer that runs goes to its end, and in a
+      mirror it replaces what is at its path. The order:
+      1. A profile is a confirmed `pull-only` mirror. Another device changed
+         `a.txt`, and this device downloads it.
+      2. `vapor pause`, or Pause in the app. The command says yes, and the status
+         says "Paused".
+      3. The user edits `a.txt` on this device and saves it.
+      4. The download ends. It lands over the edit.
+      What a user sees: the profile is paused, and the text that they just saved is
+      gone. It is on no side, in no trash, and in no conflict copy, because an
+      overwrite of a mirror has no undo. The time for it is the rest of the
+      transfer: a moment for a small file, minutes for a large one or a slow link.
+      The user has to save the same file that comes down. The mirror would replace
+      that text at the `resume` too, so it is a loss for a user who pauses to
+      change the mode to `two-way` first. That is the way to keep an edit.
+      In a `push-only` mirror the same happens on the cloud side: an upload that
+      runs at the pause replaces a text that another device saved after it.
+      `two-way` keeps both texts, and changes nothing here.
+      Found by reading the code, not run yet: `executor.rs`, the end of
+      `DownloadRunning`, renames the payload over the file when the mode is not
+      `two-way`, and does not ask about the pause. `runtime.rs` says at the pause
+      that work in flight runs to completion.
+      A way to do it, for a profile that is not `two-way` and that the user paused:
+      - A download that ends does not land. Its payload goes, and its intent goes
+        back to the queue. That costs no try, and the pause itself keeps the
+        intent there. The bytes come down again after the `resume`.
+      - An upload that runs stops at its next step and goes back to the queue too.
+        The plan after the `resume` looks at the cloud again. One that is in its
+        last step still lands. That is a limit to write down.
+      Do not keep the download in its place as `DownloadHeld` does for a read of
+      the ignore files. That state keeps its permit, so a paused profile could
+      hold the place of another one for hours.
+      A change of the mode needs nothing more: it ends the runtime, and a transfer
+      that has not landed goes with it.
+      Done when a test for each mirror holds a transfer, pauses, changes the file on
+      the side that it goes to, and lets it go. The text stays while the pause
+      lasts, and it stays after a change to `two-way` and a `resume`. Red before
+      the repair. A `resume` with no change of the mode still ends as a mirror.
+      The line about the pause in `docs/architecture/data-flow.md` says the
+      difference. 2026-12-27.
+- [ ] P-330 (fault) Keep the text of a file when a slow upload of another file
+      lands over it and Vapor hears of the new name of the object only after that.
+      Google Drive only. When the index knows the new name at the answer of the
+      upload, that is P-282. The first face: the user renames a folder
+      (`lib/b` to `act-moved`) and makes a new `lib/b` with a new `index.js` at
+      once. At the end `act-moved/index.js` has the text of the new file, on both
+      sides, with no word about it. Its old text is only in the version history
+      of Google Drive. In most cases the new file is not at `lib/b/index.js` any
+      more either: Vapor takes it for removed in the cloud and moves it to the
+      trash of the device.
+      The order:
+      1. The request of the rename gets no answer. Google Drive makes it some
+         seconds later.
+      2. Vapor plans the upload of the new `lib/b/index.js`. The row of that path
+         still names the old object, so the upload goes for that object.
+      3. The rename lands. The old object is `act-moved/index.js` now.
+      4. The upload lands in it, over the old text. The answer has the same name
+         and the same folder id, and the index does not know the new place yet,
+         so nothing looks wrong.
+      5. The planner looks at `act-moved/index.js`. The file here is as it was
+         synced, and the object has another text. So the new text comes down over
+         the old one ("Remote changed while the local copy stayed at the last
+         sync; downloading instead of uploading").
+      Seen in random programs that rename a folder and make a new one with its old
+      name: in 3 of 11 274 with the repair of the slow upload (1201002033,
+      1201004026, 1202000496) and in 2 of 10 406 before it. An older one: 1 of
+      5 000 orders of 168012067 (order 823277641).
+      The second face, with one file: the user lets two files trade their names,
+      and another device lets them trade in the cloud too. The look at the new
+      name goes out before the upload lands, and its answer comes right after the
+      one of the upload. So the index gets the old text for an object that has the
+      new one, and the next news of the object brings the new text down over the
+      old one. From one log and from reading the code. Seen in 30 of 17 580 orders
+      of 293 programs that were picked because they lost a text before (1250001831,
+      order 1250041426).
+      Two places for the repair, from reading the code, and not tested. At step 2:
+      no save goes into an object while a move of this device, of the file or of a
+      folder above it, has no known outcome. The new file goes up as a new one
+      then. At step 5: the object has the tag of an upload of this device for
+      another path, so it is no change of somebody else, and the file here goes up
+      again over it. That one would cover both faces. Done when a test forces each
+      of the two orders, and both texts are in a file on both sides at the end.
+      2026-12-27.
 - [ ] P-317 (fault) Keep the file that a question about a file against a folder does
-      not name. Seen with the model of Google Drive. The order needs no race:
-      1. `notes.txt` is in sync. In the cloud somebody gives it the name `lib/b`. This
-         device has a folder of that name, with a file that the cloud does not have.
-      2. Vapor asks which of the two stays at `lib/b`. `notes.txt` stays on this device
-         under its old name, because the new name has no room.
-      3. The user keeps the folder. The answer moves the file `lib/b` of the cloud to the
-         trash of Google Drive.
-      4. The next whole scan sees that the object of `notes.txt` is gone, and it moves
-         `notes.txt` to the trash of this device.
-      What a user sees: `notes.txt` is gone on both sides, up to a day after the answer.
-      The question named `lib/b` and never `notes.txt`. The text is in both trashes. With
-      the trash of Vapor off, only the one of Google Drive has it.
-      Seen one time, in a test of another repair. No test forces it yet.
-      The form (coordinator, 2026-12-26): the answer keeps `notes.txt` and sends it up
-      again as a new file. A way to do it: when the answer removes the file of the cloud,
-      the row that has the id of that object at another path goes, and the file there goes
-      up. The move of a file does that already (`send_again_what_lost_its_object`).
-      Done when a test forces the order, red before the repair, and `notes.txt` stands on
-      both sides after the answer; the same with an edit of `notes.txt` that waits, with a
-      cloud folder on a disk, and with the answer that keeps both. 2026-12-26.
+      not name, with a cloud folder on a disk. With Google Drive it stays
+      (`send_again_what_lost_its_object` in the answer). The order needs no race:
+      1. `notes.txt` is in sync. Another device removes the folder `lib/b` in the cloud
+         and gives `notes.txt` that name. This device has a new file in `lib/b`.
+      2. The removal at the old name runs here. The provider for a disk cannot say where
+         an object went (`look_for_removal` has its default there), so nothing knows
+         that the new name has no room, and `notes.txt` goes to the trash of this
+         device. Google Drive answers "moved", and the file stays.
+      3. Vapor asks which of the two stays at `lib/b`. The user keeps the folder, and the
+         answer moves the file `lib/b` of the cloud to its trash.
+      What a user sees: `notes.txt` is gone on both sides, and the question named `lib/b`
+      only. The text is in both trashes, and with the trash off it is gone. A folder that
+      gets the name of a file here goes the same way, with all its files.
+      Seen in a test with a cloud folder that gives ids: the file leaves in the tick
+      before the question comes, with the repair for Google Drive and without it.
+      A way to do it, not tested: the removal at the old name asks whether an entry with
+      the id of its row stands at another path, and whether that path has room here. The
+      feed names the new path in the same poll. A scan of everything has to give the same
+      answer, because it finds nothing at the old name either. The ids of a disk are
+      numbers that the disk gives again, so the size and the time have to fit too, and a
+      share, exFAT, and FAT32 give none.
+      With Google Drive one exact race is left. In the seconds between the answer and the
+      removal another device removes the file at the name and moves one with the same
+      content there. The deletion has the approval of the answer, so it does not compare
+      the id (`is_another_object` in `core/daemon/src/executor.rs`), and the content fits.
+      The same holds for a file past the 10 000 entries that a look lists. The way: the
+      last look before the removal asks for a row with the id of what is there, and sends
+      that file again, as the answer does. Found by reading, in a review.
+      Done when a test for a file and one for a folder keep both sides whole after the
+      answer, with a scan before it and without one, and one forces the race. 2026-12-30.
 - [ ] P-139 (fault) Keep the cloud copy of a renamed file in the rare
       orders that are left (`docs/architecture/data-flow.md`, "Some cases
       are left"; `core/daemon/src/rule_marks.rs`). The user gives a file
@@ -1040,50 +1140,6 @@ Vapor's trash off, such a file is gone at once.
       128 did before that repair. Over all orders it is 6 of 40 764 runs.
       After the first release. Done when forced orders of all five leave the save on
       both sides. 2026-12-25.
-- [ ] P-280 (fault) Delete an upload of this device that was never recorded only
-      when the user really removed its file. Vapor finds an object in the cloud
-      at a path where this device has no file, and the object is exactly what an
-      upload of this device sent. It takes that for a removal by the user and
-      deletes the object ("Deleting a cloud file that an upload of this device
-      sent and never recorded", in the plan of a deletion in
-      `core/daemon/src/executor.rs`). But the file of the user stands at another
-      path, and only its name or its folder changed. A moment later the feed
-      reports the deletion, and Vapor removes the file of the user as well
-      ("Moved a file Vapor removed on this device to the trash", reason
-      `cloud-delete`).
-      What a user sees: a new file is gone on both sides, with no word about it.
-      It is in the trash of the device and in the trash of Google Drive.
-      Three orders:
-      1. 165031803. The user makes a folder with two files. The request of the
-         second upload is on its way when Vapor restarts, and the user renames
-         the folder. After the start Vapor deletes that object under the old name
-         of the folder, and the answer comes late. In between it moves the folder
-         in the cloud, with the object in it, and drops the upload under the new
-         name because the cloud holds the file. Then the deletion takes effect.
-      2. 168012067. The user renames a folder, makes a new one with the old name,
-         and puts a file in it. The rename in the cloud gets no answer, so the
-         upload of the new file lands in the old folder. The file has no copy on
-         the device under the new name of the old folder, so Vapor deletes it.
-      3. 18081144, order 20567710. Only this device works. The user moves the folder
-         `lib/b` to `src/h0`. The request goes out, its answer never comes, and the
-         device sleeps. The user gives `src` the name `src-h1`. Vapor forgets the
-         open move ("the folder under the new name is no longer what the index
-         describes") and works file by file. The folder had moved in the cloud after
-         all, so the object that Vapor deletes under the old name ("Removed from the
-         cloud", "it was deleted on this device") is `src-h1/h0/index.js`, which the
-         user still has. The words: `18081144:20567710:8000:true4:all:3-72-Asleep-kept`.
-      `main` of 2026-12-25 (`9adf73678`) still has the first order. This one is red
-      each time, so it is the program to try a repair with:
-      `165031803:165031803:0:true4:all`. The second order did not come again in
-      5 000 orders of its program, and one time in the list of old red programs
-      (`10040682:24286963:0:true4:all`). The third one is 1 of 1 177 orders there.
-      Seen in 2 of 2 553 621 new random programs, both in the 679 621 where one of
-      four writes gets no answer. No program of the usual share has it.
-      An idea for the repair, from the logs only: before such a deletion, look for
-      the file of that upload at another path on this device, by its number on the
-      volume or by the record of the upload, and move the record there instead.
-      Done when a forced test for each order keeps the file on both sides, and
-      another test removes the file for real and the object still goes. 2026-12-25.
 - [ ] P-279 (fault) Give a new file its own cloud object also when a file with
       the same text was just removed. The user removes a file, or a folder with
       it, and makes a new file at another place that has the same text by
@@ -2182,6 +2238,7 @@ Vapor's trash off, such a file is gone at once.
       follows the objects ("Renamed the local file instead of downloading a moved cloud
       object", from `lib/b/index.js` to `lib/b.old-h4/index.js`).
       Close to the second order of P-280, where the file is deleted in place of moved.
+      The forced order of P-280 ends here as soon as its repair keeps the file.
       Seen in 1 of 1 785 458 new random programs, one of four writes gets no answer.
       The words: `247019135:247019135:8000:true4:all`.
       Done when a test holds that rename until the new files are up, and at the end
@@ -2234,6 +2291,76 @@ Vapor's trash off, such a file is gone at once.
       Done when a test loses the answer of a move and saves the file before
       the next try, and the save goes over the moved object with no conflict
       copy. 2026-12-26.
+- [ ] P-320 (fault) Let a removal wait while the move of its folder is not
+      settled. The user moves a folder, another device moves it back, the user
+      moves it back too, and then removes or renames a file in it. When the
+      answer of the first move comes after that, the index has the files at the
+      other place for some seconds. A removal that runs in that time finds no row
+      and reads the file in the cloud as one that this device never had. So the
+      file comes back, and a renamed file is there under both names. No text is
+      lost. The repair of the wake (#356) took out the way that came each time.
+      Two ways are left, and both are rare:
+      1. The walk of the folder, which starts at the end of the move
+         (`finish_respelling`) or when a removal finds nothing in the cloud
+         (`PlanOutcome::LeftBothSides`), lists the folder before the rows are
+         back. It meets the file in the cloud with no row and queues its download.
+         A cloud with no ids (a folder on a disk) has no guard there. Google Drive
+         has one while the removal is in the queue.
+      2. The removal waits 1 second for the move (`RESPELL_WAIT`) and is due
+         before the rows are back. With ids `take_the_row_of_a_removed_file` finds
+         the row at the other place. With none, the file comes down again.
+      The same root has one more order, which loses nothing: an edit waits for its
+      name in such a folder, and it runs before the rows are back. Then both texts
+      stay, as two files.
+      From reading the code, by a review and by the worker. Not seen in a test:
+      the whole table of these moves (72 cases) was green in 20 of 20 runs after
+      #356. The known gap `is_the_gap_of_a_folder_that_moves_on` is next to it. An
+      idea for the rule, not tested: a removal with no row, and a walk of a folder
+      with no rows, first ask if a move of that folder or of one above it has no
+      settled end, and wait for it. The wait ends with the move. Done when a
+      forced test holds the answer of the first move over the acts of the user, on
+      a cloud with ids and on one without, for both ways, and the file stays
+      removed. 2026-12-27.
+- [ ] P-328 (fault) Carry the records of a folder to its new name also when the answer of its
+      move is lost. No text is lost.
+      What a user sees, with one device alone and `two-way`: they give a folder another name,
+      the cloud makes the move, and the connection drops before the answer comes. In the
+      seconds before the next try they edit or remove a file in the folder. An edited file has
+      its old text again, and the edit is next to it in a conflict copy. A removed file comes
+      back on both sides. A user who touches nothing sees nothing.
+      Forced, with no scan in between: red with a cloud folder on a disk for a change of
+      capitals and for another name, and red with ids for another name. With ids and a change
+      of capitals it is red only when a scan runs in that time.
+      A second way in, from reading: between two tries no move is out, so nothing says to a
+      scan that the records under the old name are on their way. For a change of capitals it then
+      forgets them. While a move is out, a scan keeps them (#361).
+      Next to it, from reading, and the same before #361: with ids, a scan that runs while the
+      move of a change of capitals is out takes the id of the folder from the row of the old
+      name. When the answer comes, the folder has no id in the index until the next scan, which
+      compares its files by content.
+      Not known: since when, the exact step, and whether the real Google Drive does it. A lost
+      answer is recognised by the id there in some cases.
+      Where to begin: a move whose answer is lost first asks whether the folder is at the new
+      name already, also with no id, by the files that the records name.
+      Done when a test of its own loses the answer of a move, with and without ids, with and
+      without a scan, and an edit and a removal both hold. 2026-12-27.
+- [ ] P-329 (fault) Pair a folder that another device takes out of one that gets another name
+      here at the same moment. Google Drive only. No text is lost.
+      What a user sees: they give a folder another name here (`in` to `album`). At the same
+      moment another device moves a folder in it to another place (`in/more` to `other/more`).
+      At the end the files of `more` are there twice, on both sides: in `album/more` and in
+      `other/more`. A later scan does not change that.
+      Forced, with the end the same on `main` and with the repair of P-325 and P-326: double in
+      all four forms with ids, and right in all four without ids.
+      Why, from reading: the cloud names the folder by its id at `other/more`, the index still
+      has it at `in/more`, and this device has it at `album/more`. No side has it where the
+      index says, so the two do not pair, and Vapor works file by file.
+      A way to do it: when the move is over, and before the comparison of `album` runs, look at
+      the folder that holds the new place. The rows are at `album/more` then, and the id pairs
+      the two with no transfer. Only to leave such a folder out of the scan made it worse in a
+      first try: the files were gone from this device for up to a day, because nobody looked at
+      `other/more` again. Done when the four forced forms end with one copy and no transfer, and
+      a test shows that the look always comes. 2026-12-27.
 - [ ] P-325 (fault) Take the late news of an own move that the user took back for old
       news. Two forms of a repair were built and stopped, because each made another order
       worse. It waits behind the repair of P-282. No text is lost.
@@ -2348,6 +2475,13 @@ Vapor's trash off, such a file is gone at once.
       3. A new branch needs the place of the old one (`git branch -m a a/x`): the list, then
          the removal of `a`, then `a/x`, then `HEAD`. Any other order is a ring.
       4. The first `HEAD` of all, also of a new submodule, goes last.
+      5. A branch of an old copy comes back as a file of its own. The old copy in the cloud has
+         `HEAD` on `work/6`, and `work/6` only in its list. The user deleted it here. The worker
+         for the old copy writes `work/6` again and sends the list of this device without it. The
+         new file rests for 2 seconds, and the list does not: that branch goes first, then the
+         list, then `HEAD`. S350 with the seed 598451913 showed it on 30ce9a8ac, one time for
+         such a repository, for about 2 seconds. A look came 0.6 seconds after the decision. A
+         list that waits for each branch is a ring with case 3.
 
       Two forms of a repair were built (#478; the second one is commit bb025cf95), each with
       `a_head_comes_first` for the list too:
@@ -2794,18 +2928,6 @@ Vapor's trash off, such a file is gone at once.
       time in about 1,300 (`AnOldCopy(1), Ticks(2, 1_000), ACommitComes(1), Gc(1, false),
       Restart(false)`), and it is red 12 of 12 times when forced. Done when that order is green in
       `the_orders_that_showed_a_fault_are_right`. 2026-12-30.
-- [ ] P-405 (fault) Give no name to a commit that the user took back. The order:
-      1. This device sent a branch, and a `git reset` moves it back here.
-      2. The worker for an old copy starts before the branch went up. The cloud still has it as
-         it synced last, so this device wins, which is right (`side_of` with `last.had`).
-      3. The old commit gets the ref `refs/remotes/cloud/<name>`, although the reflog here names
-         it. `side_in_doubt` looks into the reflog for that, and this way does not.
-      A branch that the user deleted in step 1 leaves such a name too, and then only the reflog
-      of `HEAD` still has its commit (found in the code, not seen in a run).
-      What a user sees: one branch `cloud/<name>` too many, which they can remove. Nothing is
-      lost. Seen one time in 6 updates while git worked. In doubt a commit keeps its name, so
-      the repair needs the reflog as evidence. Done when a forced test has a commit in the
-      reflog and one that is nowhere, and only the second one gets a ref. 2026-12-30.
 - [ ] P-406 (fault) Take the new commit of another sync program for a new one. The order:
       1. This device sent a repository. `git gc` packed `main` here, so no side has a file for it.
       2. A second computer syncs the same folder with another program and commits. The cloud gets
@@ -2823,6 +2945,81 @@ Vapor's trash off, such a file is gone at once.
       same one by then. That lets the cloud win more often, so an old copy of the branch next to
       a synced index has to lose as before. Done when forced tests have both, and a branch that
       is not checked out. 2026-12-30.
+- [ ] P-407 (fault) Wait for no commit that git removed on this device. The order:
+      1. The user drops a stash, and `git gc` removes its commit here. An old copy of the
+         repository in the cloud still names it.
+      2. The worker for that copy finds a name with no commit here, and waits at least 2 minutes
+         for the object to come down (`OBJECTS_COME_WITHIN_SECONDS`). It never comes: this
+         device had it.
+      3. The wait is in memory only. Each start of the daemon begins it again.
+      What a user sees: the state of that repository goes up 2 to 3 minutes late, one time. It
+      never goes up while the daemon stops more often than that. Nothing is lost, and no name is
+      wrong. S350 with an old copy and the seed 7 is red for it ("to have the newest commit").
+      The same sandbox was whole 133 seconds after a start with no further stop.
+      A way to do it: the sync index has a row for the object, and the file is gone here. That is
+      evidence that git here removed it, so the worker goes on at its first look. It covers an
+      object with a file of its own and not one in a pack. To keep the start of the wait over a
+      restart is no way: after a start the queue does not know yet what has still to come. Done
+      when a forced test has an object with a row, which costs no wait, and one with no row,
+      which waits as now, and when `docs/product/install.md` no longer says "2 to 3 minutes".
+      2026-12-30.
+- [ ] P-408 (fault) Let what git writes wait for its objects in two more cases. Both are read in
+      the code and not forced.
+      1. A branch that waited for more than 10 minutes, for example because the device was
+         offline, skips the rule that nobody wrote it for 2 seconds (`Waits::hold`, `is_old`). A
+         commit in that moment joins the old row. When no report of its object is here yet, the
+         branch goes up some seconds before the object. A program that commits without a pause
+         must still get its branch up after those minutes, so the rule cannot just hold here:
+         it has to count into the last minute of that wait.
+      2. `git commit` with an open editor counts as closed while the time of
+         `COMMIT_EDITMSG` is ahead of the clock (`git_at_work.rs`, `is_open_in`), as on a share
+         whose clock is ahead. A branch can come down in those seconds.
+      What a user sees: in case 1 the copy in the cloud names a commit that is missing for some
+      seconds, or until the Mac is awake again. In case 2 that `git commit` ends with an error,
+      and the second try works. Nothing is lost. Done when a forced test has each case. 2026-12-30.
+- [ ] P-409 (fault) Name the cause also in the rows that wait behind it. In a git repository a
+      branch, the index, and `HEAD` wait for work before them. When that work fails again and
+      again, only its own row counts as blocked and has the reason. The rows behind it say
+      "waits for the other files of its git repository", as in the first second. Read in the
+      code, not forced:
+      1. A scan of the `.git`, or of a folder above it, that fails each time.
+      2. An object that cannot land, for example because `sudo git` made its folder. The worker
+         for an old copy then waits too, and calls it an object on its way.
+      3. A folder of branches that is not writable, or a `packed-refs` that cannot land. A
+         `HEAD` or the removal of a branch waits behind it.
+      4. A branch that waits for the folder with its name in other capitals, while the removal of
+         a file in that folder fails.
+      What a user sees: `vapor blocked` and the app name the one file that fails, and not the
+      files that wait for it. Nothing is lost, and all of it goes on when the cause goes. A clock
+      is no way to end these waits: it would send a branch before its commit. A way to do it: a
+      wait of the order for a row that is blocked, or for a scan that is, takes the reason
+      `REPOSITORY_BLOCKED_PREFIX` with that path, as it does for an object. Done when a forced
+      test of each case has the path in each row that waits. 2026-12-30.
+- [ ] P-410 (fault) Let a file of the cloud take the place of an ordinary folder that has its
+      name in other capitals. Another device replaces the folder `Notes/` with a file `notes`.
+      On a disk that folds capitals the scan takes the two for names that it cannot hold
+      together: `Notes/` stays with its files, and the file comes as
+      `notes~conflict-…`. With the same capitals the file takes the place of the folder, when
+      each file in it is as it synced. In a git repository the scan does so with other capitals
+      too (`settle_spellings`), because a branch under another name is none for git.
+      What a user sees: a folder that they removed on the other device is still here, next to a
+      copy of the file. Nothing is lost. `1.0.0-alpha.2` does the same.
+      In a repository the rule has a gap. The other device removes the folder last, so for some
+      seconds Google Drive has `Foo/` and the new branch `foo` side by side. A scan in that
+      moment takes them for two entries, and `foo` comes as `foo~conflict-…`: `HEAD` then names a
+      branch that git does not find, until the branch gets another name. The scan has to wait for
+      the end of such a removal, and to give up after some minutes, because the cloud can hold
+      both for good. `runtime_second_spellings_tests.rs` has a Google Drive in memory that can
+      force it.
+      The landing over an empty folder records no echo, so the watcher makes a removal of the
+      folder in the cloud. For an ordinary folder it has to record one.
+      The rule is there, and only its limit to a repository has to go, in four places: the
+      scan, the wait of the download for the folder, the landing over an empty folder, and the
+      downloads that can be a rename. It is a new way to remove files of a user. So it needs the
+      random search on a disk that folds capitals first, which runs on Linux only today. Done
+      when the row "a folder of the user" in
+      `a_cloud_file_takes_the_place_of_a_folder_in_other_capitals` expects the removal, and
+      that search is green on a Mac. 2026-12-30.
 - [ ] P-384 (fault) Send no half-written file from a queue that is slow. An upload
       can wait in the queue for a while, as in a first sync. The order:
       1. A file is quiet, and its upload goes into the queue.
@@ -2836,9 +3033,129 @@ Vapor's trash off, such a file is gone at once.
       waits for its quiet window (`ChangesNotQueued`). Found by reading the code, not
       seen in a run. Done when a test forces the order, the file waits for its writer
       with no try spent, and a plain save is not slower. 2026-12-30.
+- [ ] P-324 (gap) Say it when macOS refuses to watch a folder.
+      While other programs write very many files, FSEvents can lose the events of
+      single files. It gives no sign of it (`MustScanSubDirs`), so Vapor does not
+      know that it has to look.
+      What a user sees: a file that they saved in that time does not sync. The
+      status shows nothing about it. It syncs when something touches the file
+      again, at Sync Now, at the next start, or with the whole-scope scan, so
+      24 hours later at most. No text is lost. The cloud folder on a disk has the
+      same limit for the changes of another program in it.
+      Measured on 2026-12-27 on a Mac whose `fseventsd` used 100 to 110 % CPU
+      and 2.3 to 2.6 GB, with a small program that has no code of Vapor and no
+      library: 6 folders, a new file in each every 250 ms, 8 streams.
+      - Alone: 0 of 360 files lost. The longest wait was 1.5 s.
+      - Next to the daemon tests, which make very many files: 161 of 720 lost,
+        in bursts. All 8 streams missed the same files, and none got a flag.
+        An event that came was up to 9 s late.
+      - The watcher test of the daemon waited 90 s for the event of one write in
+        vain, and the same watcher heard the next write after 0.7 s.
+      Not the cause, measured too: the moment after the start of a stream. A
+      stream since the last event id (`FSEventsGetCurrentEventId`) loses as much as
+      one since "now", so a stream of our own is no repair.
+      **A healthy Mac loses none.** The same program on a Mac runner of GitHub
+      (macOS 26.7.3, 3 cores, `fseventsd` with 12 MB and 1 to 12 % CPU), 2026-12-27:
+      0 of 360 files lost alone, and 0 of 1,440 next to the whole daemon tests.
+      The longest wait was 0.24 s. On the first Mac the service held 2.6 GB then,
+      and 3.5 GB three hours later. So the loss belongs to a service in a bad state.
+      One run, and an older macOS: it is strong, and no proof for macOS 27.
+      So the look at the local tree is not built. The stated limit in
+      `docs/architecture/platform-abstractions.md` stays, because such a Mac exists.
+      What is left to do is the start of the watcher. The library under it
+      (`notify` 8.2.0) does not read the answer of `FSEventStreamStart`. When
+      macOS refuses a stream, Vapor hears nothing and says that it watches.
+      Found by reading. In 60 starts macOS refused none. The start has to fail
+      with its reason then, as it does on Linux when the watches run out.
+      Done when a start that macOS refuses fails with its reason, and a test
+      forces it. The measurement can be repeated in a guest with macOS 27.
+      2026-12-27.
+- [ ] P-327 (fault) Let no removal wait for a download that waits for
+      its folder. Another device moves a folder and removes files, and
+      Vapor stops and starts in that moment. Files that are gone in the
+      cloud then stay on this device for five minutes after the start,
+      also files in other folders, and then go to the trash as they
+      should. Nothing is lost. Two limits meet. A download that was
+      queued under the old place of the folder finds the folder gone and
+      waits for news of it (`FOLDER_NEWS_WAIT_REASON`). A removal waits
+      while a download of the same size waits, because that can be the
+      file under its new name (`RENAME_HALF_WAIT_REASON`). After a start
+      the sizes of the queued downloads are not known, and a download of
+      unknown size counts as any size, so one such download holds each
+      removal until `RENAME_HALF_WAIT_MAX_SECONDS`. The scan after the
+      start does not end the wait of the download, because it began one
+      or two seconds before that wait (`FolderWaits::scan_ended`), and
+      the feed has a new baseline and says nothing. Seen two times on
+      2026-12-27 in the coding cell of the soak on Linux. Done when a
+      test starts the daemon after a folder moved in the cloud with
+      downloads and removals in the queue, and the removals run without
+      the wait of five minutes, while a real rename on the other device
+      stays a move. 2026-12-27.
 
 ### A question, the status, or an ignore rule is not right
 
+- [ ] P-323 (fault) Accept a request for a profile that is composed again. A profile
+      whose folders, provider, or mode changed ends and is composed again. For a
+      moment the daemon has no such profile. No text is lost, and it is not new.
+      What a user sees: `vapor config set syncMode two-way` and then
+      `vapor resume --profile work` in a script. The second command can answer that
+      there is no profile `work`, with exit 1, and the profile stays paused. The
+      same holds for `vapor pause --profile`, `vapor reconcile --profile`, and the
+      news of a sign-in of one profile. A `vapor reconcile` that is accepted right
+      after such a change can get lost: it goes with the old runtime
+      (`finish_late_slot` hands on only the pause).
+      Why: `DaemonIpcService::control_request` looks for the name in the status
+      that the daemon published, and a profile that waits (`awaiting_retirement`)
+      is not in it. The gap was about 6 ms in the run that showed it. It is as long
+      as the end of the old runtime, which waits for a call to the provider that
+      still runs.
+      A second way to a wrong pause, from a review: all profiles are paused, and
+      `vapor.json` gets a new profile. `vapor resume --profile home` comes before
+      the daemon read that. The new profile then runs, although the user resumed
+      `home` alone. `forward_external_control` keeps only the profiles of that
+      moment paused. A way to do it: take the requests, read the settings, and only
+      then hand the requests on.
+      Done when a daemon test holds the old runtime at its end, and a pause, a
+      resume, and a reconcile of that profile are accepted and count for the new
+      one; a name that no profile has is still refused; `vapor status` does not say
+      that a profile runs when it waits; a new profile stays paused in the second
+      case; and S320 needs one try for its resume. 2026-12-27.
+- [ ] P-387 (fault) Take the old conflict copies out of a `.git` with no commit lost.
+      `1.0.0-alpha.2` made one for each file of a `.git` that differed on two devices, and each
+      has a question. git takes no `~` in the name of a ref. So with one such copy under
+      `refs/` (`refs/heads/main~conflict-mac-…`, a tag, the stash, a ref of a remote),
+      `git gc`, `git fetch`, and `git log --all` end with an error. The copies of the index,
+      `HEAD`, `packed-refs`, a reflog, `ORIG_HEAD`, and `COMMIT_EDITMSG` make no command fail,
+      and with the copy of an object `git gc` prints "bad sha1 file" (git 2.54, one try each).
+      What a user sees: a question for each copy, five after one commit on both sides, and a
+      `git gc` that fails.
+      **What the first try showed** (branch `vap/copies-of-branches`, not merged): the copy
+      under `refs/` stops `git gc`, and so it keeps the commits that only the other copies
+      name. When it goes, `git gc` throws them away after some weeks. A review found three
+      ways, by reading:
+      1. The look for these commits ends with an error, for example over a `.DS_Store` in
+         `.git/worktrees/`, and the copy under `refs/` has gone before it.
+      2. git works in a linked worktree, so the commit of its copied `HEAD` waits, and the
+         copies of the project do not.
+      3. Only a copied reflog or a copied `ORIG_HEAD` names the commit, as after
+         `git commit --amend`, or only the copy of an index has the staged content.
+      **The order that a repair needs**, one repository at a time, on a worker:
+      1. Take a file for a copy of Vapor only when its name has the form that Vapor writes, its
+         place is in the state of a repository, and it is exactly the version in its row of
+         the sync index.
+      2. Give each commit that a copy names a ref under the name of its device
+         (`refs/remotes/mac/topic`), when no ref of this device leads to it. A commit that is
+         not on this device gets none.
+      3. Go on only when nothing of that repository waits or failed. Then each copy under
+         `refs/` gets the name `refs/remotes/<device>/<name>`. A name that is taken in the
+         `packed-refs` of the cloud is not free, also when it looks free here.
+      4. The old name leaves the cloud and each other device only when the new one is there.
+      5. The other copies go to the trash, and their questions close.
+      **Open:** whether each line of a copied reflog and `ORIG_HEAD` get a ref, or only the
+      last one. git keeps such a commit for 30 days.
+      Done when a repository with a copy of each kind has no question left, `git gc
+      --prune=now` keeps each commit, and a test forces the three ways above, a git that works,
+      a stop after each step, and two devices of which only one has the update. 2026-12-30.
 - [ ] P-319 (fault) End a question about a file against a folder when the file has come
       down. Seen on the model of Google Drive. A file in the cloud takes the name of the
       folder `lib/b`, and the folder goes there. The order:
@@ -3452,18 +3769,6 @@ Vapor's trash off, such a file is gone at once.
       refusal. A review found a gap that only a refusal of a move shows, and
       no search had seen it. Done when a search with these answers ran and
       each red run is read. 2026-12-25.
-- [ ] P-264 Give each seed of the soak its own work. `Rng::new` in
-      `tools/soak/src/rng.rs` always sets the lowest bit of the seed, so the
-      seeds `2n` and `2n+1` give one row of numbers: the same operations,
-      the same storms, and the same cuts of the network. Seen on 2026-12-25:
-      two half hours against Google Drive with the seeds 298 and 299 did the
-      same work until the last phase. Until this is repaired, two runs count
-      as two only when their seeds are not such a pair. The rounds of a
-      person (`--load person`) are not touched, because they hash the seed.
-      The repair is one line: only a state of zero needs the bit. After it,
-      about half of the seeds replay other work than before. Done when a
-      test shows that two seeds next to each other, an even one and the odd
-      one after it, give other numbers. 2026-12-25.
 - [ ] P-277 Make each story of a person strict again after the first
       release. Until then a round of the soak is red only when a text is
       missing or wrong after the scan, a hidden file goes out, work never
@@ -3553,6 +3858,37 @@ Vapor's trash off, such a file is gone at once.
       `docs/ci/overview.md`, `docs/ci/required-checks.md`,
       `docs/operations/release-process.md`, and the skill `vapor-release`
       no longer say that the answer does not count. 2026-12-27.
+- [ ] TR-40 (speed) Let the release gate leave the latency leg out for a prerelease,
+      and run legs next to each other. `./scripts/release.sh` starts with the latency cases
+      of Google Drive. They need a link of 60 Mbit/s in each direction, and their budgets
+      are from 2026-12-07 (TR-8). A prerelease does not need this leg (owner, 2026-12-26),
+      but the script has no way to leave it out, so it stops at once on a slower link. The
+      gates of the two prereleases ran by hand with other scripts for that reason. Two parts:
+      1. An option that leaves this leg out. It works only when `VERSION` is a prerelease,
+         a stable version refuses it, one line of the output names the leg and the reason,
+         and `--resume` stays right. Tests for both in `scripts/tests/release.sh`.
+      2. The e2e suite with Google Drive runs next to the app suite. It waits for the
+         network and uses little of the processor.
+      The times of the legs on the maintainer's Mac, 2026-12-30 (measured: m, calculated: c;
+      the ones with a star are from 2026-12-26 and 27):
+
+      | Leg | Minutes |
+      |---|---|
+      | Latency cases with Google Drive | 15 c |
+      | e2e with Google Drive | 26 c |
+      | The app with Google Drive, in a guest | 14 m |
+      | Soak with Google Drive and faults | 33 m* |
+      | Stories of a person with Google Drive | 17 m* |
+      | Format, lint, Tier 1 | 7 m* |
+      | e2e with a cloud folder on the disk | 7 c |
+      | e2e in a guest | 4 m |
+      | The app suite in guests | 60 c |
+
+      In all about 3 hours, 2 hours 50 minutes without the latency leg, and about 2 hours
+      25 minutes with part 2. Format, lint, Tier 1, and both e2e legs with no Google Drive
+      run in `prove.yml` too, so a later step can take them out of the gate (18 minutes).
+      Done when `./scripts/release.sh` runs a prerelease from start to end with no other
+      script, and a stable version still runs each leg. 2026-12-30.
 
 ## Backlog
 
@@ -4221,3 +4557,40 @@ is not counted as open work (`README.md`).
       first sync of small files. Done when a phase of 4 seconds halves the
       lanes one time and starts no pause, and a cloud that refuses for a
       minute gets no more requests than today. 2026-12-30.
+- [ ] P-400 (speed) Measure what thousands of small refs of coding agents cost. Such tools keep
+      checkpoints as refs in a repository (`refs/t3/`, `refs/conductor-*/`), one small file
+      each, and they sync like every other ref. When the old ones go, or when `git pack-refs`
+      takes them into one file, Vapor scans `.git/refs`. Nobody measured it. First measure the
+      time and the processor time of a scan with 10,000 such refs in one repository, and of the
+      same scan without them, with a cloud folder on a disk and with Google Drive, and count the
+      requests. No ignore rule is the answer: when the refs are hidden and their objects sync,
+      a `git gc` on another device removes the objects, and Vapor carries that here. Done when
+      the figures are in the task, and it says whether anything has to change. 2026-12-30.
+- [ ] P-401 (improvement) Cut the lists of the daemon that grow and that nothing cuts. A look at
+      every list of the daemon, the providers, and the platform layer found seven places. With
+      Google Drive: the files it named one time in the log (`reported_duplicates`), the files
+      that Drive did not let this device remove (`refused` in `gdrive/twins.rs`), and the names
+      of which Drive kept a file that the user chose to remove (`twins_kept_by_the_cloud`). With
+      each cloud: the names that collide here (`reported_collisions`), and the git branches whose
+      commit did not come (`refs_with_no_commit`, `refs_that_stayed`). With a cloud folder on a
+      disk: the names that cannot sync (`reported_names`) and the folders that the feed knows
+      (`FolderPrints`). They grow
+      with rare events, and never with each event. Estimated, not measured: under 0.3 MB for
+      each in a week of heavy use, and at most 8.6 MB for `FolderPrints`, which stops at 200,000
+      folders. A restart empties them all. Three of them hold back a line of the log that would
+      come again at each scan or report, so an entry goes when its file is gone, and not after a
+      time. A branch goes from its list when it is deleted, and not before its commit can come.
+      Done when a test for each place fills it, takes the files away, and finds nothing of them
+      in the list. 2026-12-30.
+- [ ] P-402 (speed) Pass no old object of a repository one by one. While a branch waits, the
+      query that puts off the waiting work of its repository leaves out what was queued before
+      the longest wait. The index of these rows (`idx_queue_intents_repository`) has the path
+      before that time, so SQLite passes each such row, with 7 steps for each: 35,322 steps with
+      5,000 old objects, and about 210,000 by calculation with 30,000. The look for a branch
+      that waited for long passes each newer object the same way. It is some milliseconds, by
+      estimate and not measured, and only while thousands of objects wait for long, as in the
+      first sync of a large repository. Nothing waits longer or is lost. The way out is an
+      index with the time before the path. The daemon makes a missing index when it opens the
+      state database, so a new one needs no new schema. Done when a wait takes the same number
+      of steps with 300 and with 5,000 old objects in
+      `thousands_of_objects_on_their_way_make_no_wait_slow`. 2026-12-30.

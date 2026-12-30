@@ -71,6 +71,99 @@ that does not know this yet keeps running until you quit it and open
 Vapor again. Vapor has no update check yet: a new release is on the
 [releases page](https://github.com/neoxelox/vapor/releases).
 
+### From 1.0.0-alpha.2
+
+**Did you pause sync? Turn that profile off before you update.**
+`1.0.0-alpha.2` forgets a pause when it stops, so a paused profile starts
+to sync after the update. A `pull-only` or `push-only` profile then
+overwrites what differs on the side that it copies to, with no undo. Turn
+the profile off with the switch "Sync this folder" in its settings, or
+with `vapor profiles disable <id>`. It stays off after the update, the app
+shows it as paused, and Resume starts it. From now on a pause lasts until
+you resume.
+
+Without a pause you need no preparation. The update can be in the middle
+of a sync. Your files, your settings, the trash, the open questions, and
+what waited to sync stay. No file that was in sync is sent again.
+
+What is different after the first start:
+
+- **Google Drive asks for a new sign-in,** one time for each profile.
+  Click Sign In in the app, or run `vapor auth login --profile <id>`. What
+  you change before that waits on your device.
+- **If macOS asks whether Vapor may use your folder,** for example one in
+  Documents, allow it. Until then sync waits, and nothing is deleted. The
+  app says when macOS keeps it out of the folder, and its button opens the
+  page of System Settings where you allow it.
+- **Vapor looks through everything one time,** as after each start. In a
+  large folder with Google Drive this can take many minutes.
+- **More files go up than you changed.** Folders named `vendor` sync now,
+  unless a `.gitignore` names them, and so do the parts of git
+  repositories that an ignore rule had hidden.
+- **Some files stop syncing,** such as `site-packages`, `.yarn/cache` in
+  each project, `.crush`, `.playwright-mcp`, `.vs`, the worktrees of
+  Claude Code, Gemini CLI, and Kilo Code, and the lock files of Office and
+  LibreOffice ([ignore rules](ignore-rules.md)). They stay where they are
+  on both sides. When you saved your own `preIgnoreRules`, that list stays
+  as it is, and neither this point nor `vendor` changes anything for you.
+- **Names that cannot sync are one question for each folder,** and no
+  longer one for each file. What you skipped stays skipped. Two names
+  that differ only in capitals are in it too, with an answer that keeps
+  both files.
+- **A first sync that is not over goes on** where it was. When many files
+  are still to come, it runs at full speed from then on, also while you
+  work.
+
+**Git repositories.** `1.0.0-alpha.2` used the ignore rules of a project
+for its `.git` too. A rule such as `logs/` or `build/` hid the reflogs or
+a branch `build/first`, and `*` in a `.gitignore` hid the whole `.git`.
+These parts go up in the first minutes. You can work in git meanwhile:
+Vapor writes nothing into a `.git` while git works there. A repository
+with an old copy in the cloud can wait 2 to 3 minutes before it goes up,
+so let Vapor run for some minutes after the update.
+
+- The branches, the history, the staged files, and the stash on this
+  device stay as they are, also when the cloud has an older copy of the
+  repository.
+- With Vapor on two devices, install the new version on both before you
+  work in one repository on both. Also after that, let one device sync
+  before you go on on the other one. When both changed the repository
+  before they synced, the `.git` can get a conflict copy, and git does not
+  understand that ([what syncs](what-syncs.md)).
+- A commit that only a branch, a tag, or the stash of an old copy names
+  gets a name of its own, such as `cloud/main` or `cloud/stash-0`.
+  `git branch -r` shows these names. One of them can be of a commit that
+  you took back just before the update, or whose branch you deleted then.
+  Look before you remove a name, because it can be the only one of a
+  commit: `git log cloud/main --not --branches --tags` lists the commits
+  that no branch and no tag of yours has. When you want one of them, run
+  `git merge cloud/main` or `git branch saved cloud/main`. Then
+  `git branch -dr cloud/main` removes the name.
+- A branch that you deleted can come back one time, when an old copy of
+  it is still in the cloud and an ignore rule had hidden its name. Delete
+  it again.
+- If `git status` says that a merge or a rebase is open, and you began
+  none here, look at your other devices first. When it is open on one of
+  them, end it there. Otherwise it came from an old copy. End it with
+  `git merge --quit` or `git rebase --quit`. Your branch and your files
+  stay as they are.
+- If git says "cannot read commit object", "unable to read tree", or
+  "failed to load pack" in a project that you use on two devices, run
+  `rm "$(git rev-parse --git-path objects/pack/multi-pack-index)"` in the
+  project. git works again at once. `1.0.0-alpha.2` copied this list of
+  packs from one device to the other, and each device needs its own. It
+  no longer syncs, unless you saved your own `preIgnoreRules`. A copy
+  that came before the update stays until you remove it.
+- Conflict copies that `1.0.0-alpha.2` made inside a `.git` stay, and so
+  do their questions. Leave both alone for now: a copy can be the only
+  name of a commit. With a copy under `.git/refs/`, such as
+  `main~conflict-…`, `git fetch` and `git gc` stop with "bad object". If
+  you need them there now, first copy the whole project folder to a place
+  that does not sync. Then run `git branch rescued <commit>` with the
+  number in that file, and with another name for each copy, such as
+  `rescued-2`. Move the file out of `.git` only when git made the branch.
+  When git refuses, leave the file where it is.
+
 ## Go back to an earlier version
 
 When a new version is bad for you, install the older file over it, the

@@ -94,16 +94,11 @@ to develop and to release. Updates from inside Vapor (`core.md` P-345) come in
 
 0. The tests, the pull requests, and the releases take too long: `core.md`
    TR-38. The owner decided its first round on 2026-12-29.
-1. Before the next release: git repositories stay whole, on the device and
-   in the cloud (`core.md` P-346, with P-343, and its proof TR-39). The known gap S327
-   holds this version.
-2. The first sync ends soon: `macos.md` M3-43, the question in the setup and
-   the button on Home. The higher limits themselves are in.
-3. Fewer and better questions: `core.md` P-335, P-342, P-383.
-4. The app: `macos.md` M3-32 to M3-34, M3-40, M3-44, M3-45.
-5. For the owner to do: `core.md` D-3, the review of the root `README.md`.
+1. Before the next release: the proof that git repositories stay whole, on the
+   device and in the cloud (`core.md` TR-39). Two devices that work in one
+   repository come after it (P-395).
+2. For the owner to do: `core.md` D-3, the review of the root `README.md`.
 
-P-348 is small and goes with any of them.
 P-345 is the main work of the version after.
 
 ### Before the next wave: follow-ups of the 2026-11-14 review
