@@ -515,6 +515,10 @@ type Key = (PathBuf, bool, Who);
 /// ([`crate::git_at_work::GitWaits::holds_apart`]).
 pub(crate) type WaitsApart<'a> = &'a dyn Fn(&Path, &Path) -> bool;
 
+/// Whether the removal of the ref at a path takes nothing out of the cloud, because no version
+/// of it was ever sent. git can pack a branch that is some moments old.
+pub(crate) type TakesNothing<'a> = &'a dyn Fn(&DurableStateDb, &Path) -> Result<bool, StateDbError>;
+
 /// The intent that asks whether it may go.
 pub(crate) struct Asks<'a> {
     pub intent: &'a DurableIntentRecord,
@@ -523,6 +527,7 @@ pub(crate) struct Asks<'a> {
     /// Gives a path as the user knows it.
     pub shown: &'a dyn Fn(&Path) -> String,
     pub waits_apart: WaitsApart<'a>,
+    pub takes_nothing: TakesNothing<'a>,
 }
 
 /// The repositories in which work waits. Memory only: after a start the first
@@ -564,6 +569,7 @@ impl Waits {
             written,
             shown,
             waits_apart,
+            takes_nothing,
         } = asks;
         let Some((git_folder, part)) = in_a_repository(&intent.path) else {
             return Ok(None);
@@ -572,6 +578,13 @@ impl Waits {
         let Some((work, who)) = work.and_then(|work| Some((work, work.who()?))) else {
             return Ok(None);
         };
+        if who == Who::OldRef
+            && intent.kind == PendingIntentKind::Delete
+            && !intent.approved
+            && takes_nothing(state_db, &intent.path)?
+        {
+            return Ok(None);
+        }
         let is_a_branch = |path: &Path| {
             let below = path.strip_prefix(&git_folder).unwrap_or(path);
             let names: Vec<_> = below.iter().collect();
@@ -602,7 +615,7 @@ impl Waits {
             && holds(who, work, wait.for_part)
             && !(wait.file.as_ref()).is_some_and(|file| is_apart(file, &intent.path))
         {
-            wait.put_off_the_next(state_db, &key, &is_apart)?;
+            wait.put_off_the_next(state_db, &key, &is_apart, takes_nothing)?;
             return Ok(Some((wait.until, wait.reason.clone())));
         }
         // The reports of the objects come before the one of what names them.
@@ -681,7 +694,7 @@ impl Waits {
             rest: Some((0, key.0.clone())),
             is_over: false,
         };
-        wait.put_off_the_next(state_db, &key, &is_apart)?;
+        wait.put_off_the_next(state_db, &key, &is_apart, takes_nothing)?;
         let answer = (wait.until, wait.reason.clone());
         self.by_repository.retain(|_, wait| now < wait.until);
         self.by_repository.insert(key, wait);
@@ -795,8 +808,10 @@ impl Wait {
         state_db: &mut DurableStateDb,
         key: &Key,
         is_apart: WaitsApart<'_>,
+        takes_nothing: TakesNothing<'_>,
     ) -> Result<(), StateDbError> {
         let is_apart = |path: &Path| (self.file.as_ref()).is_some_and(|file| is_apart(file, path));
+        let queue = &*state_db;
         let rows = Rows {
             folder: &key.0,
             kinds: &KINDS,
@@ -806,11 +821,18 @@ impl Wait {
                     is_for(key, part, kind) && holds(key.2, work, self.for_part)
                 })
             },
-            waits: &|row, _| {
-                (row.waits_for.is_none() || waits_for_the_order(row)) && !is_apart(&row.path)
+            waits: &|row, kind| {
+                (row.waits_for.is_none() || waits_for_the_order(row))
+                    && !is_apart(&row.path)
+                    && !(key.2 == Who::OldRef
+                        && kind == PendingIntentKind::Delete
+                        && takes_nothing(queue, &row.path).unwrap_or(false))
             },
         };
-        self.rest = rows.put_off_some(state_db, self.rest.take(), self.until, &self.reason)?;
+        let is_sooner = |row: &IntentInARepository| row.available_at < self.until;
+        let (ids, rest) = rows.next(queue, self.rest.take(), &is_sooner)?;
+        state_db.make_due_at(&ids, self.until, Some(&self.reason))?;
+        self.rest = rest;
         Ok(())
     }
 }
@@ -1441,6 +1463,7 @@ mod tests {
                             (apart.iter())
                                 .any(|[held, place]| held == file && !path.starts_with(place))
                         },
+                        takes_nothing: &DurableStateDb::sync_index_knows_nothing_at_or_under,
                     },
                     self.now,
                 )
@@ -1740,6 +1763,41 @@ mod tests {
                 goes,
                 "{removal:?}"
             );
+        }
+    }
+
+    /// git removed a branch that never went up, so nobody can need it: neither the one that asks
+    /// after an old branch began to wait, nor the one that asks first. A folder of old branches
+    /// has no row of its own.
+    #[test]
+    fn a_removal_that_takes_nothing_out_of_the_cloud_waits_for_nothing() {
+        for (new, old) in [("one", "two"), ("two", "one")] {
+            let [new, old] = [new, old].map(|name| format!("refs/heads/{name}"));
+            for old_asks_first in [true, false] {
+                let mut queue = Queue::new();
+                queue.add(PendingIntentKind::Upload, &["objects/ab/1", "HEAD"]);
+                let folder = queue.path("refs/heads/topic");
+                (queue.state_db)
+                    .record_synced_version(&folder.join("x"), "hash", 1, None, None, "", queue.now)
+                    .expect("a row");
+                if old_asks_first {
+                    queue.add(PendingIntentKind::Delete, &[&old]);
+                }
+                for path in [queue.path(&new), folder] {
+                    (queue.state_db)
+                        .enqueue_intent(&path, PendingIntentKind::Delete, queue.now)
+                        .expect("enqueue");
+                }
+                if !old_asks_first {
+                    queue.add(PendingIntentKind::Delete, &[&old]);
+                }
+                queue.later(3);
+                let started = queue.start();
+                let removals: Vec<_> = (started.into_iter())
+                    .filter(|intent| intent.kind == PendingIntentKind::Delete)
+                    .collect();
+                assert_eq!(queue.names(&removals), [new.as_str()], "{old_asks_first}");
+            }
         }
     }
 

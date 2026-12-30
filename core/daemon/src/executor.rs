@@ -3535,6 +3535,20 @@ impl StagedExecutor {
                                 app, state_db, env, intent, permit, plan, now, now_inst, report,
                             )
                         }
+                        Some(Ok(remote_hash))
+                            if git_needs_no_copy(
+                                env,
+                                state_db,
+                                &plan.local_path,
+                                (&remote_hash, cloud_tag.op_id),
+                            )? =>
+                        {
+                            let mut plan = plan;
+                            plan.precondition = RemotePrecondition::HashEquals(remote_hash);
+                            self.dispatch_upload(
+                                app, state_db, env, intent, permit, plan, now, now_inst, report,
+                            )
+                        }
                         Some(Ok(_)) => {
                             // Both copies moved away from the last sync (or
                             // there was none): a genuine conflict.
@@ -4851,7 +4865,8 @@ impl StagedExecutor {
                         self.waits_for_its_commit(state_db, &intent, commit, now, report)?;
                         return Ok(None);
                     }
-                    if is_unsaid && has_another_version_here(env, &plan, &outcome, &read) {
+                    if is_unsaid && has_another_version_here(env, state_db, &plan, &outcome, &read)?
+                    {
                         (self.repositories).begin(state_db, &plan.local_path, now)?;
                     }
                     if self.waits_with_its_repository(state_db, env, &intent, now, report)? {
@@ -4883,6 +4898,15 @@ impl StagedExecutor {
                     {
                         discard_staged_payload(env.local_root, &plan);
                         self.put_back_for_git(state_db, env, &intent, now, report)?;
+                        return Ok(None);
+                    }
+                    let there = (outcome.content_hash.as_str(), plan.remote_op_id.as_deref());
+                    if differs_from_both(env, state_db, &plan.local_path, there.0, &read)?
+                        && git_needs_no_copy(env, state_db, &plan.local_path, there)?
+                    {
+                        discard_staged_payload(env.local_root, &plan);
+                        the_cloud_has_the_older_version(state_db, &plan, &outcome, now)?;
+                        self.complete(state_db, &intent, report)?;
                         return Ok(None);
                     }
                     if self
@@ -6360,6 +6384,8 @@ impl StagedExecutor {
         report: &mut StagedExecutorReport,
     ) -> Result<bool, StateDbError> {
         let written = || intent.path.symlink_metadata().ok()?.modified().ok();
+        // A mirror removes also what no row is about.
+        let compares = env.sync_mode == vapor_shared::SyncMode::TwoWay;
         let held = self.repository_waits.hold(
             state_db,
             &env.changes_not_queued,
@@ -6374,6 +6400,11 @@ impl StagedExecutor {
                         self.repositories.keeps_a_commit_at(path)
                             && !crate::repository_order::is_an_object(other)
                     }
+                },
+                takes_nothing: &|state_db, path| {
+                    Ok(compares
+                        && state_db.sync_index_knows_nothing_at_or_under(path)?
+                        && state_db.upload_record(path)?.is_none())
                 },
             },
             now,
@@ -8916,20 +8947,73 @@ fn ref_that_comes(
 }
 
 /// Whether this device has another version of what the file of a git repository says that `plan`
-/// brings. A name can have its own file on one side and be in `packed-refs` on the other one.
+/// brings. A name can have its own file on one side and be in `packed-refs` on the other one. A
+/// list of refs or a reflog that is missing here says so only in a repository that this device
+/// sent: on a new device it is still on its way.
 fn has_another_version_here(
     env: &ExecutionEnv<'_>,
+    state_db: &DurableStateDb,
     plan: &TransferPlan,
     outcome: &vapor_providers::TransferOutcome,
     read: &crate::local_hash::DisplacedRead,
-) -> bool {
+) -> Result<bool, StateDbError> {
     let path = &plan.local_path;
     let is_the_same = (read.hash.as_ref()).is_some_and(|hash| hash.was(&outcome.content_hash));
-    crate::repositories::is_whole_here(path)
-        && !is_the_same
-        && (crate::repositories::says_more_than_its_name(path)
-            || read.is_packed_here
-            || entry_here(env.local_root, path).is_ok())
+    if !crate::repositories::is_whole_here(path) || is_the_same {
+        return Ok(false);
+    }
+    if entry_here(env.local_root, path).is_ok()
+        || is_packed_by_this_device(env, state_db, path, read)?
+    {
+        return Ok(true);
+    }
+    let head = crate::repositories::head_of(path).map(|head| state_db.sync_index(&head));
+    let head = head.transpose()?.flatten();
+    Ok(head.is_some_and(|head| is_sent_by_this_device(env, &head))
+        && crate::repositories::says_more_than_its_name(path))
+}
+
+fn is_sent_by_this_device(env: &ExecutionEnv<'_>, row: &crate::state_db::SyncIndexEntry) -> bool {
+    device_of_an_op_id(&row.last_op_id) == Some(env.device_id)
+}
+
+/// Whether this device has the ref at `path` in its `packed-refs` with another commit, and that
+/// file is of its own: it sent it, or changed it since the last sync.
+fn is_packed_by_this_device(
+    env: &ExecutionEnv<'_>,
+    state_db: &DurableStateDb,
+    path: &Path,
+    read: &crate::local_hash::DisplacedRead,
+) -> Result<bool, StateDbError> {
+    let pack = crate::repositories::pack_of_refs_of(path).filter(|_| read.is_packed_here);
+    let Some(pack) = pack else {
+        return Ok(false);
+    };
+    let row = state_db.synced_row(&pack)?;
+    let here = pack.symlink_metadata().ok();
+    let came_from_elsewhere = row
+        .zip(here)
+        .is_some_and(|(row, here)| row.is_the_file(&here) && !is_sent_by_this_device(env, &row));
+    Ok(!came_from_elsewhere)
+}
+
+/// Whether this device changed the file of a git repository at `path` since the last sync, and has
+/// another content for it than `incoming`.
+fn differs_from_both(
+    env: &ExecutionEnv<'_>,
+    state_db: &DurableStateDb,
+    path: &Path,
+    incoming: &str,
+    read: &crate::local_hash::DisplacedRead,
+) -> Result<bool, StateDbError> {
+    let Ok(here) = entry_here(env.local_root, path) else {
+        return is_packed_by_this_device(env, state_db, path, read);
+    };
+    let has = |hash: &str| read.hash.as_ref().is_some_and(|read| read.was(hash));
+    let is_as_synced = state_db
+        .synced_row(path)?
+        .is_some_and(|row| has(&row.content_hash) || row.is_the_file(&here));
+    Ok(here.is_file() && !is_as_synced && !has(incoming))
 }
 
 /// The folders next to the `HEAD` at `path` that git needs and that no file brings along.
@@ -8966,11 +9050,42 @@ fn nothing_vouches_for_it(
     path: &Path,
     op_id: Option<&str>,
 ) -> Result<bool, StateDbError> {
-    let sender = op_id.and_then(device_of_an_op_id);
     Ok(env.sync_mode == vapor_shared::SyncMode::TwoWay
         && crate::repositories::is_of_a_state(path)
-        && sender.is_none_or(|device| device == env.device_id)
+        && is_of_no_other_device(env, op_id)
         && state_db.synced_content(path)?.is_none())
+}
+
+fn is_of_no_other_device(env: &ExecutionEnv<'_>, op_id: Option<&str>) -> bool {
+    let sender = op_id.and_then(device_of_an_op_id);
+    sender.is_none_or(|device| device == env.device_id)
+}
+
+/// Whether the file of a git repository at `path` goes over the one in the cloud with the content
+/// `there` and the tag `op_id`, and no version of it needs a copy, although nobody knows a base
+/// of both.
+fn git_needs_no_copy(
+    env: &ExecutionEnv<'_>,
+    state_db: &DurableStateDb,
+    path: &Path,
+    (there, op_id): (&str, Option<&str>),
+) -> Result<bool, StateDbError> {
+    if env.sync_mode != vapor_shared::SyncMode::TwoWay {
+        return Ok(false);
+    }
+    if crate::repositories::is_about_this_copy(path) {
+        return Ok(true);
+    }
+    Ok(match state_db.synced_content(path)? {
+        // The decision over the whole repository came after the plan of this upload, and its row
+        // says that both sides had what the cloud has.
+        Some((_, synced)) => synced == there && crate::repositories::is_of_a_state(path),
+        // It can be a copy of long ago.
+        None => {
+            is_of_no_other_device(env, op_id)
+                && crate::repositories::is_of_a_fetch(path, env.device_id)
+        }
+    })
 }
 
 /// Whether `intent` is about a lock of git, and not about a folder with such a name: a
@@ -14115,10 +14230,10 @@ pub(crate) fn is_empty_folder(path: &Path) -> bool {
 }
 
 /// Whether `path` is a file with one of the names that an OS writes
-/// into a folder by itself (`.DS_Store` and the like), or the AppleDouble
-/// file of another one. The second counts only while a rule hides it: a
-/// user who took that rule out can own files with such names. This looks
-/// at names only. A worker reads an AppleDouble file before it removes it
+/// into a folder by itself (`.DS_Store` and the like), the AppleDouble
+/// file of another one, or the list that git keeps of the packs here. The
+/// last two count only while a rule hides them: a user who took that rule
+/// out can own files with such names. This looks at names only. A worker reads an AppleDouble file before it removes it
 /// ([`macos_wrote`]).
 fn is_os_folder_file(
     path: &Path,
@@ -14130,7 +14245,8 @@ fn is_os_folder_file(
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(constants::filtering::is_os_folder_file)
-            || (has_an_apple_double_name(path)
+            || ((has_an_apple_double_name(path)
+                || crate::repository_removals::is_a_list_of_packs(path))
                 && filter.is_some_and(|filter| filter.should_ignore_kind(path, false))))
 }
 
@@ -17775,8 +17891,10 @@ fn remove_dir_preserving_unsynced(
             kept = true;
             continue;
         }
+        // An older version of Vapor synced the list of packs.
         if is_os_folder_file(&child, &metadata, env.path_filter.map(Arc::as_ref))
-            && matches!(state_db.sync_index(&child), Ok(None))
+            && (matches!(state_db.sync_index(&child), Ok(None))
+                || crate::repository_removals::is_a_list_of_packs(&child))
         {
             os_files.push(child);
             continue;
@@ -20492,6 +20610,177 @@ mod tests {
             .enqueue_intent(&new, PendingIntentKind::Upload, timestamp_ms(1_000_000))
             .expect("enqueue the upload");
         old
+    }
+
+    /// The cloud can need what git removed until the new state is there, and with no version of a
+    /// branch in the cloud nothing does. A mirror removes a file of the cloud with no row too.
+    #[test]
+    fn a_removal_in_a_repository_waits_when_the_cloud_can_have_the_file() {
+        use vapor_shared::SyncMode::{PushOnly, TwoWay};
+        for (sync_mode, name, is_known_by, waits) in [
+            (TwoWay, "refs/heads/old", "nothing", false),
+            (TwoWay, "refs/heads/old", "its row", true),
+            (TwoWay, "refs/heads/old", "an upload with no outcome", true),
+            (TwoWay, "objects/ab/old", "nothing", true),
+            (PushOnly, "refs/heads/old", "nothing", true),
+        ] {
+            let mut fixture = Fixture::new();
+            fixture.sync_mode = sync_mode;
+            let git = fixture.local_root.join("app/.git");
+            let old = git.join(name);
+            match is_known_by {
+                "nothing" => {}
+                "its row" => seed_synced_index(&mut fixture, &old, b"old"),
+                _ => {
+                    let upload = ("op".to_string(), hash_hex_of_bytes(b"old"));
+                    let recorded =
+                        (fixture.state_db).set_upload_record(&old, &[upload], timestamp_ms(0));
+                    assert!(recorded.expect("a record"));
+                }
+            }
+            for (path, kind, at) in [
+                (&old, PendingIntentKind::Delete, 0),
+                (&git.join("HEAD"), PendingIntentKind::Upload, 1_000_000),
+            ] {
+                (fixture.state_db)
+                    .enqueue_intent(path, kind, timestamp_ms(at))
+                    .expect("enqueue");
+            }
+            let waiting = plan_at(&mut fixture, &old, timestamp_ms(4_000));
+            let reason = waiting.map(|intent| intent.last_error.unwrap_or_default());
+            let wanted = constants::engine::REPOSITORY_ORDER_WAIT_REASON.to_string();
+            assert_eq!(
+                reason,
+                waits.then_some(wanted),
+                "{sync_mode:?}: {name}, {is_known_by}"
+            );
+        }
+    }
+
+    /// Both sides of a repository with one file that differs, and the row of its last sync.
+    fn two_versions_in_a_repository(
+        fixture: &mut Fixture,
+        name: &str,
+        sender: Option<&str>,
+        synced: Option<&[u8]>,
+    ) -> [PathBuf; 2] {
+        let sides = [&fixture.local_root, &fixture.cloud_root].map(|root| root.join("app/.git"));
+        for (git, content) in sides.iter().zip([&b"of this device"[..], b"of the cloud"]) {
+            for folder in ["objects", "refs"] {
+                std::fs::create_dir_all(git.join(folder)).expect("folder");
+            }
+            let config = b"[remote \"origin\"]\n\turl = x\n".as_slice();
+            for (name, content) in [
+                ("HEAD", b"x".as_slice()),
+                ("config", config),
+                (name, content),
+            ] {
+                let path = git.join(name);
+                std::fs::create_dir_all(path.parent().expect("a folder")).expect("folder");
+                std::fs::write(path, content).expect("write");
+            }
+        }
+        let [here, there] = sides.map(|git| git.join(name));
+        if let Some(sender) = sender {
+            fixture.tags.write_op_id(&there, sender).expect("a tag");
+        }
+        if let Some(synced) = synced {
+            seed_synced_index(fixture, &here, synced);
+        }
+        [here, there]
+    }
+
+    /// git writes its lists and caches about the packs of the copy in which it works. Those of a
+    /// remote come again with the next `git fetch`, so there an old copy gives way too. What
+    /// another device fetched is no old copy, and git does not fetch a ref that Vapor made.
+    #[test]
+    fn what_git_writes_again_by_itself_gets_no_conflict_copy() {
+        let of_this_copy = [
+            "info/refs",
+            "objects/info/packs",
+            "objects/info/commit-graph",
+            "objects/info/commit-graphs/commit-graph-chain",
+        ];
+        let of_a_fetch = [
+            "refs/remotes/origin/main",
+            "logs/refs/remotes/origin/HEAD",
+            "FETCH_HEAD",
+        ];
+        let desktop = Some("desktop-p0-op1-a0-t1");
+        let [here, there, a_copy] = ["here", "there", "a copy"];
+        for (names, sender, synced, wins) in [
+            (&of_this_copy[..], None, None, here),
+            (&of_this_copy, desktop, None, here),
+            (&of_this_copy, desktop, Some(b"before".as_slice()), here),
+            // Nobody changed it on this device.
+            (&of_this_copy, desktop, Some(b"of this device"), there),
+            (&of_a_fetch, None, None, here),
+            (&of_a_fetch, desktop, None, a_copy),
+            (
+                &[
+                    "refs/remotes/cloud/main",
+                    "refs/remotes/cloud-vapor-2/main",
+                    "refs/remotes/testdev/main",
+                ],
+                None,
+                None,
+                a_copy,
+            ),
+            (&["refs/remotes/cloudy/main"], None, None, here),
+        ] {
+            for name in names {
+                for kind in [PendingIntentKind::Upload, PendingIntentKind::Download] {
+                    // An upload of what synced last sends nothing, and the feed brings the news.
+                    if kind == PendingIntentKind::Upload && wins == there {
+                        continue;
+                    }
+                    let what = format!("{name}, {sender:?}, {synced:?}, {kind:?}");
+                    let mut fixture = Fixture::new();
+                    let sides = two_versions_in_a_repository(&mut fixture, name, sender, synced);
+                    (fixture.state_db)
+                        .enqueue_intent(&sides[0], kind, timestamp_ms(0))
+                        .expect("enqueue");
+                    run_the_queue(&mut fixture);
+                    let copies = names_in(sides[0].parent().expect("a folder"));
+                    let has_a_copy = copies.iter().any(|name| name.contains("~conflict"));
+                    assert_eq!(has_a_copy, wins == a_copy, "{what}: {copies:?}");
+                    if wins == a_copy {
+                        continue;
+                    }
+                    let content: &[u8] = match wins == here {
+                        true => b"of this device",
+                        false => b"of the cloud",
+                    };
+                    for side in &sides {
+                        let found = std::fs::read(side).unwrap_or_default();
+                        assert_eq!(found, content, "{what}: {copies:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// git packed the branch of the remote here, and the old copy has a file for it, which would
+    /// hide the newer commit.
+    #[test]
+    fn an_old_file_of_a_remote_leaves_the_cloud_when_git_packed_the_name_here() {
+        use crate::repository_work::tests::id;
+        let mut fixture = Fixture::new();
+        let name = "refs/remotes/origin/main";
+        let [here, there] = two_versions_in_a_repository(&mut fixture, name, None, None);
+        std::fs::remove_file(&here).expect("git packed it");
+        std::fs::write(&there, format!("{}\n", id('a'))).expect("the old one");
+        let packed = here
+            .ancestors()
+            .nth(4)
+            .expect("the git folder")
+            .join("packed-refs");
+        std::fs::write(packed, format!("{} {name}\n", id('b'))).expect("the list");
+        (fixture.state_db)
+            .enqueue_intent(&here, PendingIntentKind::Download, timestamp_ms(0))
+            .expect("enqueue");
+        run_the_queue(&mut fixture);
+        assert!(!here.exists() && !there.exists());
     }
 
     #[test]
@@ -27002,6 +27291,44 @@ mod tests {
                 b"a photo",
                 "{name}"
             );
+        }
+    }
+
+    /// Somebody removed a project in the cloud. The list that git keeps here of its packs does not
+    /// hold the folder of the project, also when an older version of Vapor synced it. A file of
+    /// the user that a rule hides does.
+    #[test]
+    fn the_list_of_the_packs_of_a_removed_project_goes_with_it() {
+        for (hidden, is_synced, stays) in [
+            (".git/objects/pack/multi-pack-index", false, false),
+            (".git/objects/pack/multi-pack-index", true, false),
+            (
+                ".git/objects/pack/multi-pack-index.d/multi-pack-index-chain",
+                false,
+                false,
+            ),
+            ("multi-pack-index.log", false, true),
+        ] {
+            let mut fixture = Fixture::new();
+            keep_vapor_files_out(&mut fixture);
+            let app = fixture.local_root.join("app");
+            let [pack, hidden_file] = [".git/objects/pack/pack-1.pack", hidden].map(|name| {
+                let path = app.join(name);
+                std::fs::create_dir_all(path.parent().expect("a folder")).expect("folder");
+                std::fs::write(&path, b"synced").expect("write");
+                path
+            });
+            seed_synced_index(&mut fixture, &pack, b"synced");
+            if is_synced {
+                seed_synced_index(&mut fixture, &hidden_file, b"synced");
+            }
+            let removal = fixture.enqueue_and_lease(&app, PendingIntentKind::ApplyRemoteDelete);
+            start(&mut fixture, removal);
+            fixture.run_to_quiescence(16);
+            run_the_queue(&mut fixture);
+            assert!(!pack.exists(), "{hidden}");
+            assert_eq!(app.exists(), stays, "{hidden}, {is_synced}");
+            assert_eq!(fixture.state_db.failed_depth().expect("failed"), 0);
         }
     }
 
@@ -37050,6 +37377,40 @@ mod tests {
         std::fs::remove_file(&cloud_file).expect("gone from the old path");
         the_upload_waits_for_the_new_capitals(&mut fixture, &held, &file);
         assert!(!cloud_file.exists(), "the upload sends nothing");
+    }
+
+    /// The upload of a file of a repository read the cloud, and before its answer the worker decided
+    /// that the state of this device stays. The plan of the upload knows no row. The old version
+    /// of the cloud does not get the name.
+    #[test]
+    fn an_upload_that_was_on_its_way_at_a_decision_makes_no_conflict_copy() {
+        for name in ["refs/heads/main", "logs/HEAD"] {
+            let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(0);
+            held.state.lock().expect("held").hold_answers = true;
+            let sides = two_versions_in_a_repository(&mut fixture, name, None, None);
+            let upload = fixture.enqueue_and_lease(&sides[0], PendingIntentKind::Upload);
+            start(&mut fixture, upload);
+            fixture.run_on_worker_threads_until(|_| held.waiting() == 1);
+            held.release();
+            crate::test_wait::until("the answer to the planner", || held.waiting() == 0);
+            held.state.lock().expect("held").hold = true;
+            fixture.run_on_worker_threads_until(|_| held.waiting() == 1);
+
+            let hash = hash_hex_of_bytes(b"of the cloud");
+            let written = cloud_time_of(&fixture, &sides[0]);
+            (fixture.state_db)
+                .record_synced_version(&sides[0], &hash, 12, None, written, "", fixture_now())
+                .expect("the decision");
+            held.release();
+            let report = fixture.run_on_worker_threads();
+
+            assert_eq!((report.completed, report.failed), (1, 0), "{name}");
+            assert_eq!(report.conflict_paths, Vec::<PathBuf>::new(), "{name}");
+            for side in &sides {
+                let content = std::fs::read(side).expect("the file");
+                assert_eq!(content, b"of this device", "{name}");
+            }
+        }
     }
 
     /// The cloud gives `Photos` other capitals while the upload of

@@ -39270,6 +39270,170 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_repository_of_another_program_comes_to_a_new_device() {
+        a_repository_comes_to_a_new_device(1);
+    }
+
+    #[test]
+    #[ignore = "72 cases: the release gate runs them (scripts/perf.sh)"]
+    fn the_whole_table_of_a_repository_that_comes_to_a_new_device() {
+        a_repository_comes_to_a_new_device(24);
+    }
+
+    /// Another program put a repository into the cloud, and it comes to a new device, in the first
+    /// orders of its parts, `to_play` of them. All of it lands, nothing goes up, and nothing leaves
+    /// the cloud.
+    fn a_repository_comes_to_a_new_device(to_play: usize) {
+        use crate::git_index::for_tests::index_with;
+        use crate::repository_work::tests::{id, reflog};
+        type Files = Vec<(&'static str, Vec<u8>)>;
+        let of = |commit| format!("{}\n", id(commit)).into_bytes();
+        let log = |commits| reflog(commits).into_bytes();
+        let index = |content| index_with(2, &[(0o100_644, "a.txt", content, 0)], None);
+        let parts: [Files; 4] = [
+            vec![
+                ("HEAD", b"ref: refs/heads/main\n".to_vec()),
+                ("worktrees/old/HEAD", of('a')),
+                ("worktrees/old/index", index('1')),
+            ],
+            vec![
+                ("logs/HEAD", log("ab")),
+                ("logs/refs/heads/main", log("ab")),
+                ("logs/refs/heads/packed", log("a")),
+                ("logs/refs/heads/topic", log("a")),
+                ("logs/refs/stash", log("ab")),
+                ("worktrees/old/logs/HEAD", log("ba")),
+                // Of a worktree that is gone, and what another program makes of a clash.
+                ("worktrees/gone/logs/HEAD", log("a")),
+                ("logs/HEAD (1)", log("a")),
+            ],
+            // `main` moved after git packed it.
+            vec![(
+                "packed-refs",
+                format!("{0} refs/heads/main\n{0} refs/heads/packed\n", id('a')).into_bytes(),
+            )],
+            vec![
+                ("refs/heads/main", of('b')),
+                ("refs/heads/topic", of('a')),
+                ("refs/stash", of('b')),
+                ("index", index('1')),
+                ("ORIG_HEAD", of('a')),
+            ],
+        ];
+        let commit: Files = vec![
+            ("index", index('2')),
+            ("logs/HEAD", log("abc")),
+            ("logs/refs/heads/main", log("abc")),
+            ("refs/heads/main", of('c')),
+        ];
+        let places = 0..parts.len();
+        let orders: Vec<[usize; 4]> = (places.clone())
+            .flat_map(|a| places.clone().map(move |b| [a, b]))
+            .flat_map(|[a, b]| places.clone().map(move |c| [a, b, c]))
+            .flat_map(|[a, b, c]| places.clone().map(move |d| [a, b, c, d]))
+            .filter(|order| places.clone().all(|part| order.contains(&part)))
+            .collect();
+        assert_eq!(orders.len(), 24);
+        let caps = vapor_platform::NativeFilesystemCapabilities::for_current_host();
+        let tags = vapor_providers::tags::OpIdTagStore::new(Arc::new(caps));
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        enum Cloud {
+            IsWhole,
+            /// The program commits while the device takes the repository.
+            Changes,
+            /// The commits come some minutes after everything that names them.
+            LacksTheObjects,
+        }
+        let clouds = [Cloud::IsWhole, Cloud::Changes, Cloud::LacksTheObjects];
+        for (order, cloud) in
+            (orders.iter().take(to_play)).flat_map(|order| clouds.map(|cloud| (order, cloud)))
+        {
+            let still_changes = cloud == Cloud::Changes;
+            let mut fixture = BidirectionalFixture::new();
+            fixture.converge(10);
+            let there = fixture.cloud_root.join("app/.git");
+            let here = fixture.watch_root.join("app/.git");
+            std::fs::create_dir_all(there.join("objects")).expect("folder");
+            let commits = 2 + usize::from(still_changes);
+            let write_the_commits = || {
+                let all = [('a', None), ('b', Some('a')), ('c', Some('b'))];
+                for (commit, parents) in &all[..commits] {
+                    let parents: Vec<_> = parents.map(id).into_iter().collect();
+                    crate::git_objects::for_tests::write_commit(&there, &id(*commit), &parents);
+                }
+            };
+            if cloud != Cloud::LacksTheObjects {
+                write_the_commits();
+            }
+            let mut written = std::collections::BTreeMap::new();
+            let mut put = |fixture: &mut BidirectionalFixture, files: &Files, is_new: bool| {
+                for (name, content) in files {
+                    if !is_new && written.contains_key(name) {
+                        continue;
+                    }
+                    let path = there.join(name);
+                    std::fs::create_dir_all(path.parent().expect("a folder")).expect("folder");
+                    std::fs::write(&path, content).expect("write");
+                    let file = path.metadata().expect("the file");
+                    written.insert(*name, (content.clone(), file.modified().expect("a time")));
+                }
+                let now = timestamp_ms(fixture.now_ms);
+                let scan = fixture.runtime.enqueue_whole_scope_reconcile(now);
+                scan.expect("a scan");
+            };
+            let is_at_rest = |fixture: &BidirectionalFixture| {
+                let queued = fixture.runtime.state_db().list_queue_intents(1);
+                fixture.runtime.reconcile_walker.is_none() && queued.expect("the queue").is_empty()
+            };
+            for (at, part) in order.iter().enumerate() {
+                put(&mut fixture, &parts[*part], false);
+                if still_changes && at == 1 {
+                    // The device still takes the part before.
+                    (0..2).for_each(|_| drop(fixture.tick(1_000)));
+                    put(&mut fixture, &commit, true);
+                }
+                assert!(
+                    fixture.tick_until(1_000, is_at_rest),
+                    "{order:?}, {cloud:?}: no end"
+                );
+            }
+            if cloud == Cloud::LacksTheObjects {
+                (0..400).for_each(|_| drop(fixture.tick(1_000)));
+                write_the_commits();
+                put(&mut fixture, &Vec::new(), false);
+                assert!(
+                    fixture.tick_until(1_000, is_at_rest),
+                    "{order:?}, {cloud:?}: no end"
+                );
+            }
+            for (name, (content, at)) in &written {
+                let what = format!("{order:?}, {cloud:?}: {name}");
+                for side in [&here, &there] {
+                    let found = std::fs::read(side.join(name));
+                    assert!(found.is_ok_and(|found| found == *content), "{what}");
+                }
+                let file = there.join(name);
+                let now = file.metadata().and_then(|file| file.modified());
+                assert_eq!(now.expect("a time"), *at, "{what} was sent");
+                assert_eq!(tags.read_op_id(&file), None, "{what} was sent");
+            }
+            let files_in = |side: &Path| {
+                // Where a volume keeps no tag, Vapor writes it into a file next to the one here.
+                let is_a_tag = |path: &Path| {
+                    let side_file = constants::provider::OP_ID_SIDE_FILE_SUFFIX;
+                    path.to_string_lossy().ends_with(side_file)
+                };
+                let files = files_and_folders_in(side).into_iter();
+                let files = files.filter(|path| path.is_file() && !is_a_tag(path));
+                let names = files.map(|path| path.strip_prefix(side).expect("in it").to_path_buf());
+                names.collect::<std::collections::BTreeSet<_>>()
+            };
+            assert_eq!(files_in(&here), files_in(&there), "{order:?}");
+            assert_eq!(files_in(&there).len(), written.len() + commits, "{order:?}");
+        }
+    }
+
     /// Somebody else put a branch into the cloud whose commit is nowhere. git fails over it, so
     /// it does not come here, and nothing waits for it for ever.
     #[test]
@@ -39420,87 +39584,101 @@ mod tests {
     fn an_old_copy_next_to_what_this_device_sent_does_not_win() {
         use crate::git_index::for_tests::index_with;
         use crate::repository_work::tests::{id, reflog};
-        let mut fixture = BidirectionalFixture::new();
-        fixture.converge(10);
-        let git = fixture.watch_root.join("app/.git");
-        let there = fixture.cloud_root.join("app/.git");
-        for (commit, parents) in [('a', vec![]), ('b', vec![id('a')])] {
-            crate::git_objects::for_tests::write_commit(&git, &id(commit), &parents);
-        }
-        let index = index_with(2, &[(0o100_644, "a.txt", '1', 0)], None);
-        let main = format!("{}\n", id('b'));
-        for folder in ["refs/heads", "logs"] {
-            std::fs::create_dir_all(git.join(folder)).expect("folder");
-        }
-        for (name, content) in [
-            ("config", b"[core]\n".as_slice()),
-            ("index", &index),
-            ("refs/heads/main", main.as_bytes()),
-            ("HEAD", b"ref: refs/heads/main\n"),
-        ] {
-            fixture.write_local(&format!("app/.git/{name}"), content);
-        }
-        assert!(fixture.tick_until(1_000, |_| there.join("HEAD").is_file()));
-        fixture.converge(30);
-        let caps = vapor_platform::NativeFilesystemCapabilities::for_current_host();
-        let tags = vapor_providers::tags::OpIdTagStore::new(Arc::new(caps));
-        let sent_by = tags.read_op_id(&there.join("refs/heads/main"));
-        let sent_by = sent_by.expect("this device sent it");
-        assert!(sent_by.starts_with(&fixture.runtime.device_id), "{sent_by}");
-
-        // What the rules hid, on both sides: the names on this device, and the old copy.
-        let packed = format!("{} refs/heads/build/first\n", id('b'));
-        let (new, old) = (reflog("ab"), reflog("a"));
-        let log = "logs/refs/heads/build/first";
-        let write = |side: &Path, name: &str, text: &str| {
-            let path = side.join(name);
-            std::fs::create_dir_all(path.parent().expect("a folder")).expect("folder");
-            std::fs::write(path, text).expect("write");
-        };
-        for (name, text) in [("packed-refs", &packed), ("logs/HEAD", &new), (log, &new)] {
-            write(&git, name, text);
-        }
-        let old_branch = format!("{}\n", id('a'));
-        for (name, text) in [
-            ("refs/heads/build/first", &old_branch),
-            ("logs/HEAD", &old),
-            (log, &old),
-            // The user popped that stash here long ago.
-            ("logs/refs/stash", &old),
-        ] {
-            write(&there, name, text);
-        }
-
-        let mut fixture = fixture.restarted(|provider| Box::new(provider));
-        let mut did_start = false;
-        for _ in 0..900 {
-            fixture.tick(1_000);
-            fixture.runtime.wait_for_the_workers();
-            did_start |= !fixture.runtime.staged_executor.repositories.is_idle();
-        }
-        assert!(did_start, "the worker decides");
-        for side in [&git, &there] {
-            for (name, text) in [
-                ("packed-refs", &packed),
-                ("logs/HEAD", &new),
-                (log, &new),
-                ("refs/heads/main", &main),
-            ] {
-                let found = std::fs::read_to_string(side.join(name)).expect("the file");
-                assert_eq!(found, *text, "{}", side.join(name).display());
+        // The old version can have sent the list of the packed branches already. Then only the old
+        // branch in the cloud can say that the worker is needed.
+        for list_was_sent in [false, true] {
+            let mut fixture = BidirectionalFixture::new();
+            fixture.converge(10);
+            let git = fixture.watch_root.join("app/.git");
+            let there = fixture.cloud_root.join("app/.git");
+            for (commit, parents) in [('a', vec![]), ('b', vec![id('a')])] {
+                crate::git_objects::for_tests::write_commit(&git, &id(commit), &parents);
             }
-            let branch = side.join("refs/heads/build/first");
-            assert!(!branch.exists(), "it would hide the newer commit");
-            assert!(
-                !side.join("logs/refs/stash").exists(),
-                "nor does the old list come"
-            );
-            let marker = vapor_shared::constants::conflict::COPY_MARKER;
-            let files = files_and_folders_in(side);
-            let is_a_copy = |path: &PathBuf| path.to_string_lossy().contains(marker);
-            assert!(!files.iter().any(is_a_copy), "{files:?}");
+            let index = index_with(2, &[(0o100_644, "a.txt", '1', 0)], None);
+            let main = format!("{}\n", id('b'));
+            for folder in ["refs/heads", "logs"] {
+                std::fs::create_dir_all(git.join(folder)).expect("folder");
+            }
+            for (name, content) in [
+                ("config", b"[core]\n".as_slice()),
+                ("index", &index),
+                ("refs/heads/main", main.as_bytes()),
+                ("HEAD", b"ref: refs/heads/main\n"),
+            ] {
+                fixture.write_local(&format!("app/.git/{name}"), content);
+            }
+            assert!(fixture.tick_until(1_000, |_| there.join("HEAD").is_file()));
+            fixture.converge(30);
+            let caps = vapor_platform::NativeFilesystemCapabilities::for_current_host();
+            let tags = vapor_providers::tags::OpIdTagStore::new(Arc::new(caps));
+            let sent_by = tags.read_op_id(&there.join("refs/heads/main"));
+            let sent_by = sent_by.expect("this device sent it");
+            assert!(sent_by.starts_with(&fixture.runtime.device_id), "{sent_by}");
+
+            // What the rules hid, on both sides: the names on this device, and the old copy.
+            let packed = format!("{} refs/heads/build/first\n", id('b'));
+            let (new, old) = (reflog("ab"), reflog("a"));
+            let log = "logs/refs/heads/build/first";
+            let write = |side: &Path, name: &str, text: &str| {
+                let path = side.join(name);
+                std::fs::create_dir_all(path.parent().expect("a folder")).expect("folder");
+                std::fs::write(path, text).expect("write");
+            };
+            if list_was_sent {
+                fixture.write_local("app/.git/packed-refs", packed.as_bytes());
+                assert!(fixture.tick_until(1_000, |_| there.join("packed-refs").is_file()));
+                fixture.converge(30);
+            } else {
+                for (name, text) in [("packed-refs", &packed), ("logs/HEAD", &new), (log, &new)] {
+                    write(&git, name, text);
+                }
+            }
+            let old_branch = format!("{}\n", id('a'));
+            let old_files = [
+                ("refs/heads/build/first", &old_branch),
+                ("logs/HEAD", &old),
+                (log, &old),
+                // The user popped that stash here long ago.
+                ("logs/refs/stash", &old),
+            ];
+            for (name, text) in &old_files[..if list_was_sent { 1 } else { 4 }] {
+                write(&there, name, text);
+            }
+
+            let mut fixture = fixture.restarted(|provider| Box::new(provider));
+            let mut did_start = false;
+            for _ in 0..900 {
+                fixture.tick(1_000);
+                fixture.runtime.wait_for_the_workers();
+                did_start |= !fixture.runtime.staged_executor.repositories.is_idle();
+            }
+            assert!(did_start, "the worker decides");
+            for side in [&git, &there] {
+                for (name, text) in [
+                    ("packed-refs", &packed),
+                    ("refs/heads/main", &main),
+                    ("logs/HEAD", &new),
+                    (log, &new),
+                ]
+                .into_iter()
+                .take(if list_was_sent { 2 } else { 4 })
+                {
+                    let found = std::fs::read_to_string(side.join(name)).expect("the file");
+                    assert_eq!(found, *text, "{}", side.join(name).display());
+                }
+                let branch = side.join("refs/heads/build/first");
+                assert!(!branch.exists(), "it would hide the newer commit");
+                assert!(
+                    !side.join("logs/refs/stash").exists(),
+                    "nor does the old list come"
+                );
+                let marker = vapor_shared::constants::conflict::COPY_MARKER;
+                let files = files_and_folders_in(side);
+                let is_a_copy = |path: &PathBuf| path.to_string_lossy().contains(marker);
+                assert!(!files.iter().any(is_a_copy), "{files:?}");
+            }
+            assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
         }
-        assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
     }
 
     fn files_and_folders_in(folder: &Path) -> Vec<PathBuf> {
@@ -39815,6 +39993,44 @@ mod tests {
         let branch = fixture.cloud_root.join("app/.git/refs/heads/main");
         assert!(fixture.tick_until(250, |_| branch.is_file()));
         assert_eq!(fixture.runtime.last_whole_scope_scan_at, scanned_before);
+    }
+
+    /// git writes an object into a file with another name first, and `git pack-refs` can take a
+    /// new branch before Vapor saw it. The watcher reports both, and nothing of them ever synced.
+    #[test]
+    fn a_file_of_git_that_never_synced_leaves_nothing_that_waits() {
+        for (gone, goes) in [
+            ("objects/ab/tmp_obj_x1", "refs/heads/main"),
+            ("refs/heads/one", "packed-refs"),
+        ] {
+            let (mut fixture, _control) = after_the_scan_of_the_start();
+            let git = fixture.watch_root.join("app/.git");
+            for folder in ["objects/ab", "refs/heads"] {
+                std::fs::create_dir_all(git.join(folder)).expect("folder");
+            }
+            fixture.converge(30);
+            for (name, kind) in [
+                ("objects/ab/cdef", FsEventKind::Created),
+                (gone, FsEventKind::Removed),
+                (goes, FsEventKind::Created),
+                ("HEAD", FsEventKind::Created),
+            ] {
+                if kind == FsEventKind::Created {
+                    std::fs::write(git.join(name), name).expect("write");
+                }
+                fixture.record_local_event(&git.join(name), kind, fixture.now_ms);
+            }
+            let began = fixture.now_ms;
+            let there = fixture.cloud_root.join("app/.git");
+            let is_over = |fixture: &BidirectionalFixture| {
+                let queued = fixture.runtime.state_db().list_queue_intents(4);
+                there.join("HEAD").is_file() && queued.expect("the queue").is_empty()
+            };
+            assert!(fixture.tick_until(250, is_over), "{gone}");
+            let took = (fixture.now_ms - began) / 1_000;
+            assert!(there.join("objects/ab/cdef").is_file() && there.join(goes).is_file());
+            assert!(took < 15, "{gone}: {took} seconds");
+        }
     }
 
     /// A scan of a large folder takes hours. What the user commits meanwhile goes up next
