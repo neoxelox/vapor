@@ -4708,6 +4708,15 @@ impl DurableStateDb {
         i64::try_from(since.as_nanos()).ok()
     }
 
+    /// When `file` changed last, by [`vapor_platform::fs_ops::change_time`] where
+    /// the volume keeps that time, else by the modification time.
+    pub(crate) fn last_change_of(&self, file: &std::fs::Metadata) -> Option<SystemTime> {
+        if self.keeps_change_times {
+            return vapor_platform::fs_ops::change_time(file);
+        }
+        file.modified().ok()
+    }
+
     /// Whether `row` can take the number of `local`, which has its size and its
     /// time, and the time of its last change with it: it holds none yet, and the
     /// volume keeps numbers.

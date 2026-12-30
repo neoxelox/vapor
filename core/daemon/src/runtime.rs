@@ -10095,9 +10095,10 @@ impl DaemonRuntime {
                     event.last_observed_at,
                 );
             }
-            if intent_kind != PendingIntentKind::Delete
-                && std::fs::symlink_metadata(&event.path).is_ok_and(|metadata| metadata.is_dir())
-            {
+            let here = (intent_kind != PendingIntentKind::Delete)
+                .then(|| std::fs::symlink_metadata(&event.path).ok())
+                .flatten();
+            if here.as_ref().is_some_and(std::fs::Metadata::is_dir) {
                 // A directory that appeared (created, or renamed in from
                 // elsewhere) carries children the watcher never reported
                 // as events. Report them ourselves, as the events the
@@ -10145,6 +10146,19 @@ impl DaemonRuntime {
                     "A report names a file that is as it synced; nothing to do",
                     &[("path", event.path.display().to_string())],
                 );
+                continue;
+            }
+            // A stop takes every event as it is.
+            let changed_at = here
+                .filter(|_| !force)
+                .and_then(|file| self.state_db.last_change_of(&file))
+                .filter(|changed_at| event.is_behind_its_file(*changed_at, now));
+            if let Some(changed_at) = changed_at {
+                logging::debug(
+                    "A file changed after its last report; it waits for its writer",
+                    &[("path", event.path.display().to_string())],
+                );
+                recorder.with_mut_state(|maps| maps.wait_for_the_writer(&event, changed_at));
                 continue;
             }
             if self.sync_scope.sync_mode == vapor_shared::SyncMode::PullOnly {
@@ -43293,6 +43307,124 @@ mod tests {
         fixture.converge(8);
         assert!(fixture.cloud_root.join("growing.csv").is_file());
         assert_eq!(waits(&fixture), 0);
+    }
+
+    /// macOS can report a write seconds late. The file itself says that a program
+    /// still writes it.
+    #[test]
+    fn a_file_whose_reports_are_late_waits_for_its_writer() {
+        // The test sets the time of each write, which it can do for one time only.
+        crate::root_identity::NO_CHANGE_TIMES.set(true);
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        let path = fixture.write_local("growing.csv", b"line 0");
+        let in_the_cloud = fixture.cloud_root.join("growing.csv");
+        let waits = |fixture: &BidirectionalFixture| {
+            let now = timestamp_ms(fixture.now_ms);
+            fixture.runtime.writer_wait(now).local
+        };
+        // One report, and then a write every half second with none.
+        for line in 1..=20 {
+            std::fs::write(&path, format!("line {line}")).expect("write on");
+            crate::test_files::set_modified(&path, timestamp_ms(fixture.now_ms)).expect("its time");
+            fixture.tick(500);
+            assert!(!in_the_cloud.exists(), "it went up at line {line}");
+        }
+        assert_eq!(waits(&fixture), 1);
+        assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
+
+        // The writes stop, and still nobody reports them.
+        fixture.converge(8);
+        assert_eq!(std::fs::read(&in_the_cloud).expect("it is up"), b"line 20");
+        assert_eq!(waits(&fixture), 0);
+        crate::root_identity::NO_CHANGE_TIMES.set(false);
+    }
+
+    /// The time of the last change is one that no program can set.
+    #[test]
+    fn a_writer_that_sets_an_old_date_is_waited_for_too() {
+        let mut fixture = BidirectionalFixture::new();
+        let volume = &fixture.watch_root;
+        if !vapor_platform::fs_ops::volume_keeps_change_times(volume) || cfg!(windows) {
+            return;
+        }
+        let ms = |time: SystemTime| {
+            let since = time.duration_since(SystemTime::UNIX_EPOCH);
+            u64::try_from(since.expect("after 1970").as_millis()).expect("a time")
+        };
+        // The clock of the test comes near the one of the volume, and the scan of
+        // the start ends.
+        fixture.tick(ms(SystemTime::now()) - 3_600_000);
+        fixture.converge(8);
+        let path = fixture.watch_root.join("growing.csv");
+        std::fs::write(&path, b"line 1").expect("a write");
+        crate::test_files::set_modified(&path, timestamp_ms(1_000)).expect("an old date");
+        let file = std::fs::metadata(&path).expect("the file");
+        let changed_at = vapor_platform::fs_ops::change_time(&file).expect("a time");
+
+        // The last report is from a second before.
+        fixture.tick(ms(changed_at) - 1_000 - fixture.now_ms);
+        fixture.record_local_event(&path, FsEventKind::Modified, fixture.now_ms);
+        assert_eq!(fixture.tick(1_500).durable_enqueues, 0, "half a second ago");
+        assert_eq!(fixture.tick(500).durable_enqueues, 0, "a second ago");
+        assert_eq!(fixture.tick(500).durable_enqueues, 1, "its window is over");
+    }
+
+    /// `pull-only` puts the version of the cloud over the file, and not while a
+    /// program writes it.
+    #[test]
+    fn a_pull_only_mirror_replaces_no_file_whose_reports_are_late() {
+        crate::root_identity::NO_CHANGE_TIMES.set(true);
+        let mut fixture = BidirectionalFixture::new_with_mode(vapor_shared::SyncMode::PullOnly);
+        std::fs::write(fixture.cloud_root.join("growing.csv"), b"of the cloud").expect("seed");
+        fixture.converge(8);
+        let path = fixture.write_local("growing.csv", b"line 0");
+        for line in 1..=20 {
+            let written = format!("line {line}");
+            std::fs::write(&path, &written).expect("write on");
+            crate::test_files::set_modified(&path, timestamp_ms(fixture.now_ms)).expect("its time");
+            fixture.tick(500);
+            let here = std::fs::read_to_string(&path).expect("the file");
+            assert_eq!(here, written);
+        }
+        fixture.converge(8);
+        assert_eq!(std::fs::read(&path).expect("the file"), b"of the cloud");
+        crate::root_identity::NO_CHANGE_TIMES.set(false);
+    }
+
+    /// A program can set any date, a clock can go back, and a disk can round a time
+    /// up by two seconds.
+    #[test]
+    fn no_date_of_a_file_makes_it_wait_with_no_end() {
+        crate::root_identity::NO_CHANGE_TIMES.set(true);
+        let milliseconds_to_the_cloud = |name: &str, dated: i64| {
+            let mut fixture = BidirectionalFixture::new();
+            fixture.tick(3_600_000);
+            let path = fixture.write_local(name, b"whole");
+            let saved_ms = fixture.now_ms;
+            let date = timestamp_ms(saved_ms.checked_add_signed(dated).expect("a date"));
+            crate::test_files::set_modified(&path, date).expect("the date");
+            // The ticks fall next to the end of the window, and not on it.
+            fixture.tick(100);
+            while !fixture.cloud_root.join(name).exists() {
+                fixture.tick(250);
+                assert!(fixture.now_ms < saved_ms + 60_000, "{name}: no end");
+            }
+            fixture.now_ms - saved_ms
+        };
+        // The second one has no class, so its window can become a longer one.
+        for name in ["saved.csv", "saved.bin"] {
+            let as_ever = milliseconds_to_the_cloud(name, 0);
+            for dated in [-3_000_000, -500, 3_000_000] {
+                let took = milliseconds_to_the_cloud(name, dated);
+                assert_eq!(took, as_ever, "{name}, {dated} ms");
+            }
+            for ahead in [500, 1_000, 1_050, 1_200, 1_500, 2_000] {
+                let took = milliseconds_to_the_cloud(name, ahead);
+                assert!(took <= as_ever + 5_000, "{name}, {ahead} ms: {took}");
+            }
+        }
+        crate::root_identity::NO_CHANGE_TIMES.set(false);
     }
 
     #[test]

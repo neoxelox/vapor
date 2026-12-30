@@ -2546,6 +2546,20 @@ Vapor's trash off, such a file is gone at once.
       log, the log keeps its bound, and a daemon with a slow disk
       (`tools/e2e/src/slow_disk.rs`) goes on with its ticks. 2026-12-30.
 
+- [ ] P-384 (fault) Send no half-written file from a queue that is slow. An upload
+      can wait in the queue for a while, as in a first sync. The order:
+      1. A file is quiet, and its upload goes into the queue.
+      2. A program begins to write the file again, and pauses for a moment.
+      3. The upload has its turn in that pause. Vapor reads the file, and nothing
+         changes until the upload begins.
+      What a user sees: the cloud holds a half-written file until the program ends and
+      the next upload goes, some seconds later. Nothing is lost. Vapor looks for a
+      change only after it read the content. A way to do it: at the start of that read,
+      where the metadata is there already, an upload waits while a report of its path
+      waits for its quiet window (`ChangesNotQueued`). Found by reading the code, not
+      seen in a run. Done when a test forces the order, the file waits for its writer
+      with no try spent, and a plain save is not slower. 2026-12-30.
+
 ### A question, the status, or an ignore rule is not right
 
 - [ ] P-319 (fault) End a question about a file against a folder when the file has come
