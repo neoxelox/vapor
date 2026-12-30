@@ -207,7 +207,8 @@ fn main_window(ctx: &mut Ctx) -> Result<(), Failure> {
 
     ctx.open_main_window()?;
     let first = window_size(ctx)?;
-    let other = [first[0] + 80, first[1] + 40];
+    // It has to fit on a screen of 1024 by 768, or macOS makes it smaller.
+    let other = [first[0] + 80, first[1] + 20];
     resize_and_save(ctx, other)?;
     ctx.restart_app()?;
     ctx.open_main_window()?;

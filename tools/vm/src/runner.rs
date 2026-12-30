@@ -15,7 +15,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -28,6 +28,7 @@ use vapor_e2e::{Failure, ensure};
 use crate::account::TestAccount;
 use crate::e2e;
 use crate::guest::{Guest, Session, guest_results, guest_stage};
+use crate::here::{self, Here};
 use crate::host::Load;
 use crate::places::{self, Claim, Files, Place, Places, Processes, Ps};
 use crate::published::{self, Published};
@@ -121,6 +122,8 @@ pub struct RunOptions {
     pub previous: Option<PathBuf>,
     /// Run the scenarios against Google Drive, and no other.
     pub drive: bool,
+    /// Run on this machine in place of a guest. See [`crate::here`].
+    pub here: bool,
 }
 
 /// Reads the value of `--previous`: an installer file on this Mac. The
@@ -585,15 +588,22 @@ pub(crate) fn ensure_prepared<P: Processes>(
     })
 }
 
-fn prepare(tart: &Tart, guest: &mut Guest) -> Result<(), Failure> {
+/// Fails unless the driver may read the controls of an app, take a
+/// picture of the screen, and act as a pointer and a keyboard.
+fn check_permissions(guest: &Guest) -> Result<(), Failure> {
     let permissions = guest.sh_ok(&format!("'{}/{DRIVER}' permissions", guest_stage()))?;
     let permissions: serde_json::Value = serde_json::from_str(&permissions)?;
     for permission in ["accessibility", "screenCapture", "postEvent"] {
         ensure!(
             permissions[permission] == true,
-            "the guest image does not grant `{permission}` to commands of its guest agent"
+            "the guest does not grant `{permission}` to the commands of the harness"
         );
     }
+    Ok(())
+}
+
+fn prepare(tart: &Tart, guest: &mut Guest) -> Result<(), Failure> {
+    check_permissions(guest)?;
     // The first boot found a low disk, and macOS frees space since then.
     // A guest that is saved in the middle of that work goes on with it
     // in each clone, so the work must end here: a boot with enough free
@@ -631,6 +641,10 @@ fn prepare(tart: &Tart, guest: &mut Guest) -> Result<(), Failure> {
 /// are in the user's temporary directory, and they are all that the
 /// tier keeps on the host outside the repository and Tart's store.
 pub(crate) fn tart_places(paths: &Paths, wait: Duration) -> Result<TartPlaces, Failure> {
+    places_of(Tart::default(), paths, wait)
+}
+
+fn places_of(tart: Tart, paths: &Paths, wait: Duration) -> Result<TartPlaces, Failure> {
     let checkout = vapor_shared::paths::canonicalize(&paths.repo_root).map_err(|error| {
         Failure::new(format!(
             "cannot resolve {}: {error}",
@@ -638,7 +652,7 @@ pub(crate) fn tart_places(paths: &Paths, wait: Duration) -> Result<TartPlaces, F
         ))
     })?;
     Places::new(
-        Tart::default(),
+        tart,
         Ps,
         Files::of_this_user(),
         &checkout,
@@ -794,9 +808,21 @@ fn failed(scenario: &Job, reason: String, results: &Path) -> ScenarioResult {
     not_run(scenario, Verdict::Fail, reason, results)
 }
 
-/// The result of a scenario that this run cannot give its older build: a
-/// skip in the whole suite, and a failure when `--only` named it, because a
-/// person asked for it.
+/// Why `--here` cannot run the scenario, or `None` when it can: it is one
+/// machine, and nothing makes it fresh again.
+fn not_here(scenario: &Scenario) -> Option<&'static str> {
+    if !matches!(scenario.guest, GuestKind::Shared(_)) {
+        return Some("it needs a guest with no trace of Vapor, and `--here` has none");
+    }
+    let needs_the_image = scenarios::GUEST_IMAGE_ONLY.contains(&scenario.name);
+    needs_the_image.then_some(
+        "it needs the keychain of the guest image and no Internet, and `--here` has neither",
+    )
+}
+
+/// The result of a scenario that this run cannot give its older build, or
+/// its guest: a skip in the whole suite, and a failure when `--only` named
+/// it, because a person asked for it.
 fn cannot_run(scenario: Scenario, reason: &str, named: bool, results: &Path) -> ScenarioResult {
     let verdict = if named { Verdict::Fail } else { Verdict::Skip };
     not_run(&Job::of(scenario), verdict, reason.to_string(), results)
@@ -1017,10 +1043,11 @@ fn is_alive(guest: &Guest) -> bool {
 }
 
 /// Whether a run uses the place of the fresh guests: for these, or for a
-/// second shared guest. The scenarios against Google Drive share one
-/// sign-in and one folder in the account, so they stay in one guest.
-fn asks_for_the_second_place(shared: &[Job], fresh: &[Job], drive: bool) -> bool {
-    !fresh.is_empty() || (!drive && shared.len() > LEAST_FOR_A_SECOND_GUEST)
+/// second shared guest. `one_guest` rules the second one out: the
+/// scenarios against Google Drive share one sign-in and one folder in the
+/// account, and `--here` is one machine.
+fn asks_for_the_second_place(shared: &[Job], fresh: &[Job], one_guest: bool) -> bool {
+    !fresh.is_empty() || (!one_guest && shared.len() > LEAST_FOR_A_SECOND_GUEST)
 }
 
 /// The scenarios of `asked` that have no result: no guest came up for
@@ -1096,11 +1123,13 @@ impl Run<'_> {
             }
             Err(failure) => return Err(failure),
         };
-        let installed = guest
-            .sh_ok(&format!(
-                "sudo installer -pkg '{}/{INSTALLER}' -target / && test -d '{APP_PATH}'",
-                guest_stage()
-            ))
+        let installed = check_permissions(&guest)
+            .and_then(|()| {
+                guest.sh_ok(&format!(
+                    "sudo installer -pkg '{}/{INSTALLER}' -target / && test -d '{APP_PATH}'",
+                    guest_stage()
+                ))
+            })
             // Before the first start of the app, which takes the client
             // from its environment.
             .and_then(|_| self.account.map_or(Ok(()), |it| it.give_client(&guest)))
@@ -1435,8 +1464,13 @@ pub(crate) fn run_id() -> String {
 pub fn run(options: &RunOptions) -> Result<bool, Failure> {
     let started = Instant::now();
     let paths = Paths::new(&options.repo_root)?;
-    check_host()?;
-    check_image()?;
+    let tart = if options.here {
+        Tart::on(Arc::new(Here::new()?))
+    } else {
+        check_host()?;
+        check_image()?;
+        Tart::default()
+    };
     let scenarios = select(&options.only, options.drive)?;
     let copy = Copy::load(&options.repo_root)?;
     let build = Build::load(&options.repo_root)?;
@@ -1457,9 +1491,11 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
     }
     let (mut selected, mut cannot) = (Vec::new(), Vec::new());
     for scenario in scenarios {
-        match older.jobs(scenario) {
-            Some(jobs) => selected.extend(jobs),
-            None => cannot.push(scenario),
+        let refused = options.here.then(|| not_here(&scenario)).flatten();
+        match (refused, older.jobs(scenario)) {
+            (Some(reason), _) => cannot.push((scenario, reason)),
+            (None, Some(jobs)) => selected.extend(jobs),
+            (None, None) => cannot.push((scenario, older.reason.as_str())),
         }
     }
     let (mut shared, fresh): (Vec<Job>, Vec<Job>) = (selected.iter().cloned())
@@ -1471,12 +1507,12 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
     // from here it has its turn, and a clean of another checkout
     // leaves the prepared guests for it.
     let left = Left::new(&shared);
-    let places = tart_places(&paths, options.wait)?;
+    let places = places_of(tart, &paths, options.wait)?;
     let ask = |place: Place, wanted: bool| wanted.then(|| places.ask(place)).transpose();
     let shared_claim = ask(Place::Shared, !shared.is_empty())?;
     let fresh_claim = ask(
         Place::Fresh,
-        asks_for_the_second_place(&shared, &fresh, options.drive),
+        asks_for_the_second_place(&shared, &fresh, options.drive || options.here),
     )?;
     remove_ended_guests(&paths, &places)?;
 
@@ -1490,7 +1526,7 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
     let named = !options.only.is_empty();
     let not_run: Vec<ScenarioResult> = cannot
         .iter()
-        .map(|scenario| cannot_run(*scenario, &older.reason, named, &dir))
+        .map(|(scenario, reason)| cannot_run(*scenario, reason, named, &dir))
         .collect();
     let load_at_start = Load::now();
     if let Some(load) = load_at_start.filter(|load| load.is_high()) {
@@ -1545,7 +1581,11 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
 
     let report = Report {
         run: id.clone(),
-        image: tart::image(),
+        image: if options.here {
+            here::machine()
+        } else {
+            tart::image()
+        },
         build: build.version.clone(),
         passed: results
             .iter()
@@ -1801,6 +1841,24 @@ mod tests {
         let named = cannot_run(update, &none.reason, true, results);
         assert_eq!(named.verdict, Verdict::Fail);
         assert_eq!(named.reasons, in_the_suite.reasons);
+    }
+
+    #[test]
+    fn one_machine_runs_the_scenarios_of_a_shared_guest_with_no_sign_in() {
+        for guest in [
+            GuestKind::Fresh,
+            GuestKind::Update,
+            GuestKind::Published,
+            GuestKind::Recorded,
+        ] {
+            assert!(not_here(&stand_in(guest)).is_some(), "{guest:?}");
+        }
+        for start in [Start::Profile, Start::Unconfigured] {
+            let mut shared = stand_in(GuestKind::Shared(start));
+            assert_eq!(not_here(&shared), None);
+            shared.name = scenarios::GUEST_IMAGE_ONLY[0];
+            assert!(not_here(&shared).is_some());
+        }
     }
 
     #[test]

@@ -1,0 +1,156 @@
+name: vm
+
+# Scenarios of Tier VM on a macOS that the guests of `./scripts/vm.sh` do
+# not have. A runner cannot hold a macOS guest, but it is a virtual Mac that
+# is thrown away after its job, so the harness uses the runner itself as the
+# guest (`vapor-vm run --here`). Only by hand: never a gate, and never on a
+# schedule. No secret and no account: the installer has no client of Google
+# Drive, and the scenarios use folders of the runner
+# (docs/development/vm-verification.md, "On a Mac of GitHub").
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "Scenario ids or names, comma-separated"
+        type: string
+        default: V10,V11,V12,V21,V23,V50,V76,V130,V165,V167
+      system:
+        description: "The runner: macos-26 has macOS 26, and xcode-27 has macOS 27"
+        type: choice
+        options: [macos-26, xcode-27]
+        default: macos-26
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vm-${{ github.ref }}-${{ inputs.system }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build the installer
+    # The runner of the release, so the scenarios run what a release has.
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
+        with:
+          xcode-version: latest-stable
+
+      - name: Set up Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with:
+          cache: false
+
+      # The cache of the `build` job, which has the same dependencies.
+      # This workflow only reads it.
+      - name: Restore Rust dependencies
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-build-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-build-
+
+      - name: Build the installer, the harness, and the driver
+        run: ./scripts/vm.sh --build-only
+
+      # An archive, because an artifact does not keep who may run a file.
+      - name: Pack what the scenarios need
+        run: |
+          set -euo pipefail
+          tar -czf vm-build.tgz \
+            dist/Vapor-macos-arm64.pkg \
+            .vapor/vm/driver-build/release/vapor-vm-driver \
+            target/debug/vapor-vm
+
+      - name: Upload the build
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: vm-build
+          path: vm-build.tgz
+          retention-days: 1
+          if-no-files-found: error
+
+  scenarios:
+    name: scenarios (${{ inputs.system }})
+    needs: build
+    runs-on: ${{ inputs.system }}
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the build
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: vm-build
+
+      - name: Unpack the build
+        run: tar -xzf vm-build.tgz
+
+      # What decides whether this machine can be a guest, for the log.
+      - name: Read what this Mac is and what it permits
+        run: |
+          sw_vers
+          sysctl kern.hv_vmm_present hw.model hw.ncpu hw.memsize
+          id -un
+          .vapor/vm/driver-build/release/vapor-vm-driver permissions
+          .vapor/vm/driver-build/release/vapor-vm-driver screen
+          .vapor/vm/driver-build/release/vapor-vm-driver windows
+
+      # A minute after its start the machine had a load of 149 on 3 cores.
+      - name: Wait until this Mac is quiet
+        run: |
+          for turn in $(seq 1 45); do
+            load="$(sysctl -n vm.loadavg | awk '{ print $2 }')"
+            echo "$(date +%T) load $load: $(ps -Aceo pcpu,comm -r | sed -n '2,5p' | awk '{ printf "%s %s, ", $1, $2 }')"
+            awk -v load="$load" 'BEGIN { exit !(load < 5) }' && break
+            sleep 8
+          done
+
+      # The images of GitHub have the notifications of macOS turned off, and
+      # Vapor asks for them at its first start. This machine is thrown away
+      # after the job.
+      - name: Turn the notifications of this machine on
+        run: |
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]
+          agent="gui/$(id -u)"
+          launchctl enable "$agent/com.apple.notificationcenterui.agent"
+          launchctl bootstrap "$agent" /System/Library/LaunchAgents/com.apple.notificationcenterui.plist
+          for turn in $(seq 1 30); do
+            pgrep -lx NotificationCenter && exit 0
+            sleep 1
+          done
+          exit 1
+
+      - name: Run the scenarios
+        env:
+          ONLY: ${{ inputs.only }}
+        run: target/debug/vapor-vm --repo-root "$PWD" run --here --only "$ONLY"
+
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: vm-evidence-${{ inputs.system }}
+          path: .vapor/vm/run-*/
+          include-hidden-files: true
+          retention-days: 7
+          if-no-files-found: ignore

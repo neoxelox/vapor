@@ -211,7 +211,8 @@ account) can start when the draft is open, next to CI and the review
   with the guest image. When one is missing it says so and exits with
   2; report that as a blocker, and do not install Tart or pull the
   image unless the owner asked.
-- The packaged app starts inside a guest only, never on the host.
+- The packaged app starts inside a guest only, or on a GitHub-hosted
+  runner by `vm.yml`, and never on the host.
 - The whole suite is for a change to the app or its install. A change
   in another place that adds or changes a scenario runs that scenario
   only (`--only Vxx`).

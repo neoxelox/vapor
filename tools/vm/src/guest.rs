@@ -150,6 +150,9 @@ impl Guest {
     /// come up.
     pub fn come_up(&mut self) -> Result<(), Failure> {
         self.wait_ready()?;
+        if self.tart.is_the_guest() {
+            return Ok(());
+        }
         self.remount_shares()?;
         self.set_clock()
     }

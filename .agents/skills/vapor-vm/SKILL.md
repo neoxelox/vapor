@@ -41,7 +41,8 @@ Full process doc: `docs/development/vm-verification.md`. Policy:
 
 ## Safety rules (absolute)
 
-- The packaged app starts inside a guest only. Never open
+- The packaged app starts inside a guest only, or on a GitHub-hosted
+  runner by `vm.yml`. Never open
   `dist/Vapor.app` or the installer on the host, and never run a
   command of a scenario outside `tart exec`.
 - A test or a fix that must change a setting of macOS (a default, the
@@ -321,3 +322,6 @@ the measurements, under "The pace of the daemon in a guest".
   a local build is signed ad hoc, so the trust chain is not tested.
 - One macOS: the newest that Tart has an image for.
 - Not on CI: a GitHub-hosted macOS runner cannot run a macOS guest.
+  `vm.yml` runs a few scenarios on the runner itself, by hand, for the
+  macOS 26 that no guest has (`gh workflow run vm.yml --ref <branch>
+  -f only=V10`).

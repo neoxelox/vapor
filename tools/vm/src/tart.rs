@@ -165,6 +165,11 @@ impl Tart {
         &*self.host
     }
 
+    /// Whether the machine of the harness is the guest too.
+    pub fn is_the_guest(&self) -> bool {
+        self.host.is_the_guest()
+    }
+
     /// The line of the log of macOS that says that `failure`, the
     /// failure of a start that began `time` ago, came because another
     /// program had the disk image of the VM open. An error says why the

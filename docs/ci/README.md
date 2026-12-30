@@ -19,7 +19,7 @@ triggers them, and which ones gate a release.
 ## Documents
 
 - `overview.md`: workflow catalog (`lint.yml`, `test.yml`, `build.yml`,
-  `perf.yml`, `soak.yml`, `search.yml`, `prove.yml`, `release.yml`), triggers (`pull_request`,
+  `perf.yml`, `soak.yml`, `search.yml`, `vm.yml`, `prove.yml`, `release.yml`), triggers (`pull_request`,
   `push` to `main`, `workflow_call`, `workflow_dispatch`, `v*` tags),
   toolchain defaults (`macos-latest`,
   latest-stable Xcode/Swift, stable Rust), pinned CI action versions,
@@ -71,12 +71,13 @@ Testing runs in five tiers. Authoritative definition:
   host-mutating `vapor service` round-trip against real `launchd`,
   which installs a real LaunchAgent and is therefore meant for
   disposable CI runners only.
-- **Tier VM**: `./scripts/vm.sh`, in no workflow. It tests the
+- **Tier VM**: `./scripts/vm.sh`, in no gate. It tests the
   installed Mac app in a macOS virtual machine, and a GitHub-hosted
   macOS runner is a virtual machine that cannot run one. It runs on a
   contributor's Mac and as a leg of `./scripts/release.sh`
   (`AGENTS.md §9.9`; process in
-  `docs/development/vm-verification.md`). The `test` jobs still
+  `docs/development/vm-verification.md`). `vm.yml` runs a few of its
+  scenarios by hand on the runner itself, for macOS 26. The `test` jobs still
   compile its harness and run the harness's unit tests, and the macOS
   one does the same for its driver. The macOS `lint` job lints the
   driver.

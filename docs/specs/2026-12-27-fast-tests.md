@@ -113,8 +113,8 @@ Measured over the 38 merges of 2026-12-29 between 09:36 and 21:13:
    the other crates come after the ones of the daemon. Two jobs of the same length were tried on the same day and
    taken back (below).
 3. **Tier VM.** Both guest places take shared scenarios (40.9 min,
-   measured). Then the installed app on GitHub runners, when the trial
-   holds.
+   measured). Then the installed app on GitHub runners. The trial is over
+   (below), and the owner decides on the switch.
 4. **The long runs.** One build for each system. Short Mac jobs first.
    Soak cells of 15 min with new seeds, and one long cell. The tables and
    the properties on Linux, and one time on a Mac. Two Macs for the
@@ -210,6 +210,18 @@ Measured over the 38 merges of 2026-12-29 between 09:36 and 21:13:
 - **Measured and not taken: compiler level 1 for the tests, 2026-12-30.** On a
   slow Windows machine the tests of the daemon took 197 s and not 247 to 280,
   and the compile of the crates 444 s and not 98 to 109.
+
+- **The app on Macs of GitHub, a trial, 2026-12-30.** Ten scenarios ran on the
+  runner itself, three times on macOS 27 and three times on macOS 26. 57 of 60
+  were green, and the three red ones were one scenario on macOS 26 (`V167`). A
+  scenario took about 0.78 of its time in a guest. The shared guests had 111
+  scenarios in the full run of 2026-12-29, and these would need about 67 minutes of the Macs of GitHub in all: one
+  build of 8.5 minutes, 45 minutes of scenarios, and 4.5 minutes on each of three
+  Macs until it is quiet. This is a calculation, not a run, and it counts
+  nine scenarios with a sign-in to Google Drive that cannot run there. The other 25 need a
+  fresh Mac each. A contributor's Mac would save about 30 of its 40.9 minutes. A job by hand
+  (`vm.yml`) stays from the trial: it runs a few scenarios on macOS 26, which no
+  guest has.
 
 ### From push to green
 

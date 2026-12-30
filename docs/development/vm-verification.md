@@ -68,7 +68,9 @@ those of any other text as its value: `ctx.app().says()` looks for both.
 1. **The packaged app starts inside a guest only.** The harness never
    starts the app or the installer on the host; both run through
    `tart exec`. `AGENTS.md` §7.1 and §10.1 still forbid a start on the
-   host.
+   host. The one exception is a GitHub-hosted runner, which is thrown
+   away: there the harness uses the runner as the guest (see "On a Mac of
+   GitHub").
 2. **A guest sees two host directories and nothing else.** The stage
    directory (the installer, the driver, the contract program, and for
    `--e2e` the e2e binaries) is shared read-only. The directory of the
@@ -568,6 +570,39 @@ says what the load was:
   app fails at a high load too, so read the evidence first. When it
   shows no fault, run the suite again when the Mac has less to do, and
   report both runs.
+
+## On a Mac of GitHub
+
+The guests have one macOS, and GitHub has runners with macOS 26, the
+minimum that Vapor supports. A runner cannot hold a guest, but it is a
+virtual Mac that is thrown away after its job. So there the harness
+installs and drives the build on the runner itself (`vapor-vm run
+--here`), with the same scenarios.
+
+```bash
+gh workflow run vm.yml --ref <branch> -f system=macos-26 -f only=V10,V167
+```
+
+- **By hand only, and never a gate.** A run takes one of the few Macs of
+  GitHub: about 8 minutes for the build, 4 until the new machine is
+  quiet, and then the scenarios, at about 0.8 of their time in a guest.
+  A second run for the same branch and the same macOS cancels the first.
+- **Shared guests only.** A scenario that needs a fresh guest (the
+  install, the first start, a restart, the removal, an update) cannot run,
+  because nothing makes the machine fresh again. Neither can a scenario
+  with a sign-in to Google Drive: it needs the keychain of the guest image
+  and no Internet. The run is red when one of them is named, and says why.
+- **`--here` refuses every other Mac.** It replaces the installed Vapor,
+  its jobs, and its settings. So it asks the kernel whether the Mac is a
+  virtual one, as the e2e harness does, and the runner whether GitHub
+  hosts it.
+- **The screen has 1024 by 768 points.** A window that a scenario makes
+  larger has to fit there.
+- **The evidence is public.** Everybody can download the pictures and the
+  logs of the run for 7 days. They show the runner and made-up files: the
+  workflow has no secret, no account, and no Google Drive. The check for
+  private words does not read them, because its list is on no server.
+- **The machine has the Internet.** A guest has none by default.
 
 ## Google Drive
 
@@ -1207,6 +1242,15 @@ over a control. The notification comes from a new background job: macOS
 shows it 11 to 21 seconds after the registration, one time for each name
 of a program.
 
+Before the click on an item of a menu the driver moves the pointer onto
+the item, as the hand of a person does. macOS 26 needs that in a menu that
+the accessibility press opened. Measured on 2026-12-30 on a runner of
+GitHub: without the move the first click chose nothing in 24 of 24 tries,
+also a second after the menu opened, in two menus of Vapor, in one of
+TextEdit, and in one of System Settings. With the move, or in a menu that
+the pointer opened, each click in Vapor and in System Settings chose. macOS
+27 does not need it.
+
 The message of a failure about the menu says how long the click was, or
 whether the app answered the accessibility press. An app does not
 answer the press that opens its menu.
@@ -1331,8 +1375,9 @@ pace that the daemon reports.
   sleep, so no guest sleeps, whatever its power settings say. The kernel
   still decides when the Mac would go to sleep and logs it as "sleep timer
   expired", and `V195` reads that.
-- **Another macOS.** The tier tests on the newest macOS that Tart has
-  an image for. The minimum that Vapor supports is not tested.
+- **Another macOS.** The guests have the newest macOS that Tart has an
+  image for. The minimum that Vapor supports, macOS 26, is in no run of the
+  suite. A few scenarios run on it by hand (see "On a Mac of GitHub").
 
 ## Relationship to the other tiers
 

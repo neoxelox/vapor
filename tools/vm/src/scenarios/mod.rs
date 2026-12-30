@@ -35,6 +35,21 @@ pub mod uninstall;
 pub mod update;
 pub mod window;
 
+/// The scenarios with a sign-in to Google Drive. They keep it in the login
+/// keychain, some unlock that one with the password of the guest image, and
+/// none may reach Google.
+pub const GUEST_IMAGE_ONLY: [&str; 9] = [
+    "keychain-sign-in",
+    "failed-sign-in-says-why",
+    "menu-sign-in",
+    "sign-in-again-while-one-waits",
+    "sign-in-brings-the-app-back",
+    "sign-ins-of-two-profiles",
+    "quit-ends-a-sign-in",
+    "sign-in-and-out-in-settings",
+    "provider-change-to-disk",
+];
+
 /// The scenarios that show what the app looks like, for a change of the
 /// look only (`--look`): each page in both themes, the menu, the switcher
 /// with two profiles, the setup, the questions as cards and as sheets, the
@@ -105,12 +120,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_scenario_of_the_look_exists_and_is_named_one_time() {
+    fn each_scenario_of_a_list_exists_and_is_named_one_time() {
         let names: std::collections::BTreeSet<&str> =
             all().iter().map(|scenario| scenario.name).collect();
-        let look = std::collections::BTreeSet::from(LOOK);
-        assert_eq!(look.len(), LOOK.len());
-        assert!(look.is_subset(&names), "{:?}", look.difference(&names));
+        for list in [&LOOK[..], &GUEST_IMAGE_ONLY[..]] {
+            let listed: std::collections::BTreeSet<&str> = list.iter().copied().collect();
+            assert_eq!(listed.len(), list.len());
+            assert!(listed.is_subset(&names), "{:?}", listed.difference(&names));
+        }
     }
 
     #[test]

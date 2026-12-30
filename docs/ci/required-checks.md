@@ -225,6 +225,11 @@ to scripts.
   - up to 18 `ubuntu-latest` machines at the same time, up to 300 minutes each
   - inputs: `minutes`, `machines`, `seed`, `orders` (for each seed), `red_again` (each program that was ever red, and no new seeds), `faults` (one in this many writes gets no answer), `strict`
   - `./scripts/perf.sh --search`
+- VM workflow (`.github/workflows/vm.yml`)
+  - trigger: `workflow_dispatch` only; no gate
+  - one Mac at a time: `macos-latest` for the build, then `macos-26` or `xcode-27` for the scenarios
+  - inputs: `only` (scenarios of a shared guest), `system`
+  - `./scripts/vm.sh --build-only`, then `vapor-vm run --here`
 - Prove workflow (`.github/workflows/prove.yml`)
   - triggers: `workflow_dispatch` with no inputs, `workflow_call` from `.github/workflows/release.yml`
   - calls `lint`, `test`, `perf`, and `soak` (once for Linux, once for macOS with three cells at one time) in parallel, each with `fresh`: no cache
