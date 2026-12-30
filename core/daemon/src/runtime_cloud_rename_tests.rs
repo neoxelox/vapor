@@ -157,6 +157,8 @@ struct CloudBook {
     delete_requests: usize,
     /// The listings that a daemon asked for, by folder.
     listings: BTreeMap<String, usize>,
+    /// A listing passes this gate before the cloud looks at the folder.
+    listing: Arc<CallGate>,
     /// An upload passes this gate before each piece that it sends.
     uploading: Arc<CallGate>,
     /// Each read of the feed fails.
@@ -851,12 +853,13 @@ impl Provider for IdProvider {
     }
     fn enumerate(&self, directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {
         self.answers()?;
-        *self
-            .cloud
-            .book()
-            .listings
-            .entry(directory.as_str().to_string())
-            .or_default() += 1;
+        let gate = {
+            let mut book = self.cloud.book();
+            let directory = directory.as_str().to_string();
+            *book.listings.entry(directory).or_default() += 1;
+            book.listing.clone()
+        };
+        gate.pass();
         let listed: Vec<RemoteEntry> = self
             .inner
             .enumerate(directory)?
@@ -6620,6 +6623,7 @@ fn work_under_a_folder_whose_capitals_wait_goes_to_the_folder_after_its_rename()
 #[test]
 fn a_walk_that_waits_for_a_rename_looks_again_at_its_time() {
     let (old, new) = RESPELLED[0];
+    #[derive(Clone, Copy, Debug)]
     enum Scan {
         AfterAGap,
         OfTheUser,
@@ -6673,8 +6677,13 @@ fn a_walk_that_waits_for_a_rename_looks_again_at_its_time() {
         });
         device.cloud.take_listings();
         let mut looks_for_unknown_changes = false;
+        let listing = OpenAtTheEnd(device.cloud.book().listing.clone());
         for second in 0..90 {
+            // With its listing there at once, a walk would begin and end in this tick, and
+            // nothing after the tick would say what it looked for.
+            listing.hold();
             device.tick(1_000);
+            listing.release();
             waker.wait_for_the_workers();
             // The walk that asked has ended by then, and the next ones run.
             if second >= 9 {
@@ -6684,15 +6693,21 @@ fn a_walk_that_waits_for_a_rename_looks_again_at_its_time() {
                 assert_eq!(
                     scanned.expect("the queue"),
                     None,
-                    "no branch waits for the next walk"
+                    "{scan:?}: no branch waits for the next walk"
                 );
             }
         }
-        assert_eq!(looks_for_unknown_changes, finds_unknown_changes);
         let listed = device.cloud.take_listings();
+        assert_eq!(
+            looks_for_unknown_changes, finds_unknown_changes,
+            "{scan:?}: whether a walk looks for unknown changes, with {listed:?}"
+        );
         let walks = listed.get("").copied().unwrap_or_default();
-        assert!((1..=5).contains(&walks), "in 90 seconds: {listed:?}");
-        assert_eq!(names_in(&device.watch_root), vec![old]);
+        assert!(
+            (1..=5).contains(&walks),
+            "{scan:?}: in 90 seconds: {listed:?}"
+        );
+        assert_eq!(names_in(&device.watch_root), vec![old], "{scan:?}");
     }
 }
 
