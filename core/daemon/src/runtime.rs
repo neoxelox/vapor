@@ -10530,7 +10530,10 @@ impl DaemonRuntime {
             let changed_at = here
                 .filter(|_| !force)
                 .and_then(|file| self.state_db.last_change_of(&file))
-                .filter(|changed_at| event.is_behind_its_file(*changed_at, now));
+                .filter(|changed_at| {
+                    let seen = crate::clock::written_for_a_tick(*changed_at, now, &*self.clock);
+                    event.is_behind_its_file(seen, now)
+                });
             if let Some(changed_at) = changed_at {
                 logging::debug(
                     "A file changed after its last report; it waits for its writer",
@@ -16301,7 +16304,7 @@ mod tests {
         std::fs::create_dir_all(&watch_root).expect("create watch root");
         let database_path = temp_dir.path().join("state/vapor.sqlite");
         let state_db = DurableStateDb::open(&database_path).expect("open durable state db");
-        let clock = Arc::new(crate::clock::ManualClock::at_now());
+        let clock = Arc::new(crate::clock::ManualClock::at_the_epoch());
         // A real filesystem provider rooted in the sandbox: the scope's
         // cloud directory names the provider-side root.
         let sync_scope = SyncScope {
@@ -16827,7 +16830,7 @@ mod tests {
         std::fs::create_dir_all(&watch_root).expect("create watch root");
         let database_path = temp_dir.path().join("state/vapor.sqlite");
         let state_db = DurableStateDb::open(&database_path).expect("open durable state db");
-        let clock = Arc::new(crate::clock::ManualClock::at_now());
+        let clock = Arc::new(crate::clock::ManualClock::at_the_epoch());
         let mut runtime = DaemonRuntime::build(
             test_sync_scope(&watch_root),
             EventPathFilterOptions::default(),
@@ -17318,7 +17321,7 @@ mod tests {
                 vapor_shared::paths::canonicalize(&cloud_root).expect("canonical cloud root");
             let database_path = temp.path().join("state/vapor.sqlite");
             let state_db = DurableStateDb::open(&database_path).expect("open durable state db");
-            let clock = Arc::new(crate::clock::ManualClock::at_now());
+            let clock = Arc::new(crate::clock::ManualClock::at_the_epoch());
             let caps: Arc<dyn vapor_platform::fs_caps::FilesystemCapabilities> =
                 Arc::new(vapor_platform::fs_caps::NativeFilesystemCapabilities::for_current_host());
             let (provider, feed) =
@@ -17502,6 +17505,13 @@ mod tests {
                 .expect("runtime tick");
             self.deliver_local_tree_changes();
             report
+        }
+
+        /// A tick that lasts `lasts_ms`. The wall clock moves with no other tick.
+        fn tick_that_lasts(&mut self, advance_ms: u64, lasts_ms: u64) -> RuntimeTickReport {
+            let end = timestamp_ms(self.now_ms + advance_ms + lasts_ms);
+            self.clock.set_system(end);
+            self.tick(advance_ms)
         }
 
         /// Ticks until the durable queue drains and the executor goes
@@ -26404,7 +26414,7 @@ mod tests {
                 .expect("enqueue");
         }
         let state_db = DurableStateDb::open(&database_path).expect("reopen durable state db");
-        let clock = Arc::new(crate::clock::ManualClock::at_now());
+        let clock = Arc::new(crate::clock::ManualClock::at_the_epoch());
         let mut runtime = DaemonRuntime::build(
             SyncScope {
                 local_root: Some(watch_root.clone()),
@@ -28832,7 +28842,7 @@ mod tests {
         let cloud_root = vapor_shared::paths::canonicalize(&cloud_root).expect("canonical cloud");
         let state_db = DurableStateDb::open(temp.path().join("state/vapor.sqlite"))
             .expect("open durable state db");
-        let clock = Arc::new(crate::clock::ManualClock::at_now());
+        let clock = Arc::new(crate::clock::ManualClock::at_the_epoch());
         let no_xattr: Arc<dyn vapor_platform::fs_caps::FilesystemCapabilities> = Arc::new(
             vapor_platform::fs_caps::InMemoryFilesystemCapabilities::new(
                 false,
@@ -30008,7 +30018,7 @@ mod tests {
         let (provider, _feed) =
             vapor_providers::FilesystemProvider::with_manual_feed(&cloud_root, caps)
                 .expect("provider");
-        let clock = Arc::new(crate::clock::ManualClock::at_now());
+        let clock = Arc::new(crate::clock::ManualClock::at_the_epoch());
         let app = DaemonApp::new_with_clock(
             Box::new(SwitchedProvider {
                 inner: provider,
@@ -31867,7 +31877,7 @@ mod tests {
             )
             .expect("enqueue upload intent");
 
-        let clock = Arc::new(crate::clock::ManualClock::at_now());
+        let clock = Arc::new(crate::clock::ManualClock::at_the_epoch());
         let mut runtime = DaemonRuntime::build(
             test_sync_scope(&watch_root),
             EventPathFilterOptions::default(),
@@ -31960,7 +31970,7 @@ mod tests {
             )
             .expect("enqueue reconcile intent");
 
-        let clock = Arc::new(crate::clock::ManualClock::at_now());
+        let clock = Arc::new(crate::clock::ManualClock::at_the_epoch());
         let caps: Arc<dyn vapor_platform::fs_caps::FilesystemCapabilities> =
             Arc::new(vapor_platform::fs_caps::NativeFilesystemCapabilities::for_current_host());
         let (provider, _feed) =
@@ -37218,7 +37228,7 @@ mod tests {
                 DurableStateDb::open(&database_path).expect("open durable state db"),
                 Box::new(vapor_providers::FilesystemProvider::new()),
                 Arc::new(StaticMetricsSampler::default()),
-                Arc::new(crate::clock::ManualClock::at_now()),
+                Arc::new(crate::clock::ManualClock::at_the_epoch()),
                 false,
             )
             .expect("runtime")
@@ -37294,7 +37304,7 @@ mod tests {
                 DurableStateDb::open(&database_path).expect("open durable state db"),
                 Box::new(vapor_providers::FilesystemProvider::new()),
                 Arc::new(StaticMetricsSampler::default()),
-                Arc::new(crate::clock::ManualClock::at_now()),
+                Arc::new(crate::clock::ManualClock::at_the_epoch()),
                 false,
             )
             .expect("runtime")
@@ -39835,6 +39845,55 @@ mod tests {
         fixture.runtime.reconcile_after_root_check = true;
         let folder = fixture.runtime.folder_scanned_from_the_start();
         assert_eq!(folder.expect("the queue"), Some(root));
+    }
+
+    /// git writes an object and the file that names it while a tick sends the version before.
+    /// The time of that file is after the one of the tick, and no report of the object came yet.
+    #[test]
+    fn what_git_writes_during_a_tick_waits_for_its_object() {
+        // The test sets the time of each write, which it can do for one time only.
+        crate::root_identity::NO_CHANGE_TIMES.set(true);
+        for name in ["index", "refs/heads/main"] {
+            let (mut fixture, _) = after_the_scan_of_the_start();
+            let git_folder = fixture.watch_root.join("app/.git");
+            let there = fixture.cloud_root.join("app/.git");
+            for folder in ["objects/ab", "refs/heads"] {
+                std::fs::create_dir_all(git_folder.join(folder)).expect("folder");
+            }
+            let write = |name: &str, text: &str, at_ms: u64| {
+                let path = git_folder.join(name);
+                std::fs::write(&path, text).expect("write");
+                crate::test_files::set_modified(&path, timestamp_ms(at_ms)).expect("its time");
+                path
+            };
+            let file = write(name, "names nothing", fixture.now_ms);
+            fixture.record_local_event(&file, FsEventKind::Created, fixture.now_ms);
+            let is_queued = |fixture: &BidirectionalFixture| {
+                let depth = fixture.runtime.state_db().queue_depth();
+                depth.expect("depth") > 0
+            };
+            assert!(fixture.tick_until(250, is_queued));
+
+            let mut objects = Vec::new();
+            for number in 0..40 {
+                let object = format!("objects/ab/{number}");
+                let during_the_tick = fixture.now_ms + 250 + 6;
+                objects.push(write(&object, "an object", during_the_tick));
+                write(name, &object, during_the_tick);
+                fixture.tick_that_lasts(250, 6);
+                if let Ok(named) = std::fs::read_to_string(there.join(name)) {
+                    assert!(there.join(&named).is_file(), "{name} names {named}");
+                }
+            }
+            for object in &objects {
+                fixture.record_local_event(object, FsEventKind::Created, fixture.now_ms);
+            }
+            assert!(fixture.tick_until(250, |_| there.join(name).is_file()));
+            let named = std::fs::read_to_string(there.join(name)).expect("the file");
+            assert_eq!(named, "objects/ab/39");
+            assert!(there.join(&named).is_file(), "{name} came after it");
+        }
+        crate::root_identity::NO_CHANGE_TIMES.set(false);
     }
 
     /// The feed of the cloud had a gap, and a scan looks for what it hid. It comes to the
@@ -45015,28 +45074,59 @@ mod tests {
     fn a_file_whose_reports_are_late_waits_for_its_writer() {
         // The test sets the time of each write, which it can do for one time only.
         crate::root_identity::NO_CHANGE_TIMES.set(true);
-        let mut fixture = BidirectionalFixture::new();
-        fixture.tick(6_000);
-        let path = fixture.write_local("growing.csv", b"line 0");
-        let in_the_cloud = fixture.cloud_root.join("growing.csv");
-        let waits = |fixture: &BidirectionalFixture| {
-            let now = timestamp_ms(fixture.now_ms);
-            fixture.runtime.writer_wait(now).local
-        };
-        // One report, and then a write every half second with none.
-        for line in 1..=20 {
-            std::fs::write(&path, format!("line {line}")).expect("write on");
-            crate::test_files::set_modified(&path, timestamp_ms(fixture.now_ms)).expect("its time");
-            fixture.tick(500);
-            assert!(!in_the_cloud.exists(), "it went up at line {line}");
-        }
-        assert_eq!(waits(&fixture), 1);
-        assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
+        // A write can come between two ticks, or while one runs and after its `now`.
+        for is_during_the_tick in [false, true] {
+            let mut fixture = BidirectionalFixture::new();
+            fixture.tick(6_000);
+            let path = fixture.write_local("growing.csv", b"line 0");
+            let in_the_cloud = fixture.cloud_root.join("growing.csv");
+            let waits = |fixture: &BidirectionalFixture| {
+                let now = timestamp_ms(fixture.now_ms);
+                fixture.runtime.writer_wait(now).local
+            };
+            // One report, and then a write every half second with none.
+            for line in 1..=20 {
+                let lasts_ms = if is_during_the_tick { 6 } else { 0 };
+                let written_at = fixture.now_ms + if is_during_the_tick { 506 } else { 0 };
+                std::fs::write(&path, format!("line {line}")).expect("write on");
+                crate::test_files::set_modified(&path, timestamp_ms(written_at)).expect("its time");
+                fixture.tick_that_lasts(500, lasts_ms);
+                assert!(!in_the_cloud.exists(), "it went up at line {line}");
+            }
+            assert_eq!(waits(&fixture), 1);
+            assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
 
-        // The writes stop, and still nobody reports them.
-        fixture.converge(8);
-        assert_eq!(std::fs::read(&in_the_cloud).expect("it is up"), b"line 20");
-        assert_eq!(waits(&fixture), 0);
+            // The writes stop, and still nobody reports them.
+            fixture.converge(8);
+            assert_eq!(std::fs::read(&in_the_cloud).expect("it is up"), b"line 20");
+            assert_eq!(waits(&fixture), 0);
+        }
+        crate::root_identity::NO_CHANGE_TIMES.set(false);
+    }
+
+    /// The clock of a share can be ahead of the one of this device. A program saves a file there
+    /// again and again, and each save goes up before the next one comes.
+    #[test]
+    fn saves_under_a_clock_that_is_ahead_go_up_one_by_one() {
+        crate::root_identity::NO_CHANGE_TIMES.set(true);
+        for name in ["note.csv", "app/.git/index"] {
+            for ahead_ms in [0, 1_000, 3_000, 4_000, 5_900, 30_000, 3_600_000] {
+                let (mut fixture, _) = after_the_scan_of_the_start();
+                let path = fixture.watch_root.join(name);
+                std::fs::create_dir_all(path.parent().expect("a folder")).expect("folder");
+                for number in 0..6 {
+                    let save = format!("save {number}");
+                    std::fs::write(&path, &save).expect("write");
+                    let written_at = timestamp_ms(fixture.now_ms + ahead_ms);
+                    crate::test_files::set_modified(&path, written_at).expect("its time");
+                    fixture.record_local_event(&path, FsEventKind::Modified, fixture.now_ms);
+                    (0..20).for_each(|_| drop(fixture.tick_that_lasts(250, 0)));
+                    let there = std::fs::read_to_string(fixture.cloud_root.join(name));
+                    let there = there.unwrap_or_default();
+                    assert_eq!(there, save, "{name}, {ahead_ms} ms ahead");
+                }
+            }
+        }
         crate::root_identity::NO_CHANGE_TIMES.set(false);
     }
 
@@ -45105,9 +45195,9 @@ mod tests {
             let date = timestamp_ms(saved_ms.checked_add_signed(dated).expect("a date"));
             crate::test_files::set_modified(&path, date).expect("the date");
             // The ticks fall next to the end of the window, and not on it.
-            fixture.tick(100);
+            fixture.tick_that_lasts(100, 0);
             while !fixture.cloud_root.join(name).exists() {
-                fixture.tick(250);
+                fixture.tick_that_lasts(250, 0);
                 assert!(fixture.now_ms < saved_ms + 60_000, "{name}: no end");
             }
             fixture.now_ms - saved_ms
@@ -45954,6 +46044,7 @@ mod tests {
         fixture.tick(6_000);
         fixture.write_local("kept.txt", b"kept");
         fixture.converge(12);
+        assert!(fixture.cloud_root.join("kept.txt").is_file(), "it synced");
         std::fs::remove_dir_all(&fixture.cloud_root).expect("delete");
         assert!(fixture.tick_until(6_000, |fixture| {
             fixture
@@ -46037,6 +46128,7 @@ mod tests {
         tick_on_the_wall_clock(&mut fixture, 6_000);
         fixture.write_local("kept.txt", b"kept");
         fixture.converge(12);
+        assert!(fixture.cloud_root.join("kept.txt").is_file(), "it synced");
         std::fs::remove_dir_all(&fixture.cloud_root).expect("delete");
         for _ in 0..200 {
             if fixture
@@ -46760,6 +46852,7 @@ mod tests {
         tick(&mut fixture, 6_000);
         fixture.write_local("kept.txt", b"kept");
         fixture.converge(12);
+        assert!(fixture.cloud_root.join("kept.txt").is_file(), "it synced");
         std::fs::remove_dir_all(&fixture.cloud_root).expect("delete");
         for _ in 0..200 {
             if fixture

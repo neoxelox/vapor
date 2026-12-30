@@ -76,6 +76,13 @@ impl ManualClock {
         Self::new(Instant::now(), SystemTime::now())
     }
 
+    /// For a test whose ticks begin at the epoch. With the time of today, each file of the
+    /// test would be written between the `now` of a tick and the clock.
+    #[cfg(test)]
+    pub fn at_the_epoch() -> Self {
+        Self::new(Instant::now(), SystemTime::UNIX_EPOCH)
+    }
+
     /// Advance the monotonic axis by `delta`. The wall clock is not
     /// touched: callers stage rewinds via [`set_system`].
     pub fn advance(&self, delta: Duration) {
@@ -113,6 +120,20 @@ impl Clock for ManualClock {
 /// passes around.
 pub type SharedClock = Arc<dyn Clock>;
 
+/// When a file was `written`, for a tick that began at `now`. A program can write it while the
+/// tick runs, and nobody read the reports of that moment yet: that counts as `now`. A time that
+/// is still ahead of the clock is of a share with another clock, or a program set it, and stays.
+pub(crate) fn written_for_a_tick(
+    written: SystemTime,
+    now: SystemTime,
+    clock: &dyn Clock,
+) -> SystemTime {
+    match written > now && written <= clock.now_system() {
+        true => now,
+        false => written,
+    }
+}
+
 /// Construct a [`SystemClock`]-backed [`SharedClock`] for production use.
 pub fn system_clock() -> SharedClock {
     Arc::new(SystemClock)
@@ -121,6 +142,26 @@ pub fn system_clock() -> SharedClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tick can stand for hours when the device sleeps. A clock that is ahead of the one of
+    /// this device must not make a file look new for as long.
+    #[test]
+    fn only_a_write_between_the_begin_of_the_tick_and_this_moment_counts_as_its_begin() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let ms = Duration::from_millis;
+        for lasts in [0, 6, 28_800_000] {
+            let clock = ManualClock::new(Instant::now(), now + ms(lasts));
+            let seen = |written| written_for_a_tick(written, now, &clock);
+            for before in [0, 6, 86_400_000] {
+                assert_eq!(seen(now - ms(before)), now - ms(before));
+            }
+            assert_eq!(seen(now + ms(lasts)), now, "a tick of {lasts} ms");
+            assert_eq!(seen(now + ms(lasts + 1)), now + ms(lasts + 1));
+        }
+        // The clock went back while the tick ran.
+        let clock = ManualClock::new(Instant::now(), now - ms(5_000));
+        assert_eq!(written_for_a_tick(now + ms(6), now, &clock), now + ms(6));
+    }
 
     #[test]
     fn manual_clock_returns_anchored_readings() {

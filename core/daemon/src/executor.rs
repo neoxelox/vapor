@@ -6383,7 +6383,11 @@ impl StagedExecutor {
         now: SystemTime,
         report: &mut StagedExecutorReport,
     ) -> Result<bool, StateDbError> {
-        let written = || intent.path.symlink_metadata().ok()?.modified().ok();
+        let clock = &*self.clock;
+        let written = || {
+            let written = intent.path.symlink_metadata().ok()?.modified().ok()?;
+            Some(crate::clock::written_for_a_tick(written, now, clock))
+        };
         // A mirror removes also what no row is about.
         let compares = env.sync_mode == vapor_shared::SyncMode::TwoWay;
         let held = self.repository_waits.hold(
@@ -44985,6 +44989,8 @@ mod tests {
             ("app/main".to_string(), "app/feature".to_string(), true),
         ] {
             let mut fixture = Fixture::new();
+            // The file is of today, and no write of this tick.
+            fixture.clock.set_system(fixture_now());
             let [old, new_name] = [old, new].map(|name| fixture.local_root.join(name));
             seed_a_file_and_its_object(&mut fixture, &old, b"a commit", 60);
             std::fs::create_dir_all(new_name.parent().expect("a folder")).expect("folder");
