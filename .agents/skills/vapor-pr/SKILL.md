@@ -281,8 +281,11 @@ hold:
   a fix, when step 5 asks for one, is done;
 - every check of Linux and Windows is green on the head;
 - `main` did not move since the last push of the draft. When it did, rebase,
-  push, and run `gh pr ready` at once, without a wait for Linux and Windows:
-  all systems then run at the same time on the new tree. GitHub makes the merge
+  push, and run `gh pr ready` some seconds later, without a wait for Linux and
+  Windows: all systems then run at the same time on the new tree. In one second
+  with the push, GitHub starts no run for "ready". The jobs `scope` ask for the
+  state and mostly repair that. When a Mac still says `waits for "ready"` after
+  a minute, run `gh pr ready --undo "$PR"` and `gh pr ready "$PR"`. GitHub makes the merge
   with `main` at a push and never at "ready", so without the push the Macs test
   an old `main`. When `main` moves after "ready", do nothing: "Conflicts and
   base" below holds.

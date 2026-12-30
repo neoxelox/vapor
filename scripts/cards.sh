@@ -8,6 +8,16 @@ set -euo pipefail
 # tools/vm/workloads/disks.sh.
 #
 # On a Mac that is not a virtual one they do not start (AGENTS.md §9.8).
+#
+# usage: cards.sh [--no-run]     --no-run compiles them and runs none
+
+case "$#:${1:-}" in
+  0: | 1:--no-run) ;;
+  *)
+    echo "usage: $0 [--no-run]" >&2
+    exit 2
+    ;;
+esac
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -23,6 +33,11 @@ vapor_heavy_script build "${BASH_SOURCE[0]}" "$@"
 export VAPOR_DIR="$ROOT_DIR/.vapor" VAPOR_ENV=dev
 log="$VAPOR_DIR/cards.log"
 mkdir -p "$VAPOR_DIR"
+if [[ "${1:-}" == --no-run ]]; then
+  env -u VAPOR_GDRIVE_CLIENT_ID -u VAPOR_GDRIVE_CLIENT_SECRET \
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-platform --lib --no-run
+  exit 0
+fi
 env -u VAPOR_GDRIVE_CLIENT_ID -u VAPOR_GDRIVE_CLIENT_SECRET \
   cargo test --quiet --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-platform --lib -- \
   --ignored --nocapture --test-threads=1 on_a_card 2>&1 | tee "$log"

@@ -241,8 +241,11 @@ has two jobs that run at the same time:
 
 | Job | Its steps, one after the other |
 |---|---|
-| `daemon (macos-latest)` | the tests of `vapor-daemon` in two steps (`./scripts/test.sh --daemon`, then `--daemon-rest`) |
-| `others (macos-latest)` | the tests of every other crate (`--others`), those of the Mac app and the Tier VM driver (`--app`), those with real exFAT and FAT32 cards (`./scripts/cards.sh`), then Tier E2E |
+| `daemon (macos-latest)` | the tests of `vapor-daemon` in two steps (`./scripts/test.sh --daemon`, then `--daemon-rest`), then those of every other crate (`--others`) |
+| `others (macos-latest)` | the tests of the Mac app and the Tier VM driver (`--app`), those with real exFAT and FAT32 cards (`./scripts/cards.sh`), then Tier E2E |
+
+A pull request waits for `others`, the longer one, so it holds only what has to
+run before the end-to-end tests.
 
 Which tests of the daemon are in the second step is a list of names in
 `scripts/rust/test.sh` (`REST_OF_THE_DAEMON`). `--daemon-rest` runs what the
@@ -316,7 +319,11 @@ Macs.
   `scripts/scope.sh` looks at the steps of their work, and not at their colour.
 - A change with nothing to do on macOS does not wait: its three checks are green
   in the draft, as for each pull request.
-- Only the word `true` of GitHub makes a Mac wait. With any other answer it runs.
+- Only the word `true` in the message of a run makes a Mac wait.
+- When the message of a run says "draft", `scripts/scope.sh` asks GitHub what the
+  pull request is now. On 2026-12-29 a push and "ready" came in one second: GitHub
+  started the runs of the push alone, their message said "draft", and the Macs
+  waited for a "ready" that was over. With no answer the message counts.
 - A second "ready" with no push leaves the older green checks of the head there
   until the new ones report, and `test (macos-latest)` reports last. So nine green
   names count only when no run of the head goes on.
@@ -535,7 +542,7 @@ and the repository enforces `sha_pinning_required`:
 - `actions/cache` v5.1.0 for Rust (`cargo`) and SwiftPM caches. Each
   of `lint.yml`, `test.yml`, and `build.yml` has its own word in the
   Rust key (`cargo-lint-`, and the same for `test` and `build`), the job
-  `daemon (macos-latest)` has `cargo-daemon-`, and the last two workflows
+  `daemon (macos-latest)` has `cargo-daemon-and-crates-`, and the last two workflows
   have one in the SwiftPM key (`spm-test-`, `spm-build-`), so they do not
   overwrite each other inside one release run. `lint` builds
   no Swift. The lint key also carries the cargo-deny version,

@@ -892,8 +892,8 @@ its log before you change the test. These differences come back:
   tests under `scripts/tests/`. On CI the script tests run in the `lint`
   jobs (`./scripts/test.sh --scripts`) and the rest in the `test` jobs
   (`--suites`). macOS runs that rest in two jobs and four parts: the tests
-  of the daemon in two steps (`--daemon`, `--daemon-rest`), those of the other
-  crates (`--others`), and those of the Mac app (`--app`). Runs on every PR
+  of the daemon in two steps (`--daemon`, `--daemon-rest`) and those of the other
+  crates (`--others`) in one, and those of the Mac app (`--app`) in the other. Runs on every PR
   that changes what it covers (`docs/ci/overview.md`). Required check on
   `main`. Budget: under **5 minutes** per OS in the matrix for the run
   itself. The script builds the tests first and times only the run, so

@@ -1067,6 +1067,7 @@ STAND_IN
   printf '#!/bin/sh\necho 1\n' >"$here/a-mac/sysctl"
   chmod +x "$here"/a-mac/*
   PATH="$here/a-mac:$PATH" entry scripts/cards.sh; is_a_job build ""
+  PATH="$here/a-mac:$PATH" entry scripts/cards.sh --no-run; is_a_job build "<--no-run>"
   printf '#!/bin/sh\necho 0\n' >"$here/a-mac/sysctl"
   PATH="$here/a-mac:$PATH" entry scripts/cards.sh
   [[ "$said" == "[cards] "*"virtual Mac only"* && "$said" != *job* ]] || fail "cards.sh on the Mac of a person: $said"
