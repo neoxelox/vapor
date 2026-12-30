@@ -273,7 +273,11 @@ Every consumer opens the store through `open_store(SecretAccess)`:
   `dir-<hash of the directory>.`, and the store lists and removes only
   names with that prefix. A dev checkout, an e2e sandbox, and the real
   install on one device therefore never read or remove each other's
-  sign-in.
+  sign-in. The directory counts with its links followed. `1.0.0-alpha.2`
+  took the path as it was spelled, so with a home folder behind a link a
+  shell had another name than the service. Every process has the name of the
+  service now. Where that one holds nothing, the store reads the other one,
+  and a write or a removal takes it away.
 
 ### `PlatformMetricsSampler`
 

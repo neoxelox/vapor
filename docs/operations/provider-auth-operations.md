@@ -143,6 +143,21 @@ only names with that prefix. A sandbox therefore cannot use or remove
 the sign-in of the real install, and a sign-in made in one directory
 is not visible in another: sign in again there.
 
+The directory counts with its links followed, so the service and a shell
+find one sign-in also when the home folder is reached through a link.
+`1.0.0-alpha.2` and older versions compared the path as it was spelled, and
+the two had a name each. Every process has the name of the service now, and
+looks under the plain name of the shell when that one holds nothing. A new
+sign-in and a sign-out remove the other one. The plain names belong to the
+runtime directory in the home of the account, from the user database. A
+process whose runtime directory is in another `HOME` has a scope, and never
+reads or removes what the real install stored. `1.0.0-alpha.2` gave it the
+plain names when that directory was `~/.vapor` there, so such a process signs
+in one more time. A runtime directory that is not
+the default one had one name in both, except for a process that got its path
+through a link and not from `VAPOR_DIR`: only such a process finds what it
+stored.
+
 ## Where tokens live on macOS
 
 - Each secret is one generic-password item in the user's login

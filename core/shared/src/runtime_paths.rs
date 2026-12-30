@@ -264,18 +264,81 @@ fn resolve_ipc_socket_location(
     }
 }
 
-/// The scope of this runtime directory's secrets, or `None` for the
-/// default runtime directory.
+/// What the names of the secrets of one runtime directory begin with.
 ///
 /// The OS secret store is one per user. A second runtime directory (a
 /// development daemon on `./.vapor`, a test sandbox) is a second install
-/// with the same profile ids, so its secret names carry this scope: it
-/// never reads, replaces, or deletes the sign-in of the first. The
-/// default directory keeps plain names.
-pub fn secrets_scope() -> Option<String> {
+/// with the same profile ids, so its secret names carry a scope: it never
+/// reads, replaces, or deletes the sign-in of the first. The default
+/// directory keeps plain names.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SecretPrefixes {
+    /// The one of every process, which is the one that the service of an
+    /// older version had. Empty for the directory in the home of the account.
+    pub now: String,
+    /// What other processes of `1.0.0-alpha.2` and older versions had for
+    /// this directory. They took the path as it was spelled, and with a home
+    /// folder behind a link a shell and the service spell it in two ways.
+    /// None of them when there is no link, and never the plain names for a
+    /// directory that is not the one of the account.
+    pub before: Vec<String>,
+}
+
+/// The start of the name of a secret that carries a scope.
+pub const SECRET_SCOPE_START: &str = "dir-";
+
+/// The prefixes of this runtime directory. `account_home` is the home folder
+/// of this account in the user database, which is `HOME` for a service.
+pub fn secret_prefixes(account_home: Option<&Path>) -> SecretPrefixes {
     let directory = vapor_directory();
     let directory = std::path::absolute(&directory).unwrap_or(directory);
-    secrets_scope_for(&directory, default_vapor_directory().as_deref())
+    secret_prefixes_of(
+        &directory,
+        default_vapor_directory().as_deref(),
+        account_home,
+    )
+}
+
+fn secret_prefixes_of(
+    directory: &Path,
+    default_directory: Option<&Path>,
+    account_home: Option<&Path>,
+) -> SecretPrefixes {
+    let prefix = |directory: &Path, default_directory: Option<&Path>| {
+        secrets_scope_for(directory, default_directory)
+            .map(|scope| format!("{scope}."))
+            .unwrap_or_default()
+    };
+    let canonical = paths::canonicalize_ahead(directory);
+    let of_the_account =
+        account_home.map(|home| home.join(constants::runtime::VAPOR_DIRECTORY_NAME));
+    // `HOME` has no part in it: a service gets its own from the user database.
+    let now = prefix(&canonical, of_the_account.as_deref().or(default_directory));
+    // `None` when nothing says where the home of the account is.
+    let is_the_one_of_the_account =
+        of_the_account.map(|it| paths::canonicalize_ahead(&it) == canonical);
+    // A process of an older version went by its `HOME`, and had one of the
+    // first two: without and with `VAPOR_DIR`. The last one is what a shell
+    // of the account's install had.
+    let mut older = vec![
+        prefix(directory, default_directory),
+        prefix(&canonical, default_directory),
+    ];
+    if is_the_one_of_the_account == Some(true) {
+        older.push(String::new());
+    }
+    let mut before = Vec::new();
+    for prefix in older {
+        // Plain names are the ones of the account's install. A sandbox with a
+        // `HOME` of its own never reads or removes what that install stored,
+        // also when an older version of it used these names.
+        let belongs_to_another_install =
+            prefix.is_empty() && is_the_one_of_the_account == Some(false);
+        if prefix != now && !before.contains(&prefix) && !belongs_to_another_install {
+            before.push(prefix);
+        }
+    }
+    SecretPrefixes { now, before }
 }
 
 /// A short tag of this runtime directory, for a name that every install
@@ -304,7 +367,7 @@ fn secrets_scope_for(
         return None;
     }
     let hash = fnv1a64(directory.as_os_str().as_encoded_bytes());
-    Some(format!("dir-{hash:016x}"))
+    Some(format!("{SECRET_SCOPE_START}{hash:016x}"))
 }
 
 /// The folder of this install in the trash folder of a volume, from
@@ -687,6 +750,105 @@ mod tests {
             .map(|directory| install_tag_of(&directory, Some(&linked)));
         assert_eq!(later[0], later[1]);
         assert_ne!(later[0], "default");
+    }
+
+    /// A stored sign-in is found by its name only, so the scope of a path is
+    /// the one that `1.0.0-alpha.2` gave it.
+    #[test]
+    fn the_scope_of_a_path_never_changes() {
+        for (path, scope) in [
+            ("/Users/sam/.vapor", "dir-5f988e19b073925b"),
+            ("/Volumes/Home/sam/.vapor", "dir-25e9f7f14cc21e2a"),
+        ] {
+            assert_eq!(
+                secrets_scope_for(Path::new(path), None).as_deref(),
+                Some(scope)
+            );
+        }
+    }
+
+    /// With a home folder behind a link, the service of an older version has
+    /// the path with the link followed, and a shell the other one. Every
+    /// process reads the sign-in of the service first, because the daemon
+    /// used that one.
+    #[cfg(unix)]
+    #[test]
+    fn every_spelling_of_a_runtime_directory_gives_its_secrets_one_name() {
+        let temp = TempDir::new().expect("temp dir");
+        let real = paths::canonicalize(temp.path())
+            .expect("canonical")
+            .join("home");
+        std::fs::create_dir_all(real.join(".vapor")).expect("home");
+        std::fs::create_dir_all(real.join("dev")).expect("another directory");
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("link");
+        let of = |directory: &Path, home: &Path, account_home: &Path| {
+            secret_prefixes_of(directory, Some(&home.join(".vapor")), Some(account_home))
+        };
+        let scope = |path: &Path| format!("{}.", secrets_scope_for(path, None).expect("a scope"));
+        let prefixes = |now: &str, before: &[&str]| SecretPrefixes {
+            now: now.to_string(),
+            before: before.iter().map(ToString::to_string).collect(),
+        };
+        let of_the_service = scope(&real.join(".vapor"));
+
+        // The account's home is the link: the service had the scope of the
+        // real path, and a shell plain names.
+        for (who, directory, home) in [
+            ("the service", real.join(".vapor"), &link),
+            ("a shell", link.join(".vapor"), &link),
+            ("a shell with the other HOME", real.join(".vapor"), &real),
+        ] {
+            assert_eq!(
+                of(&directory, home, &link),
+                prefixes(&of_the_service, &[""]),
+                "{who}"
+            );
+        }
+        // The account's home is the real path: the service had plain names. A
+        // shell with the link in `HOME` had a scope when it set `VAPOR_DIR`.
+        assert_eq!(of(&real.join(".vapor"), &real, &real), prefixes("", &[]));
+        assert_eq!(
+            of(&link.join(".vapor"), &link, &real),
+            prefixes("", &[&of_the_service])
+        );
+        assert_eq!(
+            of(&real.join(".vapor"), &link, &real),
+            prefixes("", &[&of_the_service])
+        );
+
+        // Another directory has one scope in every spelling.
+        let dev = scope(&real.join("dev"));
+        assert_eq!(of(&real.join("dev"), &link, &link), prefixes(&dev, &[]));
+        let of_a_shell = scope(&link.join("dev"));
+        assert_eq!(
+            of(&link.join("dev"), &link, &link),
+            prefixes(&dev, &[&of_a_shell])
+        );
+
+        // Whatever `HOME` says, the runtime directory of the account has the
+        // name that its service has.
+        let elsewhere = temp.path().join("elsewhere");
+        let plain = of(&real.join(".vapor"), &elsewhere, &real);
+        assert_eq!(plain, prefixes("", &[&of_the_service]));
+        // A sandbox with a home of its own has a scope, and never the plain
+        // names of the account's install.
+        let account = temp.path().join("account");
+        for (directory, home) in [
+            (real.join(".vapor"), &link),
+            (link.join(".vapor"), &link),
+            (real.join(".vapor"), &real),
+        ] {
+            let sandbox = of(&directory, home, &account);
+            assert_eq!(sandbox, prefixes(&of_the_service, &[]));
+        }
+        // With no word about the home of the account, `HOME` decides.
+        let unknown = |home: &Path| {
+            let directory = home.join(".vapor");
+            secret_prefixes_of(&directory, Some(&directory), None)
+        };
+        assert_eq!(unknown(&real), prefixes("", &[]));
+        assert_eq!(unknown(&link), prefixes(&of_the_service, &[""]));
     }
 
     #[test]

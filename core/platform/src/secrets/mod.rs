@@ -18,6 +18,8 @@ use std::error::Error;
 use std::fmt::{self, Display};
 use std::sync::Mutex;
 
+use vapor_shared::runtime_paths::{SECRET_SCOPE_START, SecretPrefixes};
+
 mod command;
 pub use command::CommandSecretStore;
 
@@ -246,8 +248,9 @@ pub enum SecretAccess {
 /// The secret store of this runtime directory: the program that
 /// `VAPOR_SECRETS_COMMAND` names when it names one, else the native
 /// store of the OS. Either has the directory's scope on every name when
-/// the directory is not the default one
-/// ([`vapor_shared::runtime_paths::secrets_scope`]).
+/// the directory is not the default one, and finds what an older version
+/// stored for the same directory under another name
+/// ([`vapor_shared::runtime_paths::secret_prefixes`]).
 pub fn open_store(access: SecretAccess) -> Result<Box<dyn SecretStore>, SecretStoreError> {
     open_store_behind(CommandSecretStore::from_environment(), access)
 }
@@ -262,7 +265,9 @@ pub fn open_store_behind(
     open_store_from(
         command,
         access,
-        vapor_shared::runtime_paths::secrets_scope(),
+        vapor_shared::runtime_paths::secret_prefixes(
+            crate::app_install::account_home().ok().as_deref(),
+        ),
         COMMANDS_HAVE_A_TIME_LIMIT
             .load(std::sync::atomic::Ordering::Relaxed)
             .then(|| {
@@ -298,76 +303,118 @@ pub fn limit_secret_commands() {
 fn open_store_from(
     command: Option<CommandSecretStore>,
     access: SecretAccess,
-    scope: Option<String>,
+    prefixes: SecretPrefixes,
     limit: Option<std::time::Duration>,
 ) -> Result<Box<dyn SecretStore>, SecretStoreError> {
-    fn scoped<S: SecretStore + 'static>(store: S, scope: Option<String>) -> Box<dyn SecretStore> {
-        match scope {
-            Some(scope) => Box::new(ScopedSecretStore::new(store, &scope)),
-            None => Box::new(store),
-        }
-    }
     if let Some(command) = command {
         let command = match limit {
             Some(limit) => command.with_time_limit(limit),
             None => command,
         };
-        return Ok(scoped(command, scope));
+        return Ok(scoped(command, prefixes));
     }
     let native = NativeSecretStore::for_current_user()?;
     let native = match access {
         SecretAccess::Interactive => native.writing_through_the_daemon(),
         SecretAccess::Background => native,
     };
-    Ok(scoped(native, scope))
+    Ok(scoped(native, prefixes))
+}
+
+/// `store` with the names of one runtime directory. A plain install has
+/// nothing between it and its store.
+fn scoped<S: SecretStore + 'static>(store: S, prefixes: SecretPrefixes) -> Box<dyn SecretStore> {
+    if prefixes == SecretPrefixes::default() {
+        return Box::new(store);
+    }
+    Box::new(ScopedSecretStore::with_prefixes(store, prefixes))
 }
 
 /// A store that keeps its secrets under a prefix of a shared store, and
 /// sees no other.
+///
+/// Where the prefix of now has no secret, it reads what an older version
+/// stored for the same runtime directory under another one. A write goes
+/// under the prefix of now, and removes the secret under the others.
 #[derive(Debug)]
 pub struct ScopedSecretStore<S> {
     inner: S,
-    prefix: String,
+    prefixes: SecretPrefixes,
 }
 
 impl<S: SecretStore> ScopedSecretStore<S> {
     pub fn new(inner: S, scope: &str) -> Self {
-        Self {
-            inner,
-            prefix: format!("{scope}."),
+        let now = format!("{scope}.");
+        let before = Vec::new();
+        Self::with_prefixes(inner, SecretPrefixes { now, before })
+    }
+
+    pub fn with_prefixes(inner: S, prefixes: SecretPrefixes) -> Self {
+        Self { inner, prefixes }
+    }
+
+    /// The name of a secret of this directory, from the one in the store.
+    fn own_name<'name>(&self, name: &'name str) -> Option<&'name str> {
+        let SecretPrefixes { now, before } = &self.prefixes;
+        let with_a_scope = std::iter::once(now)
+            .chain(before)
+            .filter(|it| !it.is_empty());
+        for prefix in with_a_scope {
+            if let Some(own) = name.strip_prefix(prefix.as_str()) {
+                return Some(own);
+            }
         }
+        // A plain name is one of this directory only when plain names are, and
+        // the scope of another install is no part of a plain name.
+        let has_plain_names = now.is_empty() || before.iter().any(String::is_empty);
+        (has_plain_names && !name.starts_with(SECRET_SCOPE_START)).then_some(name)
     }
 
     fn scoped(&self, name: &str) -> String {
-        format!("{}{name}", self.prefix)
+        format!("{}{name}", self.prefixes.now)
     }
 }
 
 impl<S: SecretStore> SecretStore for ScopedSecretStore<S> {
     fn get(&self, name: &str) -> Result<String, SecretStoreError> {
-        self.inner
-            .get(&self.scoped(name))
-            .map_err(|error| match error {
-                SecretStoreError::NotFound(_) => SecretStoreError::NotFound(name.to_string()),
-                other => other,
-            })
+        for prefix in std::iter::once(&self.prefixes.now).chain(&self.prefixes.before) {
+            match self.inner.get(&format!("{prefix}{name}")) {
+                Err(SecretStoreError::NotFound(_)) => {}
+                // A store that cannot be asked says nothing about the others.
+                found => return found,
+            }
+        }
+        Err(SecretStoreError::NotFound(name.to_string()))
     }
 
     fn set(&self, name: &str, value: &str) -> Result<(), SecretStoreError> {
-        self.inner.set(&self.scoped(name), value)
+        self.inner.set(&self.scoped(name), value)?;
+        for prefix in &self.prefixes.before {
+            // One that stays is never read: the new name comes first.
+            let _ = self.inner.delete(&format!("{prefix}{name}"));
+        }
+        Ok(())
     }
 
     fn delete(&self, name: &str) -> Result<(), SecretStoreError> {
+        // The ones of before first: with an error here the secret of now is
+        // still there, and the next sign-out finds all of them again.
+        for prefix in &self.prefixes.before {
+            self.inner.delete(&format!("{prefix}{name}"))?;
+        }
         self.inner.delete(&self.scoped(name))
     }
 
     fn list(&self) -> Result<Vec<String>, SecretStoreError> {
-        Ok(self
-            .inner
-            .list()?
-            .into_iter()
-            .filter_map(|name| name.strip_prefix(&self.prefix).map(str::to_string))
-            .collect())
+        let mut found: Vec<String> = Vec::new();
+        for name in self.inner.list()? {
+            if let Some(own) = self.own_name(&name)
+                && !found.iter().any(|other| other == own)
+            {
+                found.push(own.to_string());
+            }
+        }
+        Ok(found)
     }
 
     fn ready_for_write(&self) -> Result<(), SecretStoreError> {
@@ -583,6 +630,142 @@ mod tests {
         );
     }
 
+    const TOKEN_NAME: &str = "auth.main.gdrive.token";
+
+    /// The prefixes of a home folder behind a link, and of one where the
+    /// plain names are the ones of now.
+    fn with_names_of_before() -> [SecretPrefixes; 2] {
+        let scope = "dir-0123456789abcdef.".to_string();
+        [
+            SecretPrefixes {
+                now: scope.clone(),
+                before: vec![String::new()],
+            },
+            SecretPrefixes {
+                now: String::new(),
+                before: vec![scope],
+            },
+        ]
+    }
+
+    /// The daemon and a shell of an older version had two names for the secret
+    /// of one runtime directory. Whoever stored it, both find it now.
+    #[test]
+    fn a_secret_that_an_older_version_stored_under_another_name_is_found() {
+        for prefixes in with_names_of_before() {
+            let shared = std::sync::Arc::new(InMemorySecretStore::new());
+            let another_install = format!("dir-ffffffffffffffff.{TOKEN_NAME}");
+            shared
+                .set(&another_install, "of another install")
+                .expect("seed");
+            let before = format!("{}{TOKEN_NAME}", prefixes.before[0]);
+            let now = format!("{}{TOKEN_NAME}", prefixes.now);
+            // The way of a process: the prefixes reach the store.
+            let store = scoped(SharedStore(shared.clone()), prefixes);
+            exercise_contract(store.as_ref(), "contract");
+
+            shared.set(&before, "of before").expect("seed");
+            assert_eq!(store.get(TOKEN_NAME).expect("found"), "of before");
+            assert_eq!(store.list().expect("list"), [TOKEN_NAME]);
+
+            // With both there, the daemon used the one of now.
+            shared.set(&now, "of the daemon").expect("seed");
+            assert_eq!(store.get(TOKEN_NAME).expect("found"), "of the daemon");
+            assert_eq!(store.list().expect("list"), [TOKEN_NAME]);
+
+            // A new sign-in leaves one secret, under the name of now.
+            store.set(TOKEN_NAME, "a new one").expect("set");
+            assert_eq!(shared.get(&now).expect("found"), "a new one");
+            assert!(shared.get(&before).is_err(), "the old one is still there");
+
+            // A sign-out leaves none, whichever name it had.
+            shared.set(&before, "of before").expect("seed");
+            store.delete(TOKEN_NAME).expect("delete");
+            assert!(matches!(
+                store.get(TOKEN_NAME),
+                Err(SecretStoreError::NotFound(name)) if name == TOKEN_NAME
+            ));
+            assert_eq!(
+                shared.get(&another_install).expect("untouched"),
+                "of another install"
+            );
+        }
+    }
+
+    /// A store that is locked says nothing about the sign-in. It is no
+    /// sign-out, and a removal that fails is not over.
+    #[test]
+    fn a_name_that_cannot_be_asked_is_not_taken_for_one_with_no_secret() {
+        for prefixes in with_names_of_before() {
+            let names = [&prefixes.now, &prefixes.before[0]].map(|it| format!("{it}{TOKEN_NAME}"));
+            for refused in &names {
+                let shared = std::sync::Arc::new(InMemorySecretStore::new());
+                let store = ScopedSecretStore::with_prefixes(
+                    Refusing {
+                        inner: SharedStore(shared.clone()),
+                        refused: refused.clone(),
+                    },
+                    prefixes.clone(),
+                );
+                let asked = store.get(TOKEN_NAME).expect_err("one name is refused");
+                assert!(matches!(asked, SecretStoreError::Unavailable(_)), "{asked}");
+
+                for name in &names {
+                    shared.set(name, "there").expect("seed");
+                }
+                let written = store.set(TOKEN_NAME, "a new one");
+                assert_eq!(
+                    written.is_err(),
+                    *refused == names[0],
+                    "only the name of now decides whether the secret is stored"
+                );
+                assert!(
+                    written.is_ok() || shared.get(&names[1]).is_ok(),
+                    "a write that failed took the sign-in of before away"
+                );
+                store.delete(TOKEN_NAME).expect_err("one name is refused");
+                assert!(
+                    shared.get(&names[0]).is_ok(),
+                    "the name of now went, and the next sign-out would find nothing"
+                );
+            }
+        }
+    }
+
+    /// Refuses each call about one name, as a locked keychain does.
+    #[derive(Debug)]
+    struct Refusing<S> {
+        inner: S,
+        refused: String,
+    }
+
+    impl<S> Refusing<S> {
+        fn check(&self, name: &str) -> Result<(), SecretStoreError> {
+            if name == self.refused {
+                return Err(SecretStoreError::Unavailable("locked".to_string()));
+            }
+            Ok(())
+        }
+    }
+
+    impl<S: SecretStore> SecretStore for Refusing<S> {
+        fn get(&self, name: &str) -> Result<String, SecretStoreError> {
+            self.check(name)?;
+            self.inner.get(name)
+        }
+        fn set(&self, name: &str, value: &str) -> Result<(), SecretStoreError> {
+            self.check(name)?;
+            self.inner.set(name, value)
+        }
+        fn delete(&self, name: &str) -> Result<(), SecretStoreError> {
+            self.check(name)?;
+            self.inner.delete(name)
+        }
+        fn list(&self) -> Result<Vec<String>, SecretStoreError> {
+            self.inner.list()
+        }
+    }
+
     /// A handle on a store that several scopes share.
     struct SharedStore(std::sync::Arc<InMemorySecretStore>);
 
@@ -634,7 +817,10 @@ mod tests {
             let store = open_store_from(
                 CommandSecretStore::named_by(Some(&command)),
                 access,
-                Some("dir-0123456789abcdef".to_string()),
+                SecretPrefixes {
+                    now: "dir-0123456789abcdef.".to_string(),
+                    before: Vec::new(),
+                },
                 limit,
             )
             .expect("a store");
@@ -668,7 +854,7 @@ mod tests {
         let store = open_store_from(
             CommandSecretStore::named_by(Some("/nonexistent/vapor-keeper")),
             SecretAccess::Background,
-            None,
+            SecretPrefixes::default(),
             None,
         )
         .expect("the store is the command, working or not");
