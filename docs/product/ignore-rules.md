@@ -221,9 +221,11 @@ again and that would otherwise dominate the sync:
 - the file that Office or LibreOffice writes next to an open document:
   `~$*` and `.~lock.*`;
 - a few parts of a `.git` that only this device can use: `rr-cache/`, the
-  `*.lock` files, `objects/tmp_objdir-*/`, the indexes that T3 Code writes
-  for a checkpoint, and the search index of Cursor. Every ref syncs, also
-  the checkpoints of an agent. Do not hide a ref or `.git/worktrees/` with
+  `*.lock` files that git makes in it, in a linked worktree, and in a
+  submodule, `objects/tmp_objdir-*/`, the indexes that T3 Code writes for a
+  checkpoint, and the search index of Cursor. Every ref syncs, also the
+  checkpoints of an agent, except a branch named like `x.LOCK` on a disk
+  that ignores capitals. Do not hide a ref or `.git/worktrees/` with
   a rule of your own when you use the repository on two devices: git on
   the other one then throws away the commits that it names, and that
   removal comes back to this device;

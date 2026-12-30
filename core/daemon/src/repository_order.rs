@@ -221,9 +221,44 @@ pub(crate) fn is_of_a_repository(path: &Path) -> bool {
     path.iter().any(|name| name.eq_ignore_ascii_case(".git"))
 }
 
+/// Whether the file at `path` is an object of a repository, or belongs to a pack.
+pub(crate) fn is_an_object(path: &Path) -> bool {
+    in_a_repository(path).is_some_and(|(_, part)| part <= Part::OfAPack)
+}
+
+/// Whether what left `from` can be what came to `to`. Many refs of a repository have one
+/// content, and each comes and goes at its own place in the order. So in a `.git` a name
+/// changes only its capitals.
+pub(crate) fn can_be_a_rename(from: &Path, to: &Path) -> bool {
+    let is_inside = |path: &Path| path.parent().is_some_and(is_of_a_repository);
+    let folded = crate::name_collision::folded_path;
+    !(is_inside(from) || is_inside(to)) || folded(from) == folded(to)
+}
+
+/// Whether what left `from` is at the same place in another `.git`, and its own `.git` is gone
+/// here: the project got another name or place.
+pub(crate) fn went_with_its_repository(from: &Path, to: &Path) -> bool {
+    let place_of = |path: &Path| {
+        let (_, git) = names_in_a_repository(path)?;
+        let place: PathBuf = path.iter().skip(git).collect();
+        Some((path.iter().take(git).collect::<PathBuf>(), place))
+    };
+    let (Some((repository, place)), Some((_, place_now))) = (place_of(from), place_of(to)) else {
+        return false;
+    };
+    place == place_now
+        && (repository.symlink_metadata())
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// Whether git reads the file at `path` to know where its repository stands.
 pub(crate) fn is_read_by_git(path: &Path) -> bool {
     in_a_repository(path).is_some_and(|(_, part)| part > Part::OfAPack)
+}
+
+/// Whether the file at `path` is a ref of a repository, in a file of its own.
+pub(crate) fn is_a_ref(path: &Path) -> bool {
+    in_a_repository(path).is_some_and(|(_, part)| part == Part::Ref)
 }
 
 /// What the work of one intent in a repository does.
@@ -449,6 +484,8 @@ impl Rows<'_> {
 struct Wait {
     /// The part that is on its way.
     for_part: Part,
+    /// Its file, when that is in the queue.
+    file: Option<PathBuf>,
     until: SystemTime,
     /// Why, as the rows say it.
     reason: String,
@@ -464,6 +501,21 @@ struct Wait {
 
 /// A repository, whether the work comes down from the cloud, and which work.
 type Key = (PathBuf, bool, Who);
+
+/// Whether git holds the first file back in a place of its own, for days with an open rebase:
+/// a name such as the second one does not wait for it
+/// ([`crate::git_at_work::GitWaits::holds_apart`]).
+pub(crate) type WaitsApart<'a> = &'a dyn Fn(&Path, &Path) -> bool;
+
+/// The intent that asks whether it may go.
+pub(crate) struct Asks<'a> {
+    pub intent: &'a DurableIntentRecord,
+    /// The time of the file here.
+    pub written: &'a dyn Fn() -> Option<SystemTime>,
+    /// Gives a path as the user knows it.
+    pub shown: &'a dyn Fn(&Path) -> String,
+    pub waits_apart: WaitsApart<'a>,
+}
 
 /// The repositories in which work waits. Memory only: after a start the first
 /// intent of a repository finds the wait again.
@@ -481,10 +533,9 @@ pub(crate) struct Waits {
 }
 
 impl Waits {
-    /// Until when `intent` waits for other work in its repository, and why;
+    /// Until when an intent waits for other work in its repository, and why;
     /// `None` when it may go. One answer stands for all that waits for the same:
-    /// it is put off in the queue together. `written` is the time of the file
-    /// here, and `shown` gives a path as the user knows it.
+    /// it is put off in the queue together.
     ///
     /// A program that writes objects without a pause must not keep a branch back
     /// for ever. So after a time a branch waits no more when for some moments all
@@ -497,11 +548,15 @@ impl Waits {
         &mut self,
         state_db: &mut DurableStateDb,
         not_queued: &ChangesNotQueued<'_>,
-        intent: &DurableIntentRecord,
-        written: impl Fn() -> Option<SystemTime>,
-        shown: impl Fn(&Path) -> String,
+        asks: Asks<'_>,
         now: SystemTime,
     ) -> Result<Option<(SystemTime, String)>, StateDbError> {
+        let Asks {
+            intent,
+            written,
+            shown,
+            waits_apart,
+        } = asks;
         let Some((git_folder, part)) = in_a_repository(&intent.path) else {
             return Ok(None);
         };
@@ -509,15 +564,39 @@ impl Waits {
         let Some((work, who)) = work.and_then(|work| Some((work, work.who()?))) else {
             return Ok(None);
         };
+        let is_a_branch = |path: &Path| {
+            let below = path.strip_prefix(&git_folder).unwrap_or(path);
+            let names: Vec<_> = below.iter().collect();
+            (names.windows(2)).any(|pair| pair[0] == "refs" && pair[1] == "heads")
+        };
+        if who == Who::OldRef
+            && is_a_branch(&intent.path)
+            && a_head_comes_first(state_db, &git_folder, intent, work, now)?
+        {
+            let waits = engine::REPOSITORY_ORDER_WAIT_REASON.to_string();
+            return Ok(Some((now + LOOK_AGAIN, waits)));
+        }
         let age = |since: SystemTime| now.duration_since(since).ok();
+        // The time in which git held it back is none of this wait. A commit can have come
+        // meanwhile, so the last minute of it begins anew.
+        let git_held_it =
+            (intent.last_error.as_deref()).is_some_and(crate::git_at_work::is_a_wait_for_git);
+        if git_held_it {
+            self.let_go.remove(&intent.id);
+            (self.nothing_old).remove(&(git_folder.clone(), work.comes_down, part));
+        }
         let is_old = who == Who::Name && age(intent.enqueued_at).is_some_and(|age| age > LONGEST);
         let key = (git_folder, work.comes_down, who);
+        let is_apart = |file: &Path, path: &Path| {
+            who == Who::Name && work.comes_down && waits_apart(file, path)
+        };
         if let Some(wait) = self.by_repository.get_mut(&key)
             && now < wait.until
             && wait.holds_since <= intent.enqueued_at
             && holds(who, work, wait.for_part)
+            && !(wait.file.as_ref()).is_some_and(|file| is_apart(file, &intent.path))
         {
-            wait.put_off_the_next(state_db, &key)?;
+            wait.put_off_the_next(state_db, &key, &is_apart)?;
             return Ok(Some((wait.until, wait.reason.clone())));
         }
         // The reports of the objects come before the one of what names them.
@@ -541,10 +620,12 @@ impl Waits {
         // A new version of the file joins the row of the one before.
         let written_at = (!work.comes_down)
             .then(|| written().map_or(intent.enqueued_at, |at| at.max(intent.enqueued_at)));
+        let is_apart_here = |file: &Path| is_apart(file, &intent.path);
         let look = |waited_since| Look {
             git_folder: &key.0,
             besides: Some(&intent.path),
             counts: &counts,
+            waits_apart: &is_apart_here,
             waited_since,
             written_at,
             now,
@@ -580,12 +661,13 @@ impl Waits {
         let Some(found) = found else {
             return Ok(None);
         };
-        let reason = match found.blocked {
-            Some(file) => format!("{}{}", engine::REPOSITORY_BLOCKED_PREFIX, shown(&file)),
+        let reason = match found.file.as_ref().filter(|_| found.is_blocked) {
+            Some(file) => format!("{}{}", engine::REPOSITORY_BLOCKED_PREFIX, shown(file)),
             None => engine::REPOSITORY_ORDER_WAIT_REASON.to_string(),
         };
         let mut wait = Wait {
             for_part: found.part,
+            file: found.file,
             until: found.until,
             reason,
             holds_since,
@@ -593,7 +675,7 @@ impl Waits {
             look: false,
             is_over: false,
         };
-        wait.put_off_the_next(state_db, &key)?;
+        wait.put_off_the_next(state_db, &key, &is_apart)?;
         let answer = (wait.until, wait.reason.clone());
         self.by_repository.retain(|_, wait| now < wait.until);
         self.by_repository.insert(key, wait);
@@ -628,16 +710,18 @@ impl Waits {
         &mut self,
         state_db: &mut DurableStateDb,
         not_queued: &ChangesNotQueued<'_>,
+        waits_alone: &dyn Fn(&Path) -> bool,
         now: SystemTime,
     ) -> Result<(), StateDbError> {
         for (key, wait) in &mut self.by_repository {
             if !std::mem::take(&mut wait.look) {
                 continue;
             }
-            let (git_folder, comes_down, _) = key;
+            let (git_folder, comes_down, who) = key;
             let look = Look {
                 git_folder,
                 besides: None,
+                waits_apart: &|path| *who == Who::Name && waits_alone(path),
                 counts: &|other| {
                     let of_this = (wait.for_part, false, *comes_down);
                     (other.part, other.is_a_removal, other.comes_down) == of_this
@@ -699,7 +783,9 @@ impl Wait {
         &mut self,
         state_db: &mut DurableStateDb,
         key: &Key,
+        is_apart: WaitsApart<'_>,
     ) -> Result<(), StateDbError> {
+        let is_apart = |path: &Path| (self.file.as_ref()).is_some_and(|file| is_apart(file, path));
         let rows = Rows {
             folder: &key.0,
             kinds: &KINDS,
@@ -709,7 +795,9 @@ impl Wait {
                     is_for(key, part, kind) && holds(key.2, work, self.for_part)
                 })
             },
-            waits: &|row, _| row.waits_for.is_none() || waits_for_the_order(row),
+            waits: &|row, _| {
+                (row.waits_for.is_none() || waits_for_the_order(row)) && !is_apart(&row.path)
+            },
         };
         self.rest = rows.put_off_some(state_db, self.rest.take(), self.until, &self.reason)?;
         Ok(())
@@ -722,6 +810,52 @@ const NOT_QUEUED: Duration = Duration::from_secs(engine::REPOSITORY_NOT_QUEUED_S
 const LONGEST: Duration = Duration::from_secs(engine::REPOSITORY_LONGEST_WAIT_SECONDS);
 const RECENT: Duration = Duration::from_secs(engine::REPOSITORY_RECENT_SECONDS);
 
+/// Whether the removal `intent` of a branch waits for a new `HEAD`: after a `git branch -m` the
+/// old `HEAD` names the old branch, and without it git says that the branch has no commit. A
+/// branch on its way that needs the place of this one, such as `a/x` in place of `a`, goes before
+/// a `HEAD`, so this one goes before both. Here `a` is a folder by then, also when only its
+/// capitals differ.
+fn a_head_comes_first(
+    state_db: &DurableStateDb,
+    git_folder: &Path,
+    intent: &DurableIntentRecord,
+    work: Work,
+    now: SystemTime,
+) -> Result<bool, StateDbError> {
+    let look = Look {
+        git_folder,
+        besides: Some(&intent.path),
+        counts: &|other| {
+            let is_a_new_one = !other.is_a_removal && other.comes_down == work.comes_down;
+            other.part == Part::Head && is_a_new_one
+        },
+        waits_apart: &|_| false,
+        waited_since: None,
+        written_at: None,
+        now,
+    };
+    if look.first_in_the_queue(state_db)?.is_none() {
+        return Ok(false);
+    }
+    // What needs the place is here already on the device that made the change, also when only
+    // its capitals differ.
+    let above = || (intent.path.ancestors().skip(1)).take_while(|folder| *folder != git_folder);
+    if !work.comes_down && (intent.path.is_dir() || above().any(Path::is_file)) {
+        return Ok(false);
+    }
+    // The folder of a removed branch can go too, and a removal needs no place.
+    let brings_a_file = |kind: &PendingIntentKind| {
+        Work::of(Part::Ref, *kind).is_some_and(|work| !work.is_a_removal)
+    };
+    for place in above().chain([intent.path.as_path()]) {
+        if state_db.queued_kinds_at(place)?.iter().any(brings_a_file) {
+            return Ok(false);
+        }
+    }
+    let below = state_db.queued_kinds_under(&intent.path)?;
+    Ok(!below.iter().any(brings_a_file))
+}
+
 /// A look at what is on its way in a repository.
 struct Look<'a> {
     git_folder: &'a Path,
@@ -729,6 +863,8 @@ struct Look<'a> {
     besides: Option<&'a Path>,
     /// The work that the look is for.
     counts: &'a dyn Fn(Work) -> bool,
+    /// The files whose work does not count, whatever it is.
+    waits_apart: &'a dyn Fn(&Path) -> bool,
     /// Since when the file waits, when that is long ago. An object of the last
     /// moments does not count then, and another file only when it was queued before.
     waited_since: Option<SystemTime>,
@@ -744,8 +880,10 @@ struct Found {
     part: Part,
     /// When to look again.
     until: SystemTime,
-    /// Its file, when it cannot go on by itself.
-    blocked: Option<PathBuf>,
+    /// Its file, when that is in the queue.
+    file: Option<PathBuf>,
+    /// It cannot go on by itself.
+    is_blocked: bool,
 }
 
 impl Look<'_> {
@@ -754,19 +892,28 @@ impl Look<'_> {
         state_db: &DurableStateDb,
         not_queued: &ChangesNotQueued<'_>,
     ) -> Result<Option<Found>, StateDbError> {
-        let found = |part, wait, blocked| Found {
+        let found = |part, wait| Found {
             part,
             until: self.now + wait,
-            blocked,
+            file: None,
+            is_blocked: false,
         };
-        if let Some((part, blocked)) = self.first_in_the_queue(state_db)? {
-            return Ok(Some(found(part, LOOK_AGAIN, blocked)));
+        if let Some((part, file, is_blocked)) = self.first_in_the_queue(state_db)? {
+            return Ok(Some(Found {
+                file: Some(file),
+                is_blocked,
+                ..found(part, LOOK_AGAIN)
+            }));
         }
         if let Some((part, file)) = self.first_that_failed(state_db)? {
-            return Ok(Some(found(part, LOOK_AGAIN, Some(file))));
+            return Ok(Some(Found {
+                file: Some(file),
+                is_blocked: true,
+                ..found(part, LOOK_AGAIN)
+            }));
         }
         if let Some(part) = self.first_in_a_scan(state_db, not_queued)? {
-            return Ok(Some(found(part, NOT_QUEUED, None)));
+            return Ok(Some(found(part, NOT_QUEUED)));
         }
         if self.waited_since.is_some() {
             return Ok(None);
@@ -778,7 +925,7 @@ impl Look<'_> {
             if let Some((_, part)) = in_a_repository(&path)
                 && counts(part)
             {
-                return Ok(Some(found(part, NOT_QUEUED, None)));
+                return Ok(Some(found(part, NOT_QUEUED)));
             }
             after = past(&path, &counts);
         }
@@ -789,12 +936,12 @@ impl Look<'_> {
         Work::of(part, kind).is_some_and(self.counts)
     }
 
-    /// The part of the first intent that counts, and its file when it cannot go on
-    /// by itself.
+    /// The part of the first intent that counts, its file, and whether it cannot go on by
+    /// itself.
     fn first_in_the_queue(
         &self,
         state_db: &DurableStateDb,
-    ) -> Result<Option<(Part, Option<PathBuf>)>, StateDbError> {
+    ) -> Result<Option<(Part, PathBuf, bool)>, StateDbError> {
         let ever = since(SystemTime::UNIX_EPOCH);
         let queued = match self.waited_since {
             None => vec![(ever.clone(), true), (ever, false)],
@@ -820,8 +967,10 @@ impl Look<'_> {
                     &queued,
                     &counts,
                     &mut |row, part| {
-                        if Some(row.path.as_path()) != self.besides {
-                            first = Some((part, row.is_blocked.then_some(row.path)));
+                        if Some(row.path.as_path()) != self.besides
+                            && !(self.waits_apart)(&row.path)
+                        {
+                            first = Some((part, row.path, row.is_blocked));
                         }
                         first.is_some()
                     },
@@ -1047,6 +1196,7 @@ mod tests {
                 git_folder,
                 besides: None,
                 counts: &|other| work.waits_for(other),
+                waits_apart: &|_| false,
                 waited_since: None,
                 written_at: None,
                 now: SystemTime::UNIX_EPOCH,
@@ -1192,6 +1342,8 @@ mod tests {
         state_db: DurableStateDb,
         waits: Waits,
         now: SystemTime,
+        /// The names that git holds back, each with the place that waits for the same.
+        apart: Vec<[&'static str; 2]>,
         /// Each file here was written now.
         is_written_now: bool,
     }
@@ -1207,6 +1359,7 @@ mod tests {
                 state_db,
                 waits: Waits::default(),
                 now,
+                apart: Vec::new(),
                 is_written_now: false,
             }
         }
@@ -1250,13 +1403,24 @@ mod tests {
             intent: &DurableIntentRecord,
         ) -> Option<(SystemTime, String)> {
             let written = self.is_written_now.then_some(self.now);
+            let apart = self
+                .apart
+                .iter()
+                .map(|names| names.map(|name| self.path(name)));
+            let apart: Vec<[PathBuf; 2]> = apart.collect();
             (self.waits)
                 .hold(
                     &mut self.state_db,
                     not_queued,
-                    intent,
-                    || written,
-                    |path| path.file_name().expect("a name").to_string_lossy().into(),
+                    Asks {
+                        intent,
+                        written: &|| written,
+                        shown: &|path| path.file_name().expect("a name").to_string_lossy().into(),
+                        waits_apart: &|file, path| {
+                            (apart.iter())
+                                .any(|[held, place]| held == file && !path.starts_with(place))
+                        },
+                    },
                     self.now,
                 )
                 .expect("hold")
@@ -1302,8 +1466,22 @@ mod tests {
         }
 
         fn end_waits(&mut self) {
+            let apart = self
+                .apart
+                .iter()
+                .map(|names| names.map(|name| self.path(name)));
+            let apart: Vec<[PathBuf; 2]> = apart.collect();
             (self.waits)
-                .end(&mut self.state_db, &ChangesNotQueued::default(), self.now)
+                .end(
+                    &mut self.state_db,
+                    &ChangesNotQueued::default(),
+                    &|path| {
+                        apart
+                            .iter()
+                            .any(|[held, place]| held == path && held == place)
+                    },
+                    self.now,
+                )
                 .expect("end the waits");
         }
 
@@ -1405,6 +1583,83 @@ mod tests {
             queue.goes(&["refs/heads/one"]);
             queue.later(engine::REPOSITORY_LOOK_AGAIN_SECONDS);
             queue.goes(&["objects/ab/cdef"]);
+        }
+    }
+
+    /// A project that got another name takes the objects of the cloud along, also when its files
+    /// go one by one. A clone of it does not, and nothing does within one repository.
+    #[test]
+    fn a_file_goes_with_its_repository_only_when_that_one_moved() {
+        let folder = tempfile::TempDir::new().expect("temp dir");
+        std::fs::create_dir_all(folder.path().join("here/.git")).expect("a repository");
+        let file = |name: &str| folder.path().join(name);
+        for (from, to, goes) in [
+            ("gone/.git/objects/ab/1", "new/.git/objects/ab/1", true),
+            ("gone/.git/objects/ab/1", "a/b/.git/objects/ab/1", true),
+            (
+                "gone/.git/refs/heads/main",
+                "new/.git/refs/heads/topic",
+                false,
+            ),
+            ("here/.git/objects/ab/1", "new/.git/objects/ab/1", false),
+            ("gone/readme", "new/.git/readme", false),
+        ] {
+            let found = went_with_its_repository(&file(from), &file(to));
+            assert_eq!(found, goes, "{from} to {to}");
+        }
+    }
+
+    /// `git branch -m` on the current branch. The old name stays until the new `HEAD` is there,
+    /// but for a new name that needs its place.
+    #[test]
+    fn the_old_name_of_a_branch_leaves_after_the_head() {
+        for (transfer, removal) in [
+            (PendingIntentKind::Upload, PendingIntentKind::Delete),
+            (
+                PendingIntentKind::Download,
+                PendingIntentKind::ApplyRemoteDelete,
+            ),
+        ] {
+            let mut queue = Queue::new();
+            queue.add(removal, &["refs/heads/old"]);
+            queue.add(transfer, &["objects/ab/1", "refs/heads/new", "HEAD"]);
+            queue.later(3);
+            let object = queue.start();
+            assert_eq!(queue.names(&object), ["objects/ab/1"]);
+            queue.later(60);
+            assert_eq!(queue.start(), []);
+            queue.end(&object[0]);
+            queue.goes(&["refs/heads/new"]);
+            queue.goes(&["HEAD"]);
+            queue.later(engine::REPOSITORY_LOOK_AGAIN_SECONDS);
+            queue.goes(&["refs/heads/old"]);
+
+            // The last branch of a folder, whose folder goes too. The refs of a tool are no
+            // branch, and no `HEAD` names them.
+            let mut queue = Queue::new();
+            queue.add(
+                removal,
+                &["refs/heads/feature/x", "refs/heads/feature", "refs/t3/one"],
+            );
+            queue.add(transfer, &["objects/ab/1", "HEAD"]);
+            queue.later(3);
+            let started = queue.start();
+            let started = queue.names(&started);
+            assert_eq!(
+                started,
+                ["objects/ab/1", "refs/t3/one"],
+                "the folder takes `x` along"
+            );
+
+            for (old, new) in [("one", "one/x"), ("one/x", "one")] {
+                let [old, new] = [old, new].map(|name| format!("refs/heads/{name}"));
+                let mut queue = Queue::new();
+                queue.add(removal, &[&old]);
+                queue.add(transfer, &["objects/ab/1", &new, "HEAD"]);
+                queue.later(3);
+                let started = queue.start();
+                assert_eq!(queue.names(&started), ["objects/ab/1", old.as_str()]);
+            }
         }
     }
 
@@ -1741,6 +1996,26 @@ mod tests {
             queue.later(again);
         }
 
+        // A merge was open here since then. Its end finds a new commit on its way.
+        let after_a_merge = DurableIntentRecord {
+            last_error: Some(engine::GIT_WAIT_REASON.to_string()),
+            ..one.clone()
+        };
+        next_object(&mut queue, "objects/ab/after");
+        assert!(
+            queue.hold(&after_a_merge).is_some(),
+            "it waits for the commit"
+        );
+        for (at, waits) in [true, false].into_iter().enumerate() {
+            next_object(&mut queue, &format!("objects/ab/more-{at}"));
+            queue.later(again);
+            assert_eq!(
+                queue.hold(&one).is_some(),
+                waits,
+                "look {at} after the merge"
+            );
+        }
+
         queue.later(longest / 2);
         next_object(&mut queue, "objects/pack/pack-1.pack");
         queue.later(5);
@@ -1832,6 +2107,67 @@ mod tests {
         assert_eq!(queue.start(), []);
         queue.end(&object[0]);
         queue.goes(&["refs/heads/one"]);
+    }
+
+    /// A linked worktree rebases `topic` for days. The new branch of the project comes with
+    /// its index and its `HEAD`: with the index alone, the next commit would go to the old
+    /// branch. An object that `topic` can name still stays.
+    #[test]
+    fn a_branch_that_git_holds_back_for_days_holds_no_head() {
+        let mut queue = Queue::new();
+        queue.apart = vec![["refs/heads/topic"; 2]];
+        queue.add(PendingIntentKind::Download, &["refs/heads/topic"]);
+        queue.later(3);
+        let topic = queue.start();
+        queue.add(
+            PendingIntentKind::Download,
+            &["HEAD", "index", "refs/heads/feature"],
+        );
+        queue.add(PendingIntentKind::Delete, &["objects/ab/cdef"]);
+        queue.later(3);
+        queue.goes(&["index"]);
+        queue.goes(&["refs/heads/feature"]);
+        queue.goes(&["HEAD"]);
+        queue.later(engine::REPOSITORY_LONGEST_WAIT_SECONDS);
+        assert_eq!(queue.start(), []);
+        queue.end(&topic[0]);
+        queue.later(engine::REPOSITORY_LOOK_AGAIN_SECONDS);
+        queue.goes(&["objects/ab/cdef"]);
+    }
+
+    /// A rebase is open in a submodule, or in the project. The other one goes on, also when
+    /// the name that waits for git asks first.
+    #[test]
+    fn an_open_rebase_holds_one_place_and_no_other() {
+        for (held, waits, place, other) in [
+            (
+                "modules/lib/index",
+                "modules/lib/HEAD",
+                "modules/lib",
+                "refs/heads/one",
+            ),
+            ("index", "HEAD", "HEAD", "modules/lib/refs/heads/one"),
+        ] {
+            let mut queue = Queue::new();
+            queue.apart = vec![[held, place]];
+            queue.add(PendingIntentKind::Download, &[held]);
+            queue.later(3);
+            let for_days = queue.start();
+            queue.add(PendingIntentKind::Download, &[waits]);
+            queue.later(3);
+            assert_eq!(queue.start(), []);
+            queue.add(PendingIntentKind::Download, &[other]);
+            queue.later(3);
+            queue.goes(&[other]);
+            // Both are due at one time, and the one that waits asks first.
+            queue.later(engine::REPOSITORY_LOOK_AGAIN_SECONDS);
+            queue.add(PendingIntentKind::Download, &[other]);
+            queue.later(3);
+            queue.goes(&[other]);
+            queue.end(&for_days[0]);
+            queue.later(engine::REPOSITORY_LOOK_AGAIN_SECONDS);
+            queue.goes(&[waits]);
+        }
     }
 
     /// `.git-old` begins with the name of `.git`, and sorts right after it.
@@ -1932,6 +2268,7 @@ mod tests {
                     git_folder: &queue.path(""),
                     besides: None,
                     counts: &counts,
+                    waits_apart: &|_| false,
                     waited_since: None,
                     written_at: None,
                     now: queue.now,

@@ -2076,7 +2076,17 @@ pub mod filtering {
         // ref or `worktrees/` hidden, a `git gc` on another device throws the
         // objects away, and that removal would come back here.
         "**/.git/rr-cache/",
-        "**/.git/**/*.lock",
+        "**/.git/*.lock",
+        "**/.git/refs/**/*.lock",
+        "**/.git/logs/**/*.lock",
+        "**/.git/objects/**/*.lock",
+        "**/.git/info/*.lock",
+        "**/.git/worktrees/*/*.lock",
+        "**/.git/modules/**/HEAD.lock",
+        "**/.git/modules/**/index.lock",
+        "**/.git/modules/**/config.lock",
+        "**/.git/modules/**/packed-refs.lock",
+        "**/.git/modules/**/refs/**/*.lock",
         "**/.git/objects/tmp_objdir-*/",
         "**/.git/t3-checkpoint-indexes/",
         "**/.git/t3-checkpoint-index-*",
@@ -2400,6 +2410,20 @@ pub mod engine {
     /// How many synced objects of a git repository one tick looks for, after
     /// git wrote a pack: macOS does not report which old ones it removed.
     pub const UNREPORTED_REMOVALS_LOOKED_AT_PER_TICK: usize = 500;
+    /// The stored reason of a write into a `.git` of this device in which git
+    /// works. It counts no try, and it is over when git is done.
+    pub const GIT_WAIT_REASON: &str = "waits until git is done in this repository";
+    /// How the reason starts after `GIT_WAIT_SHOWN_AFTER_SECONDS`. The rest
+    /// says what the user has to end, and the row counts as blocked.
+    pub const GIT_WAIT_LASTS_PREFIX: &str = "waits for git: ";
+    pub const GIT_WAIT_SHOWN_AFTER_SECONDS: u64 = 600;
+    /// A command of git ends in a moment, so the first looks come fast.
+    pub const GIT_WAIT_IS_SHORT_SECONDS: u64 = 60;
+    pub const GIT_WAIT_SHORT_RETRY_SECONDS: u64 = 2;
+    pub const GIT_WAIT_RETRY_SECONDS: u64 = 30;
+    /// How long the message of a commit that is not made says that the user still
+    /// writes it.
+    pub const GIT_MESSAGE_AT_MOST_SECONDS: u64 = 600;
     /// The stored reason of work in a git repository that waits for other
     /// work there: a branch goes after its commits, and an old object
     /// leaves after what takes its place came. It counts no try. The wait

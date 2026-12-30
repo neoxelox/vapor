@@ -178,7 +178,17 @@ public enum VaporConstants {
       // ref or `worktrees/` hidden, a `git gc` on another device throws the
       // objects away, and that removal would come back here.
       "**/.git/rr-cache/",
-      "**/.git/**/*.lock",
+      "**/.git/*.lock",
+      "**/.git/refs/**/*.lock",
+      "**/.git/logs/**/*.lock",
+      "**/.git/objects/**/*.lock",
+      "**/.git/info/*.lock",
+      "**/.git/worktrees/*/*.lock",
+      "**/.git/modules/**/HEAD.lock",
+      "**/.git/modules/**/index.lock",
+      "**/.git/modules/**/config.lock",
+      "**/.git/modules/**/packed-refs.lock",
+      "**/.git/modules/**/refs/**/*.lock",
       "**/.git/objects/tmp_objdir-*/",
       "**/.git/t3-checkpoint-indexes/",
       "**/.git/t3-checkpoint-index-*",

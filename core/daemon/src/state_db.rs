@@ -1417,6 +1417,25 @@ impl DurableStateDb {
         rows.map(|row| raw_intent_to_record(row?)).collect()
     }
 
+    /// The kinds of the intents strictly under `directory`, each one time.
+    pub(crate) fn queued_kinds_under(
+        &self,
+        directory: &Path,
+    ) -> Result<Vec<PendingIntentKind>, StateDbError> {
+        let (lower, upper) = rows_under_bounds(directory)?;
+        let mut statement = self.connection.prepare_cached(
+            "SELECT DISTINCT kind FROM queue_intents WHERE path_text >= ?1 AND path_text < ?2",
+        )?;
+        let mut kinds = Vec::new();
+        let mut rows = statement.query(params![lower, upper])?;
+        while let Some(row) = rows.next()? {
+            kinds.push(intent_kind_from_label(
+                row.get_ref(0)?.as_str().unwrap_or_default(),
+            )?);
+        }
+        Ok(kinds)
+    }
+
     /// The paths of the downloads strictly under `directory` that wait
     /// because their folder is not on this device, or for another file of
     /// their git repository, which can wait for the folder or fail for good:
@@ -8053,9 +8072,10 @@ pub(crate) const ADMISSION_WAITS: [&str; 4] = [
 /// deletion, the wait of work for the capitals of its folder, the
 /// wait of a download for the move of its folder, the waits for a
 /// folder that is not at its path in the cloud, the wait for the
-/// ignore rules of a folder, the wait of a scan for its turn, and the
-/// wait for the other files of a git repository or for the older version of a file.
-const SELF_ENDING_WAIT_REASONS: [&str; 13] = [
+/// ignore rules of a folder, the wait of a scan for its turn, the wait for
+/// the other files of a git repository or for the older version of a file, and the
+/// wait until git is done there.
+const SELF_ENDING_WAIT_REASONS: [&str; 14] = [
     constants::conflict::OLDER_VERSION_WAIT_REASON,
     constants::engine::CLOUD_ROOT_WAIT_REASON,
     constants::engine::CLOUD_REMOVAL_WAIT_REASON,
@@ -8066,6 +8086,7 @@ const SELF_ENDING_WAIT_REASONS: [&str; 13] = [
     constants::engine::SPELLING_WAIT_REASON,
     constants::engine::DOWNLOAD_FOLDER_WAIT_REASON,
     constants::engine::REPOSITORY_ORDER_WAIT_REASON,
+    constants::engine::GIT_WAIT_REASON,
     FOLDER_WAIT_REASONS[0],
     FOLDER_WAIT_REASONS[1],
     FOLDER_WAIT_REASONS[2],
@@ -8118,7 +8139,10 @@ const UNKNOWN_RULES_PREFIXES: [&str; 2] = [
 /// How the reason starts of a row that waits until the user repairs or ends
 /// something else, which the rest of the reason names. It is blocked from its
 /// first moment.
-const BLOCKED_BY_THEIR_REASON: [&str; 1] = [constants::engine::REPOSITORY_BLOCKED_PREFIX];
+const BLOCKED_BY_THEIR_REASON: [&str; 2] = [
+    constants::engine::REPOSITORY_BLOCKED_PREFIX,
+    constants::engine::GIT_WAIT_LASTS_PREFIX,
+];
 
 /// Whether a stored error is the reason of such a row. A requeue that is
 /// no try keeps it, as it keeps a wait mark.
@@ -8157,6 +8181,7 @@ fn blocked_predicate() -> String {
 fn cannot_sync() -> String {
     // A transfer that waits for its file to stay the same is not
     // blocked: nothing stops it but the program that writes the file.
+    // One that waits until the user repairs or ends something is.
     // Nor is a deletion that waits for the cloud to stop removing, for
     // a transfer of its size, or for a walk, nor work that waits for
     // its folder: each wait ends by itself. A row that waits for its turn has
@@ -13203,7 +13228,7 @@ mod tests {
         let upload = PendingIntentKind::Upload;
         let queued = database.enqueue_intent(&path, upload, timestamp_ms(0));
         let id = queued.expect("enqueue").id;
-        let waits = constants::engine::REPOSITORY_ORDER_WAIT_REASON.to_string();
+        let waits = constants::engine::GIT_WAIT_REASON.to_string();
         let blocked = BLOCKED_BY_THEIR_REASON.map(|prefix| format!("{prefix}app/.git/x"));
         for (reason, depth) in std::iter::once((waits, 0)).chain(blocked.map(|text| (text, 1))) {
             let leased = (database.lease_next_ready(timestamp_ms(0))).expect("lease");
@@ -13229,6 +13254,7 @@ mod tests {
             constants::engine::SPELLING_WAIT_REASON,
             constants::engine::DOWNLOAD_FOLDER_WAIT_REASON,
             constants::engine::REPOSITORY_ORDER_WAIT_REASON,
+            constants::engine::GIT_WAIT_REASON,
         ] {
             let temp_dir = TempDir::new().expect("temp dir");
             let mut database =

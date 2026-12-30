@@ -87,12 +87,18 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S337",
             name: "a-rebase-runs-to-its-end",
-            proves: "another device sends a commit of the branch while `git rebase` runs here: the rebase ends with no error",
+            proves: "another device sends a commit of the branch while `git rebase` runs here: Vapor writes nothing that git works with until the rebase ended, and the rebase ends with no error",
             needs: &[Need::NativeWatcher, Need::Filesystem],
-            expect: Expect::KnownGap(
-                "Vapor writes into a `.git` while git works there, so a rebase can stop with an error",
-            ),
+            expect: Expect::Pass,
             run: a_rebase_runs_to_its_end,
+        },
+        Scenario {
+            id: "S345",
+            name: "the-end-of-a-rebase-comes-to-the-other-device",
+            proves: "a rebase stops at a conflict on this device, and its files come to a second device; when this device ends the rebase, the second one follows and has the same `.git`, also when it was off from the open rebase until after its end and a commit on top: a copy of an open rebase holds nothing there",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: the_end_of_a_rebase_comes_to_the_other_device,
         },
         Scenario {
             id: "S338",
@@ -924,6 +930,10 @@ fn a_rebase_runs_to_its_end(ctx: &mut Ctx) -> Result<(), Failure> {
             }
             // The rest of what it writes comes with it.
             std::thread::sleep(std::time::Duration::from_secs(2));
+            ensure!(
+                !is_written(),
+                "Vapor changed the branch while its rebase was open"
+            );
             Ok(())
         };
         let looked = looks();
@@ -935,6 +945,60 @@ fn a_rebase_runs_to_its_end(ctx: &mut Ctx) -> Result<(), Failure> {
     ensure!(
         ended,
         "git rebase failed while another device sent a commit: {said}"
+    );
+    Ok(())
+}
+
+fn the_end_of_a_rebase_comes_to_the_other_device(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    let (here, _copy) = project_and_copy(&home)?;
+    let second = second_device(ctx)?;
+    let on_second = Repository::at(&second, second.local.join("project"));
+    here.git(&["switch", "--quiet", "--create", "topic"])?;
+    for branch in ["topic", "main"] {
+        here.git(&["switch", "--quiet", branch])?;
+        write_file(&here.folder.join("both.txt"), format!("{branch}\n"))?;
+        here.commit(branch)?;
+    }
+    here.git(&["switch", "--quiet", "topic"])?;
+    let kind = ctx.paths.daemon_kind;
+    ctx.start_daemon()?;
+    let second_daemon = ctx.start_daemon_in(&second, kind, true)?;
+    let are_equal = || -> Result<bool, Failure> { Ok(here.files()? == on_second.files()?) };
+    let comes = |ctx: &Ctx, what: &str| {
+        ctx.wait_until(CONVERGE_TIMEOUT * 2, what, || are_equal().unwrap_or(false))
+    };
+    comes(ctx, "the repository on the second device")?;
+
+    let rebase_stops = |ctx: &Ctx| -> Result<(), Failure> {
+        let (is_over, _) = here.asked(&["rebase", "main"])?;
+        ensure!(!is_over, "the scenario needs a rebase that stops");
+        comes(ctx, "the open rebase on the second device")?;
+        ensure!(
+            on_second.folder.join(".git/rebase-merge").exists(),
+            "the files of the rebase did not come"
+        );
+        Ok(())
+    };
+    rebase_stops(ctx)?;
+    here.git(&["rebase", "--abort"])?;
+    comes(ctx, "the end of the rebase on the second device")?;
+
+    // The second device is off until after the end of the next one.
+    rebase_stops(ctx)?;
+    ctx.stop_daemon(second_daemon)?;
+    write_file(&here.folder.join("both.txt"), "both\n")?;
+    here.git(&["add", "--all"])?;
+    here.git(&["-c", "core.editor=true", "rebase", "--continue"])?;
+    here.commit_files("after", 2)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.start_daemon_in(&second, kind, true)?;
+    comes(ctx, "what the second device missed")?;
+    let status = on_second.git(&["status", "--porcelain", "--branch"])?;
+    ensure!(
+        status.trim() == "## topic",
+        "git on the second device says: {status}"
     );
     Ok(())
 }

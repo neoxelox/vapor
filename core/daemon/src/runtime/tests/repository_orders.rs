@@ -29,6 +29,8 @@ enum Step {
     LargeCommit(usize),
     /// Packs all objects, and with the flag the branch too.
     Gc(usize, bool),
+    /// A new branch at the commit of `main`, so with the same content.
+    ANewBranch(usize),
     /// `rm -rf`, or with the flag a move to the trash: only the folder is reported then.
     RemoveTheProject(usize, bool),
     /// Another device commits on a branch of its own. The object goes into a folder that this
@@ -55,6 +57,7 @@ fn step() -> impl Strategy<Value = Step> {
         5 => (0..GIT_FOLDERS.len(), 1..5usize).prop_map(|(at, objects)| Step::Commit(at, objects)),
         3 => (0..GIT_FOLDERS.len()).prop_map(Step::LargeCommit),
         3 => (0..GIT_FOLDERS.len(), any::<bool>()).prop_map(|(at, refs)| Step::Gc(at, refs)),
+        2 => (0..GIT_FOLDERS.len()).prop_map(Step::ANewBranch),
         2 => (0..PROJECTS.len(), any::<bool>()).prop_map(|(at, whole)| Step::RemoveTheProject(at, whole)),
         2 => (0..GIT_FOLDERS.len()).prop_map(Step::ACommitComes),
         2 => Just(Step::TheUserAsksForAScan),
@@ -77,6 +80,8 @@ struct Git {
     /// All objects of the last commit and of those before it.
     needed: BTreeSet<String>,
     commits: BTreeSet<String>,
+    /// The other side has `main` with one of these commits.
+    is_there: bool,
 }
 
 struct World {
@@ -484,6 +489,29 @@ impl World {
         Ok(())
     }
 
+    fn a_new_branch(&mut self, git: &'static str) {
+        let folder = self.sides()[0].join(git);
+        if self.gits.contains_key(git)
+            && let Some(commit) = main_of(&folder)
+        {
+            self.number += 1;
+            self.write(&format!("{git}/refs/heads/new-{}", self.number), &commit);
+        }
+    }
+
+    /// Once `main` is on the other side it stays there, as a file or in the list.
+    fn main_stays(&mut self) -> Result<(), String> {
+        let there = self.sides()[1].clone();
+        for (git, state) in &mut self.gits {
+            let main = main_of(&there.join(git));
+            if state.is_there && main.is_none() {
+                return Err(format!("{git} has no `main` on the other side any more"));
+            }
+            state.is_there |= main.is_some_and(|commit| state.commits.contains(&commit));
+        }
+        Ok(())
+    }
+
     fn tick(&mut self, ms: u64) -> Result<bool, String> {
         let report = self.device().tick(ms);
         let [here, there] = self.sides();
@@ -494,6 +522,7 @@ impl World {
             return Err(format!("{name} is in the cloud again"));
         }
         self.look()?;
+        self.main_stays()?;
         let device = self.device();
         let depth = device.runtime.state_db().queue_depth().expect("depth");
         Ok(report.staged_executor.active_total > 0 || depth > 0)
@@ -538,6 +567,7 @@ impl World {
                 self.commit(GIT_FOLDERS[git], crate::storm::SmallBursts::FILES);
             }
             Step::Gc(git, packs_the_refs) => self.gc(GIT_FOLDERS[git], packs_the_refs),
+            Step::ANewBranch(git) => self.a_new_branch(GIT_FOLDERS[git]),
             Step::RemoveTheProject(project, false) => self.remove_the_project(PROJECTS[project]),
             Step::RemoveTheProject(project, true) => self.trash_the_project(PROJECTS[project]),
             Step::ACommitComes(git) => self.a_commit_comes(GIT_FOLDERS[git]),
@@ -673,6 +703,11 @@ impl World {
     }
 }
 
+fn main_of(git: &Path) -> Option<String> {
+    let text = |name: &str| std::fs::read_to_string(git.join(name)).ok();
+    text("refs/heads/main").or_else(|| text("packed-refs"))
+}
+
 fn run(steps: &[Step], works_here: bool) -> Result<(), String> {
     let mut world = World::new(works_here);
     for step in steps {
@@ -789,6 +824,15 @@ fn the_orders_that_showed_a_fault_are_right() {
                 AFileThatFails,
                 LargeCommit(0),
             ],
+            false,
+        ),
+        // `git gc` packs `main`, and a new branch begins at the same commit.
+        (
+            vec![Commit(0, 1), Ticks(4, 6_000), Gc(0, true), ANewBranch(0)],
+            true,
+        ),
+        (
+            vec![Commit(0, 1), Ticks(4, 6_000), Gc(0, true), ANewBranch(0)],
             false,
         ),
         // The project goes to the trash as one folder while such a commit comes.

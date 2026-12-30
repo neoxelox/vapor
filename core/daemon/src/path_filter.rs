@@ -3188,6 +3188,9 @@ mod tests {
             "app/.aider.tags.cache.v4/cache.db",
             "app/.playwright-mcp/page.yml",
             "app/.git/index.lock",
+            "app/.git/worktrees/wt/index.lock",
+            "app/.git/modules/libs/one/index.lock",
+            "app/.git/modules/one/refs/heads/main.lock",
             "app/.git/refs/heads/main.lock",
             "app/.git/rr-cache/aa/preimage",
             "app/.git/objects/tmp_objdir-bulk-fsync-a1b2c3/aa/bb",
@@ -3231,6 +3234,9 @@ mod tests {
             "app/.git/logs/refs/heads/conductor-one/two",
             "app/.git/objects/aa/bb",
             "app/.git/modules/cursor/HEAD",
+            "app/.git/modules/dep.lock/HEAD",
+            "app/.git/modules/dep.lock/refs/heads/main",
+            "app/.git/worktrees/one.lock/HEAD",
             // What names an object: with one of these hidden, git on another
             // device throws the object away.
             "app/.git/refs/t3/checkpoints/one",
