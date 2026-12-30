@@ -1162,6 +1162,7 @@ mod tests {
         assert_eq!(Refusal::of_a_read(&io::ErrorKind::NotFound.into()), None);
         for refusal in [Refusal::Macos, Refusal::Permissions] {
             assert_eq!(Refusal::named(refusal.cause()), Some(refusal));
+            assert_eq!(Refusal::hinted_in(&refusal.words()), Some(refusal));
         }
     }
 
@@ -2084,6 +2085,21 @@ impl Refusal {
 
     pub fn words(self) -> String {
         format!("{}; {}", self.cause(), self.hint())
+    }
+
+    /// The one that a reason with [`Self::hint`] in it is about.
+    pub fn hinted_in(reason: &str) -> Option<Self> {
+        [Self::Macos, Self::Permissions]
+            .into_iter()
+            .find(|refusal| reason.contains(refusal.hint()))
+    }
+
+    /// Who refuses, as `vapor status --json` names it.
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::Macos => constants::refusal::BY_MACOS,
+            Self::Permissions => constants::refusal::BY_PERMISSIONS,
+        }
     }
 }
 

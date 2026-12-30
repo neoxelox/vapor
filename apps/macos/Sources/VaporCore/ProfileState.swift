@@ -133,21 +133,6 @@ extension ProfileState {
       : reason.hasPrefix(Wait.downloads) ? .noRoom(inCloud: false) : nil
   }
 
-  /// The reason names the folder, and then why it cannot be read: "cannot read
-  /// /Users/sam/Vapor: permission denied; …".
-  private static func refusedRead(_ reason: String?) -> StateCause? {
-    typealias Refusal = VaporConstants.FolderRefusal
-    guard let reason, let start = reason.firstIndex(of: "/"),
-      let end = reason.range(of: ": ", range: start..<reason.endIndex)?.lowerBound
-    else {
-      return nil
-    }
-    let byMacOS = reason.contains(Refusal.macOS)
-    let isAboutARead = ["cannot read ", "cannot list "].contains(where: reason.hasPrefix)
-    return byMacOS || isAboutARead && reason.contains(Refusal.permissions)
-      ? .cannotRead(path: String(reason[start..<end]), byMacOS: byMacOS) : nil
-  }
-
   private static func state(
     of profile: ProfileStatusSnapshot,
     in status: DaemonStatusSnapshot,
@@ -181,11 +166,14 @@ extension ProfileState {
       && profile.round.map { $0.isLong && $0.stillSince == nil } ?? false
     if isInError, fullPlace == nil || !filesMove {
       // With no list to read, the count is what is left to go by.
-      let countsOnly = questionWaits && open == nil && fullPlace == nil
-      return (
-        countsOnly ? .needsYou : .error, profile.runReason,
-        fullPlace ?? refusedRead(profile.runReason)
-      )
+      let why =
+        fullPlace
+        ?? profile.refusedFolder.map { folder in
+          StateCause.cannotRead(
+            path: folder.path, byMacOS: folder.by == VaporConstants.FolderRefusal.byMacOS)
+        }
+      let countsOnly = questionWaits && open == nil && why == nil
+      return (countsOnly ? .needsYou : .error, profile.runReason, why)
     }
     if profile.failed > 0 {
       // The reason of a profile that runs is the one of a healthy run.

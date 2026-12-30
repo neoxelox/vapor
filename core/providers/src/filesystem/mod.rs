@@ -2487,7 +2487,7 @@ impl Provider for FilesystemProvider {
                 )));
             }
             Err(error) => {
-                return Err(root_failure(
+                return Err(root_read_failure(
                     &error,
                     format!(
                         "cannot stat filesystem cloud root {}: {error}",

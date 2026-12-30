@@ -395,6 +395,7 @@ func daemonStatusDecodesEachProfileWithItsFirstBlockedFile() throws {
         "profiles": [
           {"id": "home", "name": "Home", "provider": "filesystem", "syncMode": "two-way",
            "run": {"state": "error", "reason": "local root /v is missing"},
+           "refusedFolder": {"path": "/Users/sam/Documents/v", "by": "macos"},
            "reconcile": {"state": "waiting", "detail": "waiting: a burst settles"},
            "queued": 3, "failed": 1, "blocked": 0, "decisions": 2,
            "decisionsRevision": 1795364849500, "suspended": false},
@@ -417,7 +418,8 @@ func daemonStatusDecodesEachProfileWithItsFirstBlockedFile() throws {
       ProfileStatusSnapshot(
         id: "home", name: "Home", provider: "filesystem", runState: "error",
         runReason: "local root /v is missing", reconcileState: "waiting",
-        reconcileDetail: "waiting: a burst settles", queued: 3, failed: 1, decisions: 2,
+        reconcileDetail: "waiting: a burst settles", queued: 3, failed: 1,
+        refusedFolder: RefusedFolder(path: "/Users/sam/Documents/v", by: "macos"), decisions: 2,
         decisionsRevision: 1_795_364_849_500),
       ProfileStatusSnapshot(
         id: "work", name: "Work", provider: "gdrive", runState: "running", blocked: 2,

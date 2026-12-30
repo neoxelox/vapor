@@ -1689,7 +1689,8 @@ pub fn make_local_root(root: &Path) -> Result<(), String> {
         // The folder that is there and that the new one goes into.
         let above = root.ancestors().skip(1).find(|above| above.is_dir());
         match above.and_then(|above| Refusal::of_a_change(&error, above)) {
-            Some(refusal) => refusal.words(),
+            Some(Refusal::Macos) => Refusal::Macos.words(),
+            Some(Refusal::Permissions) => Refusal::Permissions.cause().to_string(),
             None => error.to_string(),
         }
     })?;

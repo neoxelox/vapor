@@ -447,6 +447,16 @@ pub struct BlockedFile {
     pub next_attempt_ms: Option<u64>,
 }
 
+/// A sync folder that the system does not let Vapor read.
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefusedFolder {
+    pub path: String,
+    /// `macos` for a privacy rule, which a person changes in System Settings,
+    /// or `permissions` for the ones of the folder.
+    pub by: String,
+}
+
 /// One profile's row inside [`StatusResponse`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -514,6 +524,11 @@ pub struct ProfileStatus {
     /// run, and from a daemon of an older build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_unreachable: Option<bool>,
+    /// The local folder, or a cloud folder on a disk, that the system does not
+    /// let Vapor read. Sync waits until it can, and `run.reason` says what to
+    /// do. Absent for a profile that can read both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_folder: Option<RefusedFolder>,
     /// How many entries on this device the ignore rules keep out of
     /// sync, as the last whole-scope scan counted them: a file, or a
     /// folder with everything under it, is one. Absent until a scan

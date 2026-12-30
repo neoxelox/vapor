@@ -98,6 +98,17 @@ public struct BlockedFile: Equatable, Sendable {
 
 /// One profile inside `vapor status --json`. A profile that is switched
 /// off has no row.
+/// `by` names who refuses it (`VaporConstants.FolderRefusal`).
+public struct RefusedFolder: Equatable, Sendable, Decodable {
+  public var path: String
+  public var by: String
+
+  public init(path: String, by: String) {
+    self.path = path
+    self.by = by
+  }
+}
+
 public struct ProfileStatusSnapshot: Equatable, Sendable {
   public var id: String
   public var name: String
@@ -119,6 +130,8 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
   /// The cloud cannot be reached now. The profile can still be `running`.
   /// `nil` for a daemon of an older build.
   public var cloudIsUnreachable: Bool?
+  /// The sync folder that the system does not let Vapor read.
+  public var refusedFolder: RefusedFolder?
   /// The first of them. The status names only a few, so a profile with
   /// blocked files can have none here.
   public var firstBlockedFile: BlockedFile?
@@ -155,6 +168,7 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
     blocked: UInt64 = 0,
     unreadRules: UInt64? = nil,
     cloudIsUnreachable: Bool? = nil,
+    refusedFolder: RefusedFolder? = nil,
     firstBlockedFile: BlockedFile? = nil,
     decisions: UInt64 = 0,
     decisionsRevision: UInt64 = 0,
@@ -177,6 +191,7 @@ public struct ProfileStatusSnapshot: Equatable, Sendable {
     self.blocked = blocked
     self.unreadRules = unreadRules
     self.cloudIsUnreachable = cloudIsUnreachable
+    self.refusedFolder = refusedFolder
     self.firstBlockedFile = firstBlockedFile
     self.decisions = decisions
     self.decisionsRevision = decisionsRevision

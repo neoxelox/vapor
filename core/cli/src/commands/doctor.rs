@@ -176,11 +176,7 @@ pub fn run() -> DoctorReport {
             .as_deref(),
     ));
     if let Ok(status) = super::ipc::status() {
-        let profiles = status.profiles.iter();
-        take_refusals_of_the_daemon(
-            &mut checks,
-            profiles.map(|profile| (profile.id.as_str(), &profile.run)),
-        );
+        take_refusals_of_the_daemon(&mut checks, &status.profiles);
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     checks.push(check_auto_launch(known_auto_launch(&config), &service));
@@ -319,25 +315,27 @@ fn check_daemon_binary(found: Option<daemon_binary::DaemonBinary>) -> DoctorChec
     }
 }
 
-/// The profile set, then one row for each profile that can run.
 /// macOS gives each program its own answer for a folder. So this command can
-/// read one that the daemon cannot, and the word of the daemon counts.
-fn take_refusals_of_the_daemon<'a>(
-    checks: &mut [DoctorCheck],
-    profiles: impl Iterator<Item = (&'a str, &'a vapor_ipc::StateReason)>,
-) {
-    for (id, run) in profiles {
-        let name = format!("{}{id}", constants::doctor::CHECK_PROFILE_PREFIX);
-        if run.state == constants::run_state::ERROR
-            && run.reason.contains(constants::refusal::MACOS)
-            && let Some(check) = checks.iter_mut().find(|check| check.name == name)
+/// read one that the daemon cannot, and the word of the daemon counts. What
+/// this command found itself stays.
+fn take_refusals_of_the_daemon(checks: &mut [DoctorCheck], profiles: &[vapor_ipc::ProfileStatus]) {
+    let refused = profiles.iter().filter(|profile| {
+        let folder = profile.refused_folder.as_ref();
+        folder.is_some_and(|folder| folder.by == constants::refusal::BY_MACOS)
+    });
+    for profile in refused {
+        let name = format!("{}{}", constants::doctor::CHECK_PROFILE_PREFIX, profile.id);
+        let check = checks.iter_mut().find(|check| check.name == name);
+        if let Some(check) = check
+            && check.status != DoctorCheckStatus::Failure
         {
             check.status = DoctorCheckStatus::Failure;
-            check.detail = format!("the daemon {}", run.reason);
+            check.detail = format!("the daemon says: {}", profile.run.reason);
         }
     }
 }
 
+/// The profile set, then one row for each profile that can run.
 fn check_profiles(
     load: &vapor_shared::config::VaporConfigLoadResult,
     secrets: Option<&dyn vapor_platform::SecretStore>,
@@ -987,31 +985,42 @@ mod tests {
 
     #[test]
     fn a_folder_that_macos_keeps_from_the_daemon_fails_the_check_of_its_profile() {
-        let ok = |id: &str| DoctorCheck {
+        let check = |id: &str, status, detail: &str| DoctorCheck {
             name: format!("profile:{id}"),
-            status: DoctorCheckStatus::Ok,
-            detail: "local root /Users/sam/Vapor reads and writes".to_string(),
+            status,
+            detail: detail.to_string(),
         };
-        let run = |state: &str, reason: &str| vapor_ipc::StateReason {
-            state: state.to_string(),
-            reason: reason.to_string(),
+        let profile = |id: &str, by: Option<&str>| vapor_ipc::ProfileStatus {
+            id: id.to_string(),
+            run: vapor_ipc::StateReason {
+                state: "error".to_string(),
+                reason: "cannot read /Users/sam/Documents/Vapor: why".to_string(),
+            },
+            refused_folder: by.map(|by| vapor_ipc::RefusedFolder {
+                path: "/Users/sam/Documents/Vapor".to_string(),
+                by: by.to_string(),
+            }),
+            ..vapor_ipc::ProfileStatus::default()
         };
-        let kept_out = run(
-            "error",
-            "cannot read /Users/sam/Documents/Vapor: macOS keeps Vapor out; allow Vapor",
-        );
-        let runs = run("running", "watching /Users/sam/Vapor");
-        let mut checks = [ok("home"), ok("work")];
+        let (ok, failure) = (DoctorCheckStatus::Ok, DoctorCheckStatus::Failure);
+        let mut checks = [
+            check("home", ok, "reads"),
+            check("work", ok, "reads"),
+            check("old", failure, "cannot run as configured"),
+        ];
         take_refusals_of_the_daemon(
             &mut checks,
-            [("home", &runs), ("work", &kept_out), ("gone", &kept_out)].into_iter(),
+            &[
+                profile("home", None),
+                profile("work", Some("macos")),
+                profile("old", Some("macos")),
+                profile("gone", Some("macos")),
+            ],
         );
-        assert_eq!(checks[0], ok("home"));
-        assert_eq!(checks[1].status, DoctorCheckStatus::Failure);
-        assert_eq!(
-            checks[1].detail,
-            "the daemon cannot read /Users/sam/Documents/Vapor: macOS keeps Vapor out; allow Vapor"
-        );
+        assert_eq!(checks[0], check("home", ok, "reads"));
+        let says = "the daemon says: cannot read /Users/sam/Documents/Vapor: why";
+        assert_eq!(checks[1], check("work", failure, says));
+        assert_eq!(checks[2], check("old", failure, "cannot run as configured"));
     }
 
     #[cfg(unix)]

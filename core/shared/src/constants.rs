@@ -1561,8 +1561,7 @@ pub mod folders {
 
 /// Why the system refuses a read: the words that name the cause, and what a
 /// person can do about it. `vapor_platform::fs_ops::Refusal` tells which one it
-/// is. The Mac app knows the cause of a hold by these words
-/// (`VaporConstants.FolderRefusal`).
+/// is.
 pub mod refusal {
     /// macOS asks for consent before a background process reads Documents,
     /// Desktop, Downloads, iCloud Drive, or a removable or network volume.
@@ -1573,6 +1572,10 @@ pub mod refusal {
     pub const PERMISSIONS: &str = "permission denied";
     pub const PERMISSIONS_HINT: &str =
         "change the permissions of the folder so that Vapor can read it";
+    /// Who refuses the folder that `refusedFolder` of a profile names in
+    /// `vapor status --json`.
+    pub const BY_MACOS: &str = "macos";
+    pub const BY_PERMISSIONS: &str = "permissions";
 }
 
 /// `vapor doctor` check names and outcomes.

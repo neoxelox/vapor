@@ -272,6 +272,10 @@ fn failed_for(folder: &Path, error: &io::Error, refusal: Option<Refusal>) -> Fol
     match error.kind() {
         io::ErrorKind::NotFound => FolderError::Gone(format!("there is no folder {at}")),
         io::ErrorKind::NotADirectory => FolderError::NotAFolder(format!("{at} is not a folder")),
+        // A locked folder: no rule of macOS, and no permission.
+        io::ErrorKind::PermissionDenied => {
+            FolderError::Refused(format!("cannot use {at}: {error}"))
+        }
         io::ErrorKind::ReadOnlyFilesystem => {
             FolderError::Refused(format!("cannot use {at}: the disk is read-only"))
         }

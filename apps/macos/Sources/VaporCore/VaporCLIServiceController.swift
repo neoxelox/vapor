@@ -942,6 +942,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       let blocked: UInt64?
       let unreadRules: UInt64?
       let cloudUnreachable: Bool?
+      let refusedFolder: RefusedFolder?
       let decisions: UInt64?
       let decisionsRevision: UInt64?
       let signInRequired: Bool?
@@ -1054,6 +1055,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
           blocked: profile.blocked ?? 0,
           unreadRules: profile.unreadRules,
           cloudIsUnreachable: profile.cloudUnreachable,
+          refusedFolder: profile.refusedFolder,
           firstBlockedFile: blocked.map { BlockedFile(path: $0.path, reason: $0.reason ?? "") },
           decisions: profile.decisions ?? 0,
           decisionsRevision: profile.decisionsRevision ?? 0,
