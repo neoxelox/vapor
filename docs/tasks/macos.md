@@ -59,8 +59,8 @@ is shown to the owner before its pull request merges.
 - [ ] M3-43 (improvement) Ask in the last step of the setup of a profile whether the first sync
       may use much more of this Mac, on by default (owner, 2026-12-28). It changes D75 of
       `docs/specs/2026-12-26-mac-app-redesign.md` and the steps of D9 of
-      `docs/specs/2026-11-21-vapor-init.md`. The core does the work (`core.md` P-334), and `vapor
-      init` gets the same step in the same change. Done when the switch is there, Home says that
+      `docs/specs/2026-11-21-vapor-init.md`. The core does the work (the key `fastFirstSync`), and
+      `vapor init` gets the same step in the same change. Done when the switch is there, Home says that
       the first sync runs at full speed, and a person can end it there. 2026-12-28.
 
 - [ ] M3-44 (improvement) Say what the switch "Sync this folder" in the settings of a profile

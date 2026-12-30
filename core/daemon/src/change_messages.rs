@@ -146,10 +146,12 @@ impl Seen {
                     counting,
                     still_since_ms,
                     still_reason,
+                    full_speed,
                     bytes_left: _,
                     seconds_left: _,
                 } = round;
                 (first, files, done, counting, still_since_ms).hash(&mut progress);
+                full_speed.hash(&mut progress);
                 still_reason.as_deref().map(words).hash(&mut progress);
             }
         }

@@ -108,6 +108,9 @@ pub struct DaemonApp {
     /// the tick thread while the app keeps trait-object access.
     provider: Arc<dyn Provider>,
     throttle_controller: ThrottleController,
+    /// Somebody is at the device, and a first sync at full speed leaves them
+    /// out of the state.
+    user_is_next_to_a_first_sync: bool,
     last_throttle_decision: Option<ThrottleDecision>,
     retry_slowdown_until: Option<SystemTime>,
     recent_refusals: crate::retry::RecentRefusals,
@@ -239,6 +242,7 @@ impl DaemonApp {
             snapshot: StatusSnapshot::default(),
             provider: Arc::from(provider),
             throttle_controller: ThrottleController::with_clock(clock.clone()),
+            user_is_next_to_a_first_sync: false,
             last_throttle_decision: None,
             retry_slowdown_until: None,
             recent_refusals: crate::retry::RecentRefusals::default(),
@@ -399,6 +403,8 @@ impl DaemonApp {
             );
         }
 
+        self.user_is_next_to_a_first_sync =
+            inputs.user_active && self.throttle_controller.first_sync_runs();
         let decision = self.throttle_controller.evaluate(inputs);
         let caps_changed = self
             .last_throttle_decision
@@ -423,6 +429,12 @@ impl DaemonApp {
     /// knows it now; the throttle is gentler on a slow link.
     pub fn set_link_capacity_kbps(&mut self, kbps: Option<u32>) {
         self.throttle_controller.set_link_capacity_kbps(kbps);
+    }
+
+    /// Whether a first sync runs at full speed: a user at the device slows
+    /// nothing down then.
+    pub fn set_first_sync_runs(&mut self, runs: bool) {
+        self.throttle_controller.set_first_sync_runs(runs);
     }
 
     /// How many workers the CPU regulator has taken from each cap.
@@ -502,7 +514,7 @@ impl DaemonApp {
         let paced = self.paced_lanes.as_ref()?;
         let workgate = self.workgate_snapshot();
         let slots = workgate.caps.upload_concurrency;
-        let lane = slots.saturating_mul(workgate.small_transfers_per_slot);
+        let lane = workgate.small_lane(slots);
         Some(LaneWidth {
             width: slots + paced.pace.extra_places(slots).min(lane),
             floor: slots,
@@ -524,9 +536,19 @@ impl DaemonApp {
         self.reconcile_controller.release_ready_deferred_reconciles(
             maps,
             scheduler,
-            self.snapshot.throttle_state,
+            self.pace_of_put_off_scans(),
             now,
         )
+    }
+
+    /// The pace at which the scans start that a burst of changes put off. A
+    /// first sync leaves a user at the device out of the state, but a burst
+    /// next to that user is their own work, and the scan of it waits.
+    pub(crate) fn pace_of_put_off_scans(&self) -> ThrottleState {
+        match self.snapshot.throttle_state {
+            ThrottleState::Idle if self.user_is_next_to_a_first_sync => ThrottleState::Throttled,
+            state => state,
+        }
     }
 
     /// Starts the scan of `root` ([`ReconcileController::try_start`]).
@@ -824,10 +846,22 @@ impl DaemonApp {
             } else {
                 vapor_shared::constants::engine::SMALL_TRANSFERS_PER_SLOT
             };
+        // A raised CPU ceiling (the idle boost, a first sync) widens the
+        // slots and not this lane: with a wider one, a sync of 10,000 small
+        // files took 9 MiB more and no second less. The CPU regulator takes
+        // its share of the lane as it does of the slots.
+        let usual = self.base_throttle_caps().upload_concurrency;
+        let raised = self.unregulated_throttle_caps(now).upload_concurrency;
+        let small_lane_at_most = if raised > usual {
+            (usual * small_transfers_per_slot * throttle_caps.upload_concurrency).div_ceil(raised)
+        } else {
+            usize::MAX
+        };
         {
             let mut workgate = self.lock_workgate();
             workgate.reconfigure(self.snapshot.throttle_state, throttle_caps);
             workgate.set_small_transfers_per_slot(small_transfers_per_slot);
+            workgate.set_small_lane_at_most(small_lane_at_most);
         }
         // The slots of the throttle state, and not those of a slowdown
         // or of the CPU regulator: those narrow the lanes for a time
@@ -856,6 +890,26 @@ mod tests {
     fn daemon_defaults_to_pre_ga_filesystem_stub_provider() {
         let app = DaemonApp::default();
         assert_eq!(app.provider_name(), "filesystem_stub");
+    }
+
+    /// A first sync at full speed runs in the state `Idle` next to a user.
+    /// The scan of what that user's own build changed still waits as long as
+    /// next to any user.
+    #[test]
+    fn a_first_sync_starts_no_scan_early_in_the_build_of_a_user() {
+        let mut app = DaemonApp::default();
+        app.set_first_sync_runs(true);
+        for (user_active, pace) in [
+            (true, ThrottleState::Throttled),
+            (false, ThrottleState::Idle),
+        ] {
+            app.apply_throttle_inputs(ThrottleInputs {
+                user_active,
+                ..ThrottleInputs::default()
+            });
+            assert_eq!(app.snapshot().throttle_state, ThrottleState::Idle);
+            assert_eq!(app.pace_of_put_off_scans(), pace);
+        }
     }
 
     #[test]
@@ -910,6 +964,47 @@ mod tests {
             app.workgate_snapshot().small_transfers_per_slot,
             vapor_shared::constants::engine::SMALL_TRANSFERS_PER_SLOT
         );
+    }
+
+    /// The idle boost and a first sync raise the CPU ceiling, and with it the
+    /// transfer slots. The lane of small transfers next to them stays as it
+    /// is, and over the ceiling it gives up as large a share as the slots.
+    #[test]
+    fn a_raised_cpu_ceiling_widens_the_slots_and_not_the_lane_of_small_transfers() {
+        let mut app = DaemonApp::default();
+        let widths = |app: &DaemonApp| {
+            let gate = app.workgate_snapshot();
+            let slots = gate.caps.upload_concurrency;
+            (slots, gate.small_lane(slots))
+        };
+        let usual = vapor_shared::constants::resource_limits::DEFAULT_CPU_PERCENT;
+        app.apply_throttle_inputs(ThrottleInputs::default());
+        app.apply_resource_cpu_ceiling(usual, SystemTime::now());
+        let (slots, lane) = widths(&app);
+        assert_eq!(
+            lane,
+            slots * vapor_shared::constants::engine::SMALL_TRANSFERS_PER_SLOT
+        );
+        for ceiling in [50, 80, 100] {
+            app.apply_resource_cpu_ceiling(ceiling, SystemTime::now());
+            let (wider, same) = widths(&app);
+            assert!(wider > slots, "{ceiling} %");
+            assert_eq!(same, lane, "{ceiling} %");
+        }
+
+        app.apply_resource_cpu_ceiling(50, SystemTime::now());
+        let (wide, _) = widths(&app);
+        app.apply_throttle_inputs(ThrottleInputs {
+            vapor_cpu_load_percent: 100,
+            ..ThrottleInputs::default()
+        });
+        let (narrow, small) = widths(&app);
+        assert!(narrow < wide, "the regulator takes slots away");
+        assert_eq!(small, (lane * narrow).div_ceil(wide));
+
+        app.apply_throttle_inputs(ThrottleInputs::default());
+        app.apply_resource_cpu_ceiling(usual / 3, SystemTime::now());
+        assert!(widths(&app).1 < lane, "a lower ceiling narrows both");
     }
 
     #[test]

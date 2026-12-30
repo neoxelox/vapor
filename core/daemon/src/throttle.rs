@@ -195,6 +195,9 @@ pub struct ThrottleController {
     /// What the link carries in its slower direction; `None` while
     /// nothing is known about it.
     link_capacity_kbps: Option<u32>,
+    /// A first sync runs at full speed, so a user at the device slows
+    /// nothing down.
+    first_sync_runs: bool,
 }
 
 impl Default for ThrottleController {
@@ -219,7 +222,18 @@ impl ThrottleController {
             standing: None,
             vapor_cpu_ceiling_exceeded: None,
             link_capacity_kbps: None,
+            first_sync_runs: false,
         }
+    }
+
+    /// Whether a first sync runs at full speed. Everything but the user at
+    /// the device slows it down as any other sync.
+    pub fn set_first_sync_runs(&mut self, runs: bool) {
+        self.first_sync_runs = runs;
+    }
+
+    pub fn first_sync_runs(&self) -> bool {
+        self.first_sync_runs
     }
 
     /// The capacity of the link in its slower direction, from the
@@ -433,7 +447,7 @@ impl ThrottleController {
     }
 
     fn user_activity_candidate(&self, inputs: ThrottleInputs) -> Option<ThrottleCandidate> {
-        inputs.user_active.then_some(ThrottleCandidate {
+        (inputs.user_active && !self.first_sync_runs).then_some(ThrottleCandidate {
             state: ThrottleState::Throttled,
             cause: ThrottleCause::UserActivity,
             priority: 70,
@@ -496,6 +510,10 @@ impl ThrottleController {
             Tense::Past => ("was", "carried"),
         };
         match cause {
+            ThrottleCause::IdleReady if self.first_sync_runs => match tense {
+                Tense::Present => "the first sync runs at full speed".to_string(),
+                Tense::Past => "the first sync ran at full speed".to_string(),
+            },
             ThrottleCause::IdleReady => match tense {
                 Tense::Present => "idle, plugged in, and cool".to_string(),
                 Tense::Past => "the device was idle, plugged in, and cool".to_string(),
@@ -568,6 +586,64 @@ fn other_cpu_percent(inputs: ThrottleInputs) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_first_sync_at_full_speed_is_slowed_by_everything_but_the_user() {
+        let typing = ThrottleInputs {
+            user_active: true,
+            ..ThrottleInputs::default()
+        };
+        let mut controller = ThrottleController::default();
+        let before = controller.evaluate(typing);
+        assert_eq!(before.cause, ThrottleCause::UserActivity);
+        let judged = |change: fn(&mut ThrottleInputs)| {
+            let mut controller = ThrottleController::default();
+            controller.set_first_sync_runs(true);
+            let mut inputs = typing;
+            change(&mut inputs);
+            let decision = controller.evaluate(inputs);
+            (decision.state, decision.cause, decision.reason)
+        };
+        let (state, _, reason) = judged(|_| {});
+        assert_eq!(state, ThrottleState::Idle);
+        assert_eq!(reason, "the first sync runs at full speed");
+        let slowed: [(fn(&mut ThrottleInputs), _, _); 6] = [
+            (
+                |i| i.on_battery = true,
+                ThrottleState::Light,
+                ThrottleCause::OnBattery,
+            ),
+            (
+                |i| i.low_power_mode = true,
+                ThrottleState::Throttled,
+                ThrottleCause::LowPowerMode,
+            ),
+            (
+                |i| i.thermal_pressure = ThermalPressure::Serious,
+                ThrottleState::Throttled,
+                ThrottleCause::ThermalPressure,
+            ),
+            (
+                |i| i.thermal_pressure = ThermalPressure::Critical,
+                ThrottleState::Suspended,
+                ThrottleCause::ThermalPressure,
+            ),
+            (
+                |i| i.system_cpu_load_percent = 70,
+                ThrottleState::Throttled,
+                ThrottleCause::SystemCpuLoad,
+            ),
+            (
+                |i| i.network_error_rate_percent = 50,
+                ThrottleState::Throttled,
+                ThrottleCause::NetworkErrors,
+            ),
+        ];
+        for (change, state, cause) in slowed {
+            let judged = judged(change);
+            assert_eq!((judged.0, judged.1), (state, cause), "{}", judged.2);
+        }
+    }
 
     #[test]
     fn controller_samples_on_one_second_cadence() {

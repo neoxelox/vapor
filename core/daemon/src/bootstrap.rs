@@ -255,6 +255,7 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
         )),
     );
     runtime.keep_awake_for_files(Arc::new(vapor_platform::NativeKeepAwake), config.keep_awake);
+    runtime.run_first_syncs_fast(config.fast_first_sync);
     match &inputs_source {
         ThrottleInputsSource::Static => {
             runtime.set_idle_notifier(Arc::new(vapor_platform::ManualIdleNotifier::new(
@@ -270,6 +271,13 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
             runtime.set_idle_notifier(Arc::new(crate::metrics::FileIdleNotifier::new(
                 path.clone(),
             )));
+            // A link speed in the file is what the link carries: a cloud
+            // folder on a disk would measure the disk.
+            let link = crate::metrics::ThrottleInputsFile::read(path)
+                .and_then(|document| document.inputs.link_speed_kbps);
+            if let Some(kbps) = link {
+                runtime.pin_link_capacity_kbps(kbps);
+            }
         }
         ThrottleInputsSource::Host => {}
     }

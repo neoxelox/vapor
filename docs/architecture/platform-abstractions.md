@@ -306,7 +306,8 @@ typing on the machine.
 `FileMetricsSampler` and `FileIdleNotifier`, which re-read a JSON
 document (`{"inputs": <ThrottleInputs>, "idle_seconds": N}`) on every
 sample and fall back to the static defaults while the file is missing
-or half-written; the soak driver uses it to walk the daemon through
+or half-written. A `link_speed_kbps` that is there at the start pins the
+link capacity; the soak driver uses it to walk the daemon through
 every throttle state.
 
 ### `IdleNotifier`

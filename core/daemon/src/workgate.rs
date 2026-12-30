@@ -77,9 +77,21 @@ pub struct WorkgateSnapshot {
     /// The places in the lane of small work of each stage for each
     /// place of the stage; 0 with no lanes.
     pub small_transfers_per_slot: usize,
+    /// The most places that such a lane has ([`Self::small_lane`]).
+    pub small_lane_at_most: usize,
 }
 
 impl WorkgateSnapshot {
+    /// The places in the lane of small work next to `slots` places of a
+    /// stage.
+    pub fn small_lane(&self, slots: usize) -> usize {
+        small_lane(
+            slots,
+            self.small_transfers_per_slot,
+            self.small_lane_at_most,
+        )
+    }
+
     pub fn available_planner_workers(&self) -> usize {
         self.caps
             .planner_workers
@@ -111,11 +123,13 @@ impl WorkgateSnapshot {
     }
 
     pub fn available_small_probes(&self) -> usize {
-        self.caps
-            .planner_workers
-            .saturating_mul(self.small_transfers_per_slot)
+        self.small_lane(self.caps.planner_workers)
             .saturating_sub(self.active_small_probes)
     }
+}
+
+fn small_lane(slots: usize, per_slot: usize, at_most: usize) -> usize {
+    slots.saturating_mul(per_slot).min(at_most)
 }
 
 #[derive(Debug)]
@@ -133,6 +147,7 @@ pub struct ThrottleWorkgate {
     active_small_probes: usize,
     active_small_hashes: usize,
     small_transfers_per_slot: usize,
+    small_lane_at_most: usize,
     next_permit_id: u64,
     active_permits: BTreeMap<u64, ActivePermit>,
 }
@@ -153,6 +168,7 @@ impl ThrottleWorkgate {
             active_small_probes: 0,
             active_small_hashes: 0,
             small_transfers_per_slot: 0,
+            small_lane_at_most: usize::MAX,
             next_permit_id: 1,
             active_permits: BTreeMap::new(),
         }
@@ -168,6 +184,12 @@ impl ThrottleWorkgate {
     /// any other.
     pub fn set_small_transfers_per_slot(&mut self, per_slot: usize) {
         self.small_transfers_per_slot = per_slot;
+    }
+
+    /// No lane of small work gets wider than this, however many places its
+    /// stage has.
+    pub fn set_small_lane_at_most(&mut self, places: usize) {
+        self.small_lane_at_most = places;
     }
 
     pub fn reconfigure(&mut self, throttle_state: ThrottleState, caps: ThrottleCaps) {
@@ -190,6 +212,7 @@ impl ThrottleWorkgate {
             active_small_probes: self.active_small_probes,
             active_small_hashes: self.active_small_hashes,
             small_transfers_per_slot: self.small_transfers_per_slot,
+            small_lane_at_most: self.small_lane_at_most,
         }
     }
 
@@ -400,7 +423,8 @@ impl ThrottleWorkgate {
         active: usize,
         slots: usize,
     ) -> Result<(), WorkPermitDenied> {
-        if active >= slots.saturating_mul(self.small_transfers_per_slot) {
+        let (per_slot, at_most) = (self.small_transfers_per_slot, self.small_lane_at_most);
+        if active >= small_lane(slots, per_slot, at_most) {
             return Err(self.denied(class, WorkPermitDeniedReason::SmallTransferLaneFull));
         }
         Ok(())

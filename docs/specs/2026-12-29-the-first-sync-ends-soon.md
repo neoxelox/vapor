@@ -1,8 +1,8 @@
 # The first sync ends soon
 
-Status: the device stays awake (D1 to D8) is built in the daemon and the CLI.
-The switch in the app, the speed, and the question of the setup are open:
-`docs/tasks/core.md` P-334 and `docs/tasks/macos.md` M3-43.
+Status: the device stays awake (D1 to D8) and the speed (D9 to D14) are built
+in the daemon and the CLI. The switches in the app and the question of the
+setup are open: `docs/tasks/macos.md` M3-43.
 
 ## Goal
 
@@ -50,6 +50,12 @@ The owner answered two questions of the coordinator with "ok" (owner,
 | D6 | One key for the device and not for each profile, `keepAwake`, `true` by default. A running daemon applies a change (coordinator, 2026-12-29). |
 | D7 | `vapor status` says when the device stays awake (`keepsAwake`), so a person who asks why the Mac does not sleep finds the answer in Vapor too (coordinator, 2026-12-29). |
 | D8 | After a sleep that comes anyway, the sync goes on at the wake as before (coordinator, 2026-12-29). |
+| D9 | A first sync gets the CPU and the bandwidth of the idle boost, at once and with no idle time. A user at the device no longer slows it down. The memory ceiling stays (coordinator, 2026-12-29). |
+| D10 | The load of other programs still slows it down, as heat, the battery, and Low Power Mode do. A person who compiles gets the processor (coordinator, 2026-12-29). |
+| D11 | The speed ends when the first scan ended and each file that it found had its turn. One turn is one upload that ended, also when a program changed the file during it. A file that comes later is a change as any other (coordinator, 2026-12-29; what one turn is: worker of the stage). |
+| D12 | With nothing that moves for 3 minutes the usual limits hold, and the first file that moves brings the speed back (coordinator, 2026-12-29). |
+| D13 | One key for the device, `fastFirstSync`, `true` by default. The setup writes it, and a running daemon applies a change (coordinator, 2026-12-29). |
+| D14 | Another folder, and an answer about a root, begin a first sync again, at full speed (coordinator, 2026-12-29). |
 
 ## Limits
 
@@ -72,3 +78,18 @@ The owner answered two questions of the coordinator with "ok" (owner,
   files that move count.
 - Linux and Windows cannot hold off the sleep yet (`docs/tasks/core.md` P-359
   and P-360). The status says `false` there.
+- After such an update that first sync gets no full speed either: with files in
+  the index it counts as over.
+- The reads and writes of the disk have no ceiling of their own. With a cloud
+  folder on a disk, the link that Vapor measures is that disk. A person at the
+  device can notice a first sync there. `fastFirstSync` off ends it.
+- The files of a local folder that Vapor could not read during the first scan
+  come at the usual pace, and so do the ones in a folder with an ignore file
+  that it could not read. A cloud folder that it could not list keeps the
+  speed, with three exceptions: the daemon starts again before a scan could
+  list it, all other files are done before, or a scan of a folder above it
+  finds its files first.
+- A first scan that can never end, because the cloud always refuses the list of
+  the cloud folder itself, keeps the speed on while other files move.
+- A system clock that is set back while a first sync goes on lets the files of
+  that time count for the first sync too.
