@@ -39691,6 +39691,238 @@ mod tests {
         }
     }
 
+    /// A device with a branch `old` that `HEAD` names, on both sides.
+    fn on_the_branch(old: &str) -> BidirectionalFixture {
+        use crate::repository_work::tests::id;
+        let mut fixture = BidirectionalFixture::new();
+        fixture.converge(10);
+        let git = fixture.watch_root.join("app/.git");
+        let there = fixture.cloud_root.join("app/.git");
+        let branch = git.join("refs/heads").join(old);
+        let objects = git.join("objects/aa");
+        for folder in [objects.as_path(), branch.parent().expect("a folder")] {
+            std::fs::create_dir_all(folder).expect("folder");
+        }
+        crate::git_objects::for_tests::write_commit(&git, &id('a'), &[]);
+        for object in files_and_folders_in(&git.join("objects/aa")) {
+            fixture.record_local_event(&object, FsEventKind::Created, fixture.now_ms);
+        }
+        let commit = format!("{}\n", id('a'));
+        fixture.write_local(&format!("app/.git/refs/heads/{old}"), commit.as_bytes());
+        let head = format!("ref: refs/heads/{old}\n");
+        fixture.write_local("app/.git/HEAD", head.as_bytes());
+        assert!(fixture.tick_until(1_000, |_| there.join("HEAD").is_file()));
+        (0..60).for_each(|_| drop(fixture.tick(1_000)));
+        fixture
+    }
+
+    /// Somebody renames the branch `old` to `new` in the cloud: another device of Vapor, or
+    /// another program, whose files have no tag. The cloud tells of the removal (0), the new
+    /// branch (1), and the `HEAD` (2) in this order. With a pause after each it tells of the
+    /// removed folder too.
+    fn renamed_in_the_cloud(
+        fixture: &mut BidirectionalFixture,
+        (old, new): (&str, &str),
+        order: [u8; 3],
+        (pause_ms, is_of_vapor): (u64, bool),
+    ) {
+        use crate::repository_work::tests::id;
+        let there = fixture.cloud_root.join("app/.git");
+        let heads = there.join("refs/heads");
+        std::fs::remove_file(heads.join(old)).expect("the old branch goes");
+        let old_folder = old.split_once('/').map(|(folder, _)| heads.join(folder));
+        if let Some(folder) = &old_folder {
+            // Where a volume keeps no tag, a file with the one of the branch is still in it.
+            std::fs::remove_dir_all(folder).expect("and its folder");
+        }
+        let (branch, head) = (heads.join(new), there.join("HEAD"));
+        std::fs::create_dir_all(branch.parent().expect("a folder")).expect("folder");
+        std::fs::write(&branch, format!("{}\n", id('a'))).expect("the new one");
+        std::fs::write(&head, format!("ref: refs/heads/{new}\n")).expect("HEAD");
+        let caps = vapor_platform::NativeFilesystemCapabilities::for_current_host();
+        let tags = vapor_providers::tags::OpIdTagStore::new(Arc::new(caps));
+        for file in [&branch, &head].into_iter().filter(|_| is_of_vapor) {
+            tags.write_op_id(file, "desktop-p01020304-op7-a0-t1")
+                .expect("tag");
+        }
+        for what in order {
+            let at = timestamp_ms(fixture.now_ms);
+            match what {
+                0 => {
+                    fixture.feed.emit_removed(heads.join(old), at);
+                    if let Some(folder) = old_folder.as_ref().filter(|_| pause_ms > 0) {
+                        fixture.feed.emit_removed(folder.clone(), at);
+                    }
+                }
+                1 => fixture.feed.emit_created(branch.clone(), at),
+                _ => fixture.feed.emit_modified(head.clone(), at),
+            }
+            if pause_ms > 0 {
+                fixture.tick(pause_ms);
+            }
+        }
+    }
+
+    /// The new name of a branch can need the place of the old one, also with other capitals. The
+    /// branch waits for the removal, `HEAD` for the branch, and the removal for none of them.
+    #[test]
+    fn a_branch_that_was_renamed_in_the_cloud_comes_in_each_order() {
+        let orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for names in [
+            ("one", "two"),
+            ("foo", "foo/bar"),
+            ("foo/bar", "foo"),
+            ("Foo", "foo/bar"),
+            ("Foo/bar", "foo"),
+            ("Foo/bar", "foo/bar"),
+        ] {
+            for (number, order) in orders.into_iter().enumerate() {
+                // Each way with half of the orders. All of them together take four times as long.
+                let how = match number % 2 {
+                    0 => [(0, true), (3_000, false)],
+                    _ => [(0, false), (3_000, true)],
+                };
+                for how in how {
+                    let mut fixture = on_the_branch(names.0);
+                    renamed_in_the_cloud(&mut fixture, names, order, how);
+                    let git = fixture.watch_root.join("app/.git");
+                    let what = format!("{names:?} {order:?} {how:?}");
+                    let is_at_rest = |fixture: &BidirectionalFixture| {
+                        let depth = fixture.runtime.state_db().queue_depth().expect("depth");
+                        depth == 0 && fixture.runtime.staged_executor.repositories.is_idle()
+                    };
+                    // The word of the cloud takes some seconds to the queue.
+                    for second in 0..90 {
+                        if second > 15 && is_at_rest(&fixture) {
+                            break;
+                        }
+                        fixture.tick(1_000);
+                        fixture.runtime.wait_for_the_workers();
+                        // The place of the old one has to be free before the new one comes.
+                        let head = std::fs::read_to_string(git.join("HEAD")).expect("HEAD");
+                        let branch = head.trim().trim_start_matches("ref: ");
+                        let is_whole = git.join(branch).is_file();
+                        assert!(is_whole || names.0 != "one", "{what}: {branch}");
+                    }
+                    let rows = fixture.runtime.state_db().list_queue_intents(8);
+                    assert_eq!(rows.expect("the queue"), [], "{what}");
+                    let head = std::fs::read_to_string(git.join("HEAD")).expect("HEAD");
+                    assert_eq!(head, format!("ref: refs/heads/{}\n", names.1), "{what}");
+                    let here = files_and_folders_in(&git.join("refs/heads"));
+                    // Where a volume keeps no tag, Vapor writes it into a file next to the one here.
+                    let is_a_tag = |path: &Path| {
+                        let side_file = constants::provider::OP_ID_SIDE_FILE_SUFFIX;
+                        path.to_string_lossy().ends_with(side_file)
+                    };
+                    let here: Vec<_> = (here.iter())
+                        .filter(|path| path.is_file() && !is_a_tag(path))
+                        .collect();
+                    let branch = git.join("refs/heads").join(names.1);
+                    assert_eq!(here, [&branch], "{what}");
+                }
+            }
+        }
+    }
+
+    /// Each run of the worker for an old copy fails. After half an hour all that waits says where
+    /// to look, and when the cause goes, all of it lands.
+    #[test]
+    fn a_repository_that_waits_for_the_user_says_where_to_look() {
+        let mut fixture = on_the_branch("foo/bar");
+        fixture.runtime.staged_executor.repositories.always_fails = true;
+        let git = fixture.watch_root.join("app/.git");
+        let names = ("foo/bar", "foo");
+        renamed_in_the_cloud(&mut fixture, names, [0, 1, 2], (0, false));
+        for _ in 0..360 {
+            fixture.tick(5_000);
+            fixture.runtime.wait_for_the_workers();
+        }
+        let prefix = constants::engine::REPOSITORY_BLOCKED_PREFIX;
+        let rows = fixture.runtime.state_db().list_queue_intents(8);
+        let rows = rows.expect("the queue");
+        assert!(!rows.is_empty());
+        for row in rows {
+            let why = row.last_error.unwrap_or_default().replace('\\', "/");
+            assert_eq!(why, format!("{prefix}app/.git"), "{}", row.path.display());
+        }
+
+        fixture.runtime.staged_executor.repositories.always_fails = false;
+        for _ in 0..60 {
+            fixture.tick(5_000);
+            fixture.runtime.wait_for_the_workers();
+        }
+        assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
+        let head = std::fs::read_to_string(git.join("HEAD")).expect("HEAD");
+        assert_eq!(head, "ref: refs/heads/foo\n");
+        assert!(git.join("refs/heads/foo").is_file());
+    }
+
+    /// Outside of a git repository a folder here and a file of the cloud whose names differ in
+    /// their capitals are two entries. The folder keeps its name, and the file gets one of its
+    /// own.
+    #[test]
+    fn an_ordinary_folder_gives_no_place_to_a_file_in_other_capitals() {
+        // The feed asks for a scan when a folder here has the name. A download can also be in
+        // the queue before the folder comes.
+        for (is_empty, is_queued) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut fixture = BidirectionalFixture::new();
+            if !crate::name_collision::folds_case_at(&fixture.watch_root) {
+                return;
+            }
+            fixture.converge(10);
+            std::fs::create_dir_all(fixture.watch_root.join("Foo")).expect("folder");
+            let there = fixture.cloud_root.join("Foo/bar.txt");
+            if !is_empty {
+                fixture.write_local("Foo/bar.txt", b"a text");
+                assert!(fixture.tick_until(1_000, |_| there.is_file()));
+                (0..30).for_each(|_| drop(fixture.tick(1_000)));
+                std::fs::remove_dir_all(fixture.cloud_root.join("Foo")).expect("it goes");
+            }
+            let file = fixture.cloud_root.join("foo");
+            std::fs::write(&file, "a longer text than the other one").expect("the file");
+            let at = timestamp_ms(fixture.now_ms);
+            if is_queued {
+                let here = |name: &str| fixture.watch_root.join(name);
+                let mut intents = vec![(here("foo"), PendingIntentKind::Download, at)];
+                if !is_empty {
+                    intents.push((
+                        here("Foo/bar.txt"),
+                        PendingIntentKind::ApplyRemoteDelete,
+                        at,
+                    ));
+                }
+                (fixture.runtime.state_db)
+                    .enqueue_intents_coalesced(&intents, crate::safeguards::IntentSource::Fresh)
+                    .expect("queued");
+            } else {
+                fixture.feed.emit_created(file, at);
+                if !is_empty {
+                    fixture.feed.emit_removed(there, at);
+                }
+            }
+            for _ in 0..120 {
+                fixture.tick(1_000);
+                fixture.runtime.wait_for_the_workers();
+            }
+            let names = std::fs::read_dir(&fixture.watch_root).expect("the folder");
+            let names = names.map(|name| name.expect("one").file_name());
+            let names: Vec<_> = names
+                .map(|name| name.to_string_lossy().into_owned())
+                .collect();
+            let marker = constants::conflict::COPY_MARKER;
+            let has_a_copy = names.iter().any(|name| name.contains(marker));
+            let what = format!("empty: {is_empty}, queued: {is_queued}: {names:?}");
+            assert!(has_a_copy && !names.contains(&"foo".to_string()), "{what}");
+        }
+    }
+
     fn files_and_folders_in(folder: &Path) -> Vec<PathBuf> {
         let mut found = Vec::new();
         for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {

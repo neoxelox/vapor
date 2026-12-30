@@ -62,6 +62,10 @@ struct Repository {
     /// The refs in `kept` that have another commit in the cloud: they get another name.
     taken: BTreeSet<PathBuf>,
     failure: Option<String>,
+    /// Since when no run comes further.
+    fails_since: Option<SystemTime>,
+    /// Its runs fail for so long that the user has to look at it.
+    is_shown: bool,
 }
 
 enum Done {
@@ -85,6 +89,9 @@ pub(crate) struct Repositories {
     stops: Arc<Stops>,
     /// Those whose files go one by one, and until when.
     file_by_file: BTreeMap<PathBuf, SystemTime>,
+    /// Each look at a repository fails.
+    #[cfg(test)]
+    pub(crate) always_fails: bool,
     #[cfg(test)]
     decides_over_devices: bool,
 }
@@ -229,9 +236,14 @@ impl Repositories {
         self.by_git.is_empty() && self.run.is_none() && self.refs_to_ask.is_empty()
     }
 
-    /// Until when the file at `path` waits, when it belongs to a state that waits. The refs that
-    /// keep the commits of the other side stay on this device until they are needed.
-    pub(crate) fn hold(&self, path: &Path, now: SystemTime) -> Option<SystemTime> {
+    /// Until when the file at `path` waits, when it belongs to a state that waits, and the
+    /// repository, when the user has to look at it. The refs that keep the commits of the other
+    /// side stay on this device until they are needed.
+    pub(crate) fn hold(
+        &self,
+        path: &Path,
+        now: SystemTime,
+    ) -> Option<(SystemTime, Option<PathBuf>)> {
         if self.by_git.is_empty() {
             return None;
         }
@@ -242,7 +254,8 @@ impl Repositories {
             names.is_some_and(|names| name.starts_with(&format!("refs/remotes/{}/", names.there)))
         };
         let is_held = is_state(&name) || !repository.held.is_clear && is_of_the_other();
-        is_held.then(|| now + Duration::from_secs(repository::LOOKS_AFTER_A_CHANGE_SECONDS))
+        let soon = Duration::from_secs(repository::LOOKS_AFTER_A_CHANGE_SECONDS);
+        is_held.then(|| (now + soon, repository.is_shown.then_some(git)))
     }
 
     #[cfg(test)]
@@ -538,7 +551,11 @@ impl Repositories {
         };
         let decided = repository.held.names.clone();
         let decided = decided.filter(|_| repository.held.is_clear);
+        #[cfg(test)]
+        let always_fails = self.always_fails;
         let call = ProviderCall::start(around.mode, "repository", move || match decided {
+            #[cfg(test)]
+            _ if always_fails => Done::Looked(Err(Failure::Disk(std::io::ErrorKind::Other.into()))),
             Some(names) => Done::Settled(work.settle(None, &names, &waited)),
             None => Done::Looked(work.look(&waited)),
         });
@@ -558,9 +575,11 @@ impl Repositories {
         let Some(repository) = self.by_git.get_mut(git) else {
             return Ok(None);
         };
+        let mut is_away = false;
         let failure = match done {
             Err(panic) => panic,
             Ok(Done::Looked(Err(failure)) | Done::Settled(Err(failure))) => {
+                is_away = matches!(&failure, Failure::Cloud(error) if gives_no_answer(&error.kind));
                 let passes_soon = match &failure {
                     Failure::Busy | Failure::Changed => true,
                     // A file of the state is still being written in the cloud.
@@ -582,6 +601,7 @@ impl Repositories {
                 return Ok(Some(Event::Gone(git.to_path_buf())));
             }
             Ok(Done::Looked(Ok(Look::GoesFileByFile))) => {
+                repository.comes_further();
                 let since = *repository.is_for_the_files.get_or_insert(now);
                 let waited = now.duration_since(since).unwrap_or_default();
                 if waited < Duration::from_secs(repository::LOOKS_AGAIN_SECONDS) {
@@ -594,12 +614,17 @@ impl Repositories {
             }
             Ok(Done::Looked(Ok(look))) => {
                 repository.failure = None;
+                // After a clear look the next run can still fail each time.
+                if !matches!(look, Look::IsClear(_)) {
+                    repository.comes_further();
+                }
                 repository.is_for_the_files = None;
                 repository.looked(state_db, look, now)?;
                 return Ok(None);
             }
             Ok(Done::Settled(Ok(Step::Keeps(kept)))) => {
                 repository.failure = None;
+                repository.comes_further();
                 repository.due = repository.due.min(soon);
                 repository.sends(state_db, &kept, now)?;
                 repository.needed.clone_from(&kept);
@@ -621,6 +646,14 @@ impl Repositories {
             );
         }
         repository.failure = Some(failure);
+        if is_away {
+            // It passes by itself, and no file of the profile syncs then.
+            repository.comes_further();
+            return Ok(None);
+        }
+        let since = *repository.fails_since.get_or_insert(now);
+        let failed = now.duration_since(since).unwrap_or_default();
+        repository.is_shown = failed >= Duration::from_secs(repository::SHOWN_AFTER_SECONDS);
         Ok(None)
     }
 
@@ -708,7 +741,9 @@ impl Repositories {
                 &|part| part > crate::repository_order::Part::OfAPack,
                 &mut |row, _| {
                     let reason = constants::engine::REPOSITORY_ORDER_WAIT_REASON;
-                    let is_of_this = row.waits_for.as_deref() == Some(reason);
+                    let blocked = constants::engine::REPOSITORY_BLOCKED_PREFIX;
+                    let is_of_this = (row.waits_for.as_deref())
+                        .is_some_and(|why| why == reason || why.starts_with(blocked));
                     if row.is_pending && row.available_at > now && is_of_this {
                         waiting.push(row.id);
                     }
@@ -744,6 +779,18 @@ fn synced(state_db: &DurableStateDb, git: &Path) -> Result<BTreeMap<String, Stri
         found.into_iter().for_each(&mut add);
     }
     Ok(synced)
+}
+
+/// Whether a failed call is one of a cloud that is away for now.
+fn gives_no_answer(kind: &ProviderErrorKind) -> bool {
+    matches!(
+        kind,
+        ProviderErrorKind::Transient
+            | ProviderErrorKind::RateLimited { .. }
+            | ProviderErrorKind::Authentication
+            | ProviderErrorKind::StoreUnavailable
+            | ProviderErrorKind::CloudRootUnavailable
+    )
 }
 
 /// How long to wait before the next look for something that is away since `since`.
@@ -794,7 +841,14 @@ impl Repository {
             is_for_the_files: None,
             taken: BTreeSet::new(),
             failure: None,
+            fails_since: None,
+            is_shown: false,
         }
+    }
+
+    fn comes_further(&mut self) {
+        self.fails_since = None;
+        self.is_shown = false;
     }
 
     /// Whether the cloud took the refs that keep commits under none of their names. Then the
@@ -1072,6 +1126,76 @@ mod tests {
             assert!(event.expect("the answer").is_none());
             let due = device.repositories.by_git[&git].due;
             assert_eq!(due, device.now + Duration::from_secs(seconds), "{what}");
+        }
+    }
+
+    /// Each run of the worker fails. The repository stays as it is, and after some minutes the
+    /// user hears where to look. When the cause goes, the wait ends as ever.
+    #[test]
+    fn a_worker_that_fails_for_long_says_where() {
+        let mut device = Device::new();
+        let git = device.fixture.git();
+        let path = git.join("logs/HEAD");
+        device.repositories.always_fails = true;
+        let start = device.now;
+        let begun = (device.repositories).begin(&mut device.state_db, &path, start);
+        assert!(begun.expect("begin"));
+        let limit = Duration::from_secs(repository::SHOWN_AFTER_SECONDS);
+        for _ in 0..400 {
+            assert!(device.tick().is_none());
+            let (_, place) = device
+                .repositories
+                .hold(&path, device.now)
+                .expect("it waits");
+            let waited = device.now.duration_since(start).expect("later");
+            // The runs are a minute apart.
+            if waited < limit || waited > limit + Duration::from_secs(65) {
+                let shown = (waited > limit).then_some(&git);
+                assert_eq!(place.as_ref(), shown, "{waited:?}");
+            }
+        }
+        device.repositories.always_fails = false;
+        assert!(device.next_event_with_its_refs().is_some(), "it ends");
+        assert!(device.repositories.hold(&path, device.now).is_none());
+    }
+
+    #[test]
+    fn a_cloud_with_no_answer_is_nothing_that_the_user_repairs() {
+        for (kind, is_shown) in [
+            (ProviderErrorKind::Transient, false),
+            (ProviderErrorKind::Authentication, false),
+            (ProviderErrorKind::Permanent, true),
+        ] {
+            let mut device = Device::new();
+            let git = device.fixture.git();
+            let path = git.join("logs/HEAD");
+            let begun = (device.repositories).begin(&mut device.state_db, &path, device.now);
+            assert!(begun.expect("begin"));
+            // It can wait for a large pack for hours, and one failure says nothing then.
+            for (run, is_shown) in [(1, false), (2, is_shown)] {
+                device.now += Duration::from_secs(repository::SHOWN_AFTER_SECONDS);
+                let error = vapor_providers::ProviderError::new(kind, "no");
+                let around = Around {
+                    local_root: &device.fixture.temp.path().join("local"),
+                    provider: &device.fixture.provider,
+                    mode: &ProviderCallMode::Inline,
+                    algorithm: device.fixture.provider.content_hash_algorithm(),
+                    device_id: "laptop",
+                    trash: None,
+                    is_ignored: &|_| Some(false),
+                    may_work: true,
+                    now: device.now,
+                };
+                let done = Ok(Done::Looked(Err(Failure::Cloud(error))));
+                let event =
+                    (device.repositories).harvest(&mut device.state_db, &around, &git, done);
+                assert!(event.expect("the answer").is_none());
+                let (_, place) = device
+                    .repositories
+                    .hold(&path, device.now)
+                    .expect("it waits");
+                assert_eq!(place.is_some(), is_shown, "{kind:?}, run {run}");
+            }
         }
     }
 

@@ -8291,9 +8291,10 @@ pub(crate) const ADMISSION_WAITS: [&str; 4] = [
 /// wait of a download for the move of its folder, the waits for a
 /// folder that is not at its path in the cloud, the wait for the
 /// ignore rules of a folder, the wait of a scan for its turn, the wait for
-/// the other files of a git repository or for the older version of a file, and the
-/// wait until git is done there.
-const SELF_ENDING_WAIT_REASONS: [&str; 14] = [
+/// the other files of a git repository or for the older version of a file, the wait of a
+/// download for the folder that has its name, and the wait until git is done there.
+const SELF_ENDING_WAIT_REASONS: [&str; 15] = [
+    constants::engine::FOLDER_HAS_THE_NAME_WAIT_REASON,
     constants::conflict::OLDER_VERSION_WAIT_REASON,
     constants::engine::CLOUD_ROOT_WAIT_REASON,
     constants::engine::CLOUD_REMOVAL_WAIT_REASON,

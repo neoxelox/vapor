@@ -370,7 +370,8 @@ impl MoveHints {
     /// Whether a queued download could be the new name of the synced
     /// file at `except`, of `size_bytes`: a download to a name with no
     /// file and no index row here, of that size or of a size that is
-    /// not known.
+    /// not known. In a git repository one whose name a folder has here,
+    /// also in other capitals, waits until that folder is gone.
     fn download_could_be_a_move(
         &mut self,
         state_db: &DurableStateDb,
@@ -386,6 +387,7 @@ impl MoveHints {
                     .into_iter()
                     .filter(|path| {
                         !crate::name_collision::exactly_present(path)
+                            && !(crate::repository_order::is_of_a_repository(path) && path.is_dir())
                             && state_db.sync_index(path).ok().flatten().is_none()
                     })
                     .collect()
@@ -2488,6 +2490,15 @@ impl StagedExecutor {
                     return Ok(None);
                 }
                 if self.waits_for_its_repository(state_db, env, &intent, now, report)? {
+                    app.release_work(permit);
+                    return Ok(None);
+                }
+                if intent.kind == PendingIntentKind::Download
+                    && let crate::name_collision::LocalSpelling::Other(stored) =
+                        path_here.spelling()
+                    && self
+                        .waits_for_a_folder_with_its_name(state_db, &intent, stored, now, report)?
+                {
                     app.release_work(permit);
                     return Ok(None);
                 }
@@ -4782,10 +4793,21 @@ impl StagedExecutor {
                             app, state_db, env, intent, settled, now, now_inst, report,
                         );
                     }
-                    if let Some(existing) =
-                        stored.filter(|stored| stored.file_name() != plan.local_path.file_name())
+                    // git leaves the empty folder of a removed branch behind, and the landing
+                    // removes it, as it does with the same capitals.
+                    if let Some(existing) = stored
+                        .filter(|stored| stored.file_name() != plan.local_path.file_name())
+                        .filter(|stored| {
+                            !crate::repository_order::is_of_a_repository(stored)
+                                || !is_empty_folder(stored)
+                        })
                     {
                         discard_staged_payload(env.local_root, &plan);
+                        if self.waits_for_a_folder_with_its_name(
+                            state_db, &intent, &existing, now, report,
+                        )? {
+                            return Ok(None);
+                        }
                         // The walk over the folder has both listings and
                         // settles it: one file under two spellings, or
                         // two cloud objects this filesystem cannot hold.
@@ -6398,7 +6420,9 @@ impl StagedExecutor {
                 written: &written,
                 shown: &|path| shown_in_root(env, path),
                 waits_apart: &|other, path| match intent.kind {
-                    PendingIntentKind::Download => self.git_waits.holds_apart(other, path),
+                    PendingIntentKind::Download | PendingIntentKind::ApplyRemoteDelete => {
+                        self.git_waits.holds_apart(other, path)
+                    }
                     // The repository waits for this ref, and its other files wait with it.
                     _ => {
                         self.repositories.keeps_a_commit_at(path)
@@ -6794,15 +6818,53 @@ impl StagedExecutor {
         if env.sync_mode != vapor_shared::SyncMode::TwoWay {
             return Ok(false);
         }
-        let Some(until) = self.repositories.hold(&intent.path, now) else {
+        let Some((until, place)) = self.repositories.hold(&intent.path, now) else {
             return Ok(false);
         };
-        let reason = constants::engine::REPOSITORY_ORDER_WAIT_REASON;
+        let order = constants::engine::REPOSITORY_ORDER_WAIT_REASON;
+        let blocked = constants::engine::REPOSITORY_BLOCKED_PREFIX;
+        let reason = match place {
+            Some(place) => format!("{blocked}{}", shown_in_root(env, &place)),
+            None => order.to_string(),
+        };
         // A row that came to the queue since. One that waited goes back again and again.
-        if intent.last_error.as_deref() != Some(reason) {
+        let did_wait = (intent.last_error.as_deref())
+            .is_some_and(|last| last == order || last.starts_with(blocked));
+        if !did_wait {
             self.repositories.changed(&intent.path, now);
         }
-        state_db.requeue_leased(intent.id, until, Some(reason))?;
+        state_db.requeue_leased(intent.id, until, Some(&reason))?;
+        report.retried += 1;
+        Ok(true)
+    }
+
+    /// Whether the download `intent` of a git repository waits because `stored`, a folder here,
+    /// has its name in other capitals, and the cloud removes what is in it. The cloud put a
+    /// branch in place of that folder, so it has room once the removals are done. A folder in
+    /// which nothing is removed is another entry of the cloud, and the walk of its folder
+    /// decides.
+    fn waits_for_a_folder_with_its_name(
+        &mut self,
+        state_db: &mut DurableStateDb,
+        intent: &DurableIntentRecord,
+        stored: &Path,
+        now: SystemTime,
+        report: &mut StagedExecutorReport,
+    ) -> Result<bool, StateDbError> {
+        let removal = PendingIntentKind::ApplyRemoteDelete;
+        if stored.file_name() == intent.path.file_name()
+            || !crate::repository_order::is_of_a_repository(stored)
+            || !stored.is_dir()
+            || !(state_db.queued_kinds_at(stored)?.contains(&removal)
+                || state_db.queued_kinds_under(stored)?.contains(&removal))
+        {
+            return Ok(false);
+        }
+        self.repository_waits
+            .has_to_go_first(stored.to_path_buf(), intent.path.clone());
+        let soon = Duration::from_secs(constants::engine::FOLDER_DELETE_WAIT_SECONDS);
+        let reason = constants::engine::FOLDER_HAS_THE_NAME_WAIT_REASON;
+        state_db.requeue_leased(intent.id, now + soon, Some(reason))?;
         report.retried += 1;
         Ok(true)
     }

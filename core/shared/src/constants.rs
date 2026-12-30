@@ -1099,6 +1099,9 @@ pub mod repository {
     /// For how long the files of a repository go one by one, before a worker looks again
     /// whether it can decide over them.
     pub const GOES_FILE_BY_FILE_SECONDS: u64 = 600;
+    /// After this long a repository whose worker fails counts as blocked, and the status says
+    /// where to look.
+    pub const SHOWN_AFTER_SECONDS: u64 = 600;
     /// How often a ref that keeps a commit gets another name, when the cloud takes it under none.
     pub const NAMES_FOR_A_REF_AT_MOST: usize = 3;
     /// How long a commit that the cloud names can stay away with no download of an object in
@@ -2849,6 +2852,10 @@ pub mod engine {
     /// How long the removal of a cloud folder waits, at least, while
     /// removals of its entries are still in the queue.
     pub const FOLDER_DELETE_WAIT_SECONDS: u64 = 2;
+    /// Why a download waits whose name a folder has here, in other capitals, while the cloud
+    /// removes what is in that folder. It counts no try, and ends with the last removal.
+    pub const FOLDER_HAS_THE_NAME_WAIT_REASON: &str =
+        "waits until the folder that has its name on this device is gone";
     /// Why the removal of a folder waits once each file in it has a removal of its own.
     pub const FOLDER_DELETE_WAIT_REASON: &str =
         "waiting for the entries under a deleted folder to leave";

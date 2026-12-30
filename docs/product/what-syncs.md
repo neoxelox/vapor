@@ -89,6 +89,13 @@ reasons in engine terms, are in
   new commit from there can end up at `cloud/main` and not on `main`,
   after a `git gc` on this device. `git merge cloud/main` brings it
   back. Let Vapor sync such a repository on both computers.
+- On a Mac, a git branch that another device renames from `Fix/one` to
+  `fix` can come as `fix~conflict-…`, and git does not find it. Google
+  Drive holds the old folder `Fix` for a moment longer, and most disks of
+  a Mac take the two names for one. When the folder is gone, Vapor asks
+  here whether the file can have its real name, and that repairs the
+  branch. Another name on the other device does too, for example with
+  `git branch -m fix fix-1`.
 - Two devices with Vapor that work in one git repository at the same time
   can still disturb it. When both changed a file of the `.git` before they
   synced, Vapor keeps both versions of that file, and git does not
