@@ -584,10 +584,20 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     ]
     do {
       let response: CopyResponse = try changeTrash(arguments, cancellation: cancellation)
+      // The person changed their mind while the command ended.
+      guard !cancellation.isCancelled else {
+        throw CancellationError()
+      }
       return response.path
-    } catch let error as CancellationError {
-      // The command had no time to remove what it copied.
-      _ = try? runExpectingSuccess(arguments: arguments + ["--clear"])
+    } catch {
+      let isStopped =
+        if case .timedOut? = error as? VaporCLIServiceError { true } else {
+          error is CancellationError
+        }
+      if isStopped {
+        // The command had no time to remove what it copied.
+        _ = try? runExpectingSuccess(arguments: arguments + ["--clear"])
+      }
       throw error
     }
   }

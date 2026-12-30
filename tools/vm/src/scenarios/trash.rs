@@ -750,6 +750,14 @@ fn trash_of_a_mirror(ctx: &mut Ctx) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Whether the Finder has a window on `folder`. Its menus name a folder that
+/// was open too, so only the list of the windows says it.
+fn shows_the_folder(ctx: &Ctx, folder: &str) -> Option<bool> {
+    let windows = crate::ui::windows(ctx.guest).ok()?;
+    let is_it = |window: &crate::ui::Window| window.owner == "Finder" && window.title == folder;
+    Some(windows.iter().any(is_it))
+}
+
 /// The program of macOS for a text, by the name of its process.
 const TEXT_PROGRAM: &str = "TextEdit";
 
@@ -816,19 +824,13 @@ fn look_into_the_trash(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_until(
         PROCESS_TIMEOUT,
         "a Finder window on the folder of the item",
-        || {
-            crate::ui::windows(ctx.guest).is_ok_and(|windows| {
-                windows
-                    .iter()
-                    .any(|window| window.owner == "Finder" && window.title == folder)
-            })
-        },
+        || shows_the_folder(ctx, &folder) == Some(true),
     )?;
     ctx.shot("the-item-in-the-finder")?;
-    let finder = Ui::new(ctx.guest, FINDER);
-    let its_window = format!("title={folder}");
-    finder.click(CLOSE_BUTTON, Some(&its_window))?;
-    finder.wait_gone(&its_window, None)?;
+    Ui::new(ctx.guest, FINDER).press(CLOSE_BUTTON, Some(&format!("title={folder}")))?;
+    wait_until(PROCESS_TIMEOUT, "the Finder to close it", || {
+        shows_the_folder(ctx, &folder) == Some(false)
+    })?;
 
     ctx.open_main_window()?;
     ctx.app().click(&row("name", &item), window)?;

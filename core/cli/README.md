@@ -177,7 +177,9 @@ first. Each one has `restoresTo`, the path that a restore puts it at
 while that path is free, or `null` and a `refusal`, the code with
 which a restore of it refuses. `storedAt` is where the item is in the
 trash, and `canOpen` says whether `trash copy` gives a copy of it: not
-of a folder, a link, or a file that starts when a person opens it.
+of a folder, a link, an alias of the Finder, or a file that starts when
+a person opens it, by the end of its name or, with none, by its right to
+run.
 `places` has one row for each profile
 and place (`device` or `cloud`) that holds an item: `count`,
 `sizeBytes`, a `mark`, which changes when the set of items changes,
@@ -196,7 +198,7 @@ removes the set of items that had that mark, or nothing. A plain
 gives `restoresTo`, the path that the restore aimed at, and
 `restoredTo`, where the item is: another path when that one was
 taken. `trash copy --json` gives the `path` of the copy, which can only
-be read. `--clear` removes the copies of the item, or every copy with no
+be read. A second call gives the copy that is there. `--clear` removes the copies of the item, or every copy with no
 id. A refusal of `empty`, of `trash restore`, and of `trash copy` is
 `{"code", "message"}` with `--json`:
 
@@ -208,8 +210,8 @@ id. A refusal of `empty`, of `trash restore`, and of `trash copy` is
 | `trash-blocked` | `restore`: something that is no folder stands where a folder of the old path must be. |
 | `trash-restore-failed` | `restore`: any other cause, also a `push-only` profile with no local folder for an item of its cloud folder; the `message` has it. |
 | `trash-pull-only` | `restore`: the profile is `pull-only`, so this device restores nothing. `empty --location cloud`: the trash of the cloud folder of a `pull-only` profile is the one of every device, and this one deletes nothing in the cloud. |
-| `trash-no-room` | `copy`: the disk with the files of Vapor has too little room; the `message` says how much is missing. |
-| `trash-not-a-document` | `copy`: the item is a folder, a link, or something that starts when a person opens it. |
+| `trash-no-room` | `copy`: the disk with the files of Vapor has too little room for it and for the reserve that a download leaves; the `message` says how much is missing. |
+| `trash-not-a-document` | `copy`: the item is a folder, a link, an alias, or something that starts when a person opens it. |
 | `trash-copy-failed` | `copy`: any other cause, also an id that several profiles or places have. |
 | `configuration-unreadable` | `restore`, `empty --location cloud`: `vapor.json` cannot be used, so the mode of no profile is known. The trash of this device can still be emptied. |
 

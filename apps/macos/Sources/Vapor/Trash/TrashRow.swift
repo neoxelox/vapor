@@ -19,18 +19,10 @@ struct TrashRow: View {
           viewModel.place(of: item)),
         nameID: AccessibilityID.Trash.name(entry), detailID: AccessibilityID.Trash.facts(entry)
       ) {
-        if isOpening {
-          ProgressView()
-            .controlSize(.small)
-            .accessibilityLabel(viewModel.localized("trash_opening"))
-          Button(viewModel.localized("cancel")) { viewModel.cancelOpen(item.id) }
-            .buttonStyle(.vapor)
-            .accessibilityIdentifier(AccessibilityID.Trash.cancelOpen(entry))
-        } else {
-          TrashItemButtons(
-            viewModel: viewModel, item: item, openID: AccessibilityID.Trash.open(entry),
-            showID: AccessibilityID.Trash.show(entry))
-        }
+        TrashItemButtons(
+          viewModel: viewModel, item: item, openID: AccessibilityID.Trash.open(entry),
+          showID: AccessibilityID.Trash.show(entry),
+          cancelID: AccessibilityID.Trash.cancelOpen(entry))
         if item.restoresTo != nil {
           Button(viewModel.localized(isRestoring ? "trash_restoring" : "trash_restore")) {
             viewModel.restore(item)
@@ -45,10 +37,7 @@ struct TrashRow: View {
       .accessibilityElement(children: .contain)
       .accessibilityAction(named: Text(viewModel.localized("trash_preview_action")), look)
       if let refused = viewModel.trash.refusal(of: item.id) {
-        ActionFailureText(
-          viewModel: viewModel,
-          failure: ActionFailure(
-            action: refused.action, profileId: item.id.profileId, reason: refused.reason))
+        TrashFailure(viewModel: viewModel, refused: refused)
       }
     }
   }
@@ -58,8 +47,6 @@ struct TrashRow: View {
   private func look() {
     viewModel.look(at: item) { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
   }
-
-  private var isOpening: Bool { viewModel.trash.opening.contains(item.id) }
 
   private var isRestoring: Bool { viewModel.trash.restoring.contains(item.id) }
 

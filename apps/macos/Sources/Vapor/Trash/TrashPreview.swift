@@ -32,7 +32,8 @@ struct TrashPreview: View {
         Spacer(minLength: Design.Space.medium)
         TrashItemButtons(
           viewModel: viewModel, item: item, openID: AccessibilityID.Trash.previewOpen,
-          showID: AccessibilityID.Trash.previewShow, showsGlass: true)
+          showID: AccessibilityID.Trash.previewShow,
+          cancelID: AccessibilityID.Trash.previewCancelOpen, showsGlass: true)
         Button(viewModel.localized("trash_close")) { viewModel.endLook() }
           .buttonStyle(.vapor)
           .keyboardShortcut(.cancelAction)
@@ -46,6 +47,10 @@ struct TrashPreview: View {
           .accessibilityIdentifier(AccessibilityID.Trash.previewRestore)
         }
       }
+      if let refused = viewModel.trash.refusal(of: item.id) {
+        TrashFailure(viewModel: viewModel, refused: refused)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
     }
     .padding(Design.Space.large)
     .frame(width: 560 + 2 * Design.Space.large)
@@ -54,15 +59,43 @@ struct TrashPreview: View {
   }
 }
 
-/// "Open" and "Show in Finder", as icons.
+/// Why an item was not restored, or did not open.
+struct TrashFailure: View {
+  let viewModel: AppShellViewModel
+  let refused: TrashPane.RefusedAction
+
+  var body: some View {
+    ActionFailureText(
+      viewModel: viewModel,
+      failure: ActionFailure(
+        action: refused.action, profileId: refused.item.id.profileId, reason: refused.reason))
+  }
+}
+
+/// "Open" and "Show in Finder", as icons, and Cancel while a long copy for
+/// "Open" is made.
 struct TrashItemButtons: View {
   @ObservedObject var viewModel: AppShellViewModel
   let item: TrashItem
   let openID: String
   let showID: String
+  let cancelID: String
   var showsGlass = false
 
   var body: some View {
+    if viewModel.trash.opening.contains(item.id) {
+      ProgressView()
+        .controlSize(.small)
+        .accessibilityLabel(viewModel.localized("trash_opening"))
+      Button(viewModel.localized("cancel")) { viewModel.cancelOpen(item.id) }
+        .buttonStyle(.vapor)
+        .accessibilityIdentifier(cancelID)
+    } else {
+      icons
+    }
+  }
+
+  private var icons: some View {
     HStack(spacing: 2) {
       if item.canOpen {
         button("trash_open", .open, hint: "trash_open_hint", id: openID) {

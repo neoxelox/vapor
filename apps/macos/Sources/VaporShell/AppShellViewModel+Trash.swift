@@ -149,13 +149,16 @@ extension AppShellViewModel {
     label: "sh.arn.vapor.trash-copy", qos: .userInitiated, attributes: .concurrent)
 
   /// A click on a row: a file gets its preview, and a folder shows in the
-  /// Finder, because a preview of a folder says nothing.
+  /// Finder, because a preview of a folder says nothing. So does a link and an
+  /// alias, whose preview shows another file.
   public func look(at item: TrashItem, showInFinder: (URL) -> Void) {
     guard let storedAt = item.storedAt else {
       return
     }
-    if item.isFolder {
-      showInFinder(URL(filePath: storedAt))
+    let place = URL(filePath: storedAt)
+    let leadsElsewhere = (try? place.resourceValues(forKeys: [.isAliasFileKey]))?.isAliasFile
+    if item.isFolder || leadsElsewhere == true {
+      showInFinder(place)
     } else {
       trash.preview = item
     }
@@ -165,11 +168,11 @@ extension AppShellViewModel {
     trash.preview = nil
   }
 
-  /// Gives a copy of the file to `open`. The file of the trash stays for the
-  /// restore alone: no program gets it.
+  /// Gives a copy of the file to `open`, which says whether a program took it.
+  /// The file of the trash stays for the restore alone: no program gets it.
   public func openCopy(
     of item: TrashItem, saysItRunsAfter wait: TimeInterval = 0.4,
-    _ open: @escaping @MainActor (URL) -> Void
+    _ open: @escaping @MainActor (URL) -> Bool
   ) {
     let id = item.id
     guard item.canOpen, mayUseTheRuntimeDirectory, copiesOnTheirWay[id] == nil else {
@@ -194,8 +197,10 @@ extension AppShellViewModel {
         self.copiesOnTheirWay[id] = nil
         self.trash.opening.remove(id)
         switch result {
-        case .success(let path):
-          open(URL(filePath: path))
+        case .success(let path) where open(URL(filePath: path)):
+          break
+        case .success:
+          self.refuse(.openItem, of: item, NoProgramForFile())
         case .failure(is CancellationError):
           break
         case .failure(let error):

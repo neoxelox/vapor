@@ -219,6 +219,7 @@ public enum AccessibilityID {
     public static let previewOpen = "trash.preview.open"
     public static let previewShow = "trash.preview.show"
     public static let previewRestore = "trash.preview.restore"
+    public static let previewCancelOpen = "trash.preview.cancel-open"
     public static let previewClose = "trash.preview.close"
   }
 

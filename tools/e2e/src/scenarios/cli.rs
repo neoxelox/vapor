@@ -176,6 +176,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: trash_commands_reach_the_cloud_trash,
         },
         Scenario {
+            id: "S365",
+            name: "a-copy-to-look-at",
+            proves: "vapor trash copy --json gives the path of a copy with the same bytes that nobody can write into, for an item of this device and of the cloud folder, and the same path a second time; a script gets none, with the code trash-not-a-document; the copy goes with a restore, which brings back the bytes, and at the end of the daemon, and a copy that a killed daemon left goes at the next start",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: a_copy_to_look_at,
+        },
+        Scenario {
             id: "S201",
             name: "trash-list-names-a-disk-that-is-away",
             proves: "vapor trash list --json gives a count, a size, and a mark for each profile and place, and the same mark for the same items after their disk was connected again; empty --yes --mark removes the set that has the mark, and refuses with the code trash-changed and removes nothing when an item came since; with the disk away, the list names both places as away with exit code 0, and its text does not say that the trash is empty; a refused restore --json gives a code",
@@ -2397,6 +2405,113 @@ fn trash_list_names_a_disk_that_is_away(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.settle(CONVERGE_TIMEOUT)?;
     ctx.keep_alive(Box::new(disk));
     Ok(())
+}
+
+fn a_copy_to_look_at(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let kind = ctx.paths.daemon_kind;
+    let first = start_primary(ctx)?;
+    let cli = ctx.cli();
+    let mark = ctx.mark();
+    let names = ["here.txt", "cloud.txt", "run.command"];
+    for name in names {
+        write_file(&home.local.join(name), format!("the text of {name}\n"))?;
+    }
+    ctx.converge_from(&mark, names.len() as i64, CONVERGE_TIMEOUT)?;
+    for name in names {
+        ctx.wait_exists(&home.cloud.join(name), CONVERGE_TIMEOUT)?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    // What leaves the cloud goes to the trash of this device, and the other
+    // way round.
+    fs::remove_file(home.cloud.join("here.txt"))?;
+    fs::remove_file(home.cloud.join("run.command"))?;
+    fs::remove_file(home.local.join("cloud.txt"))?;
+    let entry_of = |location: &str, name: &str| -> Option<serde_json::Value> {
+        let listed = cli.json(&["trash", "list", "--json"]).ok()?;
+        let entries = listed["entries"].as_array()?;
+        let is_it = |entry: &&serde_json::Value| {
+            entry["location"] == location
+                && entry["originalPath"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with(name))
+        };
+        entries.iter().find(is_it).cloned()
+    };
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the two trashes to list the files",
+        || {
+            entry_of("device", "here.txt").is_some()
+                && entry_of("device", "run.command").is_some()
+                && entry_of("cloud", "cloud.txt").is_some()
+        },
+    )?;
+
+    let script = entry_of("device", "run.command").unwrap_or_default();
+    let refused = cli.run(&["trash", "copy", id_of(&script), "--json"])?;
+    ensure!(
+        script["canOpen"] == false && refusal_code(&refused)? == "trash-not-a-document",
+        "a script gets a copy to open: {script} {}",
+        refused.combined()
+    );
+    let copy_of = |entry: &serde_json::Value, name: &str| -> Result<std::path::PathBuf, Failure> {
+        let answer = cli.json(&["trash", "copy", id_of(entry), "--json"])?;
+        let copy = std::path::PathBuf::from(answer["path"].as_str().unwrap_or_default());
+        ensure!(
+            entry["canOpen"] == true
+                && fs::read_to_string(&copy)? == format!("the text of {name}\n"),
+            "`{}` is no copy of {name}",
+            copy.display()
+        );
+        ensure!(
+            fs::write(&copy, "an edit").is_err(),
+            "a program can save into `{}`",
+            copy.display()
+        );
+        Ok(copy)
+    };
+    let (here, cloud) = (
+        entry_of("device", "here.txt").unwrap_or_default(),
+        entry_of("cloud", "cloud.txt").unwrap_or_default(),
+    );
+    let copy = copy_of(&here, "here.txt")?;
+    let again = copy_of(&here, "here.txt")?;
+    ensure!(copy == again, "a second look makes a second copy");
+    let of_the_cloud = copy_of(&cloud, "cloud.txt")?;
+
+    cli.ok(&["trash", "restore", id_of(&here), "--json"])?;
+    ensure!(
+        !copy.exists() && of_the_cloud.exists(),
+        "a restore takes the copy of its item, and only that one"
+    );
+    let back = fs::read_to_string(home.local.join("here.txt"))?;
+    ensure!(
+        back == "the text of here.txt\n",
+        "the restore brought back {back:?}"
+    );
+    ctx.daemon(first).terminate(Duration::from_secs(20))?;
+    ensure!(
+        !of_the_cloud.exists(),
+        "a copy outlives the end of the daemon"
+    );
+
+    let second = ctx.start_daemon_in(&home, kind, false)?;
+    cli.wait_run_state(constants::run_state::RUNNING, Duration::from_secs(20))?;
+    let left = copy_of(&cloud, "cloud.txt")?;
+    ctx.daemon(second).kill()?;
+    ensure!(left.exists(), "a killed daemon removed a copy");
+    ctx.start_daemon()?;
+    cli.wait_run_state(constants::run_state::RUNNING, Duration::from_secs(20))?;
+    ensure!(
+        !left.exists(),
+        "a copy outlives the next start of the daemon"
+    );
+    ctx.wait_exists(&home.cloud.join("here.txt"), CONVERGE_TIMEOUT)
+}
+
+fn id_of(entry: &serde_json::Value) -> &str {
+    entry["id"].as_str().unwrap_or_default()
 }
 
 fn trash_commands_reach_the_cloud_trash(ctx: &mut Ctx) -> Result<(), Failure> {

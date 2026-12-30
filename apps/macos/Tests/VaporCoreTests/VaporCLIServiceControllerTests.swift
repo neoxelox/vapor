@@ -302,6 +302,8 @@ private final class ScriptedCLIRunner: VaporCLIRunning {
   var standardOutput: String
   var standardError: String
   var exitCode: Int32
+  /// Runs when a command ended well, before its answer is back.
+  var onEnd: () -> Void = {}
 
   init(standardOutput: String, standardError: String = "", exitCode: Int32 = 0) {
     self.standardOutput = standardOutput
@@ -329,6 +331,7 @@ private final class ScriptedCLIRunner: VaporCLIRunning {
     }
     timeouts[timeouts.count - 1] = timeoutSeconds
     inputs[inputs.count - 1] = input
+    onEnd()
     return result
   }
 
@@ -750,6 +753,22 @@ func aCopyThatIsCancelledIsRemoved() throws {
     "trash", "copy", "1-0000", "--profile", "work", "--location", "device", "--json",
   ]
   #expect(runner.invocations == [copy, copy, copy + ["--clear"]])
+}
+
+/// The command can end well at the moment of the click on Cancel.
+@Test
+func aCancelAtTheLastMomentOpensNothingAndRemovesTheCopy() throws {
+  let runner = ScriptedCLIRunner(
+    standardOutput:
+      #"{"profileId":"work","location":"device","id":"1-0000","path":"/v/trash-copies/9f2c-1/a.txt"}"#
+  )
+  let cancellation = VaporCLICancellation()
+  runner.onEnd = { cancellation.cancel() }
+  let item = TrashItem.ID(profileId: "work", location: .device, entry: "1-0000")
+  #expect(throws: CancellationError.self) {
+    try VaporCLIServiceController(runner: runner).copyToOpen(item, cancellation: cancellation)
+  }
+  #expect(runner.invocations.last?.last == "--clear")
 }
 
 @Test

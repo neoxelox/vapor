@@ -763,6 +763,7 @@
   "action_failed_export_format": "The export didn’t work: %@",
   "failure_reason_exit_code_format": "the command ended with code %lld and gave no reason",
   "failure_reason_timed_out_format": "no answer within %@",
+  "failure_reason_no_program": "no app on this Mac opens files of this kind",
   "failure_reason_no_link": "Vapor hasn’t reached it yet. Try again when it syncs.",
   "failure_reason_cli_missing": "a part of Vapor is missing. Install Vapor again.",
   "failure_reason_ignore_rules_changed": "the rules in vapor.json changed in the meantime. Save again to replace them.",

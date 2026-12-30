@@ -646,9 +646,13 @@ func aFileOpensAsACopyAndItsPreviewIsTheFileItself() async throws {
 
   app.viewModel.look(at: item("1")) { shown.append($0.path()) }
   #expect(app.viewModel.trash.preview?.storedAt == "/trash/1")
-  app.viewModel.openCopy(of: item("1")) { opened.append($0.path()) }
+  let open: @MainActor (URL) -> Bool = {
+    opened.append($0.path())
+    return true
+  }
+  app.viewModel.openCopy(of: item("1"), open)
   // A second click on the way of the first one opens nothing more.
-  app.viewModel.openCopy(of: item("1")) { opened.append($0.path()) }
+  app.viewModel.openCopy(of: item("1"), open)
   await app.settleCopies()
   #expect(opened == ["/copies/1.txt"])
   #expect(app.controller.operations.filter { $0.hasPrefix("copy") } == ["copy(home device 1)"])
@@ -656,7 +660,7 @@ func aFileOpensAsACopyAndItsPreviewIsTheFileItself() async throws {
   // A folder has nothing to preview, and no copy.
   app.viewModel.endLook()
   app.viewModel.look(at: folder) { shown.append($0.path()) }
-  app.viewModel.openCopy(of: folder) { opened.append($0.path()) }
+  app.viewModel.openCopy(of: folder, open)
   await app.settleCopies()
   #expect(shown == ["/trash/2"])
   #expect(app.viewModel.trash.preview == nil)
@@ -670,7 +674,10 @@ func aLongCopySaysThatItRunsAndCancelEndsItWithNoFailure() async throws {
   app.controller.copiesWait = true
   var opened = 0
 
-  app.viewModel.openCopy(of: item("1"), saysItRunsAfter: 0) { _ in opened += 1 }
+  app.viewModel.openCopy(of: item("1"), saysItRunsAfter: 0) { _ in
+    opened += 1
+    return true
+  }
   await app.fixture.settle()
   #expect(app.viewModel.trash.opening == [item("1").id])
   app.viewModel.cancelOpen(item("1").id)
@@ -687,12 +694,43 @@ func aCopyThatDoesNotWorkSaysWhyAtItsRow() async throws {
   let app = try await TrashApp([item("1")])
   app.controller.failures["copy(home device 1)"] = refusal("a copy needs 3.2 GB more room")
 
-  app.viewModel.openCopy(of: item("1")) { _ in Issue.record("nothing opens") }
+  app.viewModel.openCopy(of: item("1")) { _ in
+    Issue.record("nothing opens")
+    return true
+  }
   await app.settleCopies()
 
   let refused = try #require(app.viewModel.trash.refusal(of: item("1").id))
   #expect(refused.action == .openItem)
   #expect(refused.reason == "a copy needs 3.2 GB more room")
+}
+
+@MainActor
+@Test
+func aFileThatNoProgramTakesSaysSo() async throws {
+  let app = try await TrashApp([item("1")])
+  app.viewModel.openCopy(of: item("1")) { _ in false }
+  await app.settleCopies()
+  let refused = try #require(app.viewModel.trash.refusal(of: item("1").id))
+  #expect(refused.reason == "no app on this Mac opens files of this kind")
+}
+
+/// The preview of a link shows a file that is not in the trash.
+@MainActor
+@Test
+func aLinkShowsInTheFinderAndHasNoPreview() async throws {
+  let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+  try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: folder) }
+  let link = folder.appending(path: "link")
+  try FileManager.default.createSymbolicLink(at: link, withDestinationURL: folder)
+  var linked = item("1")
+  linked.storedAt = link.path(percentEncoded: false)
+  let app = try await TrashApp([linked])
+  var shown: [URL] = []
+  app.viewModel.look(at: linked) { shown.append($0) }
+  #expect(shown.count == 1)
+  #expect(app.viewModel.trash.preview == nil)
 }
 
 /// Another device restored it, or its time in the trash is over.

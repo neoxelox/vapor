@@ -357,7 +357,11 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    folder can only be read, so a program that saves asks for another
    place, and no edit is lost. A copy goes with its item (a restore, an
    empty, a purge), at each start and end of the daemon, and after a
-   day. The
+   day. On the volume of the runtime directory it shares the blocks of
+   the file where macOS can do that; any other copy leaves the room free
+   that a download leaves. A link among the copies is never followed.
+   What starts when a person opens it gets no copy: a program, a script,
+   an alias. The
    daemon purges entries older than `trash.retentionDays` (7 by
    default) at startup and every half hour, on a worker, for every
    profile directory on disk in the runtime directory, and for every

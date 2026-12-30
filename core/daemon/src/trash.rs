@@ -154,6 +154,8 @@ pub struct LocalTrash {
     volume_scope: Option<String>,
     /// The device id of this install, for the name of a conflict copy.
     device_id: String,
+    /// The copies that a person opened, of every profile.
+    copies: Option<TrashCopies>,
     /// Tests stand in a second location without a second volume.
     #[cfg(test)]
     pub(crate) pinned_volume: Option<PathBuf>,
@@ -216,6 +218,7 @@ impl LocalTrash {
     ) -> Self {
         Self {
             profile_id: profile_id.to_string(),
+            copies: root.parent().and_then(TrashCopies::next_to),
             root,
             sync_root: None,
             volume_scope: None,
@@ -279,6 +282,13 @@ impl LocalTrash {
     /// trash keeps a location there too.
     pub fn with_sync_root(mut self, sync_root: Option<PathBuf>) -> Self {
         self.sync_root = sync_root;
+        self
+    }
+
+    /// Names the copies that a person opened. The trash of another volume
+    /// does not lie next to them.
+    pub fn with_copies(mut self, copies: Option<TrashCopies>) -> Self {
+        self.copies = copies;
         self
     }
 
@@ -397,6 +407,7 @@ impl LocalTrash {
             sync_root: self.sync_root.clone(),
             volume_scope: self.volume_scope.clone(),
             device_id: self.device_id.clone(),
+            copies: self.copies.clone(),
             #[cfg(test)]
             pinned_volume: self.pinned_volume.clone(),
             #[cfg(test)]
@@ -1592,11 +1603,11 @@ impl LocalTrash {
 
     /// The copies that a person opened, of every profile.
     pub(crate) fn copies(&self) -> Option<TrashCopies> {
-        TrashCopies::next_to(self.root.parent()?)
+        self.copies.clone()
     }
 
     fn remove_the_copies_of(&self, id: &str) {
-        if let Some(copies) = self.copies() {
+        if let Some(copies) = &self.copies {
             copies.remove_of(CopyOf {
                 profile_id: &self.profile_id,
                 place: constants::trash::PLACE_DEVICE,
@@ -3142,6 +3153,45 @@ mod tests {
             },
             Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
         )
+    }
+
+    /// The copies lie next to the trash of the runtime directory, also those of
+    /// an item in the trash of another volume.
+    #[test]
+    fn the_copies_of_an_item_go_with_a_restore_and_with_a_purge() {
+        let temp = TempDir::new().expect("temp");
+        let copies = TrashCopies::next_to(&temp.path().join("trash")).expect("copies");
+        let on_a_disk =
+            LocalTrash::open("default", temp.path().join("disk/volume-trash/x/default"))
+                .with_copies(Some(copies.clone()));
+        for (trash, is_restored) in [(on_a_disk, true), (managed(&temp), false)] {
+            let file = temp.path().join("a.txt");
+            fs::write(&file, b"a").expect("file");
+            let Disposition::Managed(id) = trash
+                .discard(&file, "cloud-delete", at(100), &|| true)
+                .expect("discard")
+            else {
+                panic!("managed trash expected");
+            };
+            let of = CopyOf {
+                profile_id: "default",
+                place: constants::trash::PLACE_DEVICE,
+                id: &id,
+            };
+            let stored = trash.stored_at(&id).expect("the item");
+            let space = vapor_platform::NativeVolumeSpace;
+            let name = std::ffi::OsStr::new("a.txt");
+            let copy = copies
+                .make(of, &stored, name, &space, at(200))
+                .expect("a copy");
+            assert!(copy.exists());
+            if is_restored {
+                trash.restore(&id).expect("restore");
+            } else {
+                assert_eq!(trash.purge_job(at(100 + 3_601))(), 1);
+            }
+            assert!(!copy.exists(), "restored: {is_restored}");
+        }
     }
 
     #[test]

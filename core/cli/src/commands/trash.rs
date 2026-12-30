@@ -28,7 +28,7 @@ use serde::Serialize;
 use vapor_daemon::profiles::{ResolvedProfile, resolve_profiles};
 use vapor_daemon::root_identity::{RootSide, stored_identity};
 use vapor_daemon::trash::{LocalTrash, RestoreRefusal, TrashEntry, mark_of, restore_refusal};
-use vapor_daemon::trash_copies::{CopyOf, CopyRefusal, TrashCopies, can_be_started};
+use vapor_daemon::trash_copies::{CopyOf, CopyRefusal, TrashCopies, is_a_document};
 use vapor_platform::fs_ops::FirstFailure;
 use vapor_providers::filesystem::{
     CloudTrashEntry, ListedCloudTrash, UnreadCloudTrash, cloud_trash_root,
@@ -361,7 +361,7 @@ fn to_json(entry: TrashEntry, stored_at: Option<PathBuf>, rules: &Rules) -> Tras
         restores_to: restores_to.ok(),
         can_open: stored_at
             .as_deref()
-            .is_some_and(|stored| can_open(stored, entry.file_name.as_ref())),
+            .is_some_and(|stored| is_a_document(stored, entry.file_name.as_ref())),
         stored_at,
         profile_id: entry.profile_id,
         location: Location::Device,
@@ -390,11 +390,6 @@ fn lossy_or_none<S: serde::Serializer>(
         Some(path) => lossy(path, serializer),
         None => serializer.serialize_none(),
     }
-}
-
-/// `name` is the one of before the trash.
-fn can_open(stored: &Path, name: &std::ffi::OsStr) -> bool {
-    std::fs::symlink_metadata(stored).is_ok_and(|found| found.is_file()) && !can_be_started(name)
 }
 
 /// A path as JSON can hold it, whatever its bytes are.
@@ -535,7 +530,7 @@ impl CloudTrashOf {
         let can_open = stored_at
             .as_deref()
             .zip(original_path.file_name())
-            .is_some_and(|(stored, name)| can_open(stored, name));
+            .is_some_and(|(stored, name)| is_a_document(stored, name));
         let restores_to = rules.restores_to(&self.profile_id, Location::Cloud, &original_path);
         TrashEntryJson {
             refusal: restores_to.as_ref().err().map(Held::code),
@@ -716,7 +711,9 @@ fn device_trashes(
             .iter()
             .find(|profile| profile.id == profile_id)
             .and_then(|profile| profile.scope.local_root.clone());
-        let trash = LocalTrash::open(&profile_id, folder).with_sync_root(sync_root);
+        let trash = LocalTrash::open(&profile_id, folder)
+            .with_sync_root(sync_root)
+            .with_copies(TrashCopies::next_to(trash_root));
         let mut failure = FirstFailure::default();
         let entries = trash.list_or_why_not(&mut failure);
         if let Some(reason) = failure.into_text() {
@@ -1183,7 +1180,7 @@ pub fn copy(
             );
         }
     };
-    if !can_open(&found.stored, &found.name) {
+    if !is_a_document(&found.stored, &found.name) {
         return refuse(
             codes::REFUSED_KIND,
             format!(
@@ -1200,7 +1197,17 @@ pub fn copy(
     };
     let space = vapor_platform::NativeVolumeSpace;
     let now = std::time::SystemTime::now();
-    match copies.make(of, &found.stored, &found.name, &space, now) {
+    let make = || copies.make(of, &found.stored, &found.name, &space, now);
+    // A purge takes every copy, also one that is being made.
+    let made = make().or_else(|refusal| match refusal {
+        CopyRefusal::Failed(error)
+            if error.kind() == io::ErrorKind::NotFound && found.stored.exists() =>
+        {
+            make()
+        }
+        refusal => Err(refusal),
+    });
+    match made {
         Ok(path) => Ok(CopyReport {
             profile_id: found.profile_id,
             location: found.location,
@@ -1214,7 +1221,9 @@ pub fn copy(
                 vapor_shared::size_text(missing)
             ),
         ),
-        Err(CopyRefusal::Failed(error)) if error.kind() == io::ErrorKind::NotFound => {
+        Err(CopyRefusal::Failed(error))
+            if error.kind() == io::ErrorKind::NotFound && !found.stored.exists() =>
+        {
             refuse(codes::REFUSED_GONE, format!("no trash holds entry {id}"))
         }
         Err(CopyRefusal::Failed(error)) => refuse(
