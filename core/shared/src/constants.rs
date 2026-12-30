@@ -2555,21 +2555,33 @@ pub mod engine {
     /// production daemon measures its link and never uses this.
     pub const STATIC_INPUTS_LINK_CAPACITY_KBPS: u32 = 100_000;
     /// The link capacity is the highest rate that a transfer step
-    /// with no limiter on it reached inside this window. An estimate
-    /// older than this gets one probe.
+    /// with no limiter on it reached inside this window. It is also
+    /// the longest time from one check of the number to the next.
     pub const LINK_CAPACITY_WINDOW_SECONDS: u64 = 5 * 60;
+    /// A new number is checked again after this time. The wait doubles
+    /// each time the number comes again.
+    pub const LINK_CAPACITY_FIRST_CHECK_SECONDS: u64 = 30;
     /// A transfer step measures the link only when it moved at least
     /// this much over at least this long; anything smaller is timer
-    /// noise and request overhead.
+    /// noise and request overhead. Small steps that are measured
+    /// together move this much in all.
     pub const LINK_CAPACITY_SAMPLE_MIN_BYTES: u64 = 128 * 1024;
     pub const LINK_CAPACITY_SAMPLE_MIN_MILLIS: u64 = 10;
     /// Measurements kept for each direction.
     pub const LINK_CAPACITY_SAMPLES_MAX: usize = 64;
-    /// The least the one step that runs without the limiter moves
-    /// when the estimate is old. On a link measured faster, the probe
-    /// moves about one second's worth, so the round trip to the
-    /// provider is a small part of what it times.
+    /// The step that checks the number may move this much where that
+    /// takes four seconds at most. On a faster link it moves one
+    /// second's worth. The round trip to the provider is then a small
+    /// part of what it times.
     pub const LINK_CAPACITY_PROBE_BYTES: u64 = 1024 * 1024;
+    /// On a link that is slower still, it may move this much. It is
+    /// the least that a resumable upload to Google Drive can send, and
+    /// more would hold the link full for longer.
+    pub const LINK_CAPACITY_PROBE_MIN_BYTES: u64 = 256 * 1024;
+    /// An edit of a file in a cloud folder reads the copy there first.
+    /// Such reads may go before the bucket has paid for them, up to
+    /// this much for each check of the number.
+    pub const LINK_CAPACITY_OLD_COPIES_BYTES: u64 = 8 * 1024 * 1024;
     /// `vapor status` reports the bandwidth the daemon used over this
     /// many seconds.
     pub const BANDWIDTH_USAGE_WINDOW_SECONDS: u64 = 5;

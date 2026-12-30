@@ -3978,3 +3978,26 @@ is not counted as open work (`README.md`).
       opens. The idea: the kernel marks an open copy of the list when a
       mount comes or leaves, and the watcher waits for that already. A Mac
       was not measured. The provider for Google Drive has no such list.
+- [ ] P-377 (fault) Keep the bandwidth ceiling for files that go in one
+      step. An upload to Google Drive of 5 MB or less is one request, and so
+      is a download from there of 8 MiB or less. To and from a cloud folder,
+      a file of 8 MiB or less goes in one step. That step also ends the
+      transfer: its time holds the answer of Google Drive, or the write to
+      the disk. So its rate is only a lower bound of the link. After a start
+      the daemon takes the speed of the network interface as the number,
+      often 1 Gbit/s, and it drops each lower bound below that
+      (`record_step` in `core/daemon/src/bandwidth.rs`). When only such
+      files go, no other number ever comes. A quarter of 1 Gbit/s is no
+      limit on most links: in a model of the rules, photos of 2 to 5 MB took
+      97 percent of a link of 2.5 MB each second. A larger file ends it, but
+      not at once: a small one can take the check before it, and with one
+      large file in 20 or 100 photos the number came after 2 to 12 minutes.
+      Nothing is lost. Possible rules, each with its price: (1) the first
+      lower bound of 128 KiB or more is the number until a better one comes.
+      Files of 200 KB then go far too slowly, because most of their time is
+      the answer. (2) What all steps next to each other move in a second or
+      two is the number, whatever their size. It holds the ceiling, and
+      small files go at a share of their own speed. (3) Take the time of the
+      answer out of the rate: a request that carries no content shows it.
+      Done when photos alone keep to the ceiling after a start, and files of
+      200 KB are not slower than the ceiling asks. 2026-12-30.
