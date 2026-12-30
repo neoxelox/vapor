@@ -1316,6 +1316,21 @@ pub trait Provider: Send + Sync {
         true
     }
 
+    /// Whether files of the folder at `path` can be in a second folder of its name, or of the
+    /// name of a folder above it: this device and another one made it at the same moment. A
+    /// move of the folder would leave them behind, so the engine waits until the name is
+    /// checked. The next [`Self::poll_changes`] works on that. Sends no request.
+    fn can_have_another_half(&self, _path: &RemotePath) -> bool {
+        false
+    }
+
+    /// Whether the folder `id`, which the index has at `path`, became one with the folder
+    /// `into`, which is there now. The backend has to show it, and with no evidence they are
+    /// two folders. A transient error when the check of the name is not over.
+    fn went_into(&self, _path: &RemotePath, _id: &str, _into: &str) -> Result<bool, ProviderError> {
+        Ok(false)
+    }
+
     /// Starts the upload of `request.local_source`. A backend that cannot
     /// tell the name of the object, or of a folder on the way to it, from
     /// one that it stores under another spelling refuses with

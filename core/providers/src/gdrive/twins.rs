@@ -1405,6 +1405,69 @@ impl GoogleDriveProvider {
             .any(|made| made.record.parent_id() == parent_id && made.record.name() == name)
     }
 
+    /// Whether a new folder of this provider can still have to join the folder at `path`, or
+    /// one above it: another device made that one first. The own folder can be on its way,
+    /// or its check is owed. It ends with that check, so a create that Drive can still make
+    /// a day later does not count. `id` is the folder that a look found at `path`.
+    ///
+    /// A folder that this provider made is no such first one: an older record of the name is
+    /// of a folder that left. After a start it can be the later one, with files of this
+    /// device in the first one: no look of this run saw both.
+    pub(super) fn a_new_folder_joins(&self, path: &str, id: Option<&str>) -> bool {
+        let made: Vec<(NewFolder, bool)> = (self.twin_state().made.values())
+            .filter(|made| !made.can_come_late)
+            .filter_map(|made| match &made.record {
+                TwinRecord::NewFolder(new) => Some((new.clone(), made.of_an_earlier_run)),
+                _ => None,
+            })
+            .collect();
+        let (false, Ok(mut above)) = (made.is_empty(), self.require_root_id()) else {
+            return false;
+        };
+        let ids = (self.id_by_path.lock()).unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut walked = String::new();
+        for name in path.split('/') {
+            if !walked.is_empty() {
+                walked.push('/');
+            }
+            walked.push_str(name);
+            let found = id.filter(|_| walked == path);
+            let Some(here) = found.or_else(|| ids.get(&walked).map(String::as_str)) else {
+                return false;
+            };
+            let has_the_name =
+                (made.iter()).any(|(new, _)| new.parent_id == above && new.name == name);
+            let is_own = (made.iter())
+                .any(|(new, earlier_run)| !earlier_run && new.id.as_deref() == Some(here));
+            if has_the_name && !is_own {
+                return true;
+            }
+            above = here.to_string();
+        }
+        false
+    }
+
+    /// Refuses a move of the folder `id` at `path` until [`Self::a_new_folder_joins`] ends.
+    pub(super) fn has_no_other_half(
+        &self,
+        path: &RemotePath,
+        id: &str,
+    ) -> Result<(), ProviderError> {
+        if self.a_new_folder_joins(path.as_str(), Some(id)) {
+            return Err(ProviderError::transient(format!(
+                "two folders can have the name {path}, and the move waits until that is checked"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether the folder `id` went to the trash as the later one of two, with the folder
+    /// `into` as the one that keeps the name. The note on it says so ([`TWIN_PROPERTY`]).
+    pub(super) fn left_for(&self, id: &str, into: &str) -> Result<bool, ProviderError> {
+        let left = self.read_object(id)?;
+        Ok(left.is_some_and(|left| left.trashed && property(&left, TWIN_PROPERTY) == Some(into)))
+    }
+
     /// How long a request that found the folder `path` counts. It is a shorter
     /// time when this provider made a folder on the way, `path` included, whose
     /// check is owed: the name can then stand for a folder that another device

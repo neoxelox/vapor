@@ -2163,6 +2163,132 @@ fn two_devices_that_make_one_new_folder_end_with_one_folder_and_each_file_one_ti
     }
 }
 
+/// The folder of another device has the name of a new folder of this one. It is moved only
+/// when the two are one, or when the check of the name is over in another way: it failed too
+/// many times, or the own folder went. A move before that is refused with an error that says
+/// "later" and not "it is not there".
+#[test]
+fn a_folder_that_has_to_take_in_another_one_is_moved_when_the_check_is_over() {
+    let docs = RemotePath::new("docs").expect("path");
+    let refused = || {
+        (
+            403,
+            r#"{"error":{"errors":[{"reason":"insufficientFilePermissions"}]}}"#.to_string(),
+        )
+    };
+    let the_other_one = || listed(&[folder("fy", "docs", ROOT, "token-y", &FIRST)]);
+    for end in [
+        "they are one",
+        "the check failed for good",
+        "the own one went",
+    ] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let (provider, token, _stored) = after_a_new_folder(&transport);
+        assert!(
+            !provider.can_have_another_half(&docs),
+            "{end}: the own one alone"
+        );
+        provider.cache_mapping("docs", "fy");
+        assert!(provider.can_have_another_half(&docs), "{end}");
+        transport.push_response(200, first_folder());
+        let new = RemotePath::new("notes").expect("path");
+        let before = transport.recorded_requests().len();
+        let error = provider.move_object(&docs, &new, "op-move", None, None);
+        assert_eq!(
+            requests_from(&transport, before).len(),
+            1,
+            "{end}: it reads the folder, and asks nothing for the move"
+        );
+        assert_eq!(
+            error.expect_err("refused").kind,
+            ProviderErrorKind::Transient,
+            "{end}"
+        );
+
+        let polls: Vec<Vec<(u16, String)>> = match end {
+            "they are one" => vec![answers(&[
+                vec![ok(two_folders(&token))],
+                a_pass(&token),
+                vec![
+                    ok(listed(&[own_a(), own_z()])),
+                    ok(listed(&[their_a()])),
+                    ok(own_a_in_the_trash()),
+                    ok(moved()),
+                    ok(listed(&[their_a()])),
+                    ok(first_folder()),
+                    ok(nothing_listed()),
+                ],
+                the_folder_goes(&token, &[("xa", true)]),
+            ])],
+            "the check failed for good" => {
+                let mut polls = vec![vec![refused()]; 20];
+                // The last one also reads whether the own folder is in the trash.
+                polls[19].push(ok(folder("fx", "docs", ROOT, &token, &LATER)));
+                polls
+            }
+            _ => vec![vec![ok(the_other_one()), (404, String::new())]],
+        };
+        let last = polls.len() - 1;
+        for (number, poll_answers) in polls.iter().enumerate() {
+            poll(&provider, &transport, poll_answers, "", &[]);
+            let waits = provider.can_have_another_half(&docs);
+            assert_eq!(waits, number < last, "{end}: after poll {number}");
+        }
+    }
+}
+
+/// The index still has the own folder when the two are one. The note on that one, which is in
+/// the trash, says which folder it went into. No other folder at the path is that one, and
+/// neither is a folder that came back out of the trash or that another device removed.
+#[test]
+fn a_folder_that_went_into_the_first_one_says_so() {
+    let docs = RemotePath::new("docs").expect("path");
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_with(transport.clone());
+    let own = |trashed: bool, twin: Option<&str>| {
+        serde_json::json!({
+            "id": "fx", "name": "docs", "mimeType": FOLDER_MIME, "parents": [ROOT],
+            "trashed": trashed,
+            "appProperties": twin.map(|twin| BTreeMap::from([("vaporTwin", twin)])),
+        })
+        .to_string()
+    };
+    for (answer, went) in [
+        ((200, own(true, Some("fy"))), true),
+        ((200, own(true, Some("fz"))), false),
+        ((200, own(true, None)), false),
+        ((200, own(false, Some("fy"))), false),
+        ((404, String::new()), false),
+    ] {
+        transport.push_response(answer.0, answer.1.clone());
+        let says = provider.went_into(&docs, "fx", "fy").expect("an answer");
+        assert_eq!(says, went, "{answer:?}");
+    }
+}
+
+/// After a start, no look of this run saw whether the name of an own folder has another one:
+/// it can have a first one with files of this device until its check ends. The same holds for
+/// what is in a folder that can have another half, also while the path has no id.
+#[test]
+fn a_new_folder_of_an_earlier_run_can_have_another_half_until_its_check_ends() {
+    let docs = RemotePath::new("docs").expect("path");
+    let sub = RemotePath::new("docs/sub").expect("path");
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (before, token, stored) = after_a_new_folder(&transport);
+    assert!(!before.can_have_another_half(&docs));
+    before.cache_mapping("docs", "fy");
+    assert!(before.can_have_another_half(&sub), "with no id for it");
+    drop(before);
+
+    let provider = checking_provider(&transport);
+    assert!(provider.resume_follow_ups(stored).is_empty());
+    provider.cache_mapping("docs", "fx");
+    assert!(provider.can_have_another_half(&docs));
+    let alone = listed(&[folder("fx", "docs", ROOT, &token, &LATER)]);
+    poll(&provider, &transport, &[ok(alone)], "", &[]);
+    assert!(!provider.can_have_another_half(&docs));
+}
+
 fn one_folder_is_left_when_the_other_file_was_made_at(made: &str) {
     let their_a = || file("ya", "a.txt", "fy", b"content of a", "dev-y-op1", made);
     let transport = Arc::new(ScriptedHttpTransport::new());

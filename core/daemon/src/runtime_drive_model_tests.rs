@@ -3525,6 +3525,35 @@ impl Run {
         self.tick(step_ms);
     }
 
+    /// Lets every request go on, but those in `held` and those with `label` in their words,
+    /// until each other worker has ended. `false` when one runs for `limit` with no request:
+    /// it can wait for a lock of a worker that is held.
+    fn all_go_but(&mut self, held: &BTreeSet<u64>, label: &str, limit: Duration) -> bool {
+        let mut since = std::time::Instant::now();
+        while since.elapsed() < limit {
+            let at_work = self.waker.workers_at_work();
+            let (stay, other) = {
+                let state = self.drive.gate.state();
+                let stays = |ticket: &u64, one: &Waiting| {
+                    held.contains(ticket) || (!label.is_empty() && is_one_of(&one.label, label))
+                };
+                let mut others = state.waiting.iter().filter(|(at, one)| !stays(at, one));
+                let other = others.next().map(|(at, one)| (*at, one.label.clone()));
+                (state.waiting.len(), other)
+            };
+            match other {
+                Some((ticket, words)) => {
+                    self.tell(format!("    {words}"));
+                    self.let_go(ticket, Fault::None);
+                    since = std::time::Instant::now();
+                }
+                None if at_work <= stay => return true,
+                None => std::thread::yield_now(),
+            }
+        }
+        false
+    }
+
     /// The requests that wait now and have `label` in their words.
     fn all_waiting(&self, label: &str) -> BTreeSet<u64> {
         let state = self.drive.gate.state();
@@ -3866,11 +3895,14 @@ impl Run {
             }
             Step::Rename(from, to) => {
                 let (from, to) = (self.device.local(from), self.device.local(to));
-                if to.is_dir() || to.starts_with(&from) || !from.exists() {
+                // On a volume that folds capitals the new name is there already.
+                let fold = crate::name_collision::folded_path;
+                let is_taken = |to: &Path| to.exists() && fold(to) != fold(&from);
+                if to.is_dir() && is_taken(&to) || to.starts_with(&from) || !from.exists() {
                     return false;
                 }
                 let parent = to.parent().expect("a folder");
-                if std::fs::create_dir_all(parent).is_err() || from.is_dir() && to.exists() {
+                if std::fs::create_dir_all(parent).is_err() || from.is_dir() && is_taken(&to) {
                     return false;
                 }
                 let old = std::fs::read(&to).ok();
@@ -13739,41 +13771,19 @@ fn a_removal_while_two_folders_become_one(part: Part) {
     assert!(halfway >= least, "the merge was halfway {halfway} times");
 }
 
+/// The files of the user, each path with its text.
+type Expected = BTreeMap<String, String>;
+
+/// How long a worker of a test can take on a slow machine.
+const SLOW_MACHINE: Duration = Duration::from_secs(30);
+
+/// A look for the new folder, which starts at the top and sees both.
+const THE_NEXT_LOOK: &str = "GET files 'id-vapor' in parents and name = 'fresh'";
+
 /// Another device makes the same new folder a moment before this one. The own folder is on
 /// its way for a file in a subfolder when the looks for two more files find the first one,
-/// so these go into that one. The own folder is there before they are. Right after, and
-/// before the two folders become one, the user acts on one of them. When they are one, the
-/// user removes a file that was in each.
-fn after_an_act_in_the_first_of_two_new_folders(act: &str) {
-    /// Lets every request go on, but those in `held` and those with `label` in their words,
-    /// until each other worker has ended. `false` when one runs for `limit` with no request:
-    /// it can wait for a lock of a worker that is held.
-    fn all_go_but(run: &mut Run, held: &BTreeSet<u64>, label: &str, limit: Duration) -> bool {
-        let mut since = std::time::Instant::now();
-        while since.elapsed() < limit {
-            let at_work = run.waker.workers_at_work();
-            let (stay, other) = {
-                let state = run.drive.gate.state();
-                let stays = |ticket: &u64, one: &Waiting| {
-                    held.contains(ticket) || (!label.is_empty() && is_one_of(&one.label, label))
-                };
-                let mut others = state.waiting.iter().filter(|(at, one)| !stays(at, one));
-                let other = others.next().map(|(at, one)| (*at, one.label.clone()));
-                (state.waiting.len(), other)
-            };
-            match other {
-                Some((ticket, words)) => {
-                    run.tell(format!("    {words}"));
-                    run.let_go(ticket, Fault::None);
-                    since = std::time::Instant::now();
-                }
-                None if at_work <= stay => return true,
-                None => std::thread::yield_now(),
-            }
-        }
-        false
-    }
-    let slow_machine = Duration::from_secs(30);
+/// so these go into that one. They are there before the own folder is, or after it.
+fn with_files_in_two_new_folders(they_are_there_first: bool) -> (Run, Expected) {
     let mut run = Run::in_sync();
     let mut expected = BTreeMap::from_iter(run.both_sides().0);
     let mut save = |run: &mut Run, path: &str, body: &str| {
@@ -13792,20 +13802,24 @@ fn after_an_act_in_the_first_of_two_new_folders(act: &str) {
     let mut held = BTreeSet::from([own]);
     let uploads = "POST files name own1.txt|POST files name own2.txt";
     for _ in 0..40 {
-        assert!(all_go_but(&mut run, &held, uploads, slow_machine));
+        assert!(run.all_go_but(&held, uploads, SLOW_MACHINE));
         if run.all_waiting(uploads).len() == 2 {
             break;
         }
         run.tick(250);
     }
     assert_eq!(run.all_waiting(uploads).len(), 2, "{:?}", run.told);
+    if they_are_there_first {
+        for _ in 0..3 {
+            assert!(run.all_go_but(&held, "", SLOW_MACHINE));
+            run.tick(250);
+        }
+    }
     run.let_go(own, Fault::None);
-    // The next look for the first file starts at the top and sees both folders. It is slow.
-    let look = "GET files 'id-vapor' in parents and name = 'fresh'";
     held.clear();
-    let too = format!("{uploads}|{look}");
-    assert!(all_go_but(&mut run, &held, &too, slow_machine));
-    assert!(all_go_but(&mut run, &held, look, slow_machine));
+    let too = format!("{uploads}|{THE_NEXT_LOOK}");
+    assert!(run.all_go_but(&held, &too, SLOW_MACHINE));
+    assert!(run.all_go_but(&held, THE_NEXT_LOOK, SLOW_MACHINE));
     let in_theirs: BTreeSet<String> = {
         let book = run.drive.book();
         let files = book.children(&theirs).into_iter();
@@ -13814,6 +13828,13 @@ fn after_an_act_in_the_first_of_two_new_folders(act: &str) {
     let both = ["own1.txt", "own2.txt"].map(String::from);
     assert_eq!(in_theirs, BTreeSet::from(both), "{:?}", run.told);
 
+    (run, expected)
+}
+
+/// The user acts on one of the files in the first of the two folders, before the two become
+/// one. When they are one, the user removes a file that was in each.
+fn after_an_act_in_the_first_of_two_new_folders(act: &str) {
+    let (mut run, mut expected) = with_files_in_two_new_folders(false);
     let path = "fresh/own1.txt".to_string();
     match act {
         "remove" => {
@@ -13839,15 +13860,17 @@ fn after_an_act_in_the_first_of_two_new_folders(act: &str) {
             "{act}, {when}"
         );
     };
+    // The next look for the first file would put the path right. It is slow.
+    let mut held = BTreeSet::new();
     // The work for the act can wait for the held look, so a moment is enough here. No
     // assertion rests on it.
     let a_moment = Duration::from_millis(50);
     for _ in 0..12 {
         if held.is_empty() {
-            all_go_but(&mut run, &held, look, slow_machine);
-            held = run.all_waiting(look).into_iter().take(1).collect();
+            run.all_go_but(&held, THE_NEXT_LOOK, SLOW_MACHINE);
+            held = run.all_waiting(THE_NEXT_LOOK).into_iter().take(1).collect();
         }
-        all_go_but(&mut run, &held, "", a_moment);
+        run.all_go_but(&held, "", a_moment);
         run.tick(250);
     }
     run.run_for(300_000);
@@ -13868,6 +13891,175 @@ fn after_an_act_in_the_first_of_two_new_folders(act: &str) {
     run.run_for(60_000);
     run.rest("the removals after the join");
     is_so(&run, &expected, "after two more removals");
+}
+
+/// The user renames the whole new folder before the two of its name are one. Every file goes
+/// along, whether the index knows the first folder or the own one, and also when the daemon
+/// starts again before that. When Google Drive answers the check of the name late, the rename
+/// waits for it, says why, and spends no try. The other device can also remove its folder in
+/// that time, with the files that went into it: the own one gets the new name then.
+#[test]
+fn a_folder_with_another_of_its_name_takes_every_file_to_its_new_name() {
+    let reason = crate::executor::FOLDER_MOVE_WAITS_FOR_ITS_OTHER_HALF;
+    let mut wrong = Vec::new();
+    let (starts_again, first_one_goes) = ("it starts again", "the first one goes");
+    for (they_are_there_first, the_check_is_slow, then, names) in [
+        (false, false, "", &["new"][..]),
+        (false, true, "", &["new", "FRESH"][..]),
+        (true, false, "", &["new"][..]),
+        (true, true, "", &["new", "FRESH"][..]),
+        (false, true, starts_again, &["new", "FRESH"][..]),
+        (true, true, starts_again, &["new", "FRESH"][..]),
+        (false, true, first_one_goes, &["new", "FRESH"][..]),
+        // With the first one in the index, a change of only the capitals makes a second
+        // folder in the cloud then.
+        (true, true, first_one_goes, &["new"][..]),
+    ] {
+        for new in names {
+            let case = format!(
+                "{new}, files first: {they_are_there_first}, slow check: {the_check_is_slow}, {then}"
+            );
+            let (mut run, mut expected) = with_files_in_two_new_folders(they_are_there_first);
+            // What the check of the name asks.
+            let slow = format!("GET changes|{THE_NEXT_LOOK}");
+            if then == starts_again {
+                let is_saved = |run: &Run| {
+                    let rows = run.device.runtime().state_db();
+                    let mut files = expected.keys().filter(|path| path.starts_with("fresh/"));
+                    files.all(|path| {
+                        let row = rows.synced_row(&run.device.local(path));
+                        row.expect("a row").is_some()
+                    })
+                };
+                for _ in 0..40 {
+                    run.all_go_but(&BTreeSet::new(), &slow, Duration::from_millis(10));
+                    run.tick(250);
+                    if is_saved(&run) {
+                        break;
+                    }
+                }
+                assert!(is_saved(&run), "{case}: {:?}", run.told);
+                run.is_killed_and_starts();
+            }
+            // The files that were in it leave with it, or they go up again under the new name.
+            if then == first_one_goes && !they_are_there_first {
+                expected.retain(|path, _| !path.starts_with("fresh/own"));
+            }
+            run.step(
+                Who::Here,
+                &Step::Rename("fresh".to_string(), new.to_string()),
+            );
+            let expected: Vec<(String, String)> = (expected.into_iter())
+                .map(|(path, body)| (path.replacen("fresh/", &format!("{new}/"), 1), body))
+                .collect::<Expected>()
+                .into_iter()
+                .collect();
+            let mut waits = false;
+            if the_check_is_slow {
+                let mut after = 0;
+                for _ in 0..400 {
+                    // The check is held, and a worker can wait for a lock of it. No
+                    // assertion rests on this time.
+                    run.all_go_but(&BTreeSet::new(), &slow, Duration::from_millis(10));
+                    run.tick(250);
+                    let queue = run.device.runtime().state_db().list_queue_intents(64);
+                    waits |= (queue.expect("the queue").iter()).any(|one| {
+                        one.last_error.as_deref() == Some(reason) && one.attempt_count == 0
+                    });
+                    after += u32::from(waits);
+                    if after == 40 {
+                        break;
+                    }
+                }
+                let is_there = run
+                    .drive
+                    .book()
+                    .children(ROOT)
+                    .iter()
+                    .any(|one| one.name == *new);
+                if is_there {
+                    wrong.push(format!("{case}: the rename did not wait for the check"));
+                }
+                if then == first_one_goes {
+                    run.step(Who::Cloud, &Step::Remove("fresh".to_string()));
+                }
+            }
+            if the_check_is_slow && !waits {
+                wrong.push(format!(
+                    "{case}: the queue does not say why the rename waits"
+                ));
+            }
+            run.run_for(300_000);
+            run.rest("the rename");
+            let (here, there) = run.both_sides();
+            if here != expected || there != expected {
+                wrong.push(format!("{case}: here {here:?}, in the cloud {there:?}"));
+            }
+            let is_left = {
+                let book = run.drive.book();
+                let mut all = book.children(ROOT).into_iter();
+                all.any(|one| one.name == "fresh" && !one.trashed)
+            };
+            let names = std::fs::read_dir(&run.device.watch_root).expect("the folder");
+            let is_here = names.flatten().any(|one| one.file_name() == "fresh");
+            if is_left || is_here {
+                wrong.push(format!("{case}: the old name is left"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The first try to make a new folder never reached Google Drive, and the next one made it.
+/// Google Drive can still do the first one for a day. The folder has no other half, so its new
+/// name does not wait for that.
+#[test]
+fn a_folder_whose_first_create_was_lost_gets_its_new_name_at_once() {
+    let mut run = Run::in_sync();
+    run.step(Who::Here, &write("fresh/own1.txt", "own h00010"));
+    let make = "POST files name fresh";
+    run.reaches(make, None, 250);
+    run.let_go(run.waiting(make), Fault::NotMade);
+    run.run_for(60_000);
+    let is_there = |run: &Run, name: &str| run.drive.book().at(name).is_some();
+    assert!(is_there(&run, "fresh/own1.txt"), "{:?}", run.told);
+    run.step(
+        Who::Here,
+        &Step::Rename("fresh".to_string(), "new".to_string()),
+    );
+    run.run_for(30_000);
+    assert!(is_there(&run, "new/own1.txt"), "{:?}", run.told);
+    assert!(!is_there(&run, "fresh"));
+}
+
+/// A file of the own folder cannot go into the first one, because that has another file of
+/// its name. So the two do not become one, and only one of them gets the new name. No content
+/// is lost on either side.
+#[test]
+fn a_folder_that_cannot_take_in_the_other_one_loses_no_file_at_its_new_name() {
+    let (mut run, expected) = with_files_in_two_new_folders(true);
+    run.step(Who::Cloud, &write("fresh/a/own0.txt", "their c00020"));
+    run.step(
+        Who::Here,
+        &Step::Rename("fresh".to_string(), "new".to_string()),
+    );
+    run.run_for(600_000);
+    let (here, there) = run.both_sides();
+    for body in expected
+        .values()
+        .map(String::as_str)
+        .chain(["their c00020"])
+    {
+        for (side, files) in [("here", &here), ("in the cloud", &there)] {
+            let is_there = files.iter().any(|(_, text)| text == body);
+            assert!(is_there, "{body} is not {side}: {here:?}, {there:?}");
+        }
+    }
+    let their_name = |files: &Files| files.iter().any(|(path, _)| path.starts_with("new/"));
+    assert!(
+        their_name(&here) && their_name(&there),
+        "{here:?}, {there:?}"
+    );
 }
 
 #[test]

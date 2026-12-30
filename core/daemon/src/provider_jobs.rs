@@ -963,7 +963,7 @@ pub(crate) enum ProviderJobOutcome {
         error: ProviderError,
     },
     /// Nothing moved. The folder that the engine named by its files has this id
-    /// ([`MoveSource::Files`]).
+    /// ([`MoveSource::Files`]), or the one of the index went into the folder with this id.
     MoveSourceHasId {
         id: String,
     },
@@ -2154,8 +2154,11 @@ fn move_unless_made(
             "move source {from} does not exist"
         )));
     };
-    // The folder can be back since a first look that did not find it.
-    if waits_for_a_record(provider, source)
+    // The move goes on record with the id of its folder. That can be another one than the
+    // index has, and the folder can be back since a first look that did not find it.
+    let is_another_id =
+        matches!(source, MoveSource::Id(id) if found.id.as_deref() != Some(id.as_str()));
+    if (is_another_id || waits_for_a_record(provider, source))
         && let Some(id) = &found.id
     {
         return Ok(MoveDone::NotYet { id: id.clone() });
@@ -2182,6 +2185,14 @@ fn source_at(
     let refused = |why: &str| Err(ProviderError::precondition_failed(why.to_string()));
     match source {
         MoveSource::Id(id) if found.id.as_deref() == Some(id.as_str()) => Ok(Some(found)),
+        // Two folders of one name are one since then, and the index has the one that left.
+        MoveSource::Id(id)
+            if found.kind == vapor_providers::RemoteEntryKind::Directory
+                && let Some(into) = &found.id
+                && provider.went_into(from, id, into)? =>
+        {
+            Ok(Some(found))
+        }
         MoveSource::Id(_) => {
             refused("the cloud object at the old path is another one than the index holds")
         }

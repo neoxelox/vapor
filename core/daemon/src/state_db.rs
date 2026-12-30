@@ -6872,6 +6872,19 @@ impl DurableStateDb {
         Ok(())
     }
 
+    /// The cloud folder of the row at `path` went into the one with the id `stays`, which has
+    /// its name. The files under the path stay the same files, so only the id changes.
+    pub(crate) fn note_the_folder_that_stays(
+        &mut self,
+        path: &Path,
+        stays: &str,
+    ) -> Result<(), StateDbError> {
+        self.connection
+            .prepare_cached("UPDATE sync_folders SET remote_id = ?1 WHERE path_text = ?2")?
+            .execute(params![stays, path_to_text(path)?])?;
+        Ok(())
+    }
+
     /// Records the folder `path` as synced, with the id that the
     /// provider has for its cloud folder. A row that held the id for
     /// another path goes: the folder is here now. The row also holds what

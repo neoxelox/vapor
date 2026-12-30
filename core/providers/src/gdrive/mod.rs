@@ -6126,6 +6126,10 @@ impl Provider for GoogleDriveProvider {
             .ok_or_else(|| {
                 ProviderError::not_found(format!("move source {from} does not exist"))
             })?;
+        // The engine asked this before, and a look can have found the first folder since.
+        if file.mime_type == FOLDER_MIME {
+            self.has_no_other_half(from, &file.id)?;
+        }
         // The request names the object by its id, so none that takes the name
         // from here on moves.
         if seen.is_some_and(|seen| seen.id.as_ref() != Some(&file.id)) {
@@ -6433,6 +6437,15 @@ impl Provider for GoogleDriveProvider {
                 "Drive reports no md5 for {path} (Google-native document types cannot sync as files)"
             ))
         })
+    }
+
+    fn can_have_another_half(&self, path: &RemotePath) -> bool {
+        self.a_new_folder_joins(path.as_str(), None)
+    }
+
+    fn went_into(&self, path: &RemotePath, id: &str, into: &str) -> Result<bool, ProviderError> {
+        self.has_no_other_half(path, into)?;
+        self.left_for(id, into)
     }
 
     fn knows_the_folder_of(&self, path: &RemotePath) -> bool {

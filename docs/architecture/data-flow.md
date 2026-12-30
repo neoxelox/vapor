@@ -3530,6 +3530,35 @@ changed is sent, a file that is new is sent, and a file that left is
 removed from the cloud on its index row, which followed the folder. A
 folder of many files costs one move and the listings of its folders.
 
+**When the folder can have a second half.** Two devices can make one new
+folder in Google Drive at the same moment, and files of this device can
+be in both until the two are one (§The check after a Google Drive
+create). The new name of one would leave the other one behind. So the
+engine asks the provider before it sends any move of a folder
+(`Provider::can_have_another_half`, no request). The answer is yes while
+the check of that name is owed and another folder is at the path, or no
+look of this run of the daemon could tell. A create with no answer that
+Google Drive can still do a day later does not count. The intent goes back
+for one second with that reason and no attempt spent, and the feed is
+polled at once, which also works on the join. `move_object` asks once more
+right before its request, and refuses with "try again later".
+
+When the two are one, the index can still have the id of the folder that
+left. The worker that finds another folder at the old name then reads the
+one of the index (`Provider::went_into`, one request). Only when that one
+is in the trash with the note that it gave way to the folder at the path
+does the index take the new id, and the move goes out.
+
+The wait also ends when the two do not become one: the later folder holds a
+file that the first one has with other content, or too many entries, the
+check failed for good, or somebody gave the first folder another name in
+that moment. Then one of the two gets the new name. What only the other one
+holds stays under the old name, on both sides, and nothing is lost. When
+somebody puts the first folder into the trash in that moment, the later one
+gets the new name. For a change of only the capitals that is so when the
+index has the later one. When it has the first one, the files go up again
+under the new name, and the folder with the old one stays in the cloud too.
+
 **When the folder does not move.** The cloud refuses the move when the
 new name is taken there, and when no folder is under the old name any
 more. In the second case another device may have given the folder

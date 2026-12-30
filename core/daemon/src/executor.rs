@@ -2227,6 +2227,17 @@ impl StagedExecutor {
                         report.retried += 1;
                         return Ok(None);
                     }
+                    if app.provider().can_have_another_half(&from) {
+                        app.release_work(permit);
+                        state_db.requeue_leased(
+                            intent.id,
+                            now + RESPELL_WAIT,
+                            Some(FOLDER_MOVE_WAITS_FOR_ITS_OTHER_HALF),
+                        )?;
+                        report.retried += 1;
+                        report.remote_change_expected = true;
+                        return Ok(None);
+                    }
                     // A move that the cloud is owed can wait for hours.
                     // When its new name is a link by now, or is behind
                     // one, the entry is not on this device any more. The
@@ -3702,7 +3713,11 @@ impl StagedExecutor {
                     state_db.end_move_asked(id, &op_id)?;
                 }
                 if let ProviderJobOutcome::MoveSourceHasId { id } = outcome {
-                    self.keep_the_id_that_its_files_gave(state_db, respelling, id, now);
+                    if looked_at_its_files {
+                        self.keep_the_id_that_its_files_gave(state_db, respelling, id, now);
+                    } else {
+                        state_db.note_the_folder_that_stays(&respelling.old, &id)?;
+                    }
                     state_db.requeue_leased(intent.id, now, None)?;
                     report.retried += 1;
                     return Ok(None);
@@ -16760,6 +16775,11 @@ fn holds_more_than_os_files(folder: &Path, what: &Path) -> LocalWorkError {
 /// changes feed. `vapor status` shows it with the intent.
 pub(crate) const FOLDER_MOVE_WAITS_FOR_THE_FEED: &str =
     "the cloud has no folder under the old name; the move waits for the changes feed";
+
+/// Why an intent waits while two folders in the cloud can have the name of its folder.
+/// `vapor status` shows it with the intent.
+pub(crate) const FOLDER_MOVE_WAITS_FOR_ITS_OTHER_HALF: &str =
+    "another device can have made this folder too; the move waits until that is checked";
 
 /// Why an upload ends with nothing sent: a `type-mismatch` question
 /// is open about a folder above the file.
