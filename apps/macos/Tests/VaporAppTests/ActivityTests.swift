@@ -23,13 +23,14 @@ private func event(
 private func file(
   _ sequence: UInt64, _ path: String, action: FileChange.Action = .added,
   direction: FileChange.Direction = .up, oldPath: String? = nil, isFolder: Bool = false,
-  profile: String = "home"
+  twin: FileChange.Twin? = nil, profile: String = "home"
 ) -> TimelineEvent {
   TimelineEvent(
     sequence: sequence, profileId: profile, kind: "file", message: "synced \(path)",
     timestampMs: 1_798_761_600_000 + sequence,
     file: FileChange(
-      path: path, oldPath: oldPath, direction: direction, action: action, isFolder: isFolder))
+      path: path, oldPath: oldPath, direction: direction, action: action, isFolder: isFolder,
+      twin: twin))
 }
 
 @MainActor
@@ -513,6 +514,14 @@ func theRowOfARunSaysHowManyFilesWentWhichWayAndWhatTheyDid() async throws {
   let both = try run(
     [file(1, "a.txt"), file(2, "a.txt", direction: .down), file(3, "c.txt")], olderFiles: 9)
   #expect(app.viewModel.title(of: both, locale: english) == "At least 2 files both ways")
+
+  // Another file of a name went, and the one with the name is still there.
+  let twins = try run([
+    file(1, "a.txt"), file(2, "a.txt", action: .removed, twin: .equal),
+    file(3, "b.txt", action: .removed, twin: .other),
+  ])
+  let went = "2 files of the same name moved to Trash on the disk"
+  #expect(app.viewModel.actions(of: twins, locale: english) == "1 added and \(went)")
 }
 
 @MainActor

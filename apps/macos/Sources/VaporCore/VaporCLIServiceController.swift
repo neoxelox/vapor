@@ -750,6 +750,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       let action: String?
       let size: UInt64?
       let folder: Bool?
+      let twin: String?
 
       /// `nil` for another kind, or for a value that this build does not
       /// know: the row then shows the words of the daemon alone.
@@ -760,9 +761,13 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
         else {
           return nil
         }
+        let knownTwin = twin.flatMap(FileChange.Twin.init(rawValue:))
+        guard twin == nil || knownTwin != nil else {
+          return nil
+        }
         return FileChange(
           path: path, oldPath: oldPath, direction: direction, action: action, size: size,
-          isFolder: folder ?? false)
+          isFolder: folder ?? false, twin: knownTwin)
       }
     }
 

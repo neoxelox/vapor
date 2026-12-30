@@ -38,7 +38,7 @@ use crate::state_db::{
 use crate::statistics::{Conditions, Moment, ProfileStatistics, Statistics, TickEnd};
 use crate::sync_directories::SyncScope;
 use crate::throttle::{ThrottleCause, ThrottleInputs};
-use crate::timeline::{FileDirection, SyncedFile};
+use crate::timeline::{FileDirection, SyncedFile, Twin};
 use crate::{DaemonApp, event_intents::PendingIntentKind};
 
 /// The profile id of a runtime that no profile set names (a runtime on
@@ -2358,6 +2358,11 @@ impl DaemonRuntime {
             && let Some(statistics) = &mut self.statistics
         {
             statistics.saved(&synced_files, self.clock.now());
+        }
+        // A removal whose end is not saved can run again after a restart of the profile, and
+        // that run tells of it. So nothing tells of one two times.
+        if committed.is_ok() {
+            self.tell_of_trashed_twins(now);
         }
         match outcome {
             Ok(report) => {
@@ -9349,6 +9354,27 @@ impl DaemonRuntime {
             ));
         }
         Ok(())
+    }
+
+    /// Gives a row of the timeline to each file that left the cloud
+    /// because another one has its name. The file at the path did not
+    /// sync, so no failure of the path ends with it, and no count of the
+    /// statistics grows.
+    fn tell_of_trashed_twins(&self, now: SystemTime) {
+        let trashed = self.app.provider().take_trashed_twins();
+        let (Some(timeline), Some(root)) = (&self.timeline, &self.sync_scope.local_root) else {
+            return;
+        };
+        let row = |twin: vapor_providers::TrashedTwin| {
+            let why = if twin.chosen {
+                Twin::Other
+            } else {
+                Twin::Equal
+            };
+            SyncedFile::twin(&twin.path.to_local(root), why)
+        };
+        let rows: Vec<SyncedFile> = trashed.into_iter().map(row).collect();
+        timeline.push_files(&self.profile_id, Some(root), &rows, now);
     }
 
     /// Tells the room that a trash gave to the transfers of this

@@ -934,6 +934,16 @@ pub struct TrashGift {
     pub room_came: bool,
 }
 
+/// One entry of [`Provider::take_trashed_twins`]: a file that went to the
+/// trash of the backend because another file has its name and stays.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrashedTwin {
+    /// The path that both had, which the other one keeps.
+    pub path: RemotePath,
+    /// The user said which one stays. Else the two were equal.
+    pub chosen: bool,
+}
+
 /// The provider trait every cloud backend implements.
 ///
 /// Path vocabulary: all remote paths are [`RemotePath`]s; relative to
@@ -1495,6 +1505,18 @@ pub trait Provider: Send + Sync {
     fn purge_trash(&self, now: SystemTime) -> usize {
         let _ = now;
         0
+    }
+
+    /// The files that went to the trash of the backend since the last
+    /// call because another file has their name
+    /// ([`Self::take_equal_twins_out`], [`Self::keep_one_twin`]), each
+    /// one time and after its removal is certain. The engine calls it on
+    /// its tick thread, so it reads memory only, and gives each one a row
+    /// in the timeline.
+    ///
+    /// The default is for a backend that holds one object for each name.
+    fn take_trashed_twins(&self) -> Vec<TrashedTwin> {
+        Vec::new()
     }
 
     /// What the trash that the backend keeps for Vapor gave to uploads

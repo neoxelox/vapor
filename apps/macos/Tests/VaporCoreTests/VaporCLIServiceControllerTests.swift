@@ -500,7 +500,13 @@ func timelineDecodesTheAnswerOfTheCLIAndWhatItLeavesOut() throws {
            "folder": true},
           {"sequence": 44, "timestampMs": 1700000000750, "kind": "file",
            "message": "copied a.md", "profileId": "default", "path": "a.md",
-           "direction": "sideways", "action": "copied"}
+           "direction": "sideways", "action": "copied"},
+          {"sequence": 45, "timestampMs": 1700000001000, "kind": "file",
+           "message": "moved another a.md to the trash of the cloud", "profileId": "default",
+           "path": "a.md", "direction": "up", "action": "removed", "twin": "equal"},
+          {"sequence": 46, "timestampMs": 1700000001250, "kind": "file",
+           "message": "a.md for a new reason", "profileId": "default",
+           "path": "a.md", "direction": "up", "action": "removed", "twin": "newer"}
         ],
         "truncated": false,
         "olderEvents": {"daemon": 2},
@@ -518,6 +524,13 @@ func timelineDecodesTheAnswerOfTheCLIAndWhatItLeavesOut() throws {
   #expect(list.continues)
   #expect(
     list.events == [
+      TimelineEvent(
+        sequence: 46, profileId: "default", kind: "file", message: "a.md for a new reason",
+        timestampMs: 1_700_000_001_250),
+      TimelineEvent(
+        sequence: 45, profileId: "default", kind: "file",
+        message: "moved another a.md to the trash of the cloud", timestampMs: 1_700_000_001_000,
+        file: FileChange(path: "a.md", direction: .up, action: .removed, twin: .equal)),
       TimelineEvent(
         sequence: 44, profileId: "default", kind: "file", message: "copied a.md",
         timestampMs: 1_700_000_000_750),

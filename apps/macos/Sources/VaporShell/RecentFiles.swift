@@ -18,7 +18,7 @@ extension AppShellViewModel {
       guard files.count < limit else {
         break
       }
-      if event.profileId == profile?.id, let file = event.file,
+      if event.profileId == profile?.id, let file = event.file, file.twin == nil,
         seen.insert(file.path).inserted
       {
         files.append(event)
@@ -78,6 +78,11 @@ extension AppShellViewModel {
 
   /// What the sync of one file did, and on which side.
   public func text(of change: FileChange, in profile: SyncProfile?) -> String {
+    // The file with the name is still there.
+    if let twin = change.twin {
+      return localized(
+        twin == .equal ? "file_twin_equal" : "file_twin_other", forKind: profile?.providerKind)
+    }
     // The name of a second version shows as the one of its file, so the
     // words must not say that something happened to the file.
     if change.originalName != nil {

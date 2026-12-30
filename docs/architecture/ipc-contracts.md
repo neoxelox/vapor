@@ -501,8 +501,11 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   `changed`, `moved`, or `removed`. `oldPath` is the place that a moved
   file had. `size` is the size in bytes of a file whose content was
   transferred. `folder: true` marks a folder that moved, or that left
-  this device, as a whole. `message` says the same in words, with the
-  cause of a removal and of a mirror revert.
+  this device, as a whole. `twin` marks the removal of another file
+  with the name of `path`, and the file at `path` is still there:
+  `equal` when both held the same, `other` when the user chose the one
+  that stays. `message` says the same in words, with the cause of a
+  removal and of a mirror revert.
   What gives a row, and what gives none: `data-flow.md` §Control and
   observability.
 

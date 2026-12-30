@@ -613,6 +613,9 @@ pub(super) struct TwinState {
     /// The paths that ask for one listing of a folder and no walk under it: a file of it
     /// left its name, or was to leave it and stays ([`TwinRecord::LeavingFile`]).
     looks: BTreeSet<String>,
+    /// The files that left their name for good since the engine asked
+    /// ([`crate::Provider::take_trashed_twins`]).
+    trashed: Vec<Trashed>,
     /// A wait between the answer of a create and its check. Only a
     /// test sets one, to keep a check from running. A check runs at
     /// the first poll after its create: Drive gives an object its
@@ -649,6 +652,16 @@ pub(super) struct TwinState {
     /// for equal files asks for one again after a day, and a choice of the user at once. By
     /// the clock on the wall, which goes on while the device sleeps.
     refused: BTreeMap<String, SystemTime>,
+}
+
+/// A file that went to the trash as the record [`LeavingFile`] says.
+#[derive(Debug)]
+struct Trashed {
+    folder_id: String,
+    name: String,
+    /// `None` while no path of the folder is known, as after a start.
+    path: Option<String>,
+    chosen: bool,
 }
 
 impl TwinState {
@@ -2620,10 +2633,49 @@ impl GoogleDriveProvider {
             record.is_a_folder(),
         );
         match record {
-            TwinRecord::LeavingFile(_) => self.look_at_the_names_of(&place.0),
+            TwinRecord::LeavingFile(leaving) => {
+                self.tell_of_a_trashed_twin(leaving, &place.0, path);
+            }
             _ => self.ask_for_a_walk(path, &gone),
         }
         Ok(Finish::Done)
+    }
+
+    /// The file of `leaving` left its name in the folder `folder_id` for good. The log
+    /// and the engine hear of it, and the engine lists the folder again. `path` is what
+    /// the maps say of the name.
+    fn tell_of_a_trashed_twin(&self, leaving: &LeavingFile, folder_id: &str, path: Option<String>) {
+        logging::info(
+            "Google Drive had more than one file of one name; one of them went to the trash of Google Drive",
+            &[("file", path.clone().unwrap_or_else(|| leaving.name.clone()))],
+        );
+        self.twin_state().trashed.push(Trashed {
+            folder_id: folder_id.to_string(),
+            name: leaving.name.clone(),
+            path,
+            chosen: leaving.chosen,
+        });
+        self.look_at_the_names_of(folder_id);
+    }
+
+    /// The files of [`TwinState::trashed`] whose path is known. The others stay for a
+    /// later call: no request goes out here.
+    pub(super) fn take_trashed(&self) -> Vec<crate::TrashedTwin> {
+        let trashed = std::mem::take(&mut self.twin_state().trashed);
+        let mut told = Vec::new();
+        for file in trashed {
+            let path = (file.path.clone()).or_else(|| self.path_in(&file.folder_id, &file.name));
+            match path.map(RemotePath::new) {
+                Some(Ok(path)) => told.push(crate::TrashedTwin {
+                    path,
+                    chosen: file.chosen,
+                }),
+                // No sync path can carry such a name.
+                Some(Err(_)) => {}
+                None => self.twin_state().trashed.push(file),
+            }
+        }
+        told
     }
 
     /// Reads the folder `folder_id` again after objects went to the
@@ -2723,19 +2775,13 @@ impl GoogleDriveProvider {
                 &one.first.id,
                 false,
             );
-            let file = [("file", path.clone().unwrap_or_else(|| one.own.name.clone()))];
-            let is_leaving = (self.twin_state().made.get(&one.key))
-                .is_some_and(|made| matches!(made.record, TwinRecord::LeavingFile(_)));
-            if is_leaving {
-                logging::info(
-                    "Google Drive had more than one file of one name; one of them went to the trash of Google Drive",
-                    &file,
-                );
-                self.look_at_the_names_of(folder_id);
+            let record = (self.twin_state().made.get(&one.key)).map(|made| made.record.clone());
+            if let Some(TwinRecord::LeavingFile(leaving)) = &record {
+                self.tell_of_a_trashed_twin(leaving, folder_id, path);
             } else {
                 logging::info(
                     "Two devices made one new file in Google Drive at the same moment, with the same content; the later object went to the trash of Google Drive",
-                    &file,
+                    &[("file", path.clone().unwrap_or_else(|| one.own.name.clone()))],
                 );
                 self.ask_for_a_walk(path, &one.own);
             }
