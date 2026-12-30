@@ -322,7 +322,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S177",
             name: "cloud-only-files-decision",
-            proves: "a folder removed on this device whose cloud folder holds a file and a folder that do not sync stays in the cloud with them and comes back here empty, with one cloud-only-files decision that names the file, and the folder as a folder that goes with all it holds; a second removal opens no second question; a removal that finds one more such file opens a new question with every file, and an answer to the old one fails and moves nothing; remove moves all to the trash of the cloud folder and the folder leaves both sides",
+            proves: "a folder removed on this device whose cloud folder holds a file and a folder that do not sync stays in the cloud with them and comes back here empty, with one cloud-only-files decision that names the file, and the folder as a folder that goes with all it holds; a second removal opens no second question, and neither does a scan for the names; a removal that finds one more such file opens a new question with every file, and an answer to the old one fails and moves nothing; remove moves all to the trash of the cloud folder and the folder leaves both sides",
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
             expect: Expect::Pass,
             run: cloud_only_files_decision,
@@ -3855,6 +3855,9 @@ fn cloud_only_files_decision(ctx: &mut Ctx) -> Result<(), Failure> {
     let home = ctx.primary.clone();
     ctx.allow_warning("cannot be synced");
     ctx.allow_warning("holds files in the cloud that do not sync");
+    // A walk can meet the odd names before the folder goes, and that is a
+    // question of its own then. It never stands next to the other one.
+    ctx.allow_warning("has names that one side cannot hold");
     ctx.configure_scope(&home)?;
     ctx.start_daemon()?;
     let plans = home.local.join("plans");
@@ -3883,6 +3886,11 @@ fn cloud_only_files_decision(ctx: &mut Ctx) -> Result<(), Failure> {
                 .cloned()
                 .collect(),
         )
+    };
+    let asks_about_names = || {
+        let report = cli.json(&["decisions", "list", "--json"])?;
+        let open = report["decisions"].as_array().cloned().unwrap_or_default();
+        Ok::<_, Failure>((open.iter()).any(|one| one["kind"] == "folder-names"))
     };
     fs::remove_dir_all(&plans)?;
     wait::wait_until(
@@ -3941,6 +3949,12 @@ fn cloud_only_files_decision(ctx: &mut Ctx) -> Result<(), Failure> {
     ensure!(
         open.len() == 1 && open[0]["id"] == question["id"],
         "one question, the same one: {open:?}"
+    );
+    cli.reconcile()?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        !asks_about_names()?,
+        "a second question asks about the same file and folder"
     );
 
     // Removed again after one more such file came: an answer covers

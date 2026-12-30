@@ -55,6 +55,7 @@ and HFS+.
 | D13 | Two folders of one name: "Keep Both" gives the second one a number. No merge, and no answer that removes one. With several pairs in one folder the question is a list with "Keep Both"; files also get "Keep the Newer of Each", which asks one time more and says how many go to the trash (coordinator, 2026-12-29). |
 | D14 | Two files whose names differ only in capitals: "Keep Both" is the first answer, and one gets a number (owner, 2026-12-29). |
 | D15 | The answer that keeps one of the two says that the other one is another file. With several pairs in one folder there is only "Keep Both": newer means nothing between a source and what a compiler made of it (coordinator, 2026-12-29). |
+| D16 | An entry is in one question at a time. A folder that the user removed here, and that stays in the cloud because it holds files that cannot sync, has the question about these files. The question about its names leaves them out until that one is over, whichever came first (coordinator, 2026-12-30). |
 
 ## Design
 

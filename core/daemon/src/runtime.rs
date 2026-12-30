@@ -3310,7 +3310,7 @@ impl DaemonRuntime {
         self.end_device_full_wait_if_over(now)?;
         self.clear_cloud_full_if_over(now)?;
         self.walk_names_taken(executor_report.names_taken, now)?;
-        self.tell_about_kept_cloud_folders(&executor_report.kept_cloud_folders, now);
+        self.tell_about_kept_cloud_folders(&executor_report.kept_cloud_folders, now)?;
         self.decision_changes += executor_report.questions_withdrawn as u64;
         for met in &executor_report.files_against_folders {
             self.open_type_mismatch_decision(&met.name, &met.shown, met.kept_by_a_deletion, now)?;
@@ -10594,6 +10594,7 @@ impl DaemonRuntime {
                 }
             }
             let names = crate::folder_names::without_the_skipped(&self.state_db, &folder, names)?;
+            let names = self.without_those_that_only_the_cloud_has(&folder, names)?;
             let known = self
                 .state_db
                 .open_decision_question(DECISION_KIND, &folder)?;
@@ -10605,7 +10606,7 @@ impl DaemonRuntime {
                 Some(known) if names.is_empty() => {
                     self.withdraw_decision(known.id, now)?;
                     logging::info(
-                        "Closed a question about the names in a folder: both sides can hold them now",
+                        "Closed a question about the names in a folder: none is left to ask about",
                         &[("folder", folder.display().to_string())],
                     );
                 }
@@ -10792,9 +10793,10 @@ impl DaemonRuntime {
         &mut self,
         asked: &[crate::cloud_only_files::Asked],
         now: SystemTime,
-    ) {
+    ) -> Result<(), DaemonRuntimeError> {
         use crate::cloud_only_files::Asking;
         for asked in asked {
+            self.take_the_names_out_that_another_question_lists(&asked.local_path, now)?;
             let fields = [
                 ("path", asked.local_path.display().to_string()),
                 ("files", asked.objects.to_string()),
@@ -10829,6 +10831,54 @@ impl DaemonRuntime {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Brings the open question about the names in `folder` up to date after another
+    /// question about the folder came. It goes when no name is left in it.
+    fn take_the_names_out_that_another_question_lists(
+        &mut self,
+        folder: &Path,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        use crate::folder_names::{DECISION_KIND, NamesOfAFolder, from_evidence};
+        let Some(open) = self.state_db.open_decision(DECISION_KIND, Some(folder))? else {
+            return Ok(());
+        };
+        let names = NamesOfAFolder {
+            folder: folder.to_path_buf(),
+            names: from_evidence(&open.evidence),
+        };
+        self.ask_about_folder_names(vec![names], false, now)
+    }
+
+    /// Leaves out of `names` each entry that the question about the files that only the cloud
+    /// has lists for `folder`: nobody is asked two times about one file. That question comes
+    /// after a removal of the folder. It decides while it is open and while its answer acts,
+    /// and the next walk after it asks about the names that are left.
+    fn without_those_that_only_the_cloud_has(
+        &self,
+        folder: &Path,
+        mut names: Vec<crate::folder_names::BadName>,
+    ) -> Result<Vec<crate::folder_names::BadName>, StateDbError> {
+        use crate::cloud_only_files::{DECISION_KIND, from_evidence};
+        if names.is_empty() {
+            return Ok(names);
+        }
+        let Some(asked) = self
+            .state_db
+            .open_decision_question(DECISION_KIND, folder)?
+        else {
+            return Ok(names);
+        };
+        let asked = self.state_db.decision(asked.id)?;
+        let listed = asked.and_then(|asked| from_evidence(&asked.evidence));
+        let (_, listed) = listed.unwrap_or((vapor_providers::RemotePath::root(), Vec::new()));
+        names.retain(|bad| {
+            bad.side == crate::folder_names::Side::Local
+                || !listed.iter().any(|object| object.id == bad.id)
+        });
+        Ok(names)
     }
 
     fn open_cloud_only_question(
@@ -40016,6 +40066,80 @@ mod tests {
             assert_eq!(std::fs::read(file).expect("kept"), b"cloud only");
         }
         (fixture, plans, odd, question)
+    }
+
+    /// The names that the open question about `folder` lists. `None` when there is none.
+    #[cfg(unix)]
+    fn names_asked_about(runtime: &DaemonRuntime, folder: &Path) -> Option<Vec<String>> {
+        let kind = crate::folder_names::DECISION_KIND;
+        let open = runtime.state_db().open_decision(kind, Some(folder));
+        let names = crate::folder_names::from_evidence(&open.expect("read")?.evidence);
+        Some(names.into_iter().map(|bad| bad.name).collect())
+    }
+
+    #[cfg(unix)]
+    fn walk_the_folder(fixture: &mut BidirectionalFixture, folder: &Path) {
+        let walk = [(
+            folder.to_path_buf(),
+            PendingIntentKind::ReconcileSubtree,
+            timestamp_ms(fixture.now_ms),
+        )];
+        (fixture.runtime.state_db_mut())
+            .enqueue_intents_coalesced(&walk, crate::safeguards::IntentSource::Fresh)
+            .expect("a walk of the folder");
+        fixture.converge(12);
+    }
+
+    /// The user removes a folder whose cloud folder holds a name that cannot sync. The question
+    /// about the files that only the cloud has names that file, and no question about names does
+    /// so next to it: not when a walk comes after it, and not when a walk came before the
+    /// removal. A name that the first question does not list is asked about. After "keep" the
+    /// names may be asked about again.
+    #[cfg(unix)]
+    #[test]
+    fn nobody_is_asked_two_times_about_a_file_that_only_the_cloud_has() {
+        for a_walk_comes_first in [false, true] {
+            let mut fixture = BidirectionalFixture::new_with_provider(
+                vapor_shared::SyncMode::TwoWay,
+                |provider| Box::new(provider),
+            )
+            .watching_the_local_tree();
+            let plans = fixture.watch_root.join("plans");
+            std::fs::create_dir_all(&plans).expect("folder");
+            std::fs::write(plans.join("a.txt"), b"synced").expect("seed");
+            fixture.record_local_event(&plans.join("a.txt"), FsEventKind::Created, fixture.now_ms);
+            fixture.converge(24);
+            let cloud_plans = fixture.cloud_root.join("plans");
+            std::fs::write(cloud_plans.join("odd\\name"), b"cloud only").expect("an odd name");
+            if a_walk_comes_first {
+                walk_the_folder(&mut fixture, &plans);
+                let asked = names_asked_about(&fixture.runtime, &plans);
+                assert_eq!(asked, Some(vec!["odd\\name".to_string()]));
+            }
+
+            std::fs::remove_dir_all(&plans).expect("removed here");
+            fixture.record_local_event(&plans, FsEventKind::Removed, fixture.now_ms);
+            fixture.converge(40);
+            walk_the_folder(&mut fixture, &plans);
+            let case = format!("a walk comes first: {a_walk_comes_first}");
+            let question = cloud_only_questions(&fixture.runtime, false);
+            assert_eq!(question.len(), 1, "{case}");
+            assert_eq!(names_asked_about(&fixture.runtime, &plans), None, "{case}");
+
+            // One that came later is in no other question.
+            std::fs::write(cloud_plans.join("late\\name"), b"later").expect("one more");
+            walk_the_folder(&mut fixture, &plans);
+            let asked = names_asked_about(&fixture.runtime, &plans);
+            assert_eq!(asked, Some(vec!["late\\name".to_string()]), "{case}");
+
+            (fixture.runtime.state_db_mut())
+                .resolve_decision(question[0].id, "keep", timestamp_ms(fixture.now_ms))
+                .expect("the answer");
+            fixture.converge(12);
+            walk_the_folder(&mut fixture, &plans);
+            let asked = names_asked_about(&fixture.runtime, &plans).map(|names| names.len());
+            assert_eq!(asked, Some(2), "{case}");
+        }
     }
 
     fn cloud_only_questions(
