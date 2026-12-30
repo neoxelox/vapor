@@ -406,7 +406,11 @@ green one: the same seed can be green the next time, because real threads take
 part. A run of `search.yml` gives each red one as a file of its own.
 
 In a release, `prove.yml` starts the search, and the job `search / verdict` compares
-each red program with the last published release. Its table has one line for each:
+each red program with the last published release. After a search by hand, start
+`search.yml` again with the words of its red programs in `programs` for the same
+comparison: at most 72 on 18 machines. A `PANIC`, a `NO END`, or an `UNKNOWN` of the
+search is a fault without it, also when it does not come again. The table has one line
+for each:
 
 - `NEW` and `FAULT` make the job red. Read the trace as below.
 - `read it`: red here in a few orders and never on the last release, or a little more

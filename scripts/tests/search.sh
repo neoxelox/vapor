@@ -274,6 +274,29 @@ case_the_list_has_each_red_program_one_time() {
   grep -qx '70:7989:0:false:0,1,0' "$fixture/words/list" || fail "the words are not whole"
 }
 
+# The first program is new, the second one is old, and the third one was not red again. No
+# search ran, so nothing is said about how much it saw.
+case_a_list_is_compared_with_no_search() {
+  export VAPOR_SEARCH_PROGRAMS="70:70:0:false:0,1,0 71:71:0:false:0,1,1 72:72:0:false:0,1,2" VAPOR_SEARCH_LIST_MACHINES=5
+  found "$fixture/listed" 'words = words[:3]; again = 2; seeds = []
+here, last = ([[4_000, {}], [2_000, {"71:7990:0:false:0,1,1": (100, LOST)}]] for _ in "ab")
+here[0][1]["70:7989:0:false:0,1,0"] = (30, LOST)
+last[1][1]["71:15909:0:false:0,1,1"] = (5, "PANIC in a thread")'
+  verdict "$fixture/listed" red "3 programs of a list."
+  [[ "$(grep '^- ' "$fixture/listed/shown")" == "- LOST in "*": 30 of 2000 here, 0 of 2000 on the last release"* ]] || fail "another reason too"
+  grep -qF "| in the last release too | LOST" "$fixture/listed/shown" || fail "the old one is not in the table"
+  # Vapor lost that fault since then.
+  grep -qF "| in the last release too | PANIC | 0 of 2000 | 5 of 2000 |" "$fixture/listed/shown" ||
+    fail "a panic of the last release alone is not in the table"
+  grep -qF "| read it | not red again | 0 of 2000 | 0 of 2000 |" "$fixture/listed/shown" || fail "the third one is not in the table"
+  "$ROOT_DIR/scripts/search.sh" words "$fixture/listed" "$fixture/listed/list" >"$fixture/listed/said"
+  grep -qx 'machines=\[0,1\]' "$fixture/listed/said" || fail "not two machines a side: $(cat "$fixture/listed/said")"
+  grep -qx '72:7991:0:false:0,1,2' "$fixture/listed/list" || fail "a program is missing: $(cat "$fixture/listed/list")"
+  VAPOR_SEARCH_PROGRAMS="$(for words in $(seq 100 116); do echo "$words:$words:0:false:0"; done)"
+  if "$ROOT_DIR/scripts/search.sh" words "$fixture/listed" "$fixture/listed/list" 2>"$fixture/listed/said"; then fail "17 programs on 4 machines"; fi
+  grep -qF "17 programs are too many: 4 machines take 16, and 18 take 72" "$fixture/listed/said" || fail "it does not say how many: $(cat "$fixture/listed/said")"
+}
+
 # At the tag, the commit of the release has the tag of the release itself. A
 # tag with no release, or with a draft, is no release that somebody has.
 case_the_plan_compares_with_the_last_published_release() {
@@ -324,7 +347,8 @@ case_the_workflow_does_what_the_script_expects() {
     "ref: \${{ matrix.side == 'last' && needs.plan.outputs.last || github.sha }}" \
     'machine: ${{ fromJSON(needs.words.outputs.machines) }}' 'machine: ${{ fromJSON(needs.plan.outputs.machines) }}' \
     'VAPOR_DRIVE_MODEL_ORDERS: ${{ needs.plan.outputs.orders }}' 'needs: again' \
-    "if: \${{ !cancelled() && inputs.minutes == '' }}" './scripts/search.sh verdict found verdict.md || status=$?' \
+    "if: \${{ !cancelled() && (inputs.minutes == '' || inputs.programs != '') }}" "if: \${{ !cancelled() && needs.words.result == 'success' }}" \
+    'VAPOR_SEARCH_PROGRAMS: ${{ inputs.programs }}' './scripts/search.sh verdict found verdict.md || status=$?' \
     'rustflags: ""' "group: search-\${{ inputs.minutes != '' && 'by-hand' || github.run_id }}"; do
     [[ "$(grep -cxE " *(- )?$(sed 's/[][\.*^$(){}?+|/]/\\&/g' <<<"$line")" "$workflow")" -eq 1 ]] ||
       fail "search.yml does not say one time: $line"
@@ -359,6 +383,7 @@ run_cases search "$fixture/logs" \
   case_too_few_orders_are_red \
   case_a_machine_that_ran_seeds_and_no_list_is_red \
   case_the_list_has_each_red_program_one_time \
+  case_a_list_is_compared_with_no_search \
   case_the_plan_compares_with_the_last_published_release \
   case_the_workflow_does_what_the_script_expects
 

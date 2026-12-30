@@ -21,6 +21,9 @@
 # a loss, or the fault is known and in every release so far. So each red
 # program runs again in many orders, here and on the last release. A fault
 # that came since then is red here and not there.
+#
+# VAPOR_SEARCH_PROGRAMS holds the red programs of other searches. With it, `words`
+# and `verdict` compare these, on VAPOR_SEARCH_LIST_MACHINES machines for both sides.
 set -euo pipefail
 
 # The first seed comes from the id of the run, so no two runs search the same
@@ -67,6 +70,7 @@ case "${1:-}" in
   *) echo "usage: $0 plan | words <found> <list> | verdict <found> [<file>]" >&2; exit 2 ;;
 esac
 
+[[ -z "${VAPOR_SEARCH_PROGRAMS:-}" ]] || AGAIN_MACHINES=$((VAPOR_SEARCH_LIST_MACHINES / 2))
 VAPOR_SEARCH_MACHINES="$MACHINES" VAPOR_SEARCH_AGAIN="$AGAIN_MACHINES" VAPOR_SEARCH_ORDERS="$AGAIN_ORDERS" \
   python3 -I - "$@" <<'PY'
 import collections
@@ -165,13 +169,17 @@ def together(programs):
 machines, most_again, orders = (int(os.environ[f"VAPOR_SEARCH_{name}"]) for name in ("MACHINES", "AGAIN", "ORDERS"))
 searched, rows = read("search", SEARCHED, machines)
 ran = sum(programs for (programs,) in searched.values())
-red = {}
+listed = os.environ.get("VAPOR_SEARCH_PROGRAMS", "").split()
+red = {program(words): (words, {}) for words in listed}
 for words, _, kind, rest in rows:
     if kind not in KNOWN:
         red.setdefault(program(words), (words, {}))[1].setdefault(kind, rest)
 
 # A machine with no program of the list has nothing to run.
 again = max(1, min(most_again, len(red)))
+if command == "words" and listed and len(red) > 8 * again:
+    # 2 000 orders of one program take three minutes in the middle, and up to six.
+    sys.exit(f"[search] {len(red)} programs are too many: {2 * again} machines take {8 * again}, and 18 take 72")
 if command == "words":
     lines = ["# The red programs of the search of this release."]
     out.write_text("\n".join(lines + [next_order(words) for words, _ in red.values()]) + "\n", encoding="utf-8")
@@ -194,6 +202,10 @@ elif len(red) < low:
     )
 if len(red) > high:
     faults.append(f"{len(red)} programs were red, and about {usual:.0f} are usual")
+
+# A list comes from no search that could see too little.
+if listed:
+    faults = []
 
 # How often each red program was red again, and in how many orders it ran.
 counts = {}
@@ -222,14 +234,16 @@ table, old = [], []
 for name, (words, kinds) in red.items():
     (here, orders_here), (last, orders_last) = counts["here"], counts["last"]
     of_here, of_last = orders_here.get(name, 0), orders_last.get(name, 0)
-    for kind in sorted(set(kinds) | {k for p, k in here if p == name and k not in KNOWN}):
+    again_red = [*here, *last] if listed else here
+    seen = set(kinds) | {k for p, k in again_red if p == name and k not in KNOWN}
+    for kind in sorted(seen or {"not red again"}):
         on_this, on_last = here[name, kind], last[name, kind]
         # At the end of the time one thread can stop before the thread after it, and
         # another program than the one that is counted so has the last run.
         runs_here, runs_last = max(of_here, on_this), max(of_last, on_last)
         ran_again = of_here and of_last
         chance = new_by_chance(on_this, runs_here, on_last, runs_last) if ran_again else 1.0
-        if kind in NEVER:
+        if kind in NEVER and (on_this or kind in kinds):
             verdict = "FAULT"
         elif not ran_again:
             # The machine that had to run it did not end, and that is a reason for red.
@@ -247,7 +261,8 @@ for name, (words, kinds) in red.items():
         table.append((("FAULT", "NEW", "read it", "not judged", "in the last release too").index(verdict),
                       f"| {verdict} | {kind}{kinds.get(kind, '')} | {on_this} of {runs_here} | {on_last} of {runs_last} | `{words}` |"))
 
-lines = ["## The random search", "", f"{ran} programs, {len(red)} of them red (about {usual:.0f} are usual)."]
+of_it = f"{len(red)} programs of a list" if listed else f"{ran} programs, {len(red)} of them red (about {usual:.0f} are usual)"
+lines = ["## The random search", "", f"{of_it}."]
 to_read = []
 if of_it := sum(place == 2 for place, _ in table):
     to_read.append(f'{of_it} of these programs: "read it"')
