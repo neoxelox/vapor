@@ -1181,12 +1181,13 @@ impl Found {
         };
         let lock_file = target.lock_file();
         // They can only be read, so the walk below could not remove them.
-        let copies = TrashCopies::in_directory(directory);
-        let failed = self.of_vapor.then(|| copies.remove_all().failed).flatten();
-        let copies = directory.join(constants::runtime::TRASH_COPIES_DIRECTORY_NAME);
+        // One that cannot go is named by the next look, or stops the walk.
+        if self.of_vapor {
+            TrashCopies::in_directory(directory).remove_all();
+        }
         for name in read(directory)?.own {
             let path = directory.join(name);
-            if path != lock_file && (failed.is_none() || path != copies) {
+            if path != lock_file {
                 fs_ops::remove_on_one_volume(&path)
                     .map_err(|error| cannot_remove(&path, &error))?;
             }
@@ -1196,10 +1197,7 @@ impl Found {
         if is_there(&lock_file) {
             std::fs::remove_file(&lock_file).map_err(|error| cannot_remove(&lock_file, &error))?;
         }
-        let mut left = read(directory)?;
-        if let Some((_, error)) = failed {
-            left.copies.get_or_insert((copies, Some(error.to_string())));
-        }
+        let left = read(directory)?;
         if std::fs::read_dir(directory).is_ok_and(|mut e| e.next().is_some()) {
             return Ok(left);
         }
@@ -2760,14 +2758,18 @@ mod tests {
                 }
                 folder = Some(of_the_copy.to_path_buf());
             }
-            let line = if is_edited {
-                "what you saved"
-            } else {
-                "cannot be removed"
+            let says = |report: &Report| {
+                let of_the_copies = report.kept.iter().filter(|kept| kept.path == copies);
+                kept_lines(&of_the_copies.cloned().collect::<Vec<_>>()).concat()
             };
-            let has_line = |report: &Report| {
-                kept(report).contains(&(words::KEPT_COPIES, copies.clone()))
-                    && kept_lines(&report.kept).concat().contains(line)
+            let words = match case {
+                Is::AsItWas | Is::ALink => "",
+                Is::Edited | Is::EditedInAnOpenFolder => "what you saved",
+                Is::Unreadable => "cannot be removed",
+            };
+            let is_said = |report: &Report| {
+                let says = says(report);
+                assert!(says.contains(words) && says.is_empty() == words.is_empty());
             };
             // With no trash, nothing else keeps the folder.
             let options = |dry_run| Options {
@@ -2775,12 +2777,12 @@ mod tests {
                 dry_run,
                 ..YES
             };
-            assert_eq!(has_line(&device.run(options(true))), stays, "{case:?}");
+            is_said(&device.run(options(true)));
             // A second run has nothing left to remove.
             for _ in 0..2 {
                 let report = device.run(options(false));
                 assert!(report.uninstalled, "{case:?}: {:?}", report.message);
-                assert_eq!(has_line(&report), stays, "{case:?}");
+                is_said(&report);
             }
             assert_eq!(directory.exists(), stays, "{case:?}");
             assert_eq!(is_there(&copies), stays, "{case:?}");

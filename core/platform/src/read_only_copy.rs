@@ -122,8 +122,7 @@ fn remove_after_a_look(folder: &Path, was: Content, looked: impl FnOnce()) -> io
         if !file.is_of_the_os && !is_as_it_was(&file.path, was)? {
             return Ok(false);
         }
-        let gone = let_the_user_write(&file.path).and_then(|()| fs::remove_file(&file.path));
-        match gone {
+        match remove_file(&file.path) {
             // macOS takes the file with the attributes along by itself.
             Err(error) if file.is_of_the_os && error.kind() == io::ErrorKind::NotFound => {}
             gone => gone?,
@@ -132,6 +131,19 @@ fn remove_after_a_look(folder: &Path, was: Content, looked: impl FnOnce()) -> io
     match crate::fs_ops::remove_empty_folder(folder) {
         Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(false),
         removed => removed.map(|()| true),
+    }
+}
+
+/// The rights belong to the file, which can have a second name elsewhere. So
+/// they change only when nothing else removes it: on Windows, and for a file that
+/// somebody locked.
+fn remove_file(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            let_the_user_write(path)?;
+            fs::remove_file(path)
+        }
+        removed => removed,
     }
 }
 
@@ -202,6 +214,12 @@ fn clear(folder: &Path) -> io::Result<()> {
         }
     }
     crate::fs_ops::remove_on_one_volume(folder)
+}
+
+/// Gives the rights of the user on their own folder `path` back. A link is
+/// refused.
+pub fn let_the_user_in(path: &Path) -> io::Result<()> {
+    let_the_user_write(path)
 }
 
 /// Makes the folder `path` for this user alone. One that is there is an error.
@@ -597,6 +615,18 @@ mod tests {
             assert!(!remove_after_a_look(&fixture.folder, was, save).expect("remove"));
             assert_eq!(fs::read(&saved).expect("read"), b"words of a person");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_name_of_the_copy_keeps_its_rights() {
+        let fixture = Fixture::new();
+        let (copy, was) = fixture.copy();
+        let elsewhere = fixture.folder.with_file_name("elsewhere.txt");
+        fs::hard_link(&copy, &elsewhere).expect("a second name");
+        assert!(remove(&fixture.folder, Some(was)).expect("remove"));
+        assert_eq!(mode(&elsewhere), 0o400);
+        assert_eq!(fs::read(&elsewhere).expect("read"), b"the text");
     }
 
     #[cfg(unix)]

@@ -366,7 +366,9 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    into the copy in the moment between that look and the removal is lost;
    a new file next to it stays.
    What starts when a person opens it gets no copy: a program, a script,
-   an alias. The
+   an alias. Neither does a file with a name that an OS uses for its own
+   (`.DS_Store`, `desktop.ini`, `._*`): among the copies it would count as
+   one of the OS. The
    daemon purges entries older than `trash.retentionDays` (7 by
    default) at startup and every half hour, on a worker, for every
    profile directory on disk in the runtime directory, and for every

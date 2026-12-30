@@ -208,6 +208,9 @@ impl TrashCopies {
     }
 
     pub fn remove_all(&self) -> Left {
+        if self.is_there() {
+            let _ = read_only_copy::let_the_user_in(&self.folder);
+        }
         let left = self.remove_where(|_| true).say();
         self.remove_the_folder();
         left
@@ -217,12 +220,11 @@ impl TrashCopies {
         if !self.is_there() {
             return;
         }
-        for entry in std::fs::read_dir(&self.folder)
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            if read_only_copy::is_of_the_os(&entry) {
+        let entries = std::fs::read_dir(&self.folder).into_iter().flatten();
+        let entries: Vec<_> = entries.flatten().collect();
+        // Next to a file of a person, one of the OS can hold its attributes.
+        if entries.iter().all(read_only_copy::is_of_the_os) {
+            for entry in entries {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -329,7 +331,12 @@ pub fn is_a_document(stored: &Path, name: &OsStr) -> bool {
             .any(|program| extension.eq_ignore_ascii_case(program)),
         None => read_only_copy::has_the_right_to_run(&found),
     };
-    found.is_file() && !starts && !read_only_copy::is_an_alias(stored)
+    // In the folder of a copy nobody can tell such a file from one that the OS
+    // wrote there.
+    let name = name.to_string_lossy();
+    let looks_like_one_of_the_os = constants::filtering::is_os_folder_file(&name)
+        || constants::filtering::is_apple_double(&name);
+    found.is_file() && !starts && !looks_like_one_of_the_os && !read_only_copy::is_an_alias(stored)
 }
 
 #[cfg(test)]
@@ -431,6 +438,57 @@ mod tests {
         assert!(!folder.exists());
     }
 
+    #[test]
+    fn a_file_of_the_os_next_to_one_of_a_person_stays() {
+        let fixture = Fixture::new();
+        let copy = fixture.copy(PLAN, at(1));
+        let folder = copy.ancestors().nth(2).expect("the folder");
+        let attributes = folder.join("._mine.txt");
+        std::fs::write(&attributes, b"\x00\x05\x16\x07 tags").expect("write");
+        std::fs::write(folder.join("mine.txt"), b"mine").expect("write");
+        fixture.copies.remove_all();
+        assert!(!copy.exists() && attributes.exists());
+        std::fs::remove_file(folder.join("mine.txt")).expect("remove");
+        fixture.copies.remove_all();
+        assert!(!folder.exists());
+    }
+
+    /// The copy is finished between the list and its removal.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_that_gets_its_name_during_a_removal_goes_too() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Fixture::new();
+        let copy = fixture.copy(PLAN, at(1));
+        let finished = copy.parent().expect("its folder");
+        let part = finished.with_file_name(format!("part-{}-1", key_of(PLAN)));
+        let rights = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(finished, rights).expect("mode");
+        std::fs::rename(finished, &part).expect("a part");
+        let left = fixture.copies.remove_where(|kept| {
+            if kept.was.is_none() {
+                std::fs::rename(&part, finished).expect("its name");
+            }
+            true
+        });
+        assert!(!left.has_an_edit && left.failed.is_none());
+        assert!(!part.exists() && !finished.exists());
+    }
+
+    /// The folder of the copies is one that Vapor made for the user.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_of_the_copies_that_is_read_only_is_no_end() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Fixture::new();
+        fixture.copy(PLAN, at(1));
+        let folder = fixture.temp.path().join("trash-copies");
+        let rights = std::fs::Permissions::from_mode(0o500);
+        std::fs::set_permissions(&folder, rights).expect("mode");
+        assert!(fixture.copies.remove_all().failed.is_none());
+        assert!(!folder.exists());
+    }
+
     /// Nobody can say what is in it, so nobody says that it is of Vapor.
     #[cfg(unix)]
     #[test]
@@ -480,6 +538,8 @@ mod tests {
             "a.b.sh",
             "Notes.app",
             "x.inetloc",
+            "desktop.ini",
+            "._photo.jpg",
         ] {
             assert!(!is_a_document(name), "{name}");
         }
