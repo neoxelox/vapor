@@ -439,6 +439,7 @@ mod tests {
         let at = |name: &str| Path::new("/home/sam/Photos").join(name);
         let conflict = crate::conflict::Conflict {
             original: at("report.md"),
+            here: at("report.md"),
             versions: ["report.md", MINE, COPY, REPLACED].map(at).to_vec(),
         };
         offered.push((

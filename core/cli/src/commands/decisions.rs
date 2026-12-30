@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use serde::Serialize;
-use vapor_daemon::conflict::{self, Conflict};
+use vapor_daemon::conflict::{self, Conflict, SecondFiles};
 use vapor_daemon::decision_loss::{self, Trashes};
 use vapor_daemon::decision_mark;
 use vapor_daemon::one_way::{self, Read, Yes};
@@ -178,11 +178,13 @@ fn is_settled_conflict(
         && record.is_open()
         && match record.path.as_deref() {
             Some(path) => {
-                matches!(Conflict::find_in(local_root, path), Ok(None))
-                    && local_root.is_none_or(|root| {
-                        AdoptedLocalRoot::recorded(db, root)
-                            .is_ok_and(|adopted| adopted.is_none_or(|adopted| adopted.is_there()))
-                    })
+                SecondFiles::of(db, local_root).is_ok_and(|second| {
+                    let found = Conflict::find_in(local_root, path, &second, Some(record));
+                    matches!(found, Ok(None))
+                }) && local_root.is_none_or(|root| {
+                    AdoptedLocalRoot::recorded(db, root)
+                        .is_ok_and(|adopted| adopted.is_none_or(|adopted| adopted.is_there()))
+                })
             }
             None => true,
         }
@@ -408,28 +410,33 @@ pub(crate) fn answer_conflict(
     // The versions, and the question about them. The root is looked at
     // again after both were read: a disk that leaves in that time takes
     // the versions with it, and none was settled or changed.
-    let versions_now = || {
+    let versions_now = |db: &DurableStateDb| {
         in_the_adopted_root()?;
-        let found = Conflict::find_in(trash.sync_root(), &original).map_err(|error| {
+        let second = SecondFiles::of(db, trash.sync_root()).map_err(refused)?;
+        let asked = Conflict::with_its_question(
+            trash.sync_root(),
+            &original,
+            &second,
+            Some(current),
+            device_id,
+            enabled,
+        )
+        .map_err(|error| {
             failed(format!(
-                "cannot list the folder of {}: {error}; the question stays open",
+                "cannot read the versions of {}: {error}; the question stays open",
                 original.display()
             ))
         })?;
-        let asked = found.map(|found| {
-            let question = conflict::question(&found, device_id, enabled);
-            (found, question)
-        });
         in_the_adopted_root()?;
         Ok(asked)
     };
-    let Some((found, fresh)) = versions_now()? else {
+    let Some((found, fresh)) = versions_now(db)? else {
         db.withdraw_decision(id, now).map_err(refused)?;
         return Err(Refusal {
             code: codes::REFUSAL_QUESTION_CLOSED,
             message: format!(
-                "no version of {} is left to choose, so there is nothing to decide; the question \
-                 is closed",
+                "no two versions of {} are left, so there is nothing to decide; the question is \
+                 closed",
                 original.display()
             ),
         });
@@ -468,7 +475,7 @@ pub(crate) fn answer_conflict(
     // The claim waits for another process that writes, and a version can
     // change in that wait. So the versions are read again, and the files
     // move right after.
-    let outcome = match versions_now() {
+    let outcome = match versions_now(db) {
         Ok(Some((found, asked))) if is_current(&asked) => {
             conflict::keep(&found, choice, |path, recorded| {
                 let judged = seen.get(recorded).copied().flatten().ok_or_else(|| {
@@ -504,7 +511,7 @@ pub(crate) fn answer_conflict(
         // one. The daemon finds it there.
         vapor_daemon::executor::walk_for_what_waits_aside(db, &original, now);
         db.reopen_decision(id, now).map_err(refused)?;
-        if let Ok(Some((_, asked))) = versions_now() {
+        if let Ok(Some((_, asked))) = versions_now(db) {
             db.update_open_decision(id, &asked.question, &asked.options, &asked.evidence, now)
                 .map_err(refused)?;
         }
@@ -814,7 +821,7 @@ mod tests {
                 TrashSettings::default(),
                 Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
             );
-            let found = Conflict::find_in(None, &original)
+            let found = Conflict::find_in(None, &original, &SecondFiles::default(), None)
                 .expect("listable")
                 .expect("a conflict");
             let asked = conflict::question(&found, "this-mac", true);
@@ -1016,6 +1023,98 @@ mod tests {
             let done = record(&setup);
             assert_eq!(done.choice.as_deref(), Some(THEIRS));
             assert!(done.applied_at.is_some());
+        }
+
+        /// The file got other capitals since the question. The user sees the name of now first,
+        /// and the version that stays gets it.
+        #[test]
+        fn a_version_that_stays_gets_the_capitals_of_now() {
+            let mut setup = setup();
+            let renamed = setup.original.with_file_name("Report.md");
+            fs::rename(&setup.original, &renamed).expect("other capitals");
+            if !setup.original.exists() {
+                return; // a case-sensitive volume holds both names
+            }
+            let error = answer(&mut setup, THEIRS).expect_err("refused");
+            assert_eq!(error.code, codes::REFUSAL_VERSIONS_CHANGED);
+            assert_eq!(record(&setup).options[0].key, "Report.md");
+            answer(&mut setup, THEIRS).expect("applied");
+            let folder = fs::read_dir(renamed.parent().expect("the folder")).expect("list");
+            let names: Vec<_> = folder
+                .map(|entry| entry.expect("an entry").file_name())
+                .collect();
+            assert_eq!(names, ["Report.md"]);
+            let text = fs::read(&renamed).expect("read");
+            assert_eq!(text, b"the other mac's version");
+        }
+
+        /// The daemon wrote down that the copy stands for a second file. No answer about
+        /// versions can remove one of the two then.
+        #[test]
+        fn a_second_file_is_no_version_to_answer_about() {
+            let mut setup = setup();
+            let copy = setup.original.with_file_name(THEIRS);
+            setup
+                .db
+                .record_name_alias("Report.md", &copy, "hash", SystemTime::now())
+                .expect("the record");
+            let error = answer(&mut setup, THEIRS).expect_err("refused");
+            assert_eq!(error.code, codes::REFUSAL_QUESTION_CLOSED);
+            assert!(setup.original.is_file() && copy.is_file());
+            assert!(setup.trash.list().is_empty());
+        }
+
+        /// The daemon writes the record while the answer waits for its claim. The answer reads
+        /// it right before the files move.
+        #[test]
+        fn a_record_that_comes_during_an_answer_counts() {
+            let mut setup = setup();
+            let copy = setup.original.with_file_name(THEIRS);
+            let current = record(&setup);
+            let path = setup.db.path().to_path_buf();
+            let looks = std::cell::Cell::new(0);
+            // Two looks at the root frame each read of the versions.
+            let is_there = || {
+                looks.set(looks.get() + 1);
+                if looks.get() == 3 {
+                    DurableStateDb::open(&path)
+                        .and_then(|mut daemon| {
+                            daemon.record_name_alias("Report.md", &copy, "hash", SystemTime::now())
+                        })
+                        .expect("the record");
+                }
+                true
+            };
+            answer_conflict(
+                &mut setup.db,
+                &current,
+                THEIRS,
+                "this-mac",
+                &setup.trash,
+                &is_there,
+                SystemTime::now(),
+            )
+            .expect_err("the copy is another file now");
+            assert!(looks.get() > 3, "{}", looks.get());
+            assert!(setup.original.is_file() && copy.is_file());
+            assert!(setup.trash.list().is_empty());
+        }
+
+        /// The question is about a file that is gone, and another one came under its name in
+        /// other capitals. No answer reaches that one.
+        #[test]
+        fn another_file_in_other_capitals_is_no_version_to_answer_about() {
+            let mut setup = setup();
+            fs::remove_file(&setup.original).expect("it goes");
+            let other = setup.original.with_file_name("REPORT.md");
+            fs::write(&other, b"a file of its own, with other words").expect("another file");
+            if !setup.original.exists() {
+                return; // a case-sensitive volume holds both names
+            }
+            let error = answer(&mut setup, THEIRS).expect_err("refused");
+            assert_eq!(error.code, codes::REFUSAL_QUESTION_CLOSED);
+            assert!(other.is_file() && setup.original.with_file_name(THEIRS).is_file());
+            assert!(setup.trash.list().is_empty());
         }
 
         #[test]

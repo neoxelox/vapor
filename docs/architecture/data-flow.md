@@ -4932,7 +4932,22 @@ say which reading is right. The rules:
   no file here can have it. And most disks take two names that differ only in capitals, or in the form
   of an accent, for one name. The second file is here as a conflict copy
   then (§Directory and symlink semantics), and it is in the list with the
-  name that it has in the cloud. `rename` gives that copy its number here,
+  name that it has in the cloud. The record of the copy (`name_aliases`)
+  says that it stands for a second file, and its own name never does: when
+  a file with an ordinary conflict copy gets other capitals, the copy keeps
+  the old ones in its name, and a copy can get other capitals itself. The
+  `conflict` question that is open then stays open under its number, and a
+  copy that comes later under the new name is one more version in it. It
+  takes in a name in other capitals only when it saw that file before: its
+  evidence has the size and the time of each, which a rename keeps. It has
+  the last name of the file too, because no file has that name while a new
+  version is on its way. A file in other capitals can be another one, such
+  as a second file whose record is gone, and an answer would remove one of
+  the two. So the question closes when another file took the place, and no
+  new question pairs a copy with a file in other capitals. Nor does one of
+  `1.0.0-alpha.2`, which asked about two different files too, with one
+  answer for all of them. Both files stay then.
+  `rename` gives that copy its number here,
   and the upload of the new name moves the same object in the cloud. When
   the first file is gone, the copy is in the list with its name of now and
   its real name (`why` is `real-name`). The evidence lists each name with its side, its key at the provider or its

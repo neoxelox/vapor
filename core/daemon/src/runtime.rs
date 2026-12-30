@@ -4227,6 +4227,7 @@ impl DaemonRuntime {
     /// away: each question stays as it is, and the first tick after the
     /// wait looks again.
     fn sync_conflict_decisions(&mut self, now: SystemTime) -> Result<(), DaemonRuntimeError> {
+        use crate::conflict::paths_covered;
         let now_inst = self.clock.now();
         let interval = Duration::from_secs(constants::conflict::DECISION_SYNC_SECONDS);
         let due = self
@@ -4248,10 +4249,11 @@ impl DaemonRuntime {
             .filter(|copy| copy.is_file())
             .filter_map(|copy| crate::conflict::original_path(copy))
             .collect();
-        self.ask_about_second_spellings(&originals, now)?;
+        self.ask_about_second_spellings(now)?;
+        self.ask_about_real_names(now)?;
         // Such a copy is another file with a name of its own, and no version.
-        let real_names = self.ask_about_real_names(now)?;
-        let is_another_file = |original: &Path| real_names.contains(original) && !original.exists();
+        let root = self.sync_scope.local_root.as_deref();
+        let second = crate::conflict::SecondFiles::of(&self.state_db, root)?;
         let trash_enabled = self
             .trash
             .as_ref()
@@ -4264,11 +4266,8 @@ impl DaemonRuntime {
             let Some(original) = decision.path.clone() else {
                 continue;
             };
-            // The look at the folder says whether it is the one of the profile: with its disk
-            // away every name is free.
-            let is_another_file = is_another_file(&original);
-            let found = self.conflict_over(&original, trash_enabled);
-            let conflict = match found.map(|found| found.filter(|_| !is_another_file)) {
+            let saw = Some(&decision);
+            let conflict = match self.conflict_over(&original, &second, saw, trash_enabled) {
                 Ok(found) => found,
                 Err(error) => {
                     // Cannot look (an unplugged drive, another one in
@@ -4281,14 +4280,14 @@ impl DaemonRuntime {
                             ("error", error.to_string()),
                         ],
                     );
-                    asked.insert(original);
+                    asked.extend(paths_covered(&original, &decision.evidence));
                     continue;
                 }
             };
             let Some((conflict, fresh)) = conflict else {
                 self.withdraw_decision(decision.id, now)?;
                 logging::info(
-                    "Closed a conflict question: no version is left to choose",
+                    "Closed a conflict question: no two versions of one file are left",
                     &[("decision_id", decision.id.to_string())],
                 );
                 continue;
@@ -4305,7 +4304,7 @@ impl DaemonRuntime {
                     now,
                 )?;
             }
-            asked.insert(conflict.original);
+            asked.extend(paths_covered(&conflict.original, &fresh.evidence));
         }
         // An answer the CLI is applying keeps its versions for a moment;
         // asking again would duplicate the question.
@@ -4313,15 +4312,12 @@ impl DaemonRuntime {
             if decision.kind == constants::decision::KIND_CONFLICT
                 && let Some(original) = decision.path
             {
-                asked.insert(original);
+                asked.extend(paths_covered(&original, &decision.evidence));
             }
         }
 
         let mut opened = Vec::new();
         for original in originals.difference(&asked) {
-            if is_another_file(original) {
-                continue;
-            }
             // A keep-both moves this device's edit aside before the
             // cloud's version lands under the name; ask once both are
             // there. While the name is still empty, a copy made by
@@ -4338,7 +4334,9 @@ impl DaemonRuntime {
                     continue;
                 }
             }
-            let Ok(Some((conflict, asking))) = self.conflict_over(original, trash_enabled) else {
+            let Ok(Some((conflict, asking))) =
+                self.conflict_over(original, &second, None, trash_enabled)
+            else {
                 continue;
             };
             // With no file under the original name, only a copy that
@@ -4380,13 +4378,14 @@ impl DaemonRuntime {
     /// Asks for a look at the names of each folder that has a copy for a file whose own
     /// name it cannot hold next to another one, until the user was told of it, and one time
     /// more when such a pair ends. The copy comes down after the walk that found the name.
-    fn ask_about_second_spellings(
-        &mut self,
-        originals: &std::collections::BTreeSet<PathBuf>,
-        now: SystemTime,
-    ) -> Result<(), DaemonRuntimeError> {
+    fn ask_about_second_spellings(&mut self, now: SystemTime) -> Result<(), DaemonRuntimeError> {
         use crate::folder_names::{Side, was_told};
         let mut folders = std::collections::BTreeSet::new();
+        let copies = self.copies_and_their_real_names()?.into_iter();
+        let originals: std::collections::BTreeSet<PathBuf> = copies
+            .filter(|(copy, _)| copy.is_file())
+            .map(|(_, own)| own)
+            .collect();
         let is_second =
             |original: &Path| crate::name_collision::colliding_local_path(original).is_some();
         // A pair that ended, with a file that went or got another name, can end the question.
@@ -4401,7 +4400,7 @@ impl DaemonRuntime {
                 folders.insert(folder.to_path_buf());
             }
         }
-        for original in originals {
+        for original in &originals {
             let (Some(folder), Some(name)) = (
                 original.parent(),
                 original.file_name().and_then(|name| name.to_str()),
@@ -4424,31 +4423,22 @@ impl DaemonRuntime {
     /// A file can be here as a conflict copy only because this device cannot hold its name
     /// next to the one of another file. When that file is gone, the question about the names
     /// of the folder offers the copy its real name. While the profile admits no work, nothing
-    /// changes. Gives the real names of all such copies that are here.
-    fn ask_about_real_names(
-        &mut self,
-        now: SystemTime,
-    ) -> Result<std::collections::BTreeSet<PathBuf>, DaemonRuntimeError> {
+    /// changes.
+    fn ask_about_real_names(&mut self, now: SystemTime) -> Result<(), DaemonRuntimeError> {
         use crate::folder_names::{DECISION_KIND, NamesOfAFolder, Why, from_evidence};
-        let mut real_names = std::collections::BTreeSet::new();
-        let Some(root) = self.sync_scope.local_root.clone() else {
-            return Ok(real_names);
-        };
-        let may_act = !self.admits_no_work()
-            && crate::root_identity::local_root_is_adopted(&self.state_db, &root);
-        if may_act {
-            self.take_the_real_names_that_copies_got(now)?;
+        let root = self.sync_scope.local_root.as_deref();
+        let is_adopted = root
+            .is_some_and(|root| crate::root_identity::local_root_is_adopted(&self.state_db, root));
+        if self.admits_no_work() || !is_adopted {
+            return Ok(());
         }
+        self.take_the_real_names_that_copies_got(now)?;
         let mut copies: std::collections::BTreeMap<PathBuf, Vec<_>> = Default::default();
         for (copy, own) in self.copies_and_their_real_names()? {
             if let (true, Some(folder)) = (copy.is_file(), copy.parent()) {
-                real_names.insert(own.clone());
                 let in_it = copies.entry(folder.to_path_buf()).or_default();
                 in_it.push((copy, own));
             }
-        }
-        if !may_act {
-            return Ok(real_names);
         }
         // The file of a copy that a question lists can be gone, with no copy left in the folder.
         for folder in self.state_db.paths_not_applied(DECISION_KIND)? {
@@ -4463,7 +4453,7 @@ impl DaemonRuntime {
                 self.ask_about_folder_names(vec![NamesOfAFolder { folder, names }], false, now)?;
             }
         }
-        Ok(real_names)
+        Ok(())
     }
 
     /// A conflict copy that has its real name now, by an answer or by hand, is the same file
@@ -4629,14 +4619,20 @@ impl DaemonRuntime {
     fn conflict_over(
         &self,
         original: &Path,
+        second: &crate::conflict::SecondFiles,
+        asked: Option<&crate::state_db::DecisionRecord>,
         trash_enabled: bool,
     ) -> std::io::Result<Option<(crate::conflict::Conflict, crate::conflict::ConflictQuestion)>>
     {
         let root = self.sync_scope.local_root.as_deref();
-        let found = crate::conflict::Conflict::find_in(root, original)?.map(|conflict| {
-            let question = crate::conflict::question(&conflict, &self.device_id, trash_enabled);
-            (conflict, question)
-        });
+        let found = crate::conflict::Conflict::with_its_question(
+            root,
+            original,
+            second,
+            asked,
+            &self.device_id,
+            trash_enabled,
+        )?;
         if root
             .is_some_and(|root| !crate::root_identity::local_root_is_adopted(&self.state_db, root))
         {
@@ -27638,6 +27634,76 @@ mod tests {
             "here, and in the cloud folder"
         );
         assert!(!copy.exists());
+    }
+
+    /// With a cloud folder on a disk: a file with an ordinary conflict copy gets other capitals,
+    /// or the copy does, on this device or in the cloud folder. It is no second file, so there is
+    /// one question, the one about the versions, with both before the rename and after it.
+    #[test]
+    fn a_conflict_stays_a_conflict_when_one_of_its_files_gets_other_capitals() {
+        for (on_this_device, is_the_copy) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
+            let mut fixture = BidirectionalFixture::new().watching_the_local_tree();
+            if !crate::name_collision::folds_case_at(&fixture.watch_root) {
+                return;
+            }
+            fixture.tick(6_000);
+            let copy = format!(
+                "report~conflict-{}-1750000000123.md",
+                fixture.runtime.device_id
+            );
+            let sorted = |names: [&str; 2]| {
+                let mut names = names.map(str::to_string);
+                names.sort();
+                names
+            };
+            for (name, text) in [("report.md", "one version"), (&*copy, "the other version")] {
+                std::fs::write(fixture.watch_root.join(name), text).expect("the file");
+            }
+            let runs = |fixture: &mut BidirectionalFixture| {
+                for _ in 0..20 {
+                    fixture.tick(6_000);
+                }
+                let open = fixture.runtime.state_db().decisions(false);
+                let open = open.expect("the questions").into_iter().map(|asked| {
+                    let versions = asked.options.into_iter().map(|option| option.key);
+                    (asked.id, asked.kind, versions.collect::<Vec<_>>())
+                });
+                open.collect::<Vec<_>>()
+            };
+            let asked = runs(&mut fixture);
+            let [(id, _, versions)] = asked.as_slice() else {
+                panic!("one question: {asked:?}");
+            };
+            assert_eq!(*versions, ["report.md", &copy]);
+            assert_eq!(names_in(&fixture.cloud_root), sorted(["report.md", &copy]));
+
+            let old = if is_the_copy { &*copy } else { "report.md" };
+            let new = old.replacen("report", "Report", 1);
+            let names = match is_the_copy {
+                true => ["report.md", &new],
+                false => [&*new, &copy],
+            };
+            let renamed = match on_this_device {
+                true => &fixture.watch_root,
+                false => &fixture.cloud_root,
+            };
+            std::fs::rename(renamed.join(old), renamed.join(&new)).expect("rename");
+            if !on_this_device {
+                let at = timestamp_ms(fixture.now_ms);
+                let [old, new] = [old, &new].map(|name| renamed.join(name));
+                fixture.feed.emit_removed(old, at);
+                fixture.feed.emit_created(new, at);
+            }
+            let kind = constants::decision::KIND_CONFLICT.to_string();
+            let expected = vec![(*id, kind, names.map(str::to_string).to_vec())];
+            let case = format!("here: {on_this_device}, {names:?}");
+            assert_eq!(runs(&mut fixture), expected, "{case}");
+            for root in [&fixture.watch_root, &fixture.cloud_root] {
+                assert_eq!(names_in(root), sorted(names), "{case}");
+            }
+        }
     }
 
     /// `report.md` and one copy of it, indexed the way a synced copy is.
