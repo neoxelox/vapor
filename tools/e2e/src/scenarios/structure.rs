@@ -134,6 +134,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: cloud_folder_rename_leaves_no_empty_folder,
         },
         Scenario {
+            id: "S362",
+            name: "cloud-folder-removed-and-made-again",
+            proves: "another device takes a synced folder out of the cloud folder and makes one of its name at once, with one new file and one of the old ones: with no scan of everything the other old files leave this device, and the two that are there stay",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: cloud_folder_removed_and_made_again,
+        },
+        Scenario {
             id: "S86",
             name: "cloud-folder-rename-leftover-folder",
             proves: "a folder whose files another device moved into a new cloud folder, one by one, while Vapor did not run, is removed when everything left in it is a file that an OS wrote there by itself (.DS_Store, Thumbs.db), and those files are in the trash; a folder that holds anything else (an ignored build tree) stays as it is",
@@ -2384,6 +2392,35 @@ fn cloud_folder_rename_leaves_no_empty_folder(ctx: &mut Ctx) -> Result<(), Failu
     ensure!(
         read_string(&home.local.join("archive/first.txt"))? == "the first photo\n",
         "the file under the new folder name has another content"
+    );
+    Ok(())
+}
+
+fn cloud_folder_removed_and_made_again(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let mark = ctx.mark();
+    for name in ["old.txt", "part.txt", "sub/deep.txt"] {
+        write_file(&home.local.join("album").join(name), name)?;
+    }
+    ctx.converge_from(&mark, 3, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("album/sub/deep.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // The trash of another program is not in the cloud folder. So no event names what
+    // the folder held.
+    let (album, trash) = (home.cloud.join("album"), ctx.sandbox.root.join("a trash"));
+    fs::rename(&album, &trash)?;
+    fs::create_dir(&album)?;
+    fs::rename(trash.join("part.txt"), album.join("part.txt"))?;
+    write_file(&album.join("new.txt"), "a new file\n")?;
+    ctx.wait_exists(&home.local.join("album/new.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_absent(&home.local.join("album/old.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_absent(&home.local.join("album/sub"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        read_string(&home.local.join("album/part.txt"))? == "part.txt",
+        "the old file that is in the new folder left this device"
     );
     Ok(())
 }

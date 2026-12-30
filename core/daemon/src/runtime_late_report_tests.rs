@@ -321,3 +321,66 @@ fn an_old_record_hides_no_removal_of_something_that_synced() {
     }
     NOTHING_TELLS_FOLDERS_APART.set(false);
 }
+
+/// Another device moves a folder to the trash of Google Drive, and a folder of its name is there
+/// again: another one with a new file, another one that got one of the old files, or the same
+/// one with a file less. The feed names the folder alone, or everything in it. What is not in
+/// the cloud any more leaves this device, with no scan of everything.
+#[test]
+fn a_folder_that_was_removed_and_made_again_in_google_drive_leaves_no_old_file_here() {
+    #[derive(Clone, Copy, Debug)]
+    enum Comes {
+        Another,
+        WithAPart,
+        TheSameWithAFileLess,
+    }
+    for comes in [
+        Comes::Another,
+        Comes::WithAPart,
+        Comes::TheSameWithAFileLess,
+    ] {
+        for (seconds, names_all) in [(0, false), (0, true), (20, false), (20, true)] {
+            let case = format!("{comes:?} after {seconds} s, the feed names all: {names_all}");
+            let mut run = Run::in_sync();
+            for name in ["docs/a.txt", "docs/b.txt", "docs/sub/c.txt"] {
+                run.step(Who::Here, &write(name, &format!("own {name}")));
+            }
+            run.run_for(60_000);
+            run.rest("the folder");
+            grow_old(&mut run);
+            let [docs, a] = ["docs", "docs/a.txt"].map(|path| run.drive.book().at(path));
+            let (docs, a) = (docs.expect("the folder"), a.expect("a file"));
+            if names_all {
+                somebody_removes(&mut run, &docs);
+            } else {
+                let mut book = run.drive.book();
+                book.objects.get_mut(&docs).expect("the folder").trashed = true;
+                let now = book.now_ms;
+                book.gone_at.insert(docs.clone(), now);
+                book.note(&docs);
+            }
+            run.run_for(seconds * 1_000);
+            if let Comes::TheSameWithAFileLess = comes {
+                let mut book = run.drive.book();
+                for (id, trashed) in [(&docs, false), (&a, true)] {
+                    book.objects.get_mut(id).expect("an object").trashed = trashed;
+                    book.note(id);
+                }
+                book.gone_at.remove(&docs);
+            } else {
+                let mut book = run.drive.book();
+                let again = book.make(ROOT, "docs", true, Vec::new(), BTreeMap::new());
+                let text = b"own new".to_vec();
+                let new = book.make(&again, "new.txt", false, text, BTreeMap::new());
+                book.other_makes(&new);
+            }
+            if let Comes::WithAPart = comes {
+                somebody_gives_the_path(&mut run, &a, "docs/a.txt");
+            }
+            run.run_for(300_000);
+            let (here, there) = run.both_sides();
+            assert_eq!(here, there, "{case}");
+            assert!(!here.is_empty(), "{case}");
+        }
+    }
+}
