@@ -16047,6 +16047,7 @@ mod root_check_tests;
 
 #[cfg(test)]
 mod tests {
+    mod repository_first_sight;
     mod repository_orders;
 
     use super::*;

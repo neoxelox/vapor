@@ -2018,6 +2018,7 @@ fn with_displaced_hash(
                     copy: check.copy_of(&outcome, may_hash)?,
                     is_packed_here: check.is_packed_here(),
                     lacks_its_commit: check.lacks_its_commit(),
+                    met: check.meets(&outcome.content_hash, may_hash)?,
                 })
             });
             match read {
@@ -3523,6 +3524,7 @@ mod tests {
             index: None,
             algorithm: vapor_providers::HashAlgorithm::Sha256,
             git_ref: None,
+            comes: None,
         };
 
         // The throttle stops hashing: the worker reads nothing and the

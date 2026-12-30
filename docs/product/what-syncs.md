@@ -100,10 +100,27 @@ reasons in engine terms, are in
   branch. Another name on the other device does too, for example with
   `git branch -m fix fix-1`.
 - Two devices with Vapor that work in one git repository at the same time
-  can still disturb it. When both changed a file of the `.git` before they
-  synced, Vapor keeps both versions of that file, and git does not
-  understand the second one. Let one device sync before you go on on the
-  other one.
+  can still disturb it. When both moved a branch before they synced, the
+  branch has the commit of one device, and the commit of the other one is
+  under `remotes/<device>/`: `git log --all` shows it. Of the list of staged
+  files Vapor keeps both versions, and git uses one of them. Let one device
+  sync before you go on on the other one.
+- When `vapor blocked` names a branch such as `.git/refs/heads/topic`, the
+  cloud has a branch of that name from another device, and its commit is
+  nowhere. That happens when you removed the branch here, and the other
+  device sent it again. Your commit is in the cloud under
+  `remotes/<device>/topic`. Give the branch here another name, or remove
+  or move it on the other device, and the wait ends.
+- Two devices that had a project before Vapor `1.0.0-alpha.3`, with a line
+  such as `logs/` or `*` in its `.gitignore`: when the second one updates, it
+  sends the parts of the `.git` that an older version left out. The stashes
+  of both devices are in one list then. When the other device changes its
+  list again before the joined one is up, your new stash is under
+  `remotes/<device>/stash` and not in the list. A branch can have the commit of the
+  other device, and yours is under `remotes/<device>/`, as above. With a
+  rule such as `*`, the second device can also get copies of other files
+  in the `.git`, such as `index` and `config`, with a question for each.
+  The [install guide](install.md#from-100-alpha2) says what to answer.
 - After you take away a disk that was mounted inside a synced folder
   or inside a cloud folder, run `vapor reconcile` (Sync Now in the
   app). Nothing tells Vapor that a disk left, so the files under that

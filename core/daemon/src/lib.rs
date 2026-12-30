@@ -75,6 +75,7 @@ pub(crate) mod remote_ids;
 pub(crate) mod remote_move;
 pub mod remote_sync;
 mod repositories;
+mod repository_landing;
 pub mod repository_merge;
 mod repository_order;
 mod repository_removals;

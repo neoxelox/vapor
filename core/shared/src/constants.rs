@@ -1102,6 +1102,8 @@ pub mod repository {
     /// After this long a repository whose worker fails counts as blocked, and the status says
     /// where to look.
     pub const SHOWN_AFTER_SECONDS: u64 = 600;
+    /// How many names a commit is offered on this device: `main`, `main-2`, and so on.
+    pub const NAMES_TRIED_AT_MOST: usize = 1_000;
     /// How often a ref that keeps a commit gets another name, when the cloud takes it under none.
     pub const NAMES_FOR_A_REF_AT_MOST: usize = 3;
     /// How long a commit that the cloud names can stay away with no download of an object in

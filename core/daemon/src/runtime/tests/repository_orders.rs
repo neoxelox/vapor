@@ -120,6 +120,9 @@ struct World {
     /// The files of these that were not here when the project was removed here. Nobody removed
     /// them, so they come.
     still_come: BTreeSet<String>,
+    /// The branches of another device in a project that was removed here, as in `from_another`. The
+    /// commit of one can have been here already, and then the user removed it with the project.
+    of_a_removed_project: Vec<(&'static str, String, String)>,
     number: usize,
     to_lose: usize,
     _small: (SmallSlices, crate::storm::SmallBursts),
@@ -207,6 +210,7 @@ impl World {
             from_another: Vec::new(),
             of_an_old_copy: Vec::new(),
             still_come: BTreeSet::new(),
+            of_a_removed_project: Vec::new(),
             number: 0,
             to_lose: 0,
             _small: small,
@@ -491,8 +495,9 @@ impl World {
     fn forget_the_project(&mut self, project: &'static str) {
         self.gits.retain(|git, _| !git.starts_with(project));
         // What the user removed goes, and a branch that still comes misses it.
-        self.from_another
-            .retain(|(git, ..)| !git.starts_with(project));
+        let of_it = |(git, ..): &mut (&'static str, String, String)| git.starts_with(project);
+        let gone = self.from_another.extract_if(.., of_it);
+        self.of_a_removed_project.extend(gone);
     }
 
     /// Each branch and each index on the other side has the objects that it needs there, and
@@ -692,7 +697,10 @@ impl World {
         self.a_file_that_fails(Some(false));
         self.transfers_last(false);
         self.end_all_work()?;
-        let is_gone = |name: &&String| self.sides().iter().any(|side| !side.join(name).is_file());
+        let is_gone = |name: &&String| {
+            let is_away = self.sides().iter().any(|side| !side.join(name).is_file());
+            is_away && !self.names_a_commit_that_is_nowhere(name)
+        };
         if let Some(name) = self.still_come.iter().find(is_gone) {
             return Err(format!(
                 "{name} of another device is gone, and nobody removed it"
@@ -703,6 +711,20 @@ impl World {
             true => Ok(()),
             false => Err(format!("these differ at the end: {differs:?}")),
         }
+    }
+
+    /// The branch `name` of another device is in the cloud, and its commit is on no side: the user
+    /// removed it with the project, before the branch came down. git fails over a branch to
+    /// nothing, so it stays there.
+    fn names_a_commit_that_is_nowhere(&self, name: &str) -> bool {
+        let sides = self.sides();
+        let mut branches = self.of_a_removed_project.iter();
+        let of_it = branches.find(|(git, branch, _)| name == format!("{git}/{branch}"));
+        of_it.is_some_and(|(git, _, commit)| {
+            let commit = format!("{git}/{}", place_of(commit));
+            let is_there = self.works_here && sides[1].join(name).is_file();
+            is_there && !sides.iter().any(|side| side.join(&commit).exists())
+        })
     }
 
     fn what_differs(&self) -> BTreeSet<String> {
@@ -731,6 +753,7 @@ impl World {
         (here.keys().chain(there.keys()))
             .filter(|name| here.get(*name) != there.get(*name))
             .filter(|name| !threw_away(name) && !has_no_commit(name))
+            .filter(|name| !self.names_a_commit_that_is_nowhere(name))
             .cloned()
             .collect()
     }

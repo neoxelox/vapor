@@ -807,55 +807,29 @@ impl Work {
         vapor_providers::filesystem::hash_hex_of_file_with(path, self.algorithm)
     }
 
-    /// Writes the refs `wanted`, which keep commits of `device`. A ref that is there
-    /// takes another commit when this
-    /// wait wrote it, or when the new commit has the old one in its history.
-    /// Any other one can be the only name of its commit, so a ref with a number
-    /// comes next to it. The second value says whether each commit is here: git
-    /// fails over a ref to one that it does not have.
+    /// Writes the refs `wanted`, which keep commits of `device`. The second value says whether
+    /// each commit is here: git fails over a ref to one that it does not have.
     fn keep_the_commits(
         &self,
         objects: &Objects,
         device: &str,
-        wanted: BTreeMap<String, String>,
+        mut wanted: BTreeMap<String, String>,
     ) -> Result<(Kept, bool), Failure> {
-        let mut written = Kept::new();
-        let mut all_are_here = true;
         // The refs of this device say that git has the commit.
         let is_own = (self.names.as_ref()).is_some_and(|names| names.here == device);
-        let packed_here = fs::read_to_string(self.git.join("packed-refs")).unwrap_or_default();
-        let packed_here: BTreeMap<&str, &str> = packed(&packed_here).collect();
-        for (name, commit) in wanted {
-            if !is_own && !objects.has(&commit) && !objects.are_at_another_place_too() {
-                all_are_here = false;
-                continue;
-            }
-            for name in names_like(&name) {
-                let path = self.git.join(&name);
-                if !self.has_room_for(&path) || self.taken.contains(&path) {
-                    continue;
-                }
-                let found = fs::read_to_string(&path).unwrap_or_default();
-                let found = match found.trim() {
-                    "" => packed_here.get(name.as_str()).copied().unwrap_or_default(),
-                    found => found,
-                };
-                let gives_way = found.is_empty()
-                    || self.kept.get(&path).is_some_and(|own| own == found)
-                    || objects
-                        .first_in_history(&commit, &|commit| commit == found)
-                        .is_some();
-                if gives_way {
-                    // One that git packed has no file, and only a file goes to the cloud.
-                    if found != commit || !path.is_file() {
-                        self.put(&path, format!("{commit}\n").as_bytes())?;
-                    }
-                    written.insert(path, commit);
-                    break;
-                }
-            }
-        }
-        Ok((written, all_are_here))
+        let all = wanted.len();
+        wanted.retain(|_, commit| {
+            is_own || objects.has(commit) || objects.are_at_another_place_too()
+        });
+        let all_are_here = wanted.len() == all;
+        let keeper = Keeper {
+            git: &self.git,
+            staged: self.folder().join("next"),
+            kept: &self.kept,
+            taken: &self.taken,
+            next_change: &|| self.next_change(),
+        };
+        Ok((keeper.keep(objects, wanted)?, all_are_here))
     }
 
     /// Removes the refs that an earlier look wrote and that keep nothing any more: the state
@@ -892,33 +866,10 @@ impl Work {
 
     /// Puts `content` at `path` in one step, and durably.
     fn put(&self, path: &Path, content: &[u8]) -> io::Result<()> {
-        let staged = self.folder().join("next");
-        let mut file = fs::File::create(&staged)?;
-        io::Write::write_all(&mut file, content)?;
-        vapor_platform::fs_ops::make_durable(&file)?;
-        drop(file);
-        self.next_change()?;
-        if let Some(folder) = path.parent() {
-            fs::create_dir_all(folder)?;
-        }
-        fs::rename(&staged, path)?;
-        // The name is on the disk too before anything goes.
-        #[cfg(unix)]
-        if let Some(folder) = path.parent() {
-            vapor_platform::fs_ops::make_durable(&fs::File::open(folder)?)?;
-        }
-        Ok(())
-    }
-
-    /// Whether a file can be at `path`: no folder has the name, and no file has the
-    /// name of a folder above it. A ref of an earlier question can.
-    fn has_room_for(&self, path: &Path) -> bool {
-        let above = path
-            .ancestors()
-            .skip(1)
-            .take_while(|above| *above != self.git);
-        let is_a_file = |path: &Path| fs::symlink_metadata(path).is_ok_and(|found| !found.is_dir());
-        !path.is_dir() && !above.into_iter().any(is_a_file)
+        let (staged, rename) = (self.folder().join("next"), |from: &Path, to: &Path| {
+            fs::rename(from, to)
+        });
+        put(path, content, &staged, &|| self.next_change(), &rename)
     }
 
     /// Gives a copy of each file that goes to the trash, all in one folder.
@@ -972,7 +923,7 @@ impl Work {
             }
         }
         // A ref whose place an old one has is new here, so its commit has no name to lose.
-        let has_room = |(name, _): &(&str, &Content)| self.has_room_for(&self.git.join(name));
+        let has_room = |(name, _): &(&str, &Content)| has_room_for(&self.git, &self.git.join(name));
         let (first, later): (Vec<_>, Vec<_>) = refs.into_iter().partition(has_room);
         for (name, content) in first {
             self.replace(name, content)?;
@@ -1052,6 +1003,115 @@ impl Work {
         }
         Ok(files)
     }
+}
+
+/// Writes the refs that keep commits.
+pub(crate) struct Keeper<'a> {
+    pub git: &'a Path,
+    /// The name of a new file until it has its own.
+    pub staged: PathBuf,
+    /// What an earlier look wrote.
+    pub kept: &'a Kept,
+    /// Names that have another commit in the cloud.
+    pub taken: &'a BTreeSet<PathBuf>,
+    pub next_change: &'a dyn Fn() -> io::Result<()>,
+}
+
+impl Keeper<'_> {
+    /// Writes the refs `wanted`. A ref that is there takes another commit when an earlier look
+    /// wrote it, or when the new commit has the old one in its history. Any other one can be
+    /// the only name of its commit, so a ref with a number comes next to it.
+    pub(crate) fn keep(
+        &self,
+        objects: &Objects,
+        wanted: impl IntoIterator<Item = (String, String)>,
+    ) -> io::Result<Kept> {
+        let mut written = Kept::new();
+        // A file that cannot be read says nothing, and its name can be the only one of a commit.
+        let text_if_there = |path: &Path| match fs::read(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+            text => text.map(|text| String::from_utf8_lossy(&text).into_owned()),
+        };
+        let packed_here = text_if_there(&self.git.join("packed-refs"))?;
+        let packed_here: BTreeMap<&str, &str> = packed(&packed_here).collect();
+        for (name, commit) in wanted {
+            // With a file at the name of the device no other name has room either.
+            let mut is_kept = false;
+            for name in names_like(&name).take(constants::repository::NAMES_TRIED_AT_MOST) {
+                let path = self.git.join(&name);
+                if !has_room_for(self.git, &path) || self.taken.contains(&path) {
+                    continue;
+                }
+                let Ok(found) = text_if_there(&path) else {
+                    continue;
+                };
+                let found = match found.trim() {
+                    "" => packed_here.get(name.as_str()).copied().unwrap_or_default(),
+                    found => found,
+                };
+                let gives_way = found.is_empty()
+                    || found == commit
+                    || self.kept.get(&path).is_some_and(|own| own == found)
+                    || objects
+                        .first_in_history(&commit, &|commit| commit == found)
+                        .is_some();
+                if gives_way {
+                    // One that git packed has no file, and only a file goes to the cloud.
+                    if found != commit || !path.is_file() {
+                        let content = format!("{commit}\n");
+                        let rename = |from: &Path, to: &Path| fs::rename(from, to);
+                        put(
+                            &path,
+                            content.as_bytes(),
+                            &self.staged,
+                            self.next_change,
+                            &rename,
+                        )?;
+                    }
+                    written.insert(path, commit);
+                    is_kept = true;
+                    break;
+                }
+            }
+            if !is_kept {
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
+        }
+        Ok(written)
+    }
+}
+
+/// Puts `content` at `path` in one step, and durably. The file has the name `staged` until then.
+pub(crate) fn put(
+    path: &Path,
+    content: &[u8],
+    staged: &Path,
+    next_change: &dyn Fn() -> io::Result<()>,
+    rename: &dyn Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut file = fs::File::create(staged)?;
+    io::Write::write_all(&mut file, content)?;
+    vapor_platform::fs_ops::make_durable(&file)?;
+    drop(file);
+    next_change()?;
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    rename(staged, path)?;
+    // The name is on the disk too before anything goes.
+    #[cfg(unix)]
+    if let Some(folder) = path.parent() {
+        vapor_platform::fs_ops::make_durable(&fs::File::open(folder)?)?;
+    }
+    Ok(())
+}
+
+/// Whether a file can be at `path` in `git`: no folder has the name, and no file has the
+/// name of a folder above it. A ref of an earlier question can.
+pub(crate) fn has_room_for(git: &Path, path: &Path) -> bool {
+    let above = (path.ancestors().skip(1)).take_while(|above| *above != git);
+    let is_a_file = |path: &Path| fs::symlink_metadata(path).is_ok_and(|found| !found.is_dir());
+    !path.is_dir() && !above.into_iter().any(is_a_file)
 }
 
 /// Removes the folder at `path` when it holds nothing but folders, as git does before it writes

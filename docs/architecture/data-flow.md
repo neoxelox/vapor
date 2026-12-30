@@ -222,6 +222,17 @@ in a linked worktree or in a submodule holds only the one ref after the first mi
 - **Which `.git`.** A submodule and a linked worktree have an index and a `HEAD`
   of their own, so each holds only its own files. A branch waits too while git
   works in the linked worktree that is on it, or that rebases it.
+- **A ref that both sides changed.** A conflict copy in `refs/` stops git, and what only a
+  copy names goes with a later `git gc`. So the worker that brings the version of the cloud
+  first looks for the commits that only the version here names
+  (`core/daemon/src/repository_landing.rs`). Each one gets a ref under
+  `refs/remotes/<device>/`, on the disk, and then the new version lands with no copy. The
+  same goes for `packed-refs` and for a detached `HEAD`. The new lines of a reflog go after
+  the ones of the cloud, and the file goes up again. New are the lines after the last sync,
+  or all when it never synced here. When the user removed one of the lines that synced, the
+  file gets its copy like any other. The last line is the one of the commit that the ref has,
+  so the reflog comes after its ref and after `packed-refs`. When somebody moved the ref or
+  wrote the reflog since the worker read them, the download begins again.
 - **How long.** A look comes each 2 seconds in the first minute, and each 30
   seconds after that. The wait costs no attempt. After 10 minutes the row counts
   as blocked, and its reason says what the user has to end: "waits for git: a

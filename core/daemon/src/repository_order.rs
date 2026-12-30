@@ -274,6 +274,7 @@ struct Work {
     part: Part,
     is_a_removal: bool,
     comes_down: bool,
+    is_joined: bool,
 }
 
 /// The work for which one answer stands.
@@ -303,6 +304,7 @@ impl Work {
             part,
             is_a_removal,
             comes_down,
+            is_joined: false,
         })
     }
 
@@ -323,6 +325,13 @@ impl Work {
         match self.who() {
             None => false,
             Some(Who::OldObject) => !other.is_a_removal || other.part > Part::OfAPack,
+            // No ref waits for a reflog.
+            Some(Who::Name)
+                if self.is_joined
+                    && matches!(other.part, Part::PackedRefs | Part::Ref | Part::Head) =>
+            {
+                true
+            }
             Some(_) if other.is_a_removal || other.comes_down != self.comes_down => false,
             Some(Who::OldRef) => other.part == Part::PackedRefs,
             Some(Who::Name) => match self.part {
@@ -528,6 +537,11 @@ pub(crate) struct Asks<'a> {
     pub shown: &'a dyn Fn(&Path) -> String,
     pub waits_apart: WaitsApart<'a>,
     pub takes_nothing: TakesNothing<'a>,
+    /// The files that a reflog waits for, when it gets lines of this device: its last line has to
+    /// be of the commit that the ref has. Empty for all other work.
+    pub rests_on: &'a [PathBuf],
+    /// The files that nothing waits for, because the user has to end their own wait.
+    pub is_no_part: &'a dyn Fn(&Path) -> bool,
 }
 
 /// The repositories in which work waits. Memory only: after a start the first
@@ -592,6 +606,8 @@ impl Waits {
             shown,
             waits_apart,
             takes_nothing,
+            rests_on,
+            is_no_part,
         } = asks;
         let Some((git_folder, part)) = in_a_repository(&intent.path) else {
             return Ok(None);
@@ -600,6 +616,8 @@ impl Waits {
         let Some((work, who)) = work.and_then(|work| Some((work, work.who()?))) else {
             return Ok(None);
         };
+        let is_joined = !rests_on.is_empty();
+        let work = Work { is_joined, ..work };
         if who == Who::OldRef
             && intent.kind == PendingIntentKind::Delete
             && !intent.approved
@@ -632,11 +650,15 @@ impl Waits {
         let is_old = who == Who::Name && age(intent.enqueued_at).is_some_and(|age| age > LONGEST);
         let key = (git_folder, work.comes_down, who);
         let is_apart = |file: &Path, path: &Path| who == Who::Name && waits_apart(file, path);
+        let is_apart_here = |file: &Path| {
+            let is_no_part_of_it = || !is_an_object(file) && !rests_on.iter().any(|at| at == file);
+            is_no_part(file) || is_apart(file, &intent.path) || is_joined && is_no_part_of_it()
+        };
         if let Some(wait) = self.by_repository.get_mut(&key)
             && now < wait.until
             && wait.holds_since <= intent.enqueued_at
             && holds(who, work, wait.for_part)
-            && !(wait.file.as_ref()).is_some_and(|file| is_apart(file, &intent.path))
+            && !(wait.file.as_ref()).is_some_and(|file| is_apart_here(file))
         {
             wait.put_off_the_next(state_db, &key, &is_apart, takes_nothing)?;
             return Ok(Some((wait.until, wait.reason.clone())));
@@ -662,7 +684,6 @@ impl Waits {
         // A new version of the file joins the row of the one before.
         let written_at = (!work.comes_down)
             .then(|| written().map_or(intent.enqueued_at, |at| at.max(intent.enqueued_at)));
-        let is_apart_here = |file: &Path| is_apart(file, &intent.path);
         let look = |waited_since| Look {
             git_folder: &key.0,
             besides: Some(&intent.path),
@@ -807,6 +828,7 @@ fn holds(who: Who, work: Work, part: Part) -> bool {
         part,
         is_a_removal: false,
         comes_down: work.comes_down,
+        is_joined: false,
     };
     who == Who::OldObject || work.waits_for(other)
 }
@@ -990,6 +1012,7 @@ impl Look<'_> {
         while let Some(path) = not_queued.next_written(self.git_folder, &after) {
             if let Some((_, part)) = in_a_repository(&path)
                 && counts(part)
+                && !(self.waits_apart)(&path)
             {
                 return Ok(Some(found(part, NOT_QUEUED)));
             }
@@ -1072,6 +1095,7 @@ impl Look<'_> {
                 && let Some((_, part)) = in_a_repository(path)
                 && let Some(work) = Work::of(part, kind)
                 && (self.counts)(work)
+                && !(self.waits_apart)(path)
                 && (work.is_a_removal || work.comes_down || path.symlink_metadata().is_ok())
                 && !is_of_a_folder()
             {
@@ -1414,6 +1438,10 @@ mod tests {
         apart: Vec<[&'static str; 2]>,
         /// Each file here was written now.
         is_written_now: bool,
+        /// The files that nothing waits for.
+        no_part: std::collections::BTreeSet<PathBuf>,
+        /// The files that the reflog that comes down waits for.
+        rests_on: Vec<&'static str>,
     }
 
     impl Queue {
@@ -1429,6 +1457,8 @@ mod tests {
                 now,
                 apart: Vec::new(),
                 is_written_now: false,
+                rests_on: Vec::new(),
+                no_part: std::collections::BTreeSet::new(),
             }
         }
 
@@ -1476,6 +1506,7 @@ mod tests {
                 .iter()
                 .map(|names| names.map(|name| self.path(name)));
             let apart: Vec<[PathBuf; 2]> = apart.collect();
+            let rests_on: Vec<_> = self.rests_on.iter().map(|name| self.path(name)).collect();
             (self.waits)
                 .hold(
                     &mut self.state_db,
@@ -1489,6 +1520,8 @@ mod tests {
                                 .any(|[held, place]| held == file && !path.starts_with(place))
                         },
                         takes_nothing: &DurableStateDb::sync_index_knows_nothing_at_or_under,
+                        rests_on: &rests_on,
+                        is_no_part: &|path| self.no_part.contains(path),
                     },
                     self.now,
                 )
@@ -2680,6 +2713,83 @@ mod tests {
         }
     }
 
+    /// A branch whose commit is nowhere waits for the user. `HEAD`, and the removal of an object,
+    /// go on without it.
+    #[test]
+    fn nothing_waits_for_a_ref_that_waits_for_the_user() {
+        use PendingIntentKind::{Delete, Download};
+        for is_no_part in [false, true] {
+            let mut queue = Queue::new();
+            queue.add(Download, &["refs/heads/topic"]);
+            queue.add(Download, &["HEAD"]);
+            queue.add(Delete, &["objects/ab/cdef"]);
+            queue.later(60);
+            let mut intents = Vec::new();
+            while let Some(intent) = queue.state_db.lease_next_ready(queue.now).expect("a lease") {
+                intents.push(intent);
+            }
+            let topic = queue.path("refs/heads/topic");
+            if is_no_part {
+                queue.no_part.insert(topic.clone());
+            }
+            // The removal of an object waits for `HEAD` too, so that one goes first.
+            intents.sort_by_key(|intent| intent.kind == Delete);
+            for intent in intents.iter().filter(|intent| intent.path != topic) {
+                let is_held = queue.hold(intent).is_some();
+                assert_eq!(is_held, !is_no_part, "{intent:?}");
+                queue.end(intent);
+                queue.later(60);
+            }
+        }
+    }
+
+    /// Its last line is of the commit that the ref has in the end, so the ref and the list of the
+    /// packed ones go before it, in each direction. No other file does: the reflogs of a submodule
+    /// have the names of refs, and two of them would wait for each other.
+    #[test]
+    fn a_reflog_that_is_joined_waits_for_its_ref_alone() {
+        use PendingIntentKind::{ApplyRemoteDelete, Delete, Download, Rename, Upload};
+        let of_a_submodule = "modules/lib/logs/refs/heads/main";
+        let in_the_project = ("logs/refs/heads/main", "refs/heads/main");
+        let in_a_submodule = (of_a_submodule, "modules/lib/refs/heads/main");
+        for ((log, of), name, waits) in [
+            (in_the_project, "refs/heads/main", true),
+            (in_the_project, "packed-refs", true),
+            (in_the_project, "refs/heads/x", false),
+            (in_the_project, "HEAD", false),
+            (in_the_project, of_a_submodule, false),
+            (in_a_submodule, "modules/lib/refs/heads/main", true),
+            (
+                in_a_submodule,
+                "modules/lib/logs/refs/remotes/origin/HEAD",
+                false,
+            ),
+            (in_a_submodule, "modules/lib/HEAD", false),
+        ] {
+            for kind in [Upload, Rename, Download, Delete, ApplyRemoteDelete] {
+                let mut queue = Queue::new();
+                queue.add(kind, &[name]);
+                queue.add(Download, &[log]);
+                queue.later(60);
+                let mut intents = Vec::new();
+                while let Some(intent) =
+                    queue.state_db.lease_next_ready(queue.now).expect("a lease")
+                {
+                    intents.push(intent);
+                }
+                let path = queue.path(log);
+                let (joined, other): (Vec<_>, Vec<_>) =
+                    intents.into_iter().partition(|intent| intent.path == path);
+                queue.rests_on = vec![of, "packed-refs"];
+                let is_held = queue.hold(&joined[0]).is_some();
+                assert_eq!(is_held, waits, "{log}: {name} {kind:?}");
+                queue.end(&other[0]);
+                queue.later(60);
+                assert_eq!(queue.hold(&joined[0]), None, "{name} {kind:?} is over");
+            }
+        }
+    }
+
     /// The table of all parts and of both kinds of work in both directions: what
     /// waits for what, and what needs the place of a removed file. There is no way
     /// from any of them back to itself.
@@ -2692,6 +2802,7 @@ mod tests {
                         part,
                         is_a_removal,
                         comes_down,
+                        is_joined: part == Part::Other && !is_a_removal && comes_down,
                     },
                 )
             })

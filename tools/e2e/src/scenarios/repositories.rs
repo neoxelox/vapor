@@ -36,6 +36,22 @@ pub fn scenarios() -> Vec<Scenario> {
             run: parts_of_a_repository_that_were_hidden_go_up,
         },
         Scenario {
+            id: "S376",
+            name: "the-stashes-of-two-devices-survive-an-update",
+            proves: "two devices update one after the other from a version whose rules hid the reflogs, and each had stashes of its own: `git stash list` names all of them on both devices, the last one first, no conflict copy is made, and nobody is asked; a `git stash pop` on one device and a `git stash drop` on the other one take the right entry, and nothing that was dropped comes back",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: the_stashes_of_two_devices_survive_an_update,
+        },
+        Scenario {
+            id: "S377",
+            name: "the-commits-of-two-clones-survive-an-update",
+            proves: "two devices update one after the other from a version whose rules hid the whole `.git`, and each had a clone with a commit and a stash of its own, in a file for each ref and with packed refs: on both devices a ref or a reflog names each commit, `git log --all`, `git fsck`, and `git gc --prune=now` find no fault, and each commit is there after that",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: the_commits_of_two_clones_survive_an_update,
+        },
+        Scenario {
             id: "S327",
             name: "an-older-branch-in-the-cloud-does-not-come-back",
             proves: "the same update while the cloud holds an older version of the hidden parts, which another program left there, and git packed the branch here: the branch `build/first` on this device stays at its last commit, the cloud gets it and its reflog, and no conflict copy is made",
@@ -123,7 +139,7 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "both sides had a commit on one branch: git works here (`fsck`, `gc`, `log --all`), a ref leads to each of the two commits, no conflict copy is in the `.git`, and there is at most one question for the repository",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::KnownGap(
-                "files of a `.git` that differ on both sides get a conflict copy each, and git refuses the ones in `refs/`",
+                "`index` and `COMMIT_EDITMSG` get a conflict copy each when they differ on both sides",
             ),
             run: both_sides_had_a_commit,
         },
@@ -351,6 +367,199 @@ fn parts_of_a_repository_that_were_hidden_go_up(ctx: &mut Ctx) -> Result<(), Fai
         decisions["decisions"].as_array().is_some_and(Vec::is_empty),
         "the update asks a question: {decisions}"
     );
+    Ok(())
+}
+
+/// Two devices with one cloud folder, as an older version left them, with `rules` for what it
+/// hid.
+struct TwoDevices {
+    homes: [Home; 2],
+}
+
+impl TwoDevices {
+    fn with_the_old_rules(ctx: &mut Ctx, rules: &str) -> Result<Self, Failure> {
+        let first = ctx.primary.clone();
+        ctx.configure_scope(&first)?;
+        let homes = [first, second_device(ctx)?];
+        for home in &homes {
+            ctx.cli_for(home).config_set("postIgnoreRules", rules)?;
+        }
+        Ok(Self { homes })
+    }
+
+    fn start(&self, ctx: &mut Ctx) -> Result<[usize; 2], Failure> {
+        let kind = ctx.paths.daemon_kind;
+        let first = ctx.start_daemon()?;
+        ctx.settle_home(&self.homes[0], SETTLE_QUIET, CONVERGE_TIMEOUT)?;
+        let second = ctx.start_daemon_in(&self.homes[1], kind, true)?;
+        self.rest(ctx)?;
+        Ok([first, second])
+    }
+
+    /// Waits until what one device sent is on the other one too.
+    fn rest(&self, ctx: &mut Ctx) -> Result<(), Failure> {
+        for home in self.homes.iter().chain(&self.homes) {
+            ctx.settle_home(home, SETTLE_QUIET, CONVERGE_TIMEOUT)?;
+        }
+        Ok(())
+    }
+
+    /// The first device updates, and then the second one.
+    fn update(&self, ctx: &mut Ctx, daemons: [usize; 2]) -> Result<(), Failure> {
+        for daemon in daemons {
+            ctx.stop_daemon(daemon)?;
+        }
+        for home in &self.homes {
+            ctx.cli_for(home).config_set("postIgnoreRules", "[]")?;
+        }
+        self.start(ctx)?;
+        self.rest(ctx)
+    }
+}
+
+/// Each commit that a ref or a reflog names, an entry of the stash too.
+fn named_commits(of: &Repository) -> Result<BTreeSet<String>, Failure> {
+    let ids = of.git(&["rev-list", "--all", "--reflog"])?;
+    Ok(ids.lines().map(str::to_string).collect())
+}
+
+fn the_stashes_of_two_devices_survive_an_update(ctx: &mut Ctx) -> Result<(), Failure> {
+    let devices = TwoDevices::with_the_old_rules(ctx, r#"["**/.git/logs/"]"#)?;
+    let [first, second] = &devices.homes;
+    let here = Repository::init(first, first.local.join("app"))?;
+    let there = Repository::at(second, second.local.join("app"));
+    write_file(&here.folder.join(".gitignore"), "logs/\n")?;
+    write_file(&here.folder.join("main.c"), "int zero;\n")?;
+    here.commit("first")?;
+    let daemons = devices.start(ctx)?;
+    for (of, name) in [(&here, "one"), (&there, "two"), (&there, "three")] {
+        write_file(&of.folder.join("main.c"), format!("int {name};\n"))?;
+        of.git(&["stash", "push", "--quiet", "-m", name])?;
+        devices.rest(ctx)?;
+    }
+    let commits = &named_commits(&here)? | &named_commits(&there)?;
+    devices.update(ctx, daemons)?;
+
+    let lists = |wanted: &[&str], when: &str| -> Result<(), Failure> {
+        for of in [&here, &there] {
+            let said = of.git(&["stash", "list", "--format=%gs"])?;
+            let names: Vec<&str> = (said.lines())
+                .map(|line| line.rsplit(' ').next().unwrap_or_default())
+                .collect();
+            ensure!(
+                names == wanted,
+                "{when}: `git stash list` in {} says {said:?}, not {wanted:?}",
+                of.folder.display()
+            );
+            let last = of.asked(&["log", "-1", "--format=%s", "refs/stash"])?.1;
+            ensure!(
+                wanted
+                    .first()
+                    .is_none_or(|name| last.trim().ends_with(name)),
+                "{when}: the ref of the stash is at {last:?}"
+            );
+            let faults = of.faults()?;
+            ensure!(faults.is_empty(), "{when}: git finds faults: {faults:?}");
+        }
+        Ok(())
+    };
+    lists(&["three", "two", "one"], "after the update")?;
+    for of in [&here, &there] {
+        let copies = of.conflict_copies()?;
+        ensure!(copies.is_empty(), "the update made copies: {copies:?}");
+        for id in &commits {
+            of.git(&["cat-file", "-e", id])?;
+        }
+    }
+    let decisions = ctx.cli_for(second).json(&["decisions", "list", "--json"])?;
+    ensure!(
+        decisions["decisions"].as_array().is_some_and(Vec::is_empty),
+        "the update asks a question: {decisions}"
+    );
+
+    here.git(&["stash", "pop", "--quiet"])?;
+    let text = fs::read_to_string(here.folder.join("main.c"))?;
+    ensure!(text == "int three;\n", "`git stash pop` gave back {text:?}");
+    here.git(&["checkout", "--quiet", "--", "main.c"])?;
+    devices.rest(ctx)?;
+    lists(&["two", "one"], "after a pop on the first device")?;
+    there.git(&["stash", "drop", "--quiet"])?;
+    devices.rest(ctx)?;
+    lists(&["one"], "after a drop on the second device")
+}
+
+fn the_commits_of_two_clones_survive_an_update(ctx: &mut Ctx) -> Result<(), Failure> {
+    let devices = TwoDevices::with_the_old_rules(ctx, r#"["**/.git/"]"#)?;
+    let [first, second] = &devices.homes;
+    let mut clones = Vec::new();
+    for name in ["loose", "packed"] {
+        let here = Repository::init(first, first.local.join(name))?;
+        write_file(&here.folder.join("main.c"), "int zero;\n")?;
+        here.commit("zero")?;
+        let there = Repository::init(second, second.local.join(name))?;
+        let from = here.folder.display().to_string();
+        there.git(&["pull", "--quiet", &from, "main"])?;
+        for (of, commit) in [(&here, "one"), (&there, "two")] {
+            write_file(
+                &of.folder.join(format!("{commit}.c")),
+                format!("int {commit};\n"),
+            )?;
+            of.commit(commit)?;
+            // A ref with no file is in the list alone after that.
+            of.git(&["branch", &format!("only-{commit}")])?;
+            write_file(&of.folder.join("main.c"), format!("int stash_{commit};\n"))?;
+            of.git(&["stash", "push", "--quiet", "-m", commit])?;
+            if name == "packed" {
+                of.git(&["pack-refs", "--all"])?;
+            }
+        }
+        clones.push([here, there]);
+    }
+    let daemons = devices.start(ctx)?;
+    let mut commits = Vec::new();
+    for [here, there] in &clones {
+        commits.push(&named_commits(here)? | &named_commits(there)?);
+    }
+    // The files of the state that are no refs and no reflogs go one by one.
+    ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
+    devices.update(ctx, daemons)?;
+
+    for (clones, commits) in clones.iter().zip(&commits) {
+        for of in clones {
+            let place = of.folder.display();
+            let named = named_commits(of)?;
+            let lost: Vec<&String> = commits.difference(&named).collect();
+            ensure!(lost.is_empty(), "nothing names {lost:?} in {place}");
+            let faults = of.faults()?;
+            ensure!(faults.is_empty(), "git finds faults in {place}: {faults:?}");
+            let copies = of.conflict_copies()?;
+            // git reads `index`, `ORIG_HEAD`, and the like by their names alone.
+            let is_harmless =
+                |copy: &String| !copy.contains('/') && !copy.starts_with("packed-refs");
+            ensure!(
+                copies.iter().all(is_harmless),
+                "copies in {place}: {copies:?}"
+            );
+            for name in ["only-one", "only-two"] {
+                of.git(&["rev-parse", "--verify", "--quiet", name])?;
+            }
+        }
+    }
+    // One device after the other: each `git gc` changes files that sync.
+    for device in 0..2 {
+        for clones in &clones {
+            clones[device].git(&["gc", "--quiet", "--prune=now"])?;
+        }
+        devices.rest(ctx)?;
+    }
+    for (clones, commits) in clones.iter().zip(&commits) {
+        for (of, id) in clones
+            .iter()
+            .flat_map(|of| commits.iter().map(move |id| (of, id)))
+        {
+            of.git(&["cat-file", "-e", id])?;
+        }
+    }
     Ok(())
 }
 
