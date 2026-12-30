@@ -1674,6 +1674,67 @@ fn a_record_of_another_cloud_root_or_of_another_kind_is_not_worked() {
     assert_eq!(provider.resume_follow_ups(unusable.clone()), unusable);
 }
 
+/// A later start finishes the removal of a file that the user did not choose, before the path
+/// of its folder is known. The engine hears of it one time, when the path is known.
+#[test]
+fn a_file_that_left_its_name_is_told_of_when_its_folder_is_known() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = checking_provider(&transport);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let made_at_ms = u64::try_from(now.expect("a time").as_millis()).expect("a time");
+    let record = serde_json::json!({ "leavingFile": {
+        "rootId": ROOT,
+        "parentId": "folder-docs",
+        "name": "n.txt",
+        "md5": md5_hex_of_bytes(b"own text"),
+        "id": "x-own",
+        "stays": "a-theirs",
+        "staysMd5": md5_hex_of_bytes(b"their text"),
+        "chosen": true,
+        "madeAtMs": made_at_ms,
+    } });
+    assert!(
+        provider
+            .resume_follow_ups(vec![record.to_string()])
+            .is_empty()
+    );
+    let stays = file(
+        "a-theirs",
+        "n.txt",
+        "folder-docs",
+        b"their text",
+        "op",
+        &FIRST,
+    );
+    let gone = file_in_the_trash(
+        "x-own",
+        "n.txt",
+        "folder-docs",
+        b"own text",
+        "op",
+        "a-theirs",
+    );
+    poll(
+        &provider,
+        &transport,
+        &[
+            ok(listed(std::slice::from_ref(&stays))),
+            ok(gone),
+            ok(stays.clone()),
+        ],
+        "",
+        &[],
+    );
+    assert_eq!(provider.take_trashed_twins(), []);
+    provider.cache_mapping("Docs", "folder-docs");
+    let told = crate::TrashedTwin {
+        path: RemotePath::new("Docs/n.txt").expect("path"),
+        chosen: true,
+    };
+    assert_eq!(provider.take_trashed_twins(), [told]);
+    assert_eq!(provider.take_trashed_twins(), []);
+}
+
 #[test]
 fn after_a_restart_the_object_in_the_trash_is_no_removal_of_its_path() {
     // The daemon stopped after the own object went to the trash, and

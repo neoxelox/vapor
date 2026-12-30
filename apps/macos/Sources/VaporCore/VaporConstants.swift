@@ -485,6 +485,14 @@ public enum VaporConstants {
       case moved
       case removed
     }
+
+    /// Why a file that has the name of another one left the cloud.
+    public enum Twin: String, CaseIterable, Sendable {
+      /// The two held the same.
+      case equal
+      /// The user chose the other one.
+      case other
+    }
   }
 
   /// What `vapor trash` says about an item, and why it refuses. The

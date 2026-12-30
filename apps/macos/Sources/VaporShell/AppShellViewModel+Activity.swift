@@ -116,7 +116,7 @@ extension AppShellViewModel {
 
   /// What the files of a run did, such as "5 added and 1 removed".
   public func actions(of run: FileRun, locale: Locale) -> String {
-    let parts = FileChange.Action.allCases.compactMap { action -> String? in
+    var parts = FileChange.Action.allCases.compactMap { action -> String? in
       let rows = run.rows(that: action)
       let key =
         switch action {
@@ -126,6 +126,13 @@ extension AppShellViewModel {
         case .removed: "activity_run_removed_format"
         }
       return rows > 0 ? localized(key, Int64(rows)) : nil
+    }
+    if run.twins > 0 {
+      let kind = selectedProfile?.providerKind
+      parts.append(
+        run.twins == 1
+          ? localized("activity_run_twins_one", forKind: kind)
+          : localized("activity_run_twins_format", forKind: kind, Int64(run.twins)))
     }
     return Self.joined(parts, locale: locale)
   }

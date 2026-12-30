@@ -180,6 +180,10 @@ pub struct TimelineEntry {
     /// The entry is a folder that moved or went as a whole.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub folder: bool,
+    /// Another file with the name of `path` went, and the one at `path`
+    /// is still there: one of `constants::timeline::TWIN_*`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub twin: Option<String>,
 }
 
 /// One queued or in-flight piece of work with the reason it is not

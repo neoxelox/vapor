@@ -1253,6 +1253,10 @@ pub mod timeline {
     pub const ACTION_CHANGED: &str = "changed";
     pub const ACTION_MOVED: &str = "moved";
     pub const ACTION_REMOVED: &str = "removed";
+    /// Why a removal in the cloud was one of another file with the name:
+    /// the two were equal, or the user chose the one that stays.
+    pub const TWIN_EQUAL: &str = "equal";
+    pub const TWIN_OTHER: &str = "other";
 
     /// The fewest entries a list of the timeline keeps: what is left
     /// when memory is short, and what a smaller `timelineLimit` gets.

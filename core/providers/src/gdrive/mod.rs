@@ -6891,6 +6891,10 @@ impl Provider for GoogleDriveProvider {
         Ok(removal)
     }
 
+    fn take_trashed_twins(&self) -> Vec<crate::TrashedTwin> {
+        self.take_trashed()
+    }
+
     fn take_follow_up_changes(&self) -> Vec<FollowUpChange> {
         let mut changes = std::mem::take(
             &mut self

@@ -1462,12 +1462,25 @@ mod tests {
                     action: Some(constants::timeline::ACTION_MOVED.to_string()),
                     size: None,
                     folder: true,
+                    twin: None,
+                },
+                TimelineEntry {
+                    sequence: 44,
+                    timestamp_ms: 1_700_000_000_750,
+                    kind: constants::timeline::KIND_FILE.to_string(),
+                    message: "moved another docs/report.pdf to the trash of the cloud: it was equal to the one that stays".to_string(),
+                    profile_id: "default".to_string(),
+                    path: Some("docs/report.pdf".to_string()),
+                    direction: Some(constants::timeline::DIRECTION_UP.to_string()),
+                    action: Some(constants::timeline::ACTION_REMOVED.to_string()),
+                    twin: Some(constants::timeline::TWIN_EQUAL.to_string()),
+                    ..TimelineEntry::default()
                 },
             ],
             truncated: false,
             older_events: [(constants::timeline::INSTALL_PROFILE_ID.to_string(), 2)].into(),
             older_files: [("default".to_string(), 4)].into(),
-            cursor: "1700000000000-43".to_string(),
+            cursor: "1700000000000-44".to_string(),
             continues: false,
         };
         let rendered = serde_json::to_string_pretty(&timeline).expect("serialize");
@@ -1505,6 +1518,17 @@ mod tests {
       "direction": "down",
       "action": "moved",
       "folder": true
+    },
+    {
+      "sequence": 44,
+      "timestampMs": 1700000000750,
+      "kind": "file",
+      "message": "moved another docs/report.pdf to the trash of the cloud: it was equal to the one that stays",
+      "profileId": "default",
+      "path": "docs/report.pdf",
+      "direction": "up",
+      "action": "removed",
+      "twin": "equal"
     }
   ],
   "truncated": false,
@@ -1514,7 +1538,7 @@ mod tests {
   "olderFiles": {
     "default": 4
   },
-  "cursor": "1700000000000-43",
+  "cursor": "1700000000000-44",
   "continues": false
 }"#
         );

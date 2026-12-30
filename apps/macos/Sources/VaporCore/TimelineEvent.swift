@@ -4,6 +4,7 @@ import Foundation
 public struct FileChange: Equatable, Sendable {
   public typealias Direction = VaporConstants.TimelineFile.Direction
   public typealias Action = VaporConstants.TimelineFile.Action
+  public typealias Twin = VaporConstants.TimelineFile.Twin
 
   /// Relative to the local folder, with `/` between the names.
   public var path: String
@@ -15,10 +16,13 @@ public struct FileChange: Equatable, Sendable {
   public var size: UInt64?
   /// A folder that moved, or that left this device, as a whole.
   public var isFolder: Bool
+  /// Another file with this name was removed in the cloud, and the one at
+  /// `path` stays.
+  public var twin: Twin?
 
   public init(
     path: String, oldPath: String? = nil, direction: Direction, action: Action,
-    size: UInt64? = nil, isFolder: Bool = false
+    size: UInt64? = nil, isFolder: Bool = false, twin: Twin? = nil
   ) {
     self.path = path
     self.oldPath = oldPath
@@ -26,6 +30,7 @@ public struct FileChange: Equatable, Sendable {
     self.action = action
     self.size = size
     self.isFolder = isFolder
+    self.twin = twin
   }
 
   /// The last name of the path.
@@ -155,10 +160,14 @@ public struct FileRun: Equatable, Sendable {
 
   public var directions: Set<FileChange.Direction> { Set(changes.map(\.direction)) }
 
-  /// The rows that did this, so a file that synced twice counts twice.
+  /// The rows that did this, so a file that synced twice counts twice. The
+  /// removal of another file with the same name is not one of them.
   public func rows(that action: FileChange.Action) -> Int {
-    changes.filter { $0.action == action }.count
+    changes.filter { $0.action == action && $0.twin == nil }.count
   }
+
+  /// The files that went because another one has their name.
+  public var twins: Int { changes.filter { $0.twin != nil }.count }
 
   /// From the first file to the last. A clock that was set back can
   /// give an older file a later time.

@@ -439,7 +439,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S360",
             name: "drive-two-equal-files-become-one",
-            proves: "with Google Drive, a second file with the name and the text of a synced one stands for ten minutes and then goes to the trash of Google Drive with no question; the first one stays, and so does the file here",
+            proves: "with Google Drive, a second file with the name and the text of a synced one stands for ten minutes and then goes to the trash of Google Drive with no question; the first one stays, and so does the file here, and `vapor timeline` has one row that says why",
             needs: NEEDS,
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(two_equal_files_become_one(ctx)),
@@ -1166,6 +1166,12 @@ fn two_equal_files_become_one(ctx: &mut Ctx) -> Result<(), Failure> {
     ensure!(
         open.is_empty(),
         "somebody is asked about equal files: {open:?}"
+    );
+    let mut rows = timeline_of(&cli, constants::timeline::KIND_FILE)?;
+    rows.retain(|row| row["twin"] == constants::timeline::TWIN_EQUAL);
+    ensure!(
+        rows.len() == 1 && rows[0]["path"] == "notes.txt",
+        "the timeline does not say one time that an equal file went: {rows:?}"
     );
     Ok(())
 }

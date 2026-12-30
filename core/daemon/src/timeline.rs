@@ -74,6 +74,24 @@ impl FileAction {
     }
 }
 
+/// Why a file that has the name of another one left the cloud.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Twin {
+    /// The two held the same, and nobody was asked.
+    Equal,
+    /// The user chose the other one.
+    Other,
+}
+
+impl Twin {
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::Equal => constants::timeline::TWIN_EQUAL,
+            Self::Other => constants::timeline::TWIN_OTHER,
+        }
+    }
+}
+
 /// One file that synced, as the work that carried it reports it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SyncedFile {
@@ -92,6 +110,9 @@ pub struct SyncedFile {
     /// When the content that went to the cloud was written here, by the
     /// clock of the file system. `None` where nothing says so.
     pub changed_at: Option<SystemTime>,
+    /// Another file with the name of `path` was removed, and the one at
+    /// `path` stays.
+    pub twin: Option<Twin>,
 }
 
 impl SyncedFile {
@@ -111,6 +132,7 @@ impl SyncedFile {
             is_folder: false,
             cause: None,
             changed_at: None,
+            twin: None,
         }
     }
 
@@ -125,6 +147,7 @@ impl SyncedFile {
             is_folder,
             cause: None,
             changed_at: None,
+            twin: None,
         }
     }
 
@@ -138,6 +161,20 @@ impl SyncedFile {
             is_folder: false,
             cause: Some(cause),
             changed_at: None,
+            twin: None,
+        }
+    }
+
+    /// A file of the cloud that had the name of `path`, next to the one
+    /// that stays there.
+    pub fn twin(path: &Path, twin: Twin) -> Self {
+        let cause = match twin {
+            Twin::Equal => "it was equal to the one that stays",
+            Twin::Other => "you chose the one that stays",
+        };
+        Self {
+            twin: Some(twin),
+            ..Self::removed(path, FileDirection::Up, cause)
         }
     }
 
@@ -171,6 +208,7 @@ pub struct FileRecord {
     pub size_bytes: Option<u64>,
     pub is_folder: bool,
     pub cause: Option<&'static str>,
+    pub twin: Option<Twin>,
 }
 
 impl FileRecord {
@@ -193,6 +231,9 @@ impl FileRecord {
                     FileDirection::Down => "on",
                 };
                 format!("{verb} {old_path} to {path} {on} {side}")
+            }
+            (FileAction::Removed, _) if self.twin.is_some() => {
+                format!("moved another {path} to the trash of {side}")
             }
             (FileAction::Removed, _) => format!("removed {path} from {side}"),
             _ => match self.direction {
@@ -420,6 +461,7 @@ impl TimelineBuffer {
                 size_bytes: file.size_bytes,
                 is_folder: file.is_folder,
                 cause: file.cause,
+                twin: file.twin,
             })
             .collect();
         let mut inner = self.lock();
@@ -797,6 +839,10 @@ mod tests {
             (
                 SyncedFile::removed(&at("a.txt"), Up, "it was deleted on this device"),
                 "removed docs/a.txt from the cloud: it was deleted on this device",
+            ),
+            (
+                SyncedFile::twin(&at("a.txt"), Twin::Equal),
+                "moved another docs/a.txt to the trash of the cloud: it was equal to the one that stays",
             ),
         ];
         let buffer = TimelineBuffer::new(10);

@@ -54,6 +54,17 @@ func aSecondVersionHasTheNameOfItsFileAndWordsOfItsOwn() throws {
   #expect(change("plans/Budget.xlsx", .added).shownName == "Budget.xlsx")
   let sheet = change("plans/Budget.xlsx", .added)
   #expect(app.viewModel.text(of: sheet, in: nil) == "Added to the cloud")
+  // Another file of the name went, and this one is still there.
+  let drive = SyncProfile(id: "home", name: "Home", providerKind: "gdrive")
+  let twins: [(FileChange.Twin, String)] = [
+    (.equal, "Equal file moved to Trash in Google Drive"),
+    (.other, "Other file moved to Trash in Google Drive"),
+  ]
+  for (twin, words) in twins {
+    var row = change("plans/Budget.xlsx", .removed)
+    row.twin = twin
+    #expect(app.viewModel.text(of: row, in: drive) == words)
+  }
   // A folder on a disk is in no cloud.
   let disk = SyncProfile(id: "home", name: "Home", providerKind: "filesystem")
   #expect(app.viewModel.text(of: sheet, in: disk) == "Added to the disk")

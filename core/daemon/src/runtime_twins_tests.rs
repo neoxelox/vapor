@@ -53,6 +53,26 @@ fn the_question(run: &Run) -> Option<(i64, Value, Vec<String>)> {
     Some((one.id, one.evidence.clone(), keys.collect()))
 }
 
+/// Gives the daemon that runs a timeline. A start needs a new one.
+fn a_timeline(run: &mut Run) -> Arc<crate::timeline::TimelineBuffer> {
+    let timeline = crate::timeline::TimelineBuffer::new(100);
+    let runtime = &mut run.device.running().runtime;
+    runtime.attach_timeline(timeline.clone());
+    timeline
+}
+
+/// The rows of the timeline that say that another file of a name went.
+fn told_of_twins(timeline: &crate::timeline::TimelineBuffer) -> Vec<String> {
+    let files = timeline.read().files;
+    let rows = files.iter().flat_map(|list| &list.rows);
+    rows.filter(|row| row.twin.is_some())
+        .map(crate::timeline::FileRecord::message)
+        .collect()
+}
+
+const AN_EQUAL_ONE_WENT: &str = "moved another src/notes.md to the trash of the cloud: it was \
+     equal to the one that stays";
+
 fn answers(run: &mut Run, choice: &str) {
     let (id, ..) = the_question(run).expect("a question");
     let now = run.now();
@@ -98,6 +118,7 @@ fn of_two_equal_files_the_later_one_goes_after_a_while() {
         }
         let case = format!("the new one is older: {the_new_one_is_older}");
         let before = std::fs::metadata(run.device.local("src/notes.md")).expect("the file");
+        let timeline = a_timeline(&mut run);
         run.asks_for_a_scan();
         minutes(&mut run, 8);
         assert!(
@@ -111,6 +132,7 @@ fn of_two_equal_files_the_later_one_goes_after_a_while() {
         assert!(!lives(&run, &later), "{case}: the later one goes");
         assert_eq!(the_question(&run), None, "{case}");
         run.rest(&case);
+        assert_eq!(told_of_twins(&timeline), [AN_EQUAL_ONE_WENT], "{case}");
         let (here, there) = run.both_sides();
         assert_eq!(here, there, "{case}");
         let after = std::fs::metadata(run.device.local("src/notes.md")).expect("the file");
@@ -193,6 +215,7 @@ pub(super) fn an_equal_file_when_the_first_one_leaves(part: Part) {
                 if end == "a stop" {
                     run.restart();
                 }
+                let timeline = a_timeline(&mut run);
                 minutes(&mut run, 25);
                 run.asks_for_a_scan();
                 minutes(&mut run, 5);
@@ -204,6 +227,11 @@ pub(super) fn an_equal_file_when_the_first_one_leaves(part: Part) {
                     "{case}: here {here:?}, there {there:?}"
                 );
                 let has = |text: &str| there.iter().any(|(_, body)| body == text);
+                // One row, also when another run finished the removal, and none for a file
+                // that came back.
+                let told = told_of_twins(&timeline);
+                let went = !lives(&run, &later);
+                assert_eq!(told, [AN_EQUAL_ONE_WENT][..usize::from(went)], "{case}");
                 match act {
                     Act::Nothing => {
                         assert!(lives(&run, &first) && !lives(&run, &later), "{case}");
@@ -765,9 +793,14 @@ fn a_choice_survives_a_lost_answer_and_a_stop() {
             if end == "a stop" {
                 run.restart();
             }
+            let timeline = a_timeline(&mut run);
             minutes(&mut run, 30);
             assert!(lives(&run, &later), "{case}: the chosen one stays");
             assert_eq!(lives(&run, &first), is_written, "{case}: {:#?}", run.told);
+            let went = "moved another src/notes.md to the trash of the cloud: you chose the one \
+                        that stays";
+            let told = told_of_twins(&timeline);
+            assert_eq!(told, [went][..usize::from(!is_written)], "{case}");
             assert_eq!(the_question(&run).is_some(), is_written, "{case}");
         }
     }

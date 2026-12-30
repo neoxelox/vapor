@@ -533,6 +533,7 @@ fn file_entry(record: crate::timeline::FileRecord, profile_id: &str) -> Timeline
         action: Some(record.action.wire_name().to_string()),
         size: record.size_bytes,
         folder: record.is_folder,
+        twin: record.twin.map(|twin| twin.wire_name().to_string()),
     }
 }
 
