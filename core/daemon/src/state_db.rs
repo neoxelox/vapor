@@ -11813,6 +11813,61 @@ mod tests {
         assert!(!has_old(&db, 6_000, 9_000), "only the database is left");
     }
 
+    /// A save during an upload makes a row of its own. It waits for the upload,
+    /// and it never becomes old work next to the row whose try failed.
+    #[test]
+    fn a_file_that_changes_during_each_upload_is_old_work_only_in_its_first_try() {
+        let mut db = DurableStateDb::open_in_memory().expect("open");
+        let file = PathBuf::from("/v/database");
+        let save = |db: &mut DurableStateDb, at| {
+            let saved = [(file.clone(), PendingIntentKind::Upload, timestamp_ms(at))];
+            db.enqueue_intents_coalesced(&saved, crate::safeguards::IntentSource::Fresh)
+                .expect("a save");
+        };
+        let start = |db: &mut DurableStateDb, at| {
+            let at = timestamp_ms(at);
+            let leased = db.lease_ready_batch(at, 10, at).expect("lease");
+            assert_eq!(leased.len(), 1, "one row of the file is due");
+            leased[0].id
+        };
+        let is_old = |db: &DurableStateDb, at: u64| {
+            db.has_old_work(timestamp_ms(at - 30_000), timestamp_ms(at))
+                .expect("ask")
+        };
+
+        save(&mut db, 1_000);
+        let uploads = start(&mut db, 1_000);
+        assert!(is_old(&db, 40_000), "no try has failed yet");
+        for upload in 1..=5 {
+            let began = upload * 100_000;
+            save(&mut db, began + 5_000);
+            assert_eq!(is_old(&db, began + 50_000), upload == 1, "{upload}");
+            // The new row is due, and the file is being sent.
+            let waits = start(&mut db, began + 50_000);
+            assert_ne!(waits, uploads);
+            db.requeue_leased(
+                waits,
+                timestamp_ms(began + 51_000),
+                Some(WAITS_FOR_ITS_PATH),
+            )
+            .expect("put back");
+            assert_eq!(is_old(&db, began + 52_000), upload == 1, "{upload}");
+
+            let failed = began + 60_000;
+            let changed = format!(
+                "{}({upload}) it changed",
+                constants::engine::SOURCE_CHANGED_WAIT_PREFIX
+            );
+            db.defer_leased(uploads, timestamp_ms(failed + 4_000), &changed)
+                .expect("the file changed");
+            for after in [0, 1_000, 4_000, 30_000] {
+                assert!(!is_old(&db, failed + after), "{upload}, {after}");
+            }
+            assert_eq!(start(&mut db, failed + 4_000), uploads, "it goes up again");
+            assert!(!is_old(&db, failed + 35_000), "{upload}");
+        }
+    }
+
     #[test]
     fn the_look_for_old_work_reads_few_rows_of_a_deep_queue() {
         let mut db = DurableStateDb::open_in_memory().expect("open");
