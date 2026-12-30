@@ -143,7 +143,7 @@ struct SignInScreen: View {
           .accessibilityIdentifier(AccessibilityID.Setup.signIn)
       } else {
         ProviderSignInButton(
-          kind: setup.flow.providerId ?? "", localized: { viewModel.localized($0) }, height: 44
+          viewModel: viewModel, kind: setup.flow.providerId ?? "", height: 44
         ) {
           setup.signIn()
         }

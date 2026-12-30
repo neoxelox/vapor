@@ -55,6 +55,9 @@ pub mod runtime {
     pub const STATE_DIRECTORY_NAME: &str = "state";
     /// Under the state directory: one directory per named profile.
     pub const PROFILES_DIRECTORY_NAME: &str = "profiles";
+    /// Under the state directory: `<profile id>.<mark of the picture>.<png or
+    /// jpg>`, the picture of the account that a profile is signed in to.
+    pub const PICTURES_DIRECTORY_NAME: &str = "pictures";
     /// Under the state directory: what the user paused, until they resume.
     pub const PAUSE_FILE_NAME: &str = "pause.json";
     /// How the status begins when that file cannot be read. Every surface

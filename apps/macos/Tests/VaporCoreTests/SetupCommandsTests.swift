@@ -230,8 +230,9 @@ func theSignInOfANewProfileNamesItsProviderAndItsId() throws {
 
   try controller.signIn(provider: "gdrive", profile: nil, cancellation: .init())
   try controller.signIn(provider: "gdrive", profile: "photos", cancellation: .init())
-  #expect(try controller.account(profile: "photos", provider: nil) == "mary@example.com")
-  #expect(try controller.account(profile: "photos", provider: "gdrive") == "mary@example.com")
+  #expect(try controller.account(profile: "photos", provider: nil).email == "mary@example.com")
+  #expect(
+    try controller.account(profile: "photos", provider: "gdrive").email == "mary@example.com")
   #expect(try controller.signOut(profile: "photos", provider: nil))
   #expect(try controller.signOut(profile: "photos", provider: "gdrive"))
 
@@ -252,8 +253,23 @@ func aProviderWithNoAccountHasNoAddress() throws {
   runner.answers["auth account"] = .init(
     standardOutput: #"{"profileId":"default","provider":"filesystem","email":null}"#)
 
-  #expect(try VaporCLIServiceController(runner: runner).account(profile: nil, provider: nil) == nil)
+  #expect(
+    try VaporCLIServiceController(runner: runner).account(profile: nil, provider: nil)
+      == SignedInAccount())
   #expect(runner.invocations == [["auth", "account", "--json"]])
+}
+
+@Test
+func theAccountCommandGivesThePictureToo() throws {
+  let runner = SetupCLIRunner()
+  runner.answers["auth account"] = .init(
+    standardOutput:
+      #"{"profileId":"work","provider":"gdrive","email":null,"picture":"/v/state/pictures/work.1.png"}"#
+  )
+  #expect(
+    try VaporCLIServiceController(runner: runner).picture(profile: "work")
+      == "/v/state/pictures/work.1.png")
+  #expect(runner.invocations == [["auth", "account", "--profile", "work", "--json"]])
 }
 
 @Test

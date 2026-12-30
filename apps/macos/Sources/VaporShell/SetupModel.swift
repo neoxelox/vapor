@@ -358,7 +358,7 @@ public final class SetupModel: ObservableObject {
     reads.async { [weak self] in
       let account: String?
       do {
-        account = try manager.account(profile: profile, provider: provider)
+        account = try manager.account(profile: profile, provider: provider).email
       } catch {
         logger.info(
           "The account of the sign-in was not read", metadata: ["error": String(describing: error)])

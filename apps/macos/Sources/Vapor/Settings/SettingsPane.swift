@@ -155,6 +155,7 @@ private struct SettingsHome: View {
       HStack(spacing: Design.Space.small) {
         Orb(
           colors: viewModel.orb(of: profile.id),
+          picture: viewModel.picture(of: profile.id),
           needsUser: viewModel.state(of: profile)?.needsUser == true
         )
         .padding(.leading, -3)

@@ -25,6 +25,7 @@ pub mod build_info {
     include!(concat!(env!("OUT_DIR"), "/vapor_build_info.rs"));
 }
 
+pub mod account_picture;
 pub mod awake_for_files;
 pub mod bandwidth;
 pub mod bootstrap;

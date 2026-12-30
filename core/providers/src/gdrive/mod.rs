@@ -820,6 +820,8 @@ struct GdAboutUser {
     permission_id: Option<String>,
     #[serde(default, rename = "emailAddress")]
     email_address: Option<String>,
+    #[serde(default, rename = "photoLink")]
+    photo_link: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

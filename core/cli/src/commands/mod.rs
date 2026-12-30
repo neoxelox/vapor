@@ -27,6 +27,7 @@ pub mod refusal;
 pub mod report;
 pub mod run;
 pub mod service;
+pub mod sign_in_page;
 pub mod stats;
 pub mod supervisor;
 pub mod trash;

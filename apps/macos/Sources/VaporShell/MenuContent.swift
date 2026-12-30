@@ -19,6 +19,8 @@ public struct MenuContent: Equatable, Sendable {
   public var round: SyncRound?
   /// What waits next to it. Its button is `stateAction`.
   public var waiting: WaitingLine?
+  /// The provider of the sign-in that `stateAction` starts.
+  public var signInKind: String?
 
   /// Two lines at the width that macOS gives the second line of an
   /// item.
@@ -67,9 +69,10 @@ extension AppShellViewModel {
     let waiting = waitingLine(of: shown)
     if let waiting {
       items[.stateAction] = .init(title: waiting.button)
-    } else if let action {
+    } else if let action, !signInIsStored(in: shown) {
       items[.stateAction] = .init(
-        title: title(of: action, in: shown, inMenu: true), detail: self.failure(of: action))
+        title: title(of: action, in: shown, inMenu: true),
+        detail: failureText(of: action, in: shown))
     }
     items[.notice] = state.menuNotice.map(item)
     items[shown.isPaused ? .resume : .pause] = pauseItem(shown)
@@ -78,7 +81,14 @@ extension AppShellViewModel {
         items[id]?.isEnabled = false
       }
     }
-    return MenuContent(items: items, round: shown.round, waiting: waiting)
+    return MenuContent(
+      items: items, round: shown.round, waiting: waiting,
+      signInKind: shown.neededSignIn?.providerKind)
+  }
+
+  /// The daemon reads it in a moment, and nothing is left to do.
+  private func signInIsStored(in shown: AppShellState) -> Bool {
+    shown.neededSignIn.flatMap { shown.signIns[$0.profileId] } == .stored
   }
 
   /// The items that only open a window. The others act, and without
@@ -174,8 +184,7 @@ extension AppShellViewModel {
       openMainWindow(
         onProfile: state.worstProfile?.id, pane: AccessibilityID.Sidebar.decisions)
     case .signIn:
-      openMainWindow(
-        onProfile: state.worstProfile?.id, pane: AccessibilityID.Sidebar.overview)
+      state.neededSignIn.map { signIn(profile: $0.profileId) }
     case .acknowledgeCrashLoop:
       acknowledgeCrashLoopPause()
     case .start:
@@ -205,10 +214,17 @@ extension AppShellViewModel {
   }
 
   /// Why the last click on the action of the state did not work.
-  private func failure(of action: StateAction) -> String? {
+  private func failureText(of action: StateAction, in shown: AppShellState) -> String? {
     switch action {
-    case .showQuestion, .signIn, .setUp:
+    case .showQuestion, .setUp:
       return nil
+    case .signIn:
+      guard let profile = shown.neededSignIn?.profileId,
+        case .failed(let failure) = shown.signIns[profile]
+      else {
+        return nil
+      }
+      return localized(failure.action.failureLocalizationKey, failure.reason)
     case .acknowledgeCrashLoop:
       return failureSentence(of: [.acknowledgeCrashLoop])
     case .start:

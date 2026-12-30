@@ -56,6 +56,8 @@ vapor_class_of() {
     .github/*) echo core ;;
     *.md | docs/* | .agents/* | .claude/* | LICENSE) echo docs ;;
     apps/macos/* | assets/macos/*) echo macos ;;
+    # The CLI has it in the page at the end of a sign-in, on every system.
+    assets/windows/unplated/vapor-256.png) echo core ;;
     assets/windows/*) echo windows ;;
     assets/linux/*) echo linux ;;
     assets/*) echo apps ;;
@@ -93,6 +95,8 @@ vapor_parts_of() {
       echo "reader vapor-vm"
       ;;
     core/shared/src/constants.rs) echo "reader vapor-daemon" ;;
+    # The page at the end of a sign-in holds the picture.
+    assets/windows/unplated/vapor-256.png) echo "crate vapor-cli"; known=true ;;
     # What the published versions stored.
     core/daemon/tests/published/*) echo "reader vapor-lifecycle"; echo "reader vapor-vm"; echo app ;;
     .github/*) echo "reader vapor-e2e"; known=true ;;

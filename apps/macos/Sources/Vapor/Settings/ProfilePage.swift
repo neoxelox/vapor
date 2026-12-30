@@ -39,7 +39,10 @@ struct ProfilePage: View {
             .accessibilityIdentifier(AccessibilityID.Settings.profileName)
         }
         .disabled(changesProvider)
-        OrbRow(viewModel: viewModel, profile: profile)
+        // The picture of the account comes from the account alone.
+        if viewModel.picture(of: profile.id) == nil {
+          OrbRow(viewModel: viewModel, profile: profile)
+        }
         ProviderRow(viewModel: viewModel, profile: profile)
         AccountRow(viewModel: viewModel, profile: profile)
           .disabled(changesProvider)
@@ -258,68 +261,70 @@ private struct AccountRow: View {
   let profile: SyncProfile
 
   var body: some View {
-    let account = viewModel.account(of: profile)
-    if account != .none {
-      LabeledContent(viewModel.localized("profiles_settings_account")) {
-        VStack(alignment: .trailing, spacing: 4) {
-          HStack {
-            Text(text(of: account))
-              .fixedSize(horizontal: false, vertical: true)
-              .accessibilityIdentifier(AccessibilityID.Settings.account)
-            switch account {
-            case .signedIn, .unreached:
-              Button(viewModel.localized("profiles_settings_sign_out")) {
-                viewModel.askSignOut(of: profile)
-              }
-              .accessibilityIdentifier(AccessibilityID.Settings.signOut)
-            case .reading, .none, .signedOut, .failed:
-              EmptyView()
-            }
+    switch viewModel.account(of: profile) {
+    case .none:
+      EmptyView()
+    case .reading:
+      row(viewModel.localized("profiles_settings_account_reading"))
+    case .signedIn(let email):
+      row(email ?? viewModel.localized("profiles_settings_signed_in_unnamed"), signsOut: true)
+    case .unreached(let reason):
+      row(
+        viewModel.localized("profiles_settings_account_failed_format", reason), signsOut: true)
+    case .failed(let reason):
+      row(viewModel.localized("profiles_settings_account_failed_format", reason))
+    case .signedOut:
+      SignInRow(viewModel: viewModel, profile: profile)
+    }
+  }
+
+  private func row(_ text: String, signsOut: Bool = false) -> some View {
+    LabeledContent(viewModel.localized("profiles_settings_account")) {
+      HStack {
+        Text(text)
+          .fixedSize(horizontal: false, vertical: true)
+          .accessibilityIdentifier(AccessibilityID.Settings.account)
+        if signsOut {
+          Button(viewModel.localized("profiles_settings_sign_out")) {
+            viewModel.askSignOut(of: profile)
           }
-          if account == .signedOut {
-            SignInControls(
-              viewModel: viewModel, profile: profile.id, providerKind: profile.providerKind)
-          }
+          .accessibilityIdentifier(AccessibilityID.Settings.signOut)
         }
       }
     }
   }
-
-  private func text(of account: ProfilesPane.Account) -> String {
-    let provider = viewModel.providerName(forKind: profile.providerKind)
-    return switch account {
-    case .reading, .none: viewModel.localized("profiles_settings_account_reading")
-    case .signedIn(let email):
-      email ?? viewModel.localized("profiles_settings_signed_in_unnamed")
-    case .signedOut: viewModel.localized("profiles_settings_signed_out_format", provider)
-    case .unreached(let reason), .failed(let reason):
-      viewModel.localized("profiles_settings_account_failed_format", reason)
-    }
-  }
 }
 
-/// The sign-in of a profile that has none, and what it says while it runs.
-private struct SignInControls: View {
+/// The account of a profile with no sign-in: what the sign-in says stands under
+/// the name of the row, and its button has the other side.
+private struct SignInRow: View {
   @ObservedObject var viewModel: AppShellViewModel
-  let profile: String
-  let providerKind: String
+  let profile: SyncProfile
 
   var body: some View {
-    let progress = viewModel.state.signIns[profile]
-    if progress == .waitsForBrowser {
-      SettingsCaption(
-        text: viewModel.localized("sign_in_waiting_for_browser"),
-        identifier: AccessibilityID.Settings.signInProgress)
-    }
-    ProviderSignInButton(
-      kind: providerKind, localized: { viewModel.localized($0) }, height: 32
-    ) {
-      viewModel.signIn(profile: profile)
-    }
-    .help(viewModel.localized("sign_in_hint"))
-    .accessibilityIdentifier(AccessibilityID.Settings.signIn)
-    if case .failed(let failure) = progress {
-      ActionFailureText(viewModel: viewModel, failure: failure)
+    let progress = viewModel.state.signIns[profile.id]
+    LabeledContent {
+      ProviderSignInButton(viewModel: viewModel, kind: profile.providerKind, height: 32) {
+        viewModel.signIn(profile: profile.id)
+      }
+      .help(viewModel.localized("sign_in_hint"))
+      .accessibilityIdentifier(AccessibilityID.Settings.signIn)
+    } label: {
+      VStack(alignment: .leading, spacing: 2) {
+        RowTitle(viewModel.localized("profiles_settings_account"))
+        if progress == .waitsForBrowser {
+          SettingsCaption(
+            text: viewModel.localized("sign_in_waiting_for_browser"),
+            identifier: AccessibilityID.Settings.signInProgress)
+        } else {
+          SettingsCaption(
+            text: viewModel.localized("profiles_settings_signed_out"),
+            identifier: AccessibilityID.Settings.account)
+        }
+        if case .failed(let failure) = progress {
+          ActionFailureText(viewModel: viewModel, failure: failure)
+        }
+      }
     }
   }
 }

@@ -22,6 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use vapor_daemon::account_picture;
 use vapor_daemon::cloud_look::Spelling;
 use vapor_daemon::profile_removal::{self, OpenSecrets, RemovalOrder, WaitsFor};
 use vapor_daemon::profiles::{
@@ -142,6 +143,10 @@ pub struct ProfileRow {
     /// Why the profile cannot run as it is written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    /// The picture of the account that the profile is signed in to, a file on
+    /// this device. Only the list of the profiles has it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub picture: Option<PathBuf>,
 }
 
 impl ProfileRow {
@@ -321,6 +326,7 @@ fn row(profile: &ResolvedProfile, config: &VaporConfig) -> ProfileRow {
         resource_limits: set_fields(&limits),
         idle_boost: set_fields(&boost),
         problem: profile.invalid.clone(),
+        picture: None,
     }
 }
 
@@ -397,7 +403,12 @@ pub fn list(config_path: &Path, storage: &ProfileStorage) -> ProfilesListReport 
     ProfilesListReport {
         profiles: profiles
             .iter()
-            .map(|profile| row(profile, &load.config))
+            .map(|profile| ProfileRow {
+                picture: super::auth::needs_sign_in(profile.provider_kind.trim())
+                    .then(|| account_picture::of(&storage.state, &profile.id))
+                    .flatten(),
+                ..row(profile, &load.config)
+            })
             .collect(),
         problems,
         removals: removals
@@ -1368,6 +1379,7 @@ fn add_profile(
             resource_limits: None,
             idle_boost: None,
             problem: None,
+            picture: None,
         },
         sign_in,
         one_way,
@@ -2229,6 +2241,7 @@ fn left_the_configuration(profile_id: &str) -> ProfileRow {
         resource_limits: None,
         idle_boost: None,
         problem: Some(LEFT_THE_CONFIGURATION.to_string()),
+        picture: None,
     }
 }
 
@@ -2741,6 +2754,26 @@ mod tests {
         assert!(report.profiles.is_empty());
         assert!(report.problems.is_empty());
         assert!(report.render_text().contains("vapor init"));
+    }
+
+    /// A picture that is left of an earlier account stands for no profile.
+    #[test]
+    fn the_list_has_the_picture_of_an_account_that_the_profile_can_have() {
+        let temp = TempDir::new().expect("temp");
+        let entries = [("work", "gdrive"), ("home", "filesystem")]
+            .map(|(id, provider)| serde_json::json!({ "id": id, "provider": provider }));
+        let file = serde_json::json!({ "profiles": entries }).to_string();
+        std::fs::write(config_path(&temp), file).expect("vapor.json");
+        for id in ["work", "home"] {
+            let state = storage(&temp).state;
+            let mark = account_picture::begin_a_look(&state, id).expect("a mark");
+            account_picture::keep(&state, id, &mark, b"\xff\xd8\xff").expect("keep");
+        }
+        let rows = list(&config_path(&temp)).profiles;
+        assert!(rows[0].picture.as_ref().is_some_and(|file| file.is_file()));
+        assert_eq!(rows[1].picture, None);
+        let shown = serde_json::to_value(&rows).expect("json");
+        assert!(shown[0]["picture"].is_string() && shown[1].get("picture").is_none());
     }
 
     #[test]

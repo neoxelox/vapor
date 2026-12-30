@@ -9,17 +9,65 @@ use super::{
 };
 use crate::ProviderError;
 use crate::folders::{FolderBrowser, FolderError, FolderLevel, FolderState, Found, name_as_stored};
+use crate::http::HttpRequest;
+
+/// The account that a sign-in is for, as far as Google says it.
+#[derive(Default)]
+pub struct DriveAccount {
+    pub email: Option<String>,
+    /// Where its picture is. The address opens the picture with no sign-in, so
+    /// no log and no message has it.
+    pub picture_link: Option<String>,
+}
+
+/// The largest picture of an account. The ones of Google have some KB.
+const PICTURE_MAX_BYTES: usize = 256 * 1024;
+
+/// Whether `link` is one of the servers that Google has the pictures on.
+fn is_a_picture_of_google(link: &str) -> bool {
+    link.strip_prefix("https://")
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .and_then(|host| host.strip_suffix(".googleusercontent.com"))
+        .is_some_and(|name| {
+            name.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-.".contains(&byte))
+        })
+}
 
 impl GoogleDriveProvider {
-    /// The address of the account that the sign-in is for. `None` when
-    /// Google does not give it.
-    pub fn account_email(&self) -> Result<Option<String>, ProviderError> {
-        let url = format!("{API_BASE}/about?fields=user(emailAddress)");
+    pub fn account(&self) -> Result<DriveAccount, ProviderError> {
+        let url = format!("{API_BASE}/about?fields=user(emailAddress,photoLink)");
         let about: GdAbout = self.api_json("GET", url, None)?;
         Ok(about
             .user
-            .and_then(|user| user.email_address)
-            .filter(|email| !email.is_empty()))
+            .map_or_else(DriveAccount::default, |user| DriveAccount {
+                email: user.email_address.filter(|email| !email.is_empty()),
+                picture_link: user.photo_link,
+            }))
+    }
+
+    /// The address of the account. `None` when Google does not give it.
+    pub fn account_email(&self) -> Result<Option<String>, ProviderError> {
+        Ok(self.account()?.email)
+    }
+
+    /// The picture at the [`DriveAccount::picture_link`]. The request has no
+    /// sign-in in it. With no answer, one of another server, or another one than
+    /// a small file, there is no picture.
+    pub fn account_picture(&self, link: &str) -> Option<Vec<u8>> {
+        if !is_a_picture_of_google(link) {
+            return None;
+        }
+        let answer = self.tokens.transport.execute_there(HttpRequest {
+            method: "GET",
+            url: link.to_string(),
+            headers: vec![("Accept".to_string(), "image/png, image/jpeg".to_string())],
+            body: Default::default(),
+        });
+        answer
+            .ok()
+            .filter(|answer| answer.status == 200 && answer.body.len() <= PICTURE_MAX_BYTES)
+            .map(|answer| answer.body)
     }
 
     /// The folder that `names` leads to from the top of My Drive, each

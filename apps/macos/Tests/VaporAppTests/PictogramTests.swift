@@ -23,13 +23,13 @@ func aProviderHasItsOwnArt() {
     Issue.record("Google Drive has no logo")
     return
   }
-  #expect(drive.signInButton != nil)
+  #expect(drive.signIn != nil)
   // A folder on a disk is no product of somebody, and has no sign-in.
   guard case .pictogram(.disk) = ProviderArt.of(VaporConstants.Provider.filesystem).icon else {
     Issue.record("A folder on a disk has another icon")
     return
   }
-  #expect(ProviderArt.of(VaporConstants.Provider.filesystem).signInButton == nil)
+  #expect(ProviderArt.of(VaporConstants.Provider.filesystem).signIn == nil)
 }
 
 @Test @MainActor

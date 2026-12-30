@@ -365,7 +365,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S211",
             name: "drive-folders-are-listed-before-a-profile-exists",
-            proves: "with Google Drive and a sign-in for no profile, vapor folders list --json gives one level of the account: files left out, two folders of one name as one row, a folder with a slash in its name with no path, and a path on the command line with the letters that Drive stores, or refused when Drive has the name in both Unicode forms; vapor auth account names the account; vapor profiles check says that the cloud folder is new and makes nothing; after the start of vapor init the daemon makes that folder and syncs into it",
+            proves: "with Google Drive and a sign-in for no profile, vapor folders list --json gives one level of the account: files left out, two folders of one name as one row, a folder with a slash in its name with no path, and a path on the command line with the letters that Drive stores, or refused when Drive has the name in both Unicode forms; vapor auth account names the account and keeps its picture; vapor profiles check says that the cloud folder is new and makes nothing; after the start of vapor init the daemon makes that folder and syncs into it",
             needs: NEEDS_UNIX,
             expect: Expect::Pass,
             run: |ctx| {
@@ -5353,13 +5353,22 @@ fn cloud_folders_are_listed_before_a_profile_exists(ctx: &mut Ctx) -> Result<(),
         "a path on stdin keeps its letters: {exact}"
     );
 
+    ensure!(
+        written()? == before,
+        "a look at the folders wrote on this device"
+    );
     let account = cli.json(&["auth", "account", "--json"])?;
+    // The picture of the account stays on this device.
+    let before = written()?;
     ensure!(
         account["profileId"] == constants::profile::DEFAULT_PROFILE_ID
             && account["provider"] == constants::provider::GDRIVE
             && account["email"]
                 .as_str()
-                .is_some_and(|email| email.contains('@')),
+                .is_some_and(|email| email.contains('@'))
+            && account["picture"]
+                .as_str()
+                .is_some_and(|picture| Path::new(picture).is_file()),
         "auth account must name the account of the sign-in with no profile (fields: {:?})",
         account
             .as_object()
@@ -5399,7 +5408,7 @@ fn cloud_folders_are_listed_before_a_profile_exists(ctx: &mut Ctx) -> Result<(),
     );
     ensure!(
         written()? == before && !home.local.exists(),
-        "a look at the folders wrote on this device"
+        "a check of the folders wrote on this device"
     );
     ensure!(
         drive.folder_id(&cloud_root)?.is_none(),

@@ -1526,6 +1526,7 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
             let (store, _) = auth_cmd::build_native_store();
             if let Some(left) = auth_cmd::forget_other_providers(
                 store.as_ref(),
+                &storage.state,
                 &outcome.profile.id,
                 &outcome.profile.provider,
             ) {
@@ -1854,6 +1855,7 @@ fn change_profile(
         ) {
             eprintln!("vapor: note: {left}");
         }
+        forget_the_picture(id);
     }
     // A surface shows the warning of a one-way mode right after the
     // change that makes the profile wait for it.
@@ -2477,7 +2479,7 @@ fn run_auth(
             let interactive_gdrive = account.provider == vapor_shared::constants::provider::GDRIVE
                 && token.is_none()
                 && (browser || std::io::stdin().is_terminal());
-            auth_cmd::login_with(store.as_ref(), &account, &watch, || {
+            let left = auth_cmd::login_with(store.as_ref(), &account, &watch, || {
                 if interactive_gdrive {
                     auth_cmd::run_gdrive_pkce_flow()
                 } else {
@@ -2487,6 +2489,7 @@ fn run_auth(
                     read_auth_token().map(auth_cmd::NewSignIn::from)
                 }
             })?;
+            note(left);
             ipc_cmd::sign_in_changed(&account.profile_id);
             let said = auth_cmd::render_login(config, &account);
             let signed_in = auth_cmd::AuthStatusEntry {
@@ -2519,7 +2522,11 @@ fn run_auth(
                 .transpose()
                 .map_err(|error| auth_cmd::AuthError::Invalid(error.to_string()))?;
             let profile = auth_cmd::logout_target(store.as_ref(), config, profile.as_deref())?;
-            let removed = auth_cmd::logout_from(store.as_ref(), &profile, provider.as_deref())?;
+            let state = vapor_shared::runtime_paths::state_directory();
+            let (removed, left) = auth_cmd::without_the_picture(&state, &profile, || {
+                auth_cmd::logout_from(store.as_ref(), &profile, provider.as_deref())
+            })?;
+            note(left);
             if removed
                 && ipc_cmd::sign_in_changed(&profile)
                 && auth_cmd::is_the_sign_in_in_use(config, &profile, provider.as_deref())
@@ -2566,6 +2573,18 @@ fn run_auth(
     }
 }
 
+/// [`auth_cmd::forget_the_picture`] of this install, with its line on stderr.
+fn forget_the_picture(profile_id: &str) {
+    let state = vapor_shared::runtime_paths::state_directory();
+    note(auth_cmd::forget_the_picture(&state, profile_id));
+}
+
+fn note(line: Option<String>) {
+    if let Some(line) = line {
+        eprintln!("vapor: note: {line}");
+    }
+}
+
 fn dispatch_account(
     loaded: &vapor_shared::config::VaporConfigLoadResult,
     profile: Option<&str>,
@@ -2573,10 +2592,8 @@ fn dispatch_account(
     json: bool,
 ) -> Result<ExitCode, String> {
     let (store, no_store) = auth_cmd::build_native_store();
-    let removals = vapor_daemon::profile_removal::open_removals(
-        &vapor_shared::runtime_paths::state_directory(),
-        loaded,
-    );
+    let state = vapor_shared::runtime_paths::state_directory();
+    let removals = vapor_daemon::profile_removal::open_removals(&state, loaded);
     let report = auth_cmd::account_target(
         store.as_ref(),
         no_store.as_deref(),
@@ -2586,7 +2603,17 @@ fn dispatch_account(
         provider,
     )
     .map_err(|error| CloudRefusal::from(refusal::Refusal::from(error)))
-    .and_then(|account| auth_cmd::account_report(account, &mut cloud_cmd::ask));
+    .and_then(|account| {
+        let mut report = auth_cmd::account_report(account.clone(), &state, &mut cloud_cmd::ask)?;
+        // A sign-out can come while the cloud answers.
+        if report.picture.is_some()
+            && auth_cmd::signed_in(store.as_ref(), &account).is_ok_and(|is_there| !is_there)
+        {
+            forget_the_picture(&account.profile_id);
+            report.picture = None;
+        }
+        Ok(report)
+    });
     let report = match report {
         Ok(report) => report,
         Err(refusal) => return refuse(refusal, json),

@@ -13,21 +13,21 @@ use vapor_shared::constants::service::DAEMON_LABEL;
 use super::app::{finder_to_the_front, main_window_count};
 use super::decisions::{wait_question, wait_row};
 use super::keychain::{add_drive_profile, restore_keychain};
+use super::sign_in::{SAFARI, sign_in_processes, wait_for_the_front};
 use super::states::wait_run_state;
 use super::window::{
     HOME, WORK, add_two_profiles, profile_state, wait_profile_state, wait_switcher,
 };
 use crate::scenario::{
     CLOUD_ROOT, Ctx, DIAGNOSTICS_RESTART, GuestKind, LOCAL_ROOT, MAIN_WINDOW, MENU, MENU_NOTICE,
-    MENU_PAUSE, MENU_RESUME, MENU_STATE_ACTION, MENU_STATUS, NOTICE_SIGN_IN_BUTTON,
-    NOTICE_START_AT_LOGIN_OFF, OVERVIEW_ACTION, OVERVIEW_STATUS, OVERVIEW_STATUS_DETAIL,
-    PROCESS_TIMEOUT, SETTINGS_AUTO_LAUNCH, STATUS_TIMEOUT, Scenario, SettingsPage, Start,
-    as_paragraph,
+    MENU_PAUSE, MENU_RESUME, MENU_STATE_ACTION, MENU_STATUS, NOTICE_START_AT_LOGIN_OFF,
+    OVERVIEW_ACTION, OVERVIEW_STATUS, OVERVIEW_STATUS_DETAIL, PROCESS_TIMEOUT,
+    SETTINGS_AUTO_LAUNCH, STATUS_TIMEOUT, Scenario, SettingsPage, Start, as_paragraph,
 };
 use crate::ui::{self, Node};
 
 /// Why the last click in the menu did not work.
-const MENU_FAILURE: &str = "id=menu.failure";
+pub const MENU_FAILURE: &str = "id=menu.failure";
 /// What waits for the user next to the state.
 const MENU_NOTICE_TEXT: &str = "id=menu.notice-text";
 
@@ -43,7 +43,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V48",
             name: "menu-sign-in",
-            proves: "a profile with no sign-in comes as a banner that names its provider and shows in the menu as Sign in to Google Drive, and the action that names the provider opens the window at the Sign In button",
+            proves: "a profile with no sign-in comes as a banner that names its provider and shows in the menu as Sign in to Google Drive, and the button of the menu starts the sign-in in the browser, which the menu then says",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: sign_in,
         },
@@ -283,6 +283,7 @@ fn folder_not_found(ctx: &mut Ctx) -> Result<(), Failure> {
 
 fn sign_in(ctx: &mut Ctx) -> Result<(), Failure> {
     let result = sign_in_steps(ctx);
+    let _ = ctx.guest.sh("pkill -x Safari");
     let restored = restore_keychain(ctx);
     result.and(restored)
 }
@@ -307,25 +308,27 @@ fn sign_in_steps(ctx: &mut Ctx) -> Result<(), Failure> {
         "the banner must say \"{detail}\", not \"{}\"",
         banner.body
     );
+    // The app has the client of Google Drive from its next start on.
+    ctx.restart_app()?;
     let state = ctx
         .copy
         .get("headline_sign_in_format")?
         .replace("%@", "Google Drive");
     expect_state(ctx, &state, &detail, "sign-in")?;
-    let title = ctx
-        .copy
-        .get("menubar_sign_in_format")?
-        .replace("%@", "Google Drive");
+    let title = ctx.copy.get("sign_in_with_google")?.to_string();
     expect_item(ctx, MENU_STATE_ACTION, &title)?;
-    ctx.click_menu_item(MENU_STATE_ACTION)?;
-    ctx.app().wait(
-        NOTICE_SIGN_IN_BUTTON,
-        Some(MAIN_WINDOW),
-        STATUS_TIMEOUT,
-        "the window to offer Sign In",
-        |node| node.is_on_screen() && node.is_enabled(),
-    )?;
-    ctx.shot("the-sign-in-in-the-window")
+    ctx.app().click(MENU_STATE_ACTION, Some(MENU))?;
+    // The browser closes the menu when it comes.
+    wait_for_the_front(ctx, SAFARI)?;
+    ctx.app().wait_gone(MENU, None)?;
+    let running = sign_in_processes(ctx, None)?;
+    ensure!(
+        running.len() == 1,
+        "the button of the menu started {} sign-ins, not one",
+        running.len()
+    );
+    let detail = ctx.copy.get("sign_in_waiting_for_browser")?.to_string();
+    expect_state(ctx, &state, &detail, "the-menu-waits-for-the-browser").map(drop)
 }
 
 fn files_cannot_sync(ctx: &mut Ctx) -> Result<(), Failure> {

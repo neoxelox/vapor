@@ -189,8 +189,56 @@ fn the_account_has_the_address_that_google_gives() {
         assert_eq!(provider.account_email().expect("about").as_deref(), email);
         let asked = &transport.recorded_requests()[0].url;
         assert!(
-            asked.ends_with("/about?fields=user(emailAddress)"),
+            asked.ends_with("/about?fields=user(emailAddress,photoLink)"),
             "{asked}"
         );
     }
+}
+
+/// The link opens the picture for everybody, and the sign-in opens every file.
+#[test]
+fn the_picture_of_the_account_comes_from_google_and_with_no_sign_in() {
+    let link = "https://lh3.googleusercontent.com/a/picture=s64";
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    transport.push_response(200, format!(r#"{{"user":{{"photoLink":"{link}"}}}}"#));
+    transport.push_response(200, "a picture");
+    transport.push_response(200, "x".repeat(256 * 1024 + 1));
+    transport.push_response(404, "none");
+    let provider = provider_with(transport.clone());
+    let account = provider.account().expect("about");
+    assert_eq!(
+        (account.email, account.picture_link.as_deref()),
+        (None, Some(link))
+    );
+    assert_eq!(
+        provider.account_picture(link).as_deref(),
+        Some(&b"a picture"[..])
+    );
+    assert_eq!(provider.account_picture(link), None, "too large");
+    assert_eq!(provider.account_picture(link), None, "no such picture");
+    for request in &transport.recorded_requests()[1..] {
+        assert!(
+            request.headers.iter().all(|(name, _)| name == "Accept"),
+            "{:?}",
+            request.headers
+        );
+    }
+
+    let asked = transport.recorded_requests().len();
+    for elsewhere in [
+        "http://lh3.googleusercontent.com/a",
+        "https://googleusercontent.com.example.test/a",
+        "https://example.test/lh3.googleusercontent.com",
+        "https://example.test#.googleusercontent.com",
+        "https://a@example.test:1.googleusercontent.com/a",
+        "file:///etc/hosts",
+        "",
+    ] {
+        assert_eq!(provider.account_picture(elsewhere), None, "{elsewhere}");
+    }
+    assert_eq!(
+        transport.recorded_requests().len(),
+        asked,
+        "nobody else is asked"
+    );
 }

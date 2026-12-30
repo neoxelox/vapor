@@ -98,9 +98,12 @@ extension AppShellViewModel {
       return
     }
     forgetOrbs(except: list)
-    let isFirstList = profileSelection.profiles == nil
+    let before = profileSelection.profiles
+    let isFirstList = before == nil
     profileSelection.update(
       profiles: list, states: state.profiles, isFinal: !reading.isFollowedUp)
+    followTheAccounts(from: before ?? [], in: reading)
+    readMissingPictures()
     if isFirstList, let last = profileSelection.lastChosenID,
       !list.contains(where: { $0.id == last })
     {

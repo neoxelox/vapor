@@ -347,6 +347,9 @@ fn try_to_carry_out(
         }
         Err(error) => return Err(WaitsFor::sign_in(&error)),
     }
+    // A look into the cloud keeps no picture after the sign-in is gone.
+    crate::account_picture::forget(state_directory, profile_id)
+        .map_err(|error| WaitsFor::state(&error))?;
     delete_order(state_directory, profile_id).map_err(|error| WaitsFor::state(&error))
 }
 
@@ -513,6 +516,10 @@ pub struct SignInWatch {
 }
 
 impl SignInWatch {
+    pub fn state_directory(&self) -> &Path {
+        &self.state_directory
+    }
+
     /// Refuses when the removal of `profile_id` is not over.
     /// `is_of_a_profile` is whether the caller has the id from
     /// `vapor.json`: the sign-in is then refused too when the file does
@@ -601,6 +608,23 @@ mod tests {
             name.push(suffix);
             std::fs::write(name, b"x").expect("state file");
         }
+    }
+
+    #[test]
+    fn a_removal_takes_the_picture_of_its_account_and_no_other_one() {
+        use crate::account_picture;
+        let temp = TempDir::new().expect("temp");
+        let state = temp.path();
+        for profile in ["work", "home"] {
+            let mark = account_picture::begin_a_look(state, profile).expect("a mark");
+            let kept = account_picture::keep(state, profile, &mark, b"\xff\xd8\xff");
+            assert!(kept.expect("keep").is_some());
+        }
+        let store = Arc::new(InMemorySecretStore::new());
+        let open = move || Ok(store.clone() as Arc<dyn SecretStore>);
+        carry_out(state, &order("work", Some("gdrive")), &open).expect("removed");
+        assert_eq!(account_picture::of(state, "work"), None);
+        assert!(account_picture::of(state, "home").is_some());
     }
 
     #[test]

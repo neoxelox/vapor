@@ -14,8 +14,10 @@
 
 use std::error::Error;
 use std::fmt::{self, Display};
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+use vapor_daemon::account_picture;
 use vapor_daemon::cloud_look::{CloudAnswer, CloudLook, CloudRefusal, CloudRequest};
 use vapor_daemon::profile_removal::{RemovalOrder, SignInRefused, SignInWatch};
 use vapor_daemon::profiles::{
@@ -29,6 +31,7 @@ use vapor_shared::constants::auth as codes;
 use super::cloud::Ask;
 use super::folders::not_the_answer;
 use super::refusal::Refusal;
+use super::sign_in_page::{self, SignInPage};
 
 /// What a sign-in is for. The profile can be one that does not exist
 /// yet.
@@ -221,7 +224,7 @@ fn key(profile_id: &str, provider: &str) -> String {
     vapor_daemon::profiles::secret_key(profile_id, provider, vapor_daemon::profiles::TOKEN)
 }
 
-fn needs_sign_in(provider: &str) -> bool {
+pub(super) fn needs_sign_in(provider: &str) -> bool {
     constants::provider::SIGN_IN_REQUIRED.contains(&provider)
 }
 
@@ -370,7 +373,8 @@ pub struct SignedOut {
     pub removed: bool,
 }
 
-/// Whose account a profile is signed in to. No file and no log has it.
+/// Whose account a profile is signed in to. No log has it, and no file has the
+/// address.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountReport {
@@ -378,6 +382,9 @@ pub struct AccountReport {
     pub provider: String,
     /// `null` when the provider does not say.
     pub email: Option<String>,
+    /// The picture of the account, a file on this device.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub picture: Option<PathBuf>,
 }
 
 impl AccountReport {
@@ -449,26 +456,46 @@ pub fn account_target(
 }
 
 /// `vapor auth account`. A provider with no sign-in has no account, and
-/// nothing is asked.
-pub fn account_report(account: Account, ask: &mut Ask<'_>) -> Result<AccountReport, CloudRefusal> {
+/// nothing is asked. The picture of the account stays in `state_directory`. One
+/// that cannot be kept, or that did not come, takes nothing away, and one that
+/// comes after another sign-in is not kept.
+pub fn account_report(
+    account: Account,
+    state_directory: &Path,
+    ask: &mut Ask<'_>,
+) -> Result<AccountReport, CloudRefusal> {
     if !needs_sign_in(&account.provider) {
         return Ok(AccountReport {
             profile_id: account.profile_id,
             provider: account.provider,
             email: None,
+            picture: None,
         });
     }
+    // With no mark no picture is kept, and the address comes all the same.
+    let mark = account_picture::begin_a_look(state_directory, &account.profile_id).ok();
     let answer = ask(&CloudRequest {
         provider: account.provider.clone(),
         profile_id: account.profile_id.clone(),
         look: CloudLook::Account,
     });
     match answer {
-        CloudAnswer::Account { email } => Ok(AccountReport {
-            profile_id: account.profile_id,
-            provider: account.provider,
-            email,
-        }),
+        CloudAnswer::Account { email, picture } => {
+            let id = &account.profile_id;
+            let kept = picture.zip(mark.as_ref()).and_then(|(picture, mark)| {
+                account_picture::keep(state_directory, id, mark, &picture).ok()?
+            });
+            let is_current = mark.is_some_and(|mark| mark.is_current(state_directory, id));
+            let picture = kept
+                .or_else(|| account_picture::of(state_directory, id))
+                .filter(|_| is_current);
+            Ok(AccountReport {
+                picture,
+                profile_id: account.profile_id,
+                provider: account.provider,
+                email,
+            })
+        }
         other => Err(not_the_answer(other)),
     }
 }
@@ -551,31 +578,59 @@ impl From<String> for NewSignIn {
 /// or a token is read. The write refuses it all the same when the store
 /// changed in the meantime, and `watch` refuses it when the profile was
 /// removed. The browser hears that it is signed in when the store holds
-/// the sign-in.
+/// the sign-in. The picture of the account of before goes; when it cannot, the
+/// caller gets the line to show.
 pub fn login_with(
     store: &dyn SecretStore,
     account: &Account,
     watch: &SignInWatch,
     sign_in: impl FnOnce() -> Result<NewSignIn, Refusal>,
-) -> Result<(), Refusal> {
+) -> Result<Option<String>, Refusal> {
     store
         .ready_for_write()
         .map_err(|error| refused(&account.profile_id, error))?;
     let sign_in = sign_in()?;
     let stored = key(&account.profile_id, &account.provider);
-    watch.keep(
-        || {
-            store
-                .set(&stored, sign_in.token())
-                .map_err(|error| refused(&account.profile_id, error))
-        },
-        || match store.delete(&stored) {
-            Ok(()) | Err(SecretStoreError::NotFound(_)) => Ok(()),
-            Err(error) => Err(AuthError::Store(error)),
-        },
-    )?;
+    let state_directory = watch.state_directory();
+    let ((), left) = without_the_picture(state_directory, &account.profile_id, || {
+        watch.keep(
+            || {
+                store
+                    .set(&stored, sign_in.token())
+                    .map_err(|error| refused(&account.profile_id, error))
+            },
+            || match store.delete(&stored) {
+                Ok(()) | Err(SecretStoreError::NotFound(_)) => Ok(()),
+                Err(error) => Err(AuthError::Store(error)),
+            },
+        )
+    })?;
     sign_in.stored();
-    Ok(())
+    Ok(left)
+}
+
+/// Runs `change`, which changes the sign-in of the profile. The picture of the
+/// account goes before it, for a command that is stopped right after it, and
+/// again after it, for a look that began with the sign-in of before. Gives the
+/// line of [`forget_the_picture`] too.
+pub fn without_the_picture<T, E>(
+    state_directory: &Path,
+    profile_id: &str,
+    change: impl FnOnce() -> Result<T, E>,
+) -> Result<(T, Option<String>), E> {
+    let _ = forget_the_picture(state_directory, profile_id);
+    let changed = change()?;
+    Ok((changed, forget_the_picture(state_directory, profile_id)))
+}
+
+/// The picture of the account goes with the sign-in. The next `vapor auth
+/// account` brings the one of a new sign-in. Gives the line to show when it can
+/// not go.
+pub fn forget_the_picture(state_directory: &Path, profile_id: &str) -> Option<String> {
+    let forgotten = account_picture::forget(state_directory, profile_id);
+    forgotten
+        .err()
+        .map(|error| format!("the picture of the account can be left on this device: {error}"))
 }
 
 fn refused(profile_id: &str, error: SecretStoreError) -> AuthError {
@@ -674,6 +729,7 @@ pub fn forget_the_provider_before(
 /// caller gets the line to show.
 pub fn forget_other_providers(
     store: &dyn SecretStore,
+    state_directory: &Path,
     profile_id: &str,
     keep: &str,
 ) -> Option<String> {
@@ -691,9 +747,14 @@ pub fn forget_other_providers(
         }
         Ok(())
     };
-    forget().err().map(|error| {
+    let left = forget().err().map(|error| {
         format!("A sign-in to another provider can be left in the secret store: {error}")
-    })
+    });
+    // The picture is of the sign-in that stays, when the provider has one.
+    let picture = (!needs_sign_in(keep))
+        .then(|| forget_the_picture(state_directory, profile_id))
+        .flatten();
+    left.or(picture)
 }
 
 /// The names the store holds. The store answers this from the items'
@@ -1018,7 +1079,11 @@ impl fmt::Display for RedirectError {
                 f,
                 "timed out waiting for the authorization redirect; run `vapor auth login` again"
             ),
-            Self::Denied(error) => write!(f, "authorization was denied by the user: {error}"),
+            // The code of the provider for a person who says no.
+            Self::Denied(error) if error == "access_denied" => {
+                write!(f, "you gave Vapor no access in the browser")
+            }
+            Self::Denied(error) => write!(f, "the sign-in page answered `{error}`"),
             Self::Listener(error) => write!(f, "redirect listener failed: {error}"),
         }
     }
@@ -1037,10 +1102,6 @@ impl From<RedirectError> for Refusal {
     }
 }
 
-const SIGNED_IN_PAGE: &str = "Vapor is authorized. You can close this tab.";
-const NOT_COMPLETE_PAGE: &str =
-    "The sign-in did not complete. Vapor shows the reason. You can close this tab.";
-
 /// The browser that brought the code of a sign-in and waits for its
 /// page, if there is one. A drop is each end but a stored sign-in: the
 /// provider refused the code, or the store refused the token.
@@ -1048,11 +1109,11 @@ struct WaitingBrowser(Option<std::net::TcpStream>);
 
 impl WaitingBrowser {
     fn signed_in(mut self) {
-        self.answer(SIGNED_IN_PAGE);
+        self.answer(SignInPage::SignedIn);
     }
 
     /// A browser that went away is no error of the sign-in.
-    fn answer(&mut self, page: &str) {
+    fn answer(&mut self, page: SignInPage) {
         if let Some(stream) = self.0.take() {
             let _ = write_redirect_response(&stream, page);
         }
@@ -1061,7 +1122,7 @@ impl WaitingBrowser {
 
 impl Drop for WaitingBrowser {
     fn drop(&mut self) {
-        self.answer(NOT_COMPLETE_PAGE);
+        self.answer(SignInPage::Failed);
     }
 }
 
@@ -1108,11 +1169,11 @@ fn wait_for_redirect(
             .and_then(|path| path.split('?').nth(1))
             .unwrap_or("");
         if query_param(query, "state").as_deref() != Some(state) {
-            let _ = write_redirect_response(&stream, "This request was not recognized.");
+            let _ = write_redirect_response(&stream, SignInPage::Unknown);
             continue;
         }
         if let Some(error) = query_param(query, "error") {
-            let _ = write_redirect_response(&stream, "Authorization was denied.");
+            let _ = write_redirect_response(&stream, SignInPage::Failed);
             let code = vapor_providers::gdrive::oauth::shown_error_code(&error);
             return Err(RedirectError::Denied(code.to_string()));
         }
@@ -1124,11 +1185,6 @@ fn wait_for_redirect(
         }
     }
 }
-
-/// The page a browser gets from the address of a sign-in that timed
-/// out.
-const EXPIRED_SIGN_IN_PAGE: &str = "This sign-in page expired: Vapor stopped waiting for it. Sign in again from the app, \
-     or run <code>vapor auth login</code> again. You can close this tab.";
 
 /// Starts a process that answers on the redirect port of a sign-in
 /// that timed out. Nothing depends on it: when it cannot start, the
@@ -1181,7 +1237,7 @@ fn answer_with_expired_page(
         // The request is read before the answer goes out: a browser
         // shows an answer that comes before its request as an error.
         let _ = read_request_line(&stream);
-        let _ = write_redirect_response(&stream, EXPIRED_SIGN_IN_PAGE);
+        let _ = write_redirect_response(&stream, SignInPage::TooLate);
     }
     Ok(())
 }
@@ -1224,21 +1280,36 @@ fn query_param(query: &str, key: &str) -> Option<String> {
         .map(|(_, value)| percent_decode(value))
 }
 
-/// Answers the redirect connection with a minimal page and ends it.
+/// Answers the redirect connection with a page and ends it.
 /// A close with a part of the request unread resets the connection, and
 /// the browser shows an error in place of the page. So only this side
 /// ends, and the rest of the request is read and dropped until the
 /// browser ends its side, for two seconds at most.
-fn write_redirect_response(mut stream: &std::net::TcpStream, message: &str) -> std::io::Result<()> {
+fn write_redirect_response(
+    mut stream: &std::net::TcpStream,
+    page: SignInPage,
+) -> std::io::Result<()> {
     use std::io::{Read, Write};
     const ONE_SECOND: std::time::Duration = std::time::Duration::from_secs(1);
-    let body = format!("<html><body>{message}</body></html>");
-    write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+    let body = page.html();
+    let answer = format!(
+        "HTTP/1.1 200 OK\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+        sign_in_page::HEADERS,
         body.len(),
         body
-    )?;
+    );
+    // A program that reads nothing, or little by little, must not hold the
+    // sign-in.
+    stream.set_write_timeout(Some(ONE_SECOND))?;
+    let end = std::time::Instant::now() + 2 * ONE_SECOND;
+    let mut left = answer.as_bytes();
+    while !left.is_empty() {
+        let written = stream.write(left)?;
+        if written == 0 || std::time::Instant::now() >= end {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        left = &left[written..];
+    }
     // Before the end of this side: macOS takes no option of a socket
     // whose two sides have ended.
     stream.set_read_timeout(Some(ONE_SECOND))?;
@@ -1362,6 +1433,9 @@ pub(super) mod tests {
         stream
             .read_to_string(&mut answer)
             .expect("the whole answer, with no reset");
+        let (head, body) = answer.split_once("\r\n\r\n").expect("a head");
+        let length = format!("Content-Length: {}", body.len());
+        assert!(head.lines().any(|line| line == length), "{head}");
         answer
     }
 
@@ -1400,7 +1474,7 @@ pub(super) mod tests {
         let (ended, end) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = read_request_line(&server);
-            let _ = write_redirect_response(&server, "page");
+            let _ = write_redirect_response(&server, SignInPage::SignedIn);
             let _ = ended.send(());
         });
 
@@ -1427,10 +1501,10 @@ pub(super) mod tests {
         .map(|(code, _)| code);
         assert_eq!(code, Ok("4/0Aabc".to_string()));
         let (stranger, ours) = browser.join().expect("browser");
-        assert!(stranger.contains("not recognized"), "{stranger}");
+        assert!(stranger.contains("belongs to no sign-in"), "{stranger}");
         // Nothing made a sign-in of the code, as when the provider
         // refuses it.
-        assert!(ours.contains("did not complete"), "{ours}");
+        assert!(ours.contains("That didn’t work"), "{ours}");
     }
 
     #[test]
@@ -1467,7 +1541,8 @@ pub(super) mod tests {
             denied,
             Err(RedirectError::Denied("access_denied".to_string()))
         );
-        browser.join().expect("browser");
+        let page = browser.join().expect("browser");
+        assert!(page.contains("That didn’t work"), "{page}");
 
         // Any program of this device can send a request to the address.
         let browser = std::thread::spawn(move || {
@@ -1480,7 +1555,11 @@ pub(super) mod tests {
         )
         .map(|(code, _)| code);
         assert_eq!(odd, Err(RedirectError::Denied("unknown error".to_string())));
-        browser.join().expect("browser");
+        let page = browser.join().expect("browser");
+        assert!(
+            page.contains("That didn’t work") && !page.contains("Call us"),
+            "{page}"
+        );
 
         let timed_out =
             wait_for_redirect(&listener, "ours", std::time::Instant::now()).map(|(code, _)| code);
@@ -1492,6 +1571,15 @@ pub(super) mod tests {
                 Refusal::from(RedirectError::TimedOut).code,
             ],
             ["sign-in-denied", "sign-in-timed-out"]
+        );
+        // The app shows these words under its button.
+        assert_eq!(
+            ["access_denied", "admin_policy_enforced"]
+                .map(|code| RedirectError::Denied(code.to_string()).to_string()),
+            [
+                "you gave Vapor no access in the browser",
+                "the sign-in page answered `admin_policy_enforced`",
+            ]
         );
         assert!(
             RedirectError::TimedOut
@@ -1511,7 +1599,7 @@ pub(super) mod tests {
         });
         let late = request(address, "GET /?code=late&state=ours HTTP/1.1");
         assert!(late.starts_with("HTTP/1.1 200 OK"), "{late}");
-        assert!(late.contains("vapor auth login"), "{late}");
+        assert!(late.contains("That took too long"), "{late}");
         drop(server);
     }
 
@@ -1816,13 +1904,42 @@ pub(super) mod tests {
         for provider in constants::provider::ALL {
             signed_in_as(&store, &account(FIRST, provider), "ya29.test");
         }
-        assert_eq!(
-            forget_other_providers(&store, FIRST, constants::provider::GDRIVE),
-            None
-        );
+        let state = tempfile::TempDir::new().expect("temp");
+        let state = state.path();
+        keep_a_picture(state, FIRST);
+        let forget = |keep| forget_other_providers(&store, state, FIRST, keep);
+        assert_eq!(forget(constants::provider::GDRIVE), None);
+        assert!(account_picture::of(state, FIRST).is_some());
         let kept = |provider| signed_in(&store, &account(FIRST, provider)).expect("store");
         assert!(kept(constants::provider::GDRIVE));
         assert!(!kept(constants::provider::FILESYSTEM));
+        // A provider with no account has no picture of one.
+        assert_eq!(forget(constants::provider::FILESYSTEM), None);
+        assert_eq!(account_picture::of(state, FIRST), None);
+    }
+
+    fn keep_a_picture(state: &Path, profile_id: &str) {
+        let mark = account_picture::begin_a_look(state, profile_id).expect("a mark");
+        let picture = account_picture::keep(state, profile_id, &mark, b"\xff\xd8\xff a");
+        assert!(picture.expect("keep").is_some());
+    }
+
+    #[test]
+    fn a_change_of_the_sign_in_leaves_no_picture_of_the_account_before() {
+        let state = tempfile::TempDir::new().expect("temp");
+        let state = state.path();
+        keep_a_picture(state, "work");
+        let (look, left) = without_the_picture(state, "work", || {
+            // The command can be stopped from here on.
+            assert_eq!(account_picture::of(state, "work"), None);
+            // A look begins with the sign-in of before.
+            account_picture::begin_a_look(state, "work")
+        })
+        .expect("a change");
+        assert_eq!(left, None);
+        let late = account_picture::keep(state, "work", &look, b"\xff\xd8\xff a");
+        assert_eq!(late.expect("keep"), None);
+        assert_eq!(account_picture::of(state, "work"), None);
     }
 
     #[test]
@@ -1966,7 +2083,7 @@ pub(super) mod tests {
         })
         .expect_err("the profile is gone");
         let page = page.join().expect("browser");
-        assert!(page.contains("did not complete"), "{page}");
+        assert!(page.contains("That didn’t work"), "{page}");
         assert_eq!(refused.code, codes::REFUSAL_SIGN_IN_FAILED);
         assert!(refused.message.contains("was removed"), "{refused:?}");
         assert!(store.list().expect("names").is_empty());
@@ -1997,10 +2114,17 @@ pub(super) mod tests {
         );
 
         store.refuse_writes(None);
+        keep_a_picture(watch.state_directory(), "work");
         let (sign_in, page) = sign_in_of_a_browser("ya29.after");
-        login_with(&store, &work, &watch, || Ok(sign_in)).expect("login");
+        let note = login_with(&store, &work, &watch, || Ok(sign_in)).expect("login");
+        assert_eq!(note, None);
+        assert_eq!(
+            account_picture::of(watch.state_directory(), "work"),
+            None,
+            "the picture of the account before"
+        );
         let page = page.join().expect("browser");
-        assert!(page.contains("Vapor is authorized"), "{page}");
+        assert!(page.contains("You’re signed in"), "{page}");
         assert_eq!(
             store.get(&token_name("work", "gdrive")).expect("stored"),
             "ya29.after"
@@ -2020,7 +2144,7 @@ pub(super) mod tests {
         let refused = login_with(&store, &work, &watch_in(&temp), || Ok(sign_in))
             .expect_err("the store refuses");
         let page = page.join().expect("browser");
-        assert!(page.contains("did not complete"), "{page}");
+        assert!(page.contains("That didn’t work"), "{page}");
         assert_eq!(refused.code, codes::REFUSAL_STORE_FAILED);
         assert_eq!(
             refused.message,
@@ -2145,11 +2269,13 @@ pub(super) mod tests {
             (None, "does not say whose account"),
         ] {
             let email = email.map(str::to_string);
-            let report = account_report(work(), &mut |request| {
+            let state = tempfile::TempDir::new().expect("temp");
+            let report = account_report(work(), state.path(), &mut |request| {
                 assert_eq!(request.look, CloudLook::Account);
                 assert_eq!(request.profile_id, "work");
                 CloudAnswer::Account {
                     email: email.clone(),
+                    picture: None,
                 }
             })
             .expect("an account");
@@ -2162,11 +2288,39 @@ pub(super) mod tests {
             assert!(report.render_text().contains(text));
         }
         let refusal = CloudRefusal::new(constants::folders::REFUSAL_SIGN_IN_REQUIRED, "expired");
-        let refused = account_report(work(), &mut |_| CloudAnswer::Refused(refusal.clone()));
+        let state = tempfile::TempDir::new().expect("temp");
+        let refused = account_report(work(), state.path(), &mut |_| {
+            CloudAnswer::Refused(refusal.clone())
+        });
         assert_eq!(refused, Err(refusal));
 
+        // The picture stays on this device, also when the next answer has none.
+        for picture in [Some(b"\xff\xd8\xff a".to_vec()), None] {
+            let report = account_report(work(), state.path(), &mut |_| CloudAnswer::Account {
+                email: None,
+                picture: picture.clone(),
+            })
+            .expect("an account");
+            let file = report.picture.expect("a picture");
+            assert_eq!(std::fs::read(file).expect("read"), b"\xff\xd8\xff a");
+        }
+
+        // Another account signs in while the cloud answers for this one.
+        let report = account_report(work(), state.path(), &mut |_| {
+            forget_the_picture(state.path(), "work");
+            keep_a_picture(state.path(), "work");
+            CloudAnswer::Account {
+                email: None,
+                picture: Some(b"\xff\xd8\xff b".to_vec()),
+            }
+        });
+        assert_eq!(report.expect("an account").picture, None);
+        let kept = account_picture::of(state.path(), "work").expect("the new one");
+        assert_eq!(std::fs::read(kept).expect("read"), b"\xff\xd8\xff a");
+
         // A folder on a disk has no account, and nobody is asked.
-        let report = account_report(account("home", "filesystem"), &mut |request| {
+        let home = account("home", "filesystem");
+        let report = account_report(home, state.path(), &mut |request| {
             panic!("a provider with no account was asked: {request:?}")
         })
         .expect("no account");

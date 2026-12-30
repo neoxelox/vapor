@@ -8,8 +8,8 @@ sign-in for the code. Every value is fake.
   google.py accept   the page of the sign-in that waits accepts
   google.py deny     the page of the sign-in that waits refuses access
   google.py drive    the host of Drive comes here too: it gives the
-                     address of the account, and every other request
-                     fails as a Drive that is away for now
+                     address and a drawn picture of the account, and every
+                     other request fails as a Drive that is away for now
   google.py stop     everything as it was
 
 It changes the hosts file and the trust of the system, so it runs in a
@@ -22,15 +22,19 @@ import json
 import os
 import pathlib
 import ssl
+import struct
 import subprocess
 import sys
 import time
 import urllib.parse
+import zlib
 
 HOSTS = ("accounts.google.com", "oauth2.googleapis.com")
 # Only `drive` sends it here: with it, the daemon talks to a stand-in in
 # place of no Drive at all.
 DRIVE = "www.googleapis.com"
+# The pictures of the accounts. The file is for everybody who has its address.
+PICTURES = "lh3.googleusercontent.com"
 ACCOUNT = "vapor-vm@example.com"
 AUTHORITY = "Vapor VM sign-in test authority"
 KEYCHAIN = "/Library/Keychains/System.keychain"
@@ -59,7 +63,7 @@ subjectKeyIdentifier = hash
 basicConstraints = critical, CA:FALSE
 keyUsage = critical, digitalSignature
 extendedKeyUsage = serverAuth
-subjectAltName = {", ".join(f"DNS:{host}" for host in (*HOSTS, DRIVE))}
+subjectAltName = {", ".join(f"DNS:{host}" for host in (*HOSTS, DRIVE, PICTURES))}
 authorityKeyIdentifier = keyid
 """
 
@@ -75,6 +79,13 @@ def sudo(*command, check=True):
 class Google(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         address = urllib.parse.urlsplit(self.path)
+        if self.host() == PICTURES:
+            # The sign-in must not go to a server that has pictures only.
+            if self.headers.get("Authorization"):
+                self.send_error(403)
+            else:
+                self.answer("image/png", picture())
+            return
         if self.to_drive():
             self.drive(address.path)
             return
@@ -113,12 +124,16 @@ class Google(http.server.BaseHTTPRequestHandler):
 
     do_PUT = do_PATCH = do_DELETE = do_OTHER
 
+    def host(self):
+        return self.headers.get("Host", "").split(":")[0]
+
     def to_drive(self):
-        return self.headers.get("Host", "").split(":")[0] == DRIVE
+        return self.host() == DRIVE
 
     def drive(self, path):
         if path == "/drive/v3/about":
-            about = {"user": {"emailAddress": ACCOUNT}}
+            link = f"https://{PICTURES}/a/vapor-vm=s64"
+            about = {"user": {"emailAddress": ACCOUNT, "photoLink": link}}
             self.answer("application/json", json.dumps(about).encode())
         else:
             self.send_error(503)
@@ -129,6 +144,28 @@ class Google(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+
+def picture():
+    """A PNG of 64 by 64 points: a light hill and a sun on a dark green sky."""
+    rows = bytearray()
+    for y in range(64):
+        rows.append(0)
+        for x in range(64):
+            if (x - 42) ** 2 + (y - 20) ** 2 < 70:
+                rows += bytes((255, 206, 92))
+            elif y > 40 + (x - 26) ** 2 / 60:
+                rows += bytes((214, 232, 196))
+            else:
+                rows += bytes((22, 92 + y, 88 + y))
+
+    def chunk(kind, data):
+        check = zlib.crc32(kind + data)
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", check)
+
+    size = struct.pack(">IIBBBBB", 64, 64, 8, 2, 0, 0, 0)
+    parts = (b"IHDR", size), (b"IDAT", zlib.compress(bytes(rows))), (b"IEND", b"")
+    return b"\x89PNG\r\n\x1a\n" + b"".join(chunk(*part) for part in parts)
 
 
 def answered(marker, query):
@@ -187,7 +224,7 @@ def start():
 
 def drive():
     hosts = pathlib.Path("/etc/hosts").read_text().rstrip("\n")
-    write_hosts(f"{hosts}\n127.0.0.1 {DRIVE} {MARK}\n")
+    write_hosts(f"{hosts}\n127.0.0.1 {DRIVE} {PICTURES} {MARK}\n")
     address = f"https://{DRIVE}/drive/v3/about"
     for _ in range(30):
         if ACCOUNT in run("nscurl", address, check=False).stdout:

@@ -115,6 +115,12 @@ impl HttpTransportError {
 
 pub trait HttpTransport: Send + Sync {
     fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpTransportError>;
+
+    /// [`Self::execute`], but an answer that came from another server than the
+    /// one of the request is an error: a server can send a request on.
+    fn execute_there(&self, request: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
+        self.execute(request)
+    }
 }
 
 /// Production transport over `ureq` (blocking, rustls).
@@ -1368,6 +1374,26 @@ fn host_of(url: &str) -> &str {
 
 impl HttpTransport for NativeHttpTransport {
     fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
+        self.send(request).map(|(response, _)| response)
+    }
+
+    fn execute_there(&self, request: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
+        let server = |url: &str| url.split('/').take(3).collect::<Vec<_>>().join("/");
+        let asked = server(&request.url);
+        let (response, answered) = self.send(request)?;
+        if server(&answered) != asked {
+            return Err(HttpTransportError::new(
+                "Sent On",
+                "another server answered",
+            ));
+        }
+        Ok(response)
+    }
+}
+
+impl NativeHttpTransport {
+    /// The answer, and the address that it came from.
+    fn send(&self, request: HttpRequest) -> Result<(HttpResponse, String), HttpTransportError> {
         let host = host_of(&request.url);
         let agent = self.agents().agent_for(host);
         let mut builder = agent.request(request.method, &request.url);
@@ -1397,6 +1423,7 @@ impl HttpTransport for NativeHttpTransport {
         };
         self.agents().answered_by(host);
 
+        let answered = response.get_url().to_string();
         let status = response.status();
         let headers: Vec<(String, String)> = response
             .headers_names()
@@ -1430,11 +1457,12 @@ impl HttpTransport for NativeHttpTransport {
                 format!("response body exceeded the {cap}-byte cap"),
             ));
         }
-        Ok(HttpResponse {
+        let response = HttpResponse {
             status,
             headers,
             body,
-        })
+        };
+        Ok((response, answered))
     }
 }
 
@@ -2764,6 +2792,46 @@ mod tests {
         server.join().expect("server");
         assert!(refused.lasting, "{}", refused.message);
         assert_eq!(refused.message, "Bad URL");
+    }
+
+    #[test]
+    fn an_answer_of_another_server_counts_only_where_it_may() {
+        use std::io::{BufRead, BufReader, Write};
+        // Answers two requests with `answer`.
+        let serve = |answer: String| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+            let address = listener.local_addr().expect("address");
+            let server = std::thread::spawn(move || {
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().expect("request");
+                    let mut reader = BufReader::new(stream.try_clone().expect("stream"));
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).expect("line") > 2 {
+                        line.clear();
+                    }
+                    stream.write_all(answer.as_bytes()).expect("answer");
+                }
+            });
+            (address, server)
+        };
+        let end = "Content-Length: 0\r\nConnection: close\r\n\r\n";
+        let (other, second) = serve(format!("HTTP/1.1 200 OK\r\n{end}"));
+        let (address, first) = serve(format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{other}/there\r\n{end}"
+        ));
+        let transport = NativeHttpTransport::on(host(|| None));
+        let request = HttpRequest {
+            method: "GET",
+            url: format!("http://{address}/a"),
+            headers: Vec::new(),
+            body: Arc::new(Vec::new()),
+        };
+        let answer = transport.execute(request.clone()).expect("an answer");
+        assert_eq!(answer.status, 200);
+        let refused = transport.execute_there(request).expect_err("sent on");
+        assert_eq!(refused.message, "another server answered");
+        first.join().expect("server");
+        second.join().expect("server");
     }
 
     #[test]

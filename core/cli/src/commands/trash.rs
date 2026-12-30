@@ -1843,6 +1843,7 @@ mod tests {
             resource_limits: None,
             idle_boost: None,
             problem: None,
+            picture: None,
         };
         let look = || {
             let limit = std::time::Duration::from_secs(30);

@@ -1063,7 +1063,7 @@ func signInLeavesTheEndOfTheWaitToTheCLI() throws {
   #expect(bound > VaporConstants.Provider.browserSignInTimeoutSeconds)
 
   runner.exitCode = 1
-  runner.standardError = "vapor: authorization was denied by the user: access_denied"
+  runner.standardError = "vapor: you gave Vapor no access in the browser"
   #expect(throws: VaporCLIServiceError.self) {
     try controller.signIn(profile: "work", cancellation: VaporCLICancellation())
   }

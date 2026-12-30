@@ -86,9 +86,16 @@ extension AppShellViewModel {
     if let round = state.round {
       return headline(of: round)
     }
-    return headline(
+    var words = headline(
       of: state.syncState, cause: state.cause, blockedFiles: state.blockedFiles,
       providerKind: state.worstProfile?.providerKind)
+    // A sign-in that runs says how far it is.
+    switch state.neededSignIn.flatMap({ state.signIns[$0.profileId] }) {
+    case .waitsForBrowser: words.detail = localized("sign_in_waiting_for_browser")
+    case .stored: words.detail = localized("sign_in_stored")
+    case .failed, nil: break
+    }
+    return words
   }
 
   /// `nil` too while the button stands in the line under a sync
@@ -134,10 +141,7 @@ extension AppShellViewModel {
       }
       return localized("menubar_show_question")
     case .signIn:
-      return inMenu
-        ? localized(
-          "menubar_sign_in_format", state.worstProfile?.providerName ?? state.providerName)
-        : localized("sign_in_button")
+      return signInTitle(ofKind: state.neededSignIn?.providerKind ?? "")
     case .acknowledgeCrashLoop:
       return localized("menubar_acknowledge_crash_loop_pause")
     case .start, .turnOnStartAtLogin:
@@ -145,6 +149,11 @@ extension AppShellViewModel {
     case .setUp:
       return localized("setup_open")
     }
+  }
+
+  /// The button of a sign-in has the same words in each place.
+  public func signInTitle(ofKind kind: String) -> String {
+    localized(kind == VaporConstants.Provider.gdrive ? "sign_in_with_google" : "sign_in_button")
   }
 
   // MARK: The mark

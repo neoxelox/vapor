@@ -119,7 +119,7 @@ func theMenuOffersWhatTheStateNeeds() throws {
       .sample(
         provider: "gdrive",
         signInRequired: [SignInRequest(providerKind: "gdrive", profileId: "default")]))
-      == "Sign In to Google Drive…")
+      == "Continue with Google")
   #expect(action(nil, .crashLoopPaused) == "Start Again")
   #expect(action(nil, .stoppedExpected) == "Turn On Sync")
   #expect(action(nil, .notInstalled) == "Turn On Sync", "the start installs the service again")
@@ -431,17 +431,6 @@ func aClickOnAMenuItemDoesWhatItSays() async throws {
     opened == [sidebar.decisions, sidebar.overview, sidebar.activity, sidebar.overview])
   #expect(app.viewModel.selectedProfile?.id == "work")
   #expect(app.viewModel.selectedPane == sidebar.overview)
-
-  app.viewModel.apply(
-    DaemonReading(
-      service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
-      status: .sample(
-        provider: "gdrive",
-        signInRequired: [SignInRequest(providerKind: "gdrive", profileId: "default")]),
-      profiles: [SyncProfile(id: "default", name: "Home", providerKind: "gdrive")]))
-  app.viewModel.selectedPane = sidebar.activity
-  app.viewModel.choose(.stateAction)
-  #expect(app.viewModel.selectedPane == sidebar.overview, "the Sign In button is there")
 
   // A state that every profile shares is about none of them.
   app.viewModel.apply(

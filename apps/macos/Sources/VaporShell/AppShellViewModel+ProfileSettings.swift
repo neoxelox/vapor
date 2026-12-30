@@ -150,7 +150,7 @@ extension AppShellViewModel {
   }
 
   private func show(
-    _ result: Result<String?, any Error>, asAccountOf profile: String, read: UUID
+    _ result: Result<SignedInAccount, any Error>, asAccountOf profile: String, read: UUID
   ) {
     // The window closed, or a sign-in or a sign-out made the read old.
     guard profilesPane.accountReads[profile] == read else {
@@ -158,8 +158,9 @@ extension AppShellViewModel {
     }
     profilesPane.accountReads[profile] = nil
     switch result {
-    case .success(let email):
-      profilesPane.accounts[profile] = .signedIn(email: email)
+    case .success(let account):
+      profilesPane.accounts[profile] = .signedIn(email: account.email)
+      take(picture: account.picture, of: profile)
     case .failure(VaporCLIServiceError.refused(_, VaporConstants.Profile.accountSignInRequired?, _)):
       profilesPane.accounts[profile] = .signedOut
     case .failure(let error):
@@ -186,6 +187,7 @@ extension AppShellViewModel {
   /// A sign-in or a sign-out changed the account: the page reads it again
   /// when it shows the profile.
   func accountChanged(of profile: String) {
+    readPicture(of: profile)
     profilesPane.forgetAccount(of: profile)
     readAccountOfSettingsProfile()
   }

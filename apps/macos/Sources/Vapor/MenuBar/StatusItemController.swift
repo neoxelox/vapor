@@ -137,8 +137,15 @@ final class StatusItemController: NSObject, NSWindowDelegate {
     MenuPanelView(
       viewModel: viewModel, isOpen: isOpen,
       choose: { [weak self] item in
-        self?.close()
-        self?.viewModel.choose(item)
+        guard let self else {
+          return
+        }
+        // The browser of a sign-in closes the window when it comes in front. A
+        // sign-in that fails before that says why here.
+        if item != .stateAction || viewModel.menuContent.signInKind == nil {
+          close()
+        }
+        viewModel.choose(item)
       },
       needs: { [weak self] part, height in
         self?.heights[part] = height

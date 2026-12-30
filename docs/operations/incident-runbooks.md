@@ -99,8 +99,8 @@ User-visible state:
 - The profile syncs nothing, and its queue stays as it is. Changes on
   this device are still recorded.
 - On macOS the menu bar mark turns orange. The menu bar window says
-  "Sign in to Google Drive", and its button opens Home, which has the
-  button for the sign-in.
+  "Sign in to Google Drive" and has the button for the sign-in, as Home
+  has it.
 
 Recovery verification:
 

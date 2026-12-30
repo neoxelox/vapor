@@ -1108,11 +1108,12 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     let cloudRoot: String?
     let syncMode: String
     let enabled: Bool
+    let picture: String?
 
     var syncProfile: SyncProfile {
       SyncProfile(
         id: id, name: name, providerKind: provider, localRoot: localRoot, cloudRoot: cloudRoot,
-        syncMode: syncMode, isEnabled: enabled)
+        syncMode: syncMode, isEnabled: enabled, picture: picture)
     }
   }
 
