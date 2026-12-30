@@ -107,6 +107,11 @@ public enum VaporConstants {
       "**/.claude/worktrees/",
       "**/.gemini/worktrees/",
       "**/.kilo/worktrees/",
+      // The conversations, the caches, and the pages that coding tools keep
+      // inside the project: Crush, Aider, and the Playwright server
+      ".crush/",
+      ".aider.tags.cache.*/",
+      ".playwright-mcp/",
       // JavaScript / TypeScript
       "node_modules/",
       ".pnpm-store/",
@@ -404,6 +409,9 @@ public enum VaporConstants {
     /// The device of a version that another upload replaced, in the
     /// evidence of a conflict.
     public static let replacedVersion = "replaced"
+    /// The same for the older one of two versions that met with no sync before. The newer one
+    /// has the name of the file then.
+    public static let olderVersion = "older"
     /// What a side of `type-mismatch` is, in its evidence.
     public static let sideFolder = "directory"
     public static let sideFile = "file"

@@ -20,7 +20,14 @@ report~conflict-macbook-air-1731500000000.md   macbook-air's edit
 report~conflict-mac-studio-1731500004000.md    mac-studio's edit
 ```
 
-One case has no device that lost the race. Two uploads of one file can
+At a first contact there was no race: two folders meet that never synced, or
+both devices made a file of the same name. The newer version keeps the name
+there, and the older one stays next to it. When the older one came from the
+cloud, its copy is `report~conflict-older-<ms>.md`. The time in that name is the
+one at which it was written. When the daemon ended right after it made that copy,
+the next landing takes it and makes no second one.
+
+One more case has no device that lost the race. Two uploads of one file can
 land in the same moment, each having checked the cloud before the other
 wrote. The later one then replaced a version that its device never saw.
 The provider keeps that version as `report~conflict-replaced-<ms>.md`:
@@ -141,13 +148,16 @@ enabled profile. A conflict reads `kind: "conflict"`, `scope: "path"`,
 | Field | Meaning |
 |---|---|
 | `file` | the version's file name; also its option key |
-| `device` | the `deviceId` whose edit a copy holds, or `replaced` for a version that an upload replaced unseen; `null` for the file under the name |
+| `device` | the `deviceId` whose edit a copy holds, `replaced` for a version that an upload replaced unseen, or `older` for the older version of a first contact; `null` for the file under the name |
 | `sizeBytes` | its size |
-| `modifiedAtMs` | its modification time |
+| `modifiedAtMs` | its modification time. A copy of `older` gets the time in its name when it lands, on each device |
 
 Option labels say whose version each one is: "Keep the Cloud's Version"
 for the file under the name, "Keep This Device's Version", "Keep the
-Version from mac-studio", "Keep the Replaced Version". Each
+Version from mac-studio", "Keep the Replaced Version". When the only other
+version is a copy of `older`, the two are "Keep the Newer Version", for the file
+under the name, and "Keep the Older Version". Next to a third version, an `older`
+copy is named by its file. Each
 option also has a `loss`, which says whether the versions not kept go to
 the trash or are gone for good (`data-flow.md` §Decisions). The list
 reads the profile state databases directly, so it works with the daemon

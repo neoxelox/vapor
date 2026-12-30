@@ -923,7 +923,7 @@ pub(crate) enum ProviderJobOutcome {
         /// The hash of the local file a download displaces, when its
         /// job asked for it and only the content could say whether the
         /// file equals the payload or the bytes last synced.
-        displaced: Option<crate::local_hash::LocalFileHash>,
+        displaced: crate::local_hash::DisplacedRead,
     },
     /// A download finished, and only the content of the local file
     /// that it displaces can say how it lands, while the throttle
@@ -1879,7 +1879,7 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
         ProviderJobKind::DisplacedRead { outcome, check } => with_displaced_hash(
             ProviderJobOutcome::TransferCompleted {
                 outcome,
-                displaced: None,
+                displaced: Default::default(),
             },
             Some(check),
             &may_hash,
@@ -1972,7 +1972,12 @@ fn with_displaced_hash(
 ) -> ProviderJobOutcome {
     match (outcome, check) {
         (ProviderJobOutcome::TransferCompleted { outcome, .. }, Some(check)) => {
-            match check.run(outcome.bytes_total, may_hash) {
+            let read = check.run(outcome.bytes_total, may_hash);
+            let read = read.and_then(|hash| {
+                let copy = check.copy_of(&outcome, may_hash)?;
+                Ok(crate::local_hash::DisplacedRead { hash, copy })
+            });
+            match read {
                 Ok(displaced) => ProviderJobOutcome::TransferCompleted { outcome, displaced },
                 Err(crate::local_hash::HashingOnHold) => {
                     ProviderJobOutcome::LandingHeld { outcome, check }
@@ -2815,7 +2820,7 @@ fn step_transfer(
                 );
                 return ProviderJobOutcome::TransferCompleted {
                     outcome,
-                    displaced: None,
+                    displaced: Default::default(),
                 };
             }
             Err(error) => {
@@ -3445,12 +3450,10 @@ mod tests {
         pool.update_gates(true, true, true);
         let (read, reads) = read_the_displaced_file(&mut pool, outcome, check);
         assert_eq!(reads, 1);
-        let ProviderJobOutcome::TransferCompleted {
-            displaced: Some(_), ..
-        } = read
-        else {
-            panic!("the worker read the file");
+        let ProviderJobOutcome::TransferCompleted { displaced, .. } = read else {
+            panic!("the landing goes on");
         };
+        assert!(displaced.hash.is_some(), "the worker read the file");
     }
 
     #[test]

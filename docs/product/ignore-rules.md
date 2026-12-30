@@ -215,6 +215,9 @@ again and that would otherwise dominate the sync:
   `.cache/`;
 - the worktrees that Claude Code, Gemini CLI, and Kilo Code make inside a
   project, as in `.claude/worktrees/`;
+- what coding tools keep inside a project: `.crush/` (the conversations and
+  the plans of Crush), `.aider.tags.cache.*/` (a cache of Aider), and
+  `.playwright-mcp/` (the pages that the Playwright server saved);
 - the file that Office or LibreOffice writes next to an open document:
   `~$*` and `.~lock.*`;
 - a few parts of a `.git` that only this device can use: `rr-cache/`, the

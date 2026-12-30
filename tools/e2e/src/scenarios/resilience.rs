@@ -878,7 +878,6 @@ fn conflict_with_slow_download(ctx: &mut Ctx) -> Result<(), Failure> {
         );
     }
     ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
-    ctx.allow_warning("Kept both versions on download-apply");
     Ok(())
 }
 

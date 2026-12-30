@@ -49,7 +49,6 @@ pub use rounds::{RoundRecord, summary as summary_of_rounds, too_many_beside};
 /// the report for a human to triage (never a violation by itself).
 const EXPECTED_WARNINGS: &[&str] = &[
     "Resolved concurrent divergence by keeping both versions",
-    "Kept both versions on download-apply",
     "Remote changed since last sync; preserving it over a local deletion",
     "A one-way mode needs the user's confirmation",
     "Sync root is missing",

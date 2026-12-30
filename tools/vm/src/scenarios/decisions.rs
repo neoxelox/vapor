@@ -54,6 +54,13 @@ pub fn scenarios() -> Vec<Scenario> {
             run: conflict_answer,
         },
         Scenario {
+            id: "V213",
+            name: "the-newer-of-two-versions",
+            proves: "two versions of a file meet with no sync before: the newer one, of this Mac, keeps the name, Review says which card is the newer version and which one is the older, and Keep This One at the older one gives that one the name on both sides",
+            guest: GuestKind::Shared(Start::Profile),
+            run: the_newer_of_two_versions,
+        },
+        Scenario {
             id: "V77",
             name: "decisions-count",
             proves: "the sidebar has Review with the count of the questions of the profile, one less right after an answer, with no count when none is left, and no Review once the user leaves it",
@@ -484,6 +491,62 @@ fn conflict_answer(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.guest
         .sh_ok(&format!("echo next > ~/{LOCAL_ROOT}/after.txt"))?;
     wait_same(ctx, "after.txt")
+}
+
+fn the_newer_of_two_versions(ctx: &mut Ctx) -> Result<(), Failure> {
+    const FILE: &str = "budget.txt";
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    ctx.vapor_ok("pause")?;
+    wait_profile_state(ctx, DEFAULT, "paused")?;
+    for (root, text, time) in [
+        (LOCAL_ROOT, "the new budget", "202606010900"),
+        (CLOUD_ROOT, "the old budget", "202501010900"),
+    ] {
+        ctx.guest.sh_ok(&format!(
+            "echo '{text}' > ~/{root}/{FILE} && touch -t {time} ~/{root}/{FILE}"
+        ))?;
+    }
+    ctx.vapor_ok("resume")?;
+    ctx.vapor_ok("reconcile")?;
+    let question = wait_question(ctx, DEFAULT, CONFLICT)?;
+    let options = question["options"].as_array().into_iter().flatten();
+    let older = options
+        .filter_map(|option| option["key"].as_str())
+        .find(|key| *key != FILE)
+        .ok_or_else(|| Failure::new(format!("the conflict has one version: {question}")))?
+        .to_string();
+
+    open_decisions(ctx)?;
+    wait_row(ctx, &question)?;
+    for (key, text, words) in [
+        (FILE, "the new budget", "origin_newer"),
+        (older.as_str(), "the old budget", "origin_older"),
+    ] {
+        let content = ctx.guest.sh_ok(&format!("cat ~/{LOCAL_ROOT}/'{key}'"))?;
+        ensure!(content.trim() == text, "`{key}` holds: {content}");
+        let words = ctx.copy.get(words)?;
+        ctx.app().wait(
+            &format!("{}.{key}", part("option", &question)),
+            Some(MAIN_WINDOW),
+            READ_TIMEOUT,
+            &format!("the card of `{key}` to say \"{words}\""),
+            |node| node.text().starts_with(words),
+        )?;
+    }
+    ctx.shot("newer-and-older")?;
+    answer(ctx, &question, &older)?;
+    for root in [LOCAL_ROOT, CLOUD_ROOT] {
+        wait_until(
+            STATUS_TIMEOUT,
+            &format!("`{root}` to hold the older version alone, under the name of the file"),
+            || {
+                ctx.guest
+                    .sh_ok(&format!("ls ~/{root} && cat ~/{root}/{FILE}"))
+                    .is_ok_and(|read| read.trim() == format!("{FILE}\nthe old budget"))
+            },
+        )?;
+    }
+    Ok(())
 }
 
 fn decisions_count(ctx: &mut Ctx) -> Result<(), Failure> {

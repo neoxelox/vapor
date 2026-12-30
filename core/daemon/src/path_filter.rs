@@ -3184,6 +3184,9 @@ mod tests {
         let (_guard, root) = create_test_directory();
         for path in [
             "app/.claude/worktrees/one/main.rs",
+            "app/.crush/crush.db",
+            "app/.aider.tags.cache.v4/cache.db",
+            "app/.playwright-mcp/page.yml",
             "app/.git/index.lock",
             "app/.git/refs/heads/main.lock",
             "app/.git/rr-cache/aa/preimage",
@@ -3214,6 +3217,9 @@ mod tests {
             "yarn/cache/a.txt",
             "worktrees/notes.txt",
             ".claude/settings.json",
+            ".aider.conf.yml",
+            ".aider.chat.history.md",
+            "crush.json",
             ".cursor/worktrees.json",
             ".vscode/settings.json",
             "app/.git/HEAD",

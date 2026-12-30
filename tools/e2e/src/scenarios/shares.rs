@@ -533,15 +533,10 @@ fn a_look_asks_the_server(share: &Share) -> Result<(), Failure> {
 
 /// Lets the log say that `file` has two versions. The upload of this device
 /// finds the one of the other device, or a round of looks brings it down before
-/// the upload is tried again. Both ways keep both versions, each with a line of
-/// its own.
+/// the upload is tried again.
 fn two_versions_meet_at(ctx: &mut Ctx, file: &Path) {
-    for line in [
-        "Resolved concurrent divergence by keeping both versions.",
-        "Kept both versions on download-apply (local edit diverged from the incoming payload).",
-    ] {
-        ctx.allow_warning(&format!("{line} canonical={}", file.display()));
-    }
+    let line = "Resolved concurrent divergence by keeping both versions.";
+    ctx.allow_warning(&format!("{line} canonical={}", file.display()));
 }
 
 fn share_claims(ctx: &mut Ctx) -> Result<(), Failure> {

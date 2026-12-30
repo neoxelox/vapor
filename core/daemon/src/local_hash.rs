@@ -247,6 +247,16 @@ impl TouchedFileCheck {
     }
 }
 
+/// What a worker read next to a payload that came down.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct DisplacedRead {
+    /// The hash of the file that the download is about to displace, when only the
+    /// content can say whether it equals the payload or the bytes last synced.
+    pub hash: Option<LocalFileHash>,
+    /// A copy that a landing made of the same payload before the daemon ended.
+    pub copy: Option<(PathBuf, LocalFileHash)>,
+}
+
 /// The local file a download is about to displace.
 pub(crate) struct DisplacedFileCheck {
     /// The folder that syncs, as for a [`TouchedFileCheck`].
@@ -291,6 +301,27 @@ impl DisplacedFileCheck {
             return Ok(None);
         }
         hash_in_steps(&self.local_path, self.algorithm, may_read)
+    }
+
+    /// The copy that a landing already made of the version of `outcome`. Its name
+    /// says when that was written, and its content that it is the one.
+    pub fn copy_of(
+        &self,
+        outcome: &vapor_providers::TransferOutcome,
+        may_read: &dyn Fn() -> bool,
+    ) -> Result<Option<(PathBuf, LocalFileHash)>, HashingOnHold> {
+        let Some(written) = outcome.remote_modified_at.filter(|_| self.index.is_none()) else {
+            return Ok(None);
+        };
+        let copy = crate::conflict::older_copy_path(&self.local_path, written, |_| false);
+        let size = version_in(self.local_root.as_deref(), &copy).map(|(size, _)| size);
+        if size != Some(outcome.bytes_total) {
+            return Ok(None);
+        }
+        let hash = hash_in_steps(&copy, self.algorithm, may_read)?;
+        Ok(hash
+            .filter(|hash| hash.was(&outcome.content_hash))
+            .map(|hash| (copy, hash)))
     }
 }
 

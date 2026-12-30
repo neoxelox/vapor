@@ -1182,6 +1182,22 @@ pub mod conflict {
     /// same moment. A device id always has a `-` in it, so this is
     /// never one.
     pub const REPLACED_VERSION: &str = "replaced";
+    /// The same for the older one of two versions that met with no sync before: the
+    /// newer one keeps the name.
+    pub const OLDER_VERSION: &str = "older";
+    /// A file with an earlier time than this, in March 1973, has no known one: an archive
+    /// that knows none gives 1970. The time in the name of a copy has 12 digits from here on.
+    pub const FIRST_KNOWN_TIME_MILLIS: u64 = 100_000_000_000;
+    /// How long an upload waits for the older version while this device has no room for it.
+    /// Then this device's version goes up under the name of a copy. The upload looks again
+    /// after this time too, when nothing woke it before.
+    pub const OLDER_VERSION_WAIT_SECONDS: u64 = 600;
+    /// How many downloads such an upload asks for. One can end with nothing here, as when
+    /// a rule of the cloud hides the object.
+    pub const OLDER_VERSION_DOWNLOADS: usize = 3;
+    /// Why such an upload waits. A new event for its path makes it due at once.
+    pub const OLDER_VERSION_WAIT_REASON: &str =
+        "waits for the older version in the cloud, which comes down first";
     /// How often a running daemon matches the open `conflict` decisions
     /// to the copies on disk: a file with copies gets a question, one
     /// whose versions changed gets the question rewritten, and one with
@@ -1970,6 +1986,11 @@ pub mod filtering {
         "**/.claude/worktrees/",
         "**/.gemini/worktrees/",
         "**/.kilo/worktrees/",
+        // The conversations, the caches, and the pages that coding tools keep
+        // inside the project: Crush, Aider, and the Playwright server
+        ".crush/",
+        ".aider.tags.cache.*/",
+        ".playwright-mcp/",
         // JavaScript / TypeScript
         "node_modules/",
         ".pnpm-store/",
