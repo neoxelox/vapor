@@ -647,8 +647,17 @@ impl World {
 
     fn what_differs(&self) -> BTreeSet<String> {
         let [here, there] = self.sides().map(|side| files_under(&side));
+        // What the other device threw away stays here, while the repository does.
+        let threw_away = |name: &str| {
+            let git = name
+                .split_once("/objects")
+                .map(|(git, _)| format!("{git}/HEAD"));
+            !self.works_here
+                && !here.contains_key(name)
+                && git.is_some_and(|head| there.contains_key(&head))
+        };
         (here.keys().chain(there.keys()))
-            .filter(|name| here.get(*name) != there.get(*name))
+            .filter(|name| here.get(*name) != there.get(*name) && !threw_away(name))
             .cloned()
             .collect()
     }

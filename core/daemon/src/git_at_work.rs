@@ -502,7 +502,7 @@ const MESSAGE_AT_MOST: Duration = Duration::from_secs(engine::GIT_MESSAGE_AT_MOS
 
 /// The content of a file of some bytes. The caller can be the tick thread, so a
 /// file of another size is not opened, and nothing else than a file is.
-fn small_file(path: &Path, sizes: std::ops::RangeInclusive<u64>) -> Option<Vec<u8>> {
+pub(crate) fn small_file(path: &Path, sizes: std::ops::RangeInclusive<u64>) -> Option<Vec<u8>> {
     let is_one = |found: &std::fs::Metadata| found.is_file() && sizes.contains(&found.len());
     path.symlink_metadata().ok().filter(is_one)?;
     std::fs::read(path).ok()
@@ -602,7 +602,7 @@ pub(crate) fn is_a_lock(path: &Path) -> bool {
 
 /// The folder in which git keeps the `HEAD` and the index for the file at
 /// `path`: a `.git`, or the folder of a submodule or a linked worktree in it.
-fn git_dir_of(path: &Path) -> Option<PathBuf> {
+pub(crate) fn git_dir_of(path: &Path) -> Option<PathBuf> {
     let is_git = |name: Option<&OsStr>| name.is_some_and(|name| name.eq_ignore_ascii_case(".git"));
     let above: Vec<&Path> = path.ancestors().skip(1).collect();
     let git = above

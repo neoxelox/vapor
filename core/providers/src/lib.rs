@@ -1246,6 +1246,15 @@ pub trait Provider: Send + Sync {
     /// Metadata for a single remote path; `Ok(None)` when absent.
     fn stat(&self, path: &RemotePath) -> Result<Option<RemoteEntry>, ProviderError>;
 
+    /// Makes the folder at `path`, and each folder above it that is missing. The
+    /// engine syncs files, and a folder comes with the first file in it. This one is
+    /// for a folder that has to be there with no file, as `refs` in a `.git`. With
+    /// the folder there it is `Ok`. The default makes none: it is for a double in a
+    /// test that keeps no folders.
+    fn make_folder(&self, _path: &RemotePath) -> Result<(), ProviderError> {
+        Ok(())
+    }
+
     /// Whether the object with the id `id` ([`RemoteEntry::id`]) is still in the cloud
     /// root, under any name and in any folder that a sync path can name. One that is in the
     /// trash, alone or with its folder, is not. The engine asks only for an id that the
@@ -1913,6 +1922,10 @@ impl Provider for SuspendedProvider {
     }
 
     fn stat(&self, _path: &RemotePath) -> Result<Option<RemoteEntry>, ProviderError> {
+        Self::refuse()
+    }
+
+    fn make_folder(&self, _path: &RemotePath) -> Result<(), ProviderError> {
         Self::refuse()
     }
 

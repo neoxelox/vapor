@@ -6277,6 +6277,11 @@ impl Provider for GoogleDriveProvider {
             .map(|(_, ended)| ended)
     }
 
+    fn make_folder(&self, path: &RemotePath) -> Result<(), ProviderError> {
+        self.ensure_folders(path, OnTheWay::TheNamedObject, None)?;
+        Ok(())
+    }
+
     fn stat(&self, path: &RemotePath) -> Result<Option<RemoteEntry>, ProviderError> {
         Ok(self.resolve(path)?.and_then(|file| {
             // A Google-native object cannot sync as a file; report it as

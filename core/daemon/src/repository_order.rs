@@ -154,7 +154,8 @@ impl Place {
             // The other way to keep refs: a list, and the tables that it names.
             ["reftable", "tables.list"] => alone(Part::Ref),
             ["reftable", table] if table.ends_with(".ref") => alone(Part::OfAPack),
-            ["refs", _, ..] => inside(Part::Ref, &[Part::Ref]),
+            // The folder itself too: `HEAD` waits until it is there.
+            ["refs", ..] => inside(Part::Ref, &[Part::Ref]),
             ["logs", _, ..] => inside(Part::Other, &[Part::Other]),
             ["index" | "shallow"] => alone(Part::Index),
             ["packed-refs"] => alone(Part::PackedRefs),
@@ -1119,6 +1120,7 @@ mod tests {
             ("modules/lib/index", Part::Index),
             ("worktrees/wt/index", Part::Other),
             ("refs/heads/index", Part::Ref),
+            ("refs", Part::Ref),
             ("HEAD", Part::Head),
             ("worktrees/one/HEAD", Part::Head),
             // Submodules and worktrees with the names of these folders.

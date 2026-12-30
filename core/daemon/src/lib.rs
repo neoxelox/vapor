@@ -73,6 +73,7 @@ pub(crate) mod remote_ids;
 pub(crate) mod remote_move;
 pub mod remote_sync;
 mod repository_order;
+mod repository_removals;
 pub mod resource_budget;
 pub mod retry;
 pub mod root_identity;

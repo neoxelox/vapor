@@ -93,6 +93,7 @@ here.
   copy. The next one of them names that file ("waits for a file that cannot sync:
   app/.git/objects/ab/cdef") and counts as blocked, so `vapor blocked` and the
   app show it.
+- `HEAD` also waits until the folder `refs/` is there.
 - The index goes before the branch. A device can go off between the two, right
   after a commit. With the branch and without the index, the next commit on
   another device would take that commit back: its index is still the old one. With
@@ -216,6 +217,38 @@ in a linked worktree or in a submodule holds only the one ref after the first mi
   that is only packed here, and that a linked worktree rebases at that moment, the
   end of that rebase says "cannot lock ref". Its commits are there, and
   `git rebase --abort` ends it.
+
+### What git needs, and what stays here
+
+Two rules of git do not fit a sync of files (`core/daemon/src/repository_removals.rs`):
+
+- **Empty folders.** git takes a `.git` for no repository when `objects/` or
+  `refs/` is missing next to `HEAD`. After `git gc` packed every branch, `refs/`
+  has no file. So Vapor makes these two folders in the cloud after the first upload
+  of `HEAD` (`Provider::make_folder`), and here when `HEAD` comes down. A scan finds a copy
+  that lacks one, when the `HEAD` is in the cloud. Neither folder goes because its
+  last file left, but with the `HEAD` both do, and each other empty folder in the
+  `.git` too.
+- **Objects.** git throws an object away when nothing on its device names it. A
+  ref that another device does not have can still name it here, and so can a file
+  that is staged here. So an object that left the cloud stays on this device. Its
+  row in the index stays too and says that it was sent, so nobody sends it back.
+  When git here uses it again it renews its date, and then it goes up one more
+  time. git on this device throws it away in its own time. When another device makes
+  the same object again after that, it comes down as a new one. A pack that lacks its
+  `.pack` or its `.idx` goes: it left the cloud before both came down, git reads nothing
+  of it, and `git gc` leaves it there for ever.
+- **The data of a linked worktree** in `.git/worktrees/<name>` stays while this device
+  can use the worktree. A work tree in the sync folder has to be there, and the data
+  waits while the removal of that work tree is on its way. Vapor does not look at one
+  outside of the sync folder, because it can be on a disk that is away: there the data
+  stays on the device that made the worktree.
+- **The whole project.** When somebody removes the project in the cloud, all of its
+  `.git` goes here too, to the trash. The `HEAD` tells the two apart: an object
+  waits while the removal of its `HEAD` is on its way, and goes after it.
+- **Limit.** After a `git gc` on one device, the other ones keep the old packs until
+  their own `git gc`. A new branch here that names an old commit whose objects only
+  this device has does not send them again: git renews no date then.
 
 ## Remote to local (bidirectional MVP)
 

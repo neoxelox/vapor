@@ -133,9 +133,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "the-copy-has-the-empty-folders-that-git-needs",
             proves: "after a `git gc` that left `.git/refs` with no file, and for a repository with no commit, git takes the copy as a repository",
             needs: &[Need::NativeWatcher, Need::Filesystem],
-            expect: Expect::KnownGap(
-                "an empty folder does not sync, and git takes a `.git` without `refs/` or `objects/` for no repository",
-            ),
+            expect: Expect::Pass,
             run: the_copy_has_the_empty_folders_that_git_needs,
         },
         Scenario {
@@ -143,9 +141,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "a-linked-worktree-outlives-a-removal-in-the-cloud",
             proves: "somebody removes `.git/worktrees` in the cloud while Vapor is stopped: the linked worktree on this device goes on working",
             needs: &[Need::NativeWatcher, Need::Filesystem],
-            expect: Expect::KnownGap(
-                "a removal in the cloud takes the data of a linked worktree away that this device still uses",
-            ),
+            expect: Expect::Pass,
             run: a_linked_worktree_outlives_a_removal_in_the_cloud,
         },
         Scenario {
@@ -153,9 +149,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "an-object-stays-when-it-leaves-the-cloud",
             proves: "an object that only a hidden ref names leaves the cloud, as after a `git gc` on another device: it stays on this device",
             needs: &[Need::NativeWatcher, Need::Filesystem],
-            expect: Expect::KnownGap(
-                "an object that another device threw away is removed here too, also when a hidden ref of this device names it",
-            ),
+            expect: Expect::Pass,
             run: an_object_stays_when_it_leaves_the_cloud,
         },
     ]
