@@ -2345,12 +2345,23 @@ impl Provider for FilesystemProvider {
     fn ensure_cloud_root(&self, cloud_root: &str) -> Result<(), ProviderError> {
         let expanded = expand_cloud_directory(cloud_root)?;
         if let Err(error) = fs::create_dir_all(&expanded) {
-            return Err(ProviderError::permanent(format!(
+            let message = format!(
                 "cannot create filesystem cloud root {}: {error}. \
                  Set `cloudRoot` to a writable absolute path when \
                  `provider` is \"filesystem\"",
                 expanded.display()
-            )));
+            );
+            // The folder is not there, so no permission of it is the cause,
+            // and the text names the path already.
+            let above = deepest_existing_ancestor(&expanded);
+            return Err(ProviderError::permanent(
+                match fs_ops::Refusal::of_a_change(&error, &above) {
+                    Some(refusal @ fs_ops::Refusal::Macos) => {
+                        format!("{message}; {}", refusal.words())
+                    }
+                    _ => message,
+                },
+            ));
         }
         let canonical = vapor_shared::paths::canonicalize(&expanded).map_err(|error| {
             ProviderError::permanent(format!(
@@ -2400,7 +2411,7 @@ impl Provider for FilesystemProvider {
                 )));
             }
             Err(error) => {
-                return Err(root_failure(
+                return Err(root_read_failure(
                     &error,
                     format!(
                         "cannot read filesystem cloud root {}: {error}",
@@ -2496,7 +2507,7 @@ impl Provider for FilesystemProvider {
                 )));
             }
             Err(error) => {
-                return Err(root_failure(
+                return Err(root_read_failure(
                     &error,
                     format!(
                         "cannot stat filesystem cloud root {}: {error}",
@@ -2517,13 +2528,11 @@ impl Provider for FilesystemProvider {
         crate::root_marker::adopt(&expanded, device_id, SystemTime::now())
             .map(|marker| Some(marker.root_id))
             .map_err(|error| {
-                root_failure(
-                    &error,
-                    format!(
-                        "cannot write the root marker in {}: {error}",
-                        expanded.display()
-                    ),
-                )
+                let message = format!(
+                    "cannot write the root marker in {}: {error}",
+                    expanded.display()
+                );
+                root_failure(&error, with_the_refusal(&expanded, &error, message))
             })
     }
 
@@ -3620,7 +3629,7 @@ fn marker_identity(folder: &Path) -> Result<Option<String>, ProviderError> {
     crate::root_marker::read_marker(folder)
         .map(|marker| marker.map(|marker| marker.root_id))
         .map_err(|error| {
-            root_failure(
+            root_read_failure(
                 &error,
                 format!(
                     "cannot read the root marker in {}: {error}",
@@ -3642,6 +3651,30 @@ pub(crate) fn root_failure(error: &io::Error, message: String) -> ProviderError 
     } else {
         failure.lasting()
     }
+}
+
+/// `message` of a change in `folder`, with what a person can do when the system
+/// does not let Vapor read the folder either. One that can be listed has
+/// another cause: a lock, or no right to write in it or to enter it.
+fn with_the_refusal(folder: &Path, error: &io::Error, message: String) -> String {
+    let refusal = (error.kind() == io::ErrorKind::PermissionDenied)
+        .then(|| fs_ops::Refusal::of_a_list(folder))
+        .flatten();
+    match refusal {
+        Some(refusal) => format!("{message}; {}", refusal.words()),
+        None => message,
+    }
+}
+
+/// [`root_failure`] of a read, with what a person can do about a refusal.
+pub(crate) fn root_read_failure(error: &io::Error, message: String) -> ProviderError {
+    root_failure(
+        error,
+        match fs_ops::Refusal::of_a_read(error) {
+            Some(refusal) => format!("{message}; {}", refusal.words()),
+            None => message,
+        },
+    )
 }
 
 /// Whether `error` is one of a disk or a share that is busy or does not
@@ -9950,14 +9983,41 @@ mod tests {
         let refused = std::fs::read_dir(&root).is_err();
         let identity = provider.root_identity(&root_text);
         let taken = provider.take_cloud_root(&root_text, None);
+        // The first contact with a folder that is there, and with a new one.
+        let adopted = provider.adopt_root(&root_text, "device-a");
+        let not_made = provider.ensure_cloud_root(&format!("{root_text}/new"));
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).expect("open");
+        let marker = crate::root_marker::marker_path(&root);
+        let marker_folder = marker.parent().expect("a folder").to_path_buf();
+        std::fs::remove_file(&marker).expect("no marker");
+        std::fs::set_permissions(&marker_folder, std::fs::Permissions::from_mode(0o500))
+            .expect("only the right to read");
+        let not_written = provider.adopt_root(&root_text, "device-b");
+        std::fs::set_permissions(&marker_folder, std::fs::Permissions::from_mode(0o700))
+            .expect("open");
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))
             .expect("unlock the root");
         if !refused {
             // Permissions do not stop this user.
             return;
         }
-        for (call, answer) in [("identity", identity), ("take", taken)] {
+        // It can be read, so nothing refuses that.
+        // A new folder under a refused one is not there, so nothing names it.
+        let not_made = not_made.expect_err("no folder can be made there");
+        assert_eq!(fs_ops::Refusal::hinted_in(&not_made.message), None);
+        let not_written = not_written.expect_err("a folder that takes no file");
+        assert_eq!(fs_ops::Refusal::hinted_in(&not_written.message), None);
+        for (call, answer) in [
+            ("identity", identity),
+            ("take", taken),
+            ("adopt", adopted.map(|_| None)),
+        ] {
             let error = answer.expect_err(call);
+            assert_eq!(
+                fs_ops::Refusal::hinted_in(&error.message),
+                Some(fs_ops::Refusal::Permissions),
+                "{call}: {error:?}"
+            );
             assert_eq!(
                 error.kind,
                 vapor_shared::ProviderErrorKind::Transient,

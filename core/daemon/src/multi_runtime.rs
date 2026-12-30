@@ -3118,15 +3118,32 @@ impl MultiProfileRuntime {
                 slot.runtime.other_volume_folders();
             let reason = suspension_reason(slot)
                 .unwrap_or_else(|| slot.runtime.app().snapshot().reason.clone());
+            let run_state = slot_effective_run_state(slot);
+            let refused_folder = (run_state == RunState::Error)
+                .then(|| {
+                    let scope = &slot.profile.scope;
+                    let provider = slot.runtime.app().provider();
+                    let cloud = provider.root_on_this_device(&scope.cloud_root);
+                    // A runtime knows the folder with its links resolved, as
+                    // the reason names it. A profile that waits has none.
+                    let local = slot.runtime.sync_scope().local_root.as_deref();
+                    refused_folder(
+                        &reason,
+                        local.or(scope.local_root.as_deref()),
+                        (&scope.cloud_root, cloud.ok().flatten().as_deref()),
+                    )
+                })
+                .flatten();
             snapshot.profiles.push(vapor_ipc::ProfileStatus {
                 id: slot.profile.id.clone(),
                 name: slot.profile.name.clone(),
                 provider: slot.profile.provider_kind.clone(),
                 sync_mode: slot.profile.scope.sync_mode.as_config_value().to_string(),
                 run: vapor_ipc::StateReason {
-                    state: slot_effective_run_state(slot).wire_name().to_string(),
+                    state: run_state.wire_name().to_string(),
                     reason,
                 },
+                refused_folder,
                 reconcile: vapor_ipc::ReconcileStatus {
                     state: reconcile.label().to_string(),
                     detail: reconcile.detail(now),
@@ -3261,6 +3278,23 @@ fn suspension_reason(slot: &ProfileSlot) -> Option<String> {
         format!("{suspension}; it starts again once the work of its earlier run ends")
     } else {
         suspension.clone()
+    })
+}
+
+/// The sync folder that `reason` says the system does not let Vapor read.
+/// `cloud` is the cloud root as the settings have it, and its folder when it
+/// is on a disk.
+fn refused_folder(
+    reason: &str,
+    local: Option<&Path>,
+    cloud: (&str, Option<&Path>),
+) -> Option<vapor_ipc::RefusedFolder> {
+    let refusal = vapor_platform::fs_ops::Refusal::hinted_in(reason)?;
+    let is_the_cloud = reason.contains(&format!("cloud root {}", cloud.0));
+    let path = if is_the_cloud { cloud.1 } else { local }?;
+    Some(vapor_ipc::RefusedFolder {
+        path: path.display().to_string(),
+        by: refusal.wire_name().to_string(),
     })
 }
 
@@ -4595,6 +4629,47 @@ mod tests {
         }
     }
 
+    /// The reasons are the ones that the daemon makes, also around a cause.
+    #[test]
+    fn a_reason_names_the_folder_that_the_system_refuses() {
+        use vapor_platform::fs_ops::Refusal;
+        let local = Path::new("/Users/sam/Work: 2026/Vapor");
+        let cloud = ("~/Backup", Path::new("/Users/sam/Backup"));
+        let folder = |reason: &str| {
+            refused_folder(reason, Some(local), (cloud.0, Some(cloud.1)))
+                .map(|folder| (folder.path, folder.by))
+        };
+        for (refusal, by) in [
+            (Refusal::Macos, "macos"),
+            (Refusal::Permissions, "permissions"),
+        ] {
+            let words = refusal.words();
+            let here = Some((local.display().to_string(), by.to_string()));
+            let there = Some((cloud.1.display().to_string(), by.to_string()));
+            let read = format!("cannot read {}: {words}", local.display());
+            assert_eq!(folder(&read), here);
+            assert_eq!(
+                folder(&crate::root_identity::cannot_take_reason(local, &read)),
+                here
+            );
+            let cloud_reason = format!(
+                "cloud root {} cannot be checked: cannot read filesystem cloud root {}: \
+                 Operation not permitted (os error 1); {words}",
+                cloud.0,
+                cloud.1.display()
+            );
+            assert_eq!(folder(&cloud_reason), there);
+        }
+        for other in [
+            "cannot read /Users/sam/Vapor: Input/output error (os error 5)",
+            "cannot read the ignore file /Users/sam/Vapor/.gitignore: permission denied; \
+             nothing in its folder syncs until Vapor can read it",
+            &crate::root_identity::cannot_make_reason(local, Refusal::Permissions.cause()),
+        ] {
+            assert_eq!(folder(other), None, "{other}");
+        }
+    }
+
     /// The workers of the test end every file of the queue in one tick.
     #[test]
     fn the_status_has_the_numbers_of_a_sync_until_it_rests_and_says_why_it_stands_still() {
@@ -5566,8 +5641,18 @@ mod tests {
 
                 let status = run_status(&mut multi);
                 let asked = questions();
+                let row = &multi.aggregate_status(clock.now_system()).profiles[0];
                 permit_new_folders_in(&home);
                 assert_eq!(status.run_state, RunState::Error, "{case}");
+                let folder = row.refused_folder.as_ref().expect(&case);
+                assert_eq!(folder.by, "permissions", "{case}");
+                // A runtime has its links resolved, and so has its reason.
+                assert!(
+                    folder.path.ends_with(&local_root.display().to_string())
+                        && status.reason.contains(&format!(" {}", folder.path)),
+                    "{case}: {folder:?} in {:?}",
+                    status.reason
+                );
                 assert!(
                     status.reason.contains("cannot read")
                         && status.reason.contains(&local_root.display().to_string())

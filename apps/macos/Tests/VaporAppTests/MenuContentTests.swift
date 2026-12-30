@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 import VaporTestSupport
 
@@ -378,6 +379,48 @@ func theNoticeOfAPauseSaysWhatIsWrongAndChangesNoOtherPause() async throws {
     action: .resume, profileId: nil, reason: "launchd said no")
   let notice = app.viewModel.menuContent.items[.notice]
   #expect(notice?.detail?.contains("launchd said no") == true)
+}
+
+/// Home and the menu say who keeps Vapor out, and only macOS has a page where a
+/// person allows it.
+@MainActor
+@Test(arguments: [
+  ("/Users/sam/Documents/Work: 2026/Vapor", "macos", "macOS keeps Vapor out of “Documents”"),
+  ("/Volumes/Disk/Documents", "macos", "macOS keeps Vapor out of “Documents”"),
+  ("/Volumes/Disk/Backup", "macos", "macOS keeps Vapor out of “Backup”"),
+  (
+    "/Users/sam/Library/Mobile Documents/com~apple~CloudDocs/Vapor", "macos",
+    "macOS keeps Vapor out of “iCloud Drive”"
+  ),
+  ("/Users/sam/Documents/Vapor", "permissions", "The permissions of “Vapor” don’t allow it"),
+])
+func aFolderThatVaporCannotReadSaysWhy(path: String, by: String, why: String) throws {
+  let app = try AppFixture()
+  var opened: [URL] = []
+  app.viewModel.openPage = { opened.append($0) }
+  let row = ProfileStatusSnapshot.sample(
+    runState: "error", runReason: "the words of the daemon",
+    refusedFolder: RefusedFolder(path: path, by: by), decisions: 1)
+  // A question whose list was not read does not hide it.
+  app.viewModel.apply(
+    DaemonReading(
+      service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
+      status: .sample(profiles: [row]), questions: nil))
+
+  let isMacOS = by == "macos"
+  let words = Headline(title: "Vapor can’t read your folder", detail: why)
+  #expect(app.viewModel.headline == words)
+  let menu = app.viewModel.menuContent
+  #expect(menu.items[.status]?.title == words.title && menu.items[.status]?.detail == why)
+  #expect(menu.items[.stateAction]?.title == (isMacOS ? "Open System Settings" : nil))
+  let action = try #require(app.viewModel.headlineAction(of: app.viewModel.homeState))
+  #expect(action == (isMacOS ? .state(.allowTheFolder) : .showHelp))
+  #expect(app.viewModel.helpDetail == "the words of the daemon")
+
+  app.viewModel.choose(.stateAction)
+  app.viewModel.act(on: action)
+  let page = VaporConstants.FolderRefusal.settings
+  #expect(opened == (isMacOS ? [page, page] : []))
 }
 
 @MainActor

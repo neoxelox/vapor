@@ -193,6 +193,9 @@ extension AppShellViewModel {
       toggleAutoLaunch()
     case .setUp:
       openSetup()
+    case .allowTheFolder:
+      logger.info("Opening System Settings at the page Files and Folders")
+      openPage(VaporConstants.FolderRefusal.settings)
     }
   }
 
@@ -216,7 +219,7 @@ extension AppShellViewModel {
   /// Why the last click on the action of the state did not work.
   private func failureText(of action: StateAction, in shown: AppShellState) -> String? {
     switch action {
-    case .showQuestion, .setUp:
+    case .showQuestion, .setUp, .allowTheFolder:
       return nil
     case .signIn:
       guard let profile = shown.neededSignIn?.profileId,

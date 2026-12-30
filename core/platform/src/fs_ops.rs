@@ -3,6 +3,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use vapor_shared::constants;
+
 /// Atomically renames `from` onto `to`, failing with
 /// [`io::ErrorKind::AlreadyExists`] when `to` already exists: an
 /// atomic no-clobber commit. `from` is a file or a folder; a folder
@@ -1138,6 +1140,85 @@ fn folder_noclobber(from: &Path, to: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_read_that_a_privacy_rule_refuses_is_told_from_permissions() {
+        #[cfg(unix)]
+        for (number, expected) in [
+            (
+                libc::EPERM,
+                if cfg!(target_os = "macos") {
+                    Refusal::Macos
+                } else {
+                    Refusal::Permissions
+                },
+            ),
+            (libc::EACCES, Refusal::Permissions),
+        ] {
+            let error = io::Error::from_raw_os_error(number);
+            assert_eq!(Refusal::of_a_read(&error), Some(expected), "{error}");
+        }
+        let refused = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert_eq!(Refusal::of_a_read(&refused), Some(Refusal::Permissions));
+        assert_eq!(Refusal::of_a_read(&io::ErrorKind::NotFound.into()), None);
+        for refusal in [Refusal::Macos, Refusal::Permissions] {
+            assert_eq!(Refusal::named(refusal.cause()), Some(refusal));
+            assert_eq!(Refusal::hinted_in(&refusal.words()), Some(refusal));
+        }
+    }
+
+    /// A locked folder refuses a new entry, a rename, and a removal with the
+    /// number of a privacy rule. System Settings has nothing to allow there.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_change_that_a_locked_folder_refuses_is_no_privacy_rule() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let folder = dir.path().join("Docs");
+        std::fs::create_dir(&folder).expect("folder");
+        std::fs::write(folder.join("a.txt"), b"a").expect("file");
+        let flag = |flag: &str| {
+            let set = std::process::Command::new("/usr/bin/chflags")
+                .arg(flag)
+                .arg(&folder)
+                .status();
+            assert!(set.expect("chflags").success(), "{flag}");
+        };
+        flag("uchg");
+        let refused = [
+            std::fs::create_dir(folder.join("new")),
+            std::fs::rename(folder.join("a.txt"), folder.join("b.txt")),
+            std::fs::remove_file(folder.join("a.txt")),
+        ];
+        let listed = std::fs::read_dir(&folder).is_ok();
+        flag("nouchg");
+        assert!(listed, "a locked folder can be read");
+        for error in refused.map(|done| done.expect_err("the folder is locked")) {
+            assert_eq!(error.raw_os_error(), Some(libc::EPERM), "{error}");
+            assert_eq!(Refusal::of_a_change(&error, &folder), None, "{error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_change_that_permissions_refuse_names_them() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let folder = dir.path().join("Docs");
+        std::fs::create_dir(&folder).expect("folder");
+        let mode = |mode| {
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        mode(0o500);
+        let made = std::fs::create_dir(folder.join("new"));
+        mode(0o700);
+        // Nothing refuses the root user.
+        if let Err(error) = made {
+            assert_eq!(
+                Refusal::of_a_change(&error, &folder),
+                Some(Refusal::Permissions)
+            );
+        }
+    }
+
     /// Any name keeps a folder, also one that macOS takes for its own.
     #[test]
     fn only_an_empty_folder_is_removed_as_one() {
@@ -1944,6 +2025,98 @@ pub fn is_on_another_volume(error: &io::Error) -> bool {
     error
         .get_ref()
         .is_some_and(|inner| inner.is::<OnAnotherVolume>())
+}
+
+/// Why the system refused Vapor a path of the user.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Refusal {
+    /// A privacy rule of macOS, which a person changes in System Settings.
+    Macos,
+    /// The permissions of the path, or of a folder above it.
+    Permissions,
+}
+
+impl Refusal {
+    /// The refusal of a read of a file, or of a list of a folder; `None` for
+    /// an error that is none. macOS answers `EPERM` for a privacy rule and
+    /// `EACCES` for permissions, and both have one [`io::ErrorKind`].
+    pub fn of_a_read(error: &io::Error) -> Option<Self> {
+        if error.kind() != io::ErrorKind::PermissionDenied {
+            None
+        } else if is_not_permitted(error) {
+            Some(Self::Macos)
+        } else {
+            Some(Self::Permissions)
+        }
+    }
+
+    /// The refusal of a change in `folder`. `EPERM` says less here, because a
+    /// locked file or folder gives it too: a privacy rule is the cause only
+    /// when it also refuses the list of the folder.
+    pub fn of_a_change(error: &io::Error, folder: &Path) -> Option<Self> {
+        if error.kind() == io::ErrorKind::PermissionDenied && is_not_permitted(error) {
+            return Self::of_a_list(folder);
+        }
+        Self::of_a_read(error)
+    }
+
+    /// The refusal of a list of `folder`, which this asks for.
+    pub fn of_a_list(folder: &Path) -> Option<Self> {
+        std::fs::read_dir(folder)
+            .err()
+            .and_then(|error| Self::of_a_read(&error))
+    }
+
+    /// The one that `cause` names ([`Self::cause`]).
+    pub fn named(cause: &str) -> Option<Self> {
+        [Self::Macos, Self::Permissions]
+            .into_iter()
+            .find(|refusal| refusal.cause() == cause)
+    }
+
+    pub fn cause(self) -> &'static str {
+        match self {
+            Self::Macos => constants::refusal::MACOS,
+            Self::Permissions => constants::refusal::PERMISSIONS,
+        }
+    }
+
+    /// What a person can do.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Macos => constants::refusal::MACOS_HINT,
+            Self::Permissions => constants::refusal::PERMISSIONS_HINT,
+        }
+    }
+
+    pub fn words(self) -> String {
+        format!("{}; {}", self.cause(), self.hint())
+    }
+
+    /// The one that a reason with [`Self::hint`] in it is about.
+    pub fn hinted_in(reason: &str) -> Option<Self> {
+        [Self::Macos, Self::Permissions]
+            .into_iter()
+            .find(|refusal| reason.contains(refusal.hint()))
+    }
+
+    /// Who refuses, as `vapor status --json` names it.
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::Macos => constants::refusal::BY_MACOS,
+            Self::Permissions => constants::refusal::BY_PERMISSIONS,
+        }
+    }
+}
+
+fn is_not_permitted(error: &io::Error) -> bool {
+    #[cfg(target_os = "macos")]
+    return error.raw_os_error() == Some(libc::EPERM);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = error;
+        false
+    }
 }
 
 /// Removes the folder at `path` when nothing is in it. One that holds

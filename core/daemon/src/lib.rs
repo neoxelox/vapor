@@ -345,6 +345,10 @@ impl DaemonApp {
 
     pub fn set_run_state(&mut self, run_state: RunState, reason: impl Into<String>) {
         let reason = reason.into();
+        // A look that finds the same writes no line, however long it lasts.
+        if self.snapshot.run_state == run_state && self.snapshot.reason == reason {
+            return;
+        }
         logging::info(
             "Updated run state",
             &[

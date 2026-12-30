@@ -1118,6 +1118,10 @@ mod tests {
             sign_in_required: true,
             unread_rules: Some(3),
             cloud_unreachable: Some(true),
+            refused_folder: Some(vapor_ipc::RefusedFolder {
+                path: "/Users/sam/Documents/Vapor".to_string(),
+                by: "macos".to_string(),
+            }),
             ..vapor_ipc::ProfileStatus::default()
         };
         assert_eq!(
@@ -1150,6 +1154,10 @@ mod tests {
   "localRootFull": false,
   "unreadRules": 3,
   "cloudUnreachable": true,
+  "refusedFolder": {
+    "path": "/Users/sam/Documents/Vapor",
+    "by": "macos"
+  },
   "waitingForWriter": {
     "local": 0,
     "cloud": 0

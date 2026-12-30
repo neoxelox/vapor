@@ -119,6 +119,7 @@ impl Seen {
                 local_root_full,
                 unread_rules,
                 cloud_unreachable,
+                refused_folder,
                 ignored_paths,
                 other_volume_folder_count,
                 other_volume_folders,
@@ -133,6 +134,7 @@ impl Seen {
             (failed, blocked, decisions, decisions_revision).hash(&mut state);
             (suspended, sign_in_required, local_root_unknown).hash(&mut state);
             (local_root_full, unread_rules, cloud_unreachable).hash(&mut state);
+            refused_folder.hash(&mut state);
 
             throttle
                 .as_ref()
@@ -421,6 +423,9 @@ mod tests {
             ("disk", |s| s.profiles[0].local_root_full = true),
             ("rules", |s| s.profiles[0].unread_rules = Some(1)),
             ("cloud", |s| s.profiles[0].cloud_unreachable = Some(true)),
+            ("refused", |s| {
+                s.profiles[0].refused_folder = Some(vapor_ipc::RefusedFolder::default())
+            }),
         ];
         let of_the_progress: &[(&str, Change)] = &[
             ("pace", |s| s.throttle_state = ThrottleState::Idle),

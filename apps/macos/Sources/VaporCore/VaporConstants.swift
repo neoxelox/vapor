@@ -317,6 +317,18 @@ public enum VaporConstants {
     ]
   }
 
+  /// A folder that the system does not let Vapor read.
+  public enum FolderRefusal {
+    /// `refusedFolder.by` for a privacy rule of macOS. Mirrors `BY_MACOS` of
+    /// `core/shared/src/constants.rs` per AGENTS.md §8.6.
+    public static let byMacOS = "macos"
+    /// Privacy & Security › Files and Folders. A macOS that does not know the
+    /// page opens Privacy & Security.
+    public static let settings = URL(
+      string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
+        + "?Privacy_FilesAndFolders")!
+  }
+
   /// Values `vapor … --json` prints. Every value is kebab-case and every
   /// key camelCase. Mirrors the `run_state`, `throttle_state`,
   /// `reconcile_state`, `decision`, and `service` modules of

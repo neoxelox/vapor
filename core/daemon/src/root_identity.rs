@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
+use vapor_platform::fs_ops::Refusal;
 use vapor_providers::root_marker::{self, DiskNames};
 use vapor_shared::constants;
 
@@ -1524,17 +1525,11 @@ fn read_marker_seen(root: &Path) -> Result<Option<MarkerSeen>, String> {
 }
 
 /// Why `path`, which is the folder `root` or a file in it, cannot be
-/// read. A permission is what the user can change: the reason says
-/// where.
+/// read. A refusal is what the user can change: the reason says where.
 fn cannot_read_reason(root: &Path, path: &Path, error: &std::io::Error) -> String {
-    if error.kind() == std::io::ErrorKind::PermissionDenied {
-        format!(
-            "cannot read {}: permission denied; {}",
-            root.display(),
-            constants::FOLDER_ACCESS_HINT
-        )
-    } else {
-        format!("cannot read {}: {error}", path.display())
+    match Refusal::of_a_read(error) {
+        Some(refusal) => format!("cannot read {}: {}", root.display(), refusal.words()),
+        None => format!("cannot read {}: {error}", path.display()),
     }
 }
 
@@ -1691,10 +1686,12 @@ pub fn make_local_root(root: &Path) -> Result<(), String> {
         return Ok(());
     }
     std::fs::create_dir_all(root).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::PermissionDenied {
-            format!("permission denied; {}", constants::FOLDER_ACCESS_HINT)
-        } else {
-            error.to_string()
+        // The folder that is there and that the new one goes into.
+        let above = root.ancestors().skip(1).find(|above| above.is_dir());
+        match above.and_then(|above| Refusal::of_a_change(&error, above)) {
+            Some(Refusal::Macos) => Refusal::Macos.words(),
+            Some(Refusal::Permissions) => Refusal::Permissions.cause().to_string(),
+            None => error.to_string(),
         }
     })?;
     crate::logging::info(

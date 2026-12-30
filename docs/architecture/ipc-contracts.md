@@ -316,7 +316,12 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   known). It is the whole number, where `blockedFiles` names a few, and
   the local folder itself counts as one. `cloudUnreachable` means that
   the last look at the cloud folder could not reach the cloud, also
-  while `run.state` is `running`. A field is absent while nobody knows
+  while `run.state` is `running`. `refusedFolder` names the local folder,
+  or a cloud folder on a disk, that the system does not let Vapor read:
+  `{ "path": "/Users/sam/Documents/Vapor", "by": "macos" }`. `by` is
+  `macos` for a privacy rule, which a person changes in System Settings,
+  or `permissions` for the ones of the folder. It is absent for a profile
+  that can read both. A field is absent while nobody knows
   it: `unreadRules` until the ignore files were read once after a start,
   and both for a profile that does not run and from a daemon of an older
   build, as in the minute after an update. A surface takes that as not

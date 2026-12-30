@@ -166,8 +166,14 @@ extension ProfileState {
       && profile.round.map { $0.isLong && $0.stillSince == nil } ?? false
     if isInError, fullPlace == nil || !filesMove {
       // With no list to read, the count is what is left to go by.
-      let countsOnly = questionWaits && open == nil && fullPlace == nil
-      return (countsOnly ? .needsYou : .error, profile.runReason, fullPlace)
+      let why =
+        fullPlace
+        ?? profile.refusedFolder.map { folder in
+          StateCause.cannotRead(
+            path: folder.path, byMacOS: folder.by == VaporConstants.FolderRefusal.byMacOS)
+        }
+      let countsOnly = questionWaits && open == nil && why == nil
+      return (countsOnly ? .needsYou : .error, profile.runReason, why)
     }
     if profile.failed > 0 {
       // The reason of a profile that runs is the one of a healthy run.

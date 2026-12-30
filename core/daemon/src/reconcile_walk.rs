@@ -247,7 +247,7 @@ pub struct ReconcileWalker {
     /// Folders this walk skipped because it could not read them. A
     /// folder that was not compared is not converged; the runtime
     /// walks each again later.
-    unreadable_dirs: Vec<(PathBuf, std::io::ErrorKind)>,
+    unreadable_dirs: Vec<(PathBuf, String)>,
     /// Folders this walk set aside because their cloud listing failed,
     /// with the error. A listing that failed says nothing about what
     /// the folder holds, so nothing at or under one was compared on
@@ -779,7 +779,7 @@ impl ReconcileWalker {
         std::mem::take(&mut self.renamed)
     }
 
-    pub fn take_unreadable_dirs(&mut self) -> Vec<(PathBuf, std::io::ErrorKind)> {
+    pub fn take_unreadable_dirs(&mut self) -> Vec<(PathBuf, String)> {
         std::mem::take(&mut self.unreadable_dirs)
     }
 
@@ -3024,8 +3024,10 @@ impl ReconcileWalker {
                                     ("error", error.to_string()),
                                 ],
                             );
-                            self.unreadable_dirs
-                                .push((directory.to_path_buf(), error.kind()));
+                            self.unreadable_dirs.push((
+                                directory.to_path_buf(),
+                                crate::path_filter::cause_of(&error),
+                            ));
                             return Ok(());
                         }
                     };
@@ -3109,8 +3111,10 @@ impl ReconcileWalker {
                             ("error", error.to_string()),
                         ],
                     );
-                    self.unreadable_dirs
-                        .push((directory.to_path_buf(), error.kind()));
+                    self.unreadable_dirs.push((
+                        directory.to_path_buf(),
+                        crate::path_filter::cause_of(&error),
+                    ));
                     return Ok(());
                 }
             },
@@ -6250,7 +6254,7 @@ mod tests {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("unlock");
         assert_eq!(
             walker.take_unreadable_dirs(),
-            vec![(locked, std::io::ErrorKind::PermissionDenied)]
+            vec![(locked, "permission denied".to_string())]
         );
         assert!(
             fixture.queued_kinds().is_empty(),

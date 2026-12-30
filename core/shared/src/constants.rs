@@ -1584,13 +1584,24 @@ pub mod folders {
     pub const REFUSAL_FAILED: &str = "folders-failed";
 }
 
-/// What to tell a user whose sync folder the OS will not let Vapor
-/// read. macOS asks for consent before a background process reads
-/// Documents, Desktop, Downloads, iCloud Drive, or a removable or
-/// network volume; a refusal reads as "permission denied" on every
-/// file under the folder.
-pub const FOLDER_ACCESS_HINT: &str = "on macOS, allow Vapor to read the folder in System Settings > \
-     Privacy & Security > Files and Folders (or Full Disk Access)";
+/// Why the system refuses a read: the words that name the cause, and what a
+/// person can do about it. `vapor_platform::fs_ops::Refusal` tells which one it
+/// is.
+pub mod refusal {
+    /// macOS asks for consent before a background process reads Documents,
+    /// Desktop, Downloads, iCloud Drive, or a removable or network volume.
+    pub const MACOS: &str = "macOS keeps Vapor out";
+    pub const MACOS_HINT: &str = "allow Vapor to read the folder in System Settings > \
+         Privacy & Security > Files and Folders (or Full Disk Access)";
+    /// The permissions of the path, or of a folder above it.
+    pub const PERMISSIONS: &str = "permission denied";
+    pub const PERMISSIONS_HINT: &str =
+        "change the permissions of the folder so that Vapor can read it";
+    /// Who refuses the folder that `refusedFolder` of a profile names in
+    /// `vapor status --json`.
+    pub const BY_MACOS: &str = "macos";
+    pub const BY_PERMISSIONS: &str = "permissions";
+}
 
 /// `vapor doctor` check names and outcomes.
 pub mod doctor {
