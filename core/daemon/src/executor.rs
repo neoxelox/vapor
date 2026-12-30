@@ -13342,7 +13342,21 @@ fn keep_local_file_of_unchanged_remote(
         .local_path
         .symlink_metadata()
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-    if is_gone_here && crate::repository_order::is_an_object(&plan.local_path) {
+    // The cloud can report the upload of this device late, and that is no object that somebody
+    // made again. A file on a disk has no id: its time and its tag together say that it is the
+    // same one. A scan can have given the row the id of the new object already.
+    let synced_with = state_db.displaced_object(&plan.local_path).ok().flatten();
+    let is_the_one_of_the_row = match (synced_with.as_deref(), remote.id.as_deref()) {
+        (Some(known), Some(there)) => known == there,
+        _ => {
+            index.matches_remote(remote.size_bytes, remote.modified_at)
+                && remote.op_id.as_deref() == Some(index.last_op_id.as_str())
+        }
+    };
+    if is_gone_here
+        && !is_the_one_of_the_row
+        && crate::repository_order::is_an_object(&plan.local_path)
+    {
         // git threw it away here, and the row stayed. Somebody made the same object again
         // since, so it comes down as one that was never here.
         let again = [(plan.local_path.clone(), PendingIntentKind::Download, now)];
@@ -45337,17 +45351,38 @@ mod tests {
     }
 
     /// `git gc` threw an object away here, and its row stayed. Another device makes the same
-    /// object again. It comes down, and the row does not say that it was removed here.
+    /// object again. It comes down, and the row does not say that it was removed here. A late
+    /// report of the object that the row knows brings nothing back.
     #[test]
     fn an_object_that_somebody_makes_again_comes_down_again() {
-        for (name, comes) in [("app/.git/objects/ab/cdef", true), ("app/a.txt", false)] {
+        let object = "app/.git/objects/ab/cdef";
+        for (name, has_the_old_time, tag, comes) in [
+            (object, false, None, true),
+            (object, false, Some("op-past"), true),
+            (object, true, None, true),
+            (object, true, Some("op-other"), true),
+            (object, true, Some("op-past"), false),
+            ("app/a.txt", false, None, false),
+        ] {
+            let case = format!("{name}, old time: {has_the_old_time}, tag: {tag:?}");
             let mut fixture = Fixture::new();
             let local = fixture.local_root.join(name);
             seed_a_file_and_its_object(&mut fixture, &local, b"an object", 60);
             std::fs::remove_file(&local).expect("it goes here");
             let object = fixture.cloud_root.join(name);
+            let sent_at = object.metadata().and_then(|object| object.modified());
+            let sent_at = sent_at.expect("the time that the row knows");
             std::fs::remove_file(&object).expect("it went there too");
             std::fs::write(&object, b"an object").expect("and is there again");
+            let made_at = match has_the_old_time {
+                true => sent_at,
+                false => sent_at + Duration::from_secs(30),
+            };
+            let file = std::fs::File::options().write(true).open(&object);
+            (file.and_then(|file| file.set_modified(made_at))).expect("its time");
+            if let Some(tag) = tag {
+                fixture.tags.write_op_id(&object, tag).expect("its tag");
+            }
 
             fixture.enqueue_intent_now(&local, PendingIntentKind::Download);
             for _ in 0..6 {
@@ -45367,8 +45402,8 @@ mod tests {
                 }
                 fixture.now += Duration::from_secs(5);
             }
-            assert_eq!(local.is_file(), comes, "{name}");
-            assert!(object.is_file(), "{name}");
+            assert_eq!(local.is_file(), comes, "{case}");
+            assert!(object.is_file(), "{case}");
         }
     }
 
