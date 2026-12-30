@@ -106,6 +106,13 @@ clock, as on a share with another clock, holds nothing.
 - A ref never waits for the removal or the transfer of another ref. A ref `a/x`
   needs the place of the removed ref `a`, and a wait between them could have no
   end.
+- The removal of a branch waits for a `HEAD` on its way, because the old one can name that
+  branch. It does not when a branch on its way needs its place (`a/x` for `a`, `a` for
+  `A/x`), and not for a `HEAD` that git holds back in a linked worktree, which can take as
+  long as a rebase is open there.
+- No clock ends a wait for the order: a branch that goes before its commit, or that leaves
+  while `HEAD` names it, breaks a copy that was whole. A wait ends when its cause goes. What
+  fails again and again is blocked, so the status names it. What waits behind it only waits.
 - A program that writes objects without a pause does not keep the branches back
   for ever. A branch that waited for 10 minutes goes when for one more minute each
   object on its way was a new one. The copy can then miss the objects of the last
@@ -290,6 +297,14 @@ conflict copy for each file that both changed (`docs/tasks/core.md`). When somet
 state came from another device since the last sync, or left the cloud, the worker takes its
 hands off for 10 minutes, after a minute in which a file on its way could have looked like
 that. So it does when the two states do not say what both get.
+
+**When it comes to no end.** A worker can fail each time: a program holds a lock, a file
+cannot be written, or a branch needs the name of a folder in which somebody put a file. An
+empty folder with the name of a branch goes, as git does it. After 10 minutes the files that
+wait count as blocked and name the repository, and the log has the reason. The wait ends when
+the cause goes. Until then this device keeps its state: file by file, an old branch of the
+cloud could take the name of the newer one. A cloud that gives no answer does not count:
+nothing of the profile syncs then.
 
 A worker reads both sides (`repository_work.rs`) and says what both get
 (`repository_merge.rs`), by the content that the rows of the index say. No clock and no

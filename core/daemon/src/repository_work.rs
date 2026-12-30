@@ -1007,6 +1007,7 @@ impl Work {
             Content::Text(text) => text.clone().into_bytes(),
         };
         let _lock = RefLock::take(&path)?;
+        remove_the_empty_folders_at(&path)?;
         self.put(&path, &content)?;
         Ok(())
     }
@@ -1051,6 +1052,30 @@ impl Work {
         }
         Ok(files)
     }
+}
+
+/// Removes the folder at `path` when it holds nothing but folders, as git does before it writes
+/// a branch: of a branch `a/b` that is gone, the folder `a` can stay.
+fn remove_the_empty_folders_at(path: &Path) -> io::Result<()> {
+    // Not through a link, which leads to a folder of somebody else.
+    let is_a_folder = fs::symlink_metadata(path).is_ok_and(|found| found.is_dir());
+    if !is_a_folder || holds_a_file(path)? {
+        return Ok(());
+    }
+    for entry in fs::read_dir(path)? {
+        remove_the_empty_folders_at(&entry?.path())?;
+    }
+    vapor_platform::fs_ops::remove_empty_folder(path)
+}
+
+fn holds_a_file(folder: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() || holds_a_file(&entry.path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The refs that each device needs for the commits that lose their name.
@@ -1551,6 +1576,37 @@ pub(crate) mod tests {
             }
             fixture.kept.clear();
         }
+    }
+
+    /// git leaves the folders of a removed branch behind. A file at any depth keeps all of them.
+    #[test]
+    fn only_folders_that_hold_no_file_make_room_for_a_branch() {
+        let fixture = Fixture::new();
+        let folder = fixture.git().join("refs/heads/foo");
+        fs::create_dir_all(folder.join("a/b")).expect("folders");
+        fs::create_dir_all(folder.join("c")).expect("folders");
+        let file = folder.join("a/b/a file of the user");
+        fs::write(&file, "text").expect("write");
+        remove_the_empty_folders_at(&folder).expect("nothing to do");
+        assert_eq!(fs::read_to_string(&file).expect("it stays"), "text");
+        assert!(folder.join("c").is_dir());
+
+        fs::remove_file(&file).expect("the user removes it");
+        remove_the_empty_folders_at(&folder).expect("they go");
+        assert!(!folder.exists() && fixture.git().join("refs/heads").is_dir());
+        #[cfg(unix)]
+        {
+            let elsewhere = fixture.temp.path().join("elsewhere");
+            fs::create_dir_all(elsewhere.join("a")).expect("folders");
+            let link = folder.with_file_name("link");
+            std::os::unix::fs::symlink(&elsewhere, &link).expect("a link");
+            remove_the_empty_folders_at(&link).expect("nothing to do");
+            assert!(elsewhere.join("a").is_dir() && link.is_symlink());
+        }
+        // A branch that is there is no folder.
+        fs::write(&folder, "a branch").expect("write");
+        remove_the_empty_folders_at(&folder).expect("nothing to do");
+        assert!(folder.is_file());
     }
 
     #[test]

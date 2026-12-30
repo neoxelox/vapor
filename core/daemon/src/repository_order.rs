@@ -543,9 +543,31 @@ pub(crate) struct Waits {
     /// The intents that waited for as long as one can, and when they were let go. An
     /// upload can wait for its slot before it asks again, and begins no new wait then.
     let_go: BTreeMap<i64, SystemTime>,
+    /// The folders of branches here, each with the branch on its way that has its name in other
+    /// capitals. What the cloud removed in them goes before it.
+    in_the_way: BTreeMap<PathBuf, PathBuf>,
 }
 
 impl Waits {
+    /// The download of `branch` needs the name of `folder` here.
+    pub(crate) fn has_to_go_first(&mut self, folder: PathBuf, branch: PathBuf) {
+        self.in_the_way.insert(folder, branch);
+    }
+
+    /// Whether the removal at `path` makes room for a branch that is still on its way.
+    fn makes_room(&mut self, state_db: &DurableStateDb, path: &Path) -> Result<bool, StateDbError> {
+        let found = (self.in_the_way.iter()).find(|(folder, _)| path.starts_with(folder));
+        let Some((folder, branch)) = found.map(|(folder, branch)| (folder.clone(), branch)) else {
+            return Ok(false);
+        };
+        let is_on_its_way =
+            (state_db.queued_kinds_at(branch)?).contains(&PendingIntentKind::Download);
+        if !is_on_its_way {
+            self.in_the_way.remove(&folder);
+        }
+        Ok(is_on_its_way)
+    }
+
     /// Until when an intent waits for other work in its repository, and why;
     /// `None` when it may go. One answer stands for all that waits for the same:
     /// it is put off in the queue together.
@@ -592,7 +614,8 @@ impl Waits {
         };
         if who == Who::OldRef
             && is_a_branch(&intent.path)
-            && a_head_comes_first(state_db, &git_folder, intent, work, now)?
+            && !self.makes_room(state_db, &intent.path)?
+            && a_head_comes_first(state_db, &git_folder, intent, work, waits_apart, now)?
         {
             let waits = engine::REPOSITORY_ORDER_WAIT_REASON.to_string();
             return Ok(Some((now + LOOK_AGAIN, waits)));
@@ -855,12 +878,14 @@ fn look_soon(found: &Found, now: SystemTime) -> Option<SystemTime> {
 /// old `HEAD` names the old branch, and without it git says that the branch has no commit. A
 /// branch on its way that needs the place of this one, such as `a/x` in place of `a`, goes before
 /// a `HEAD`, so this one goes before both. Here `a` is a folder by then, also when only its
-/// capitals differ.
+/// capitals differ. A `HEAD` that git holds back in a place of its own, such as a linked worktree
+/// with an open rebase, can take days, and names no branch that leaves.
 fn a_head_comes_first(
     state_db: &DurableStateDb,
     git_folder: &Path,
     intent: &DurableIntentRecord,
     work: Work,
+    waits_apart: WaitsApart<'_>,
     now: SystemTime,
 ) -> Result<bool, StateDbError> {
     let look = Look {
@@ -870,7 +895,7 @@ fn a_head_comes_first(
             let is_a_new_one = !other.is_a_removal && other.comes_down == work.comes_down;
             other.part == Part::Head && is_a_new_one
         },
-        waits_apart: &|_| false,
+        waits_apart: &|head| waits_apart(head, &intent.path),
         waited_since: None,
         written_at: None,
         now,
@@ -2299,6 +2324,51 @@ mod tests {
             queue.later(engine::REPOSITORY_LOOK_AGAIN_SECONDS);
             queue.goes(&[waits]);
         }
+    }
+
+    /// A rebase can be open in a linked worktree for days, and the new `HEAD` of that one waits
+    /// for it. A removed branch of the project does not.
+    #[test]
+    fn a_branch_leaves_while_a_rebase_is_open_in_a_linked_worktree() {
+        let mut queue = Queue::new();
+        queue.apart = vec![["worktrees/wt/HEAD", "worktrees/wt"]];
+        queue.add(PendingIntentKind::Download, &["worktrees/wt/HEAD"]);
+        queue.later(3);
+        let for_days = queue.start();
+        assert_eq!(for_days.len(), 1);
+        queue.add(PendingIntentKind::ApplyRemoteDelete, &["refs/heads/old"]);
+        queue.later(3);
+        queue.goes(&["refs/heads/old"]);
+    }
+
+    /// A branch on its way has the name of the folder of the removed one, in other capitals. It
+    /// waits for its place, `HEAD` for the branch, and so the removal for none of them.
+    #[test]
+    fn the_removal_that_makes_room_waits_for_no_head() {
+        let mut queue = Queue::new();
+        let [folder, branch] = ["refs/heads/Foo", "refs/heads/foo"].map(|name| queue.path(name));
+        let removal = PendingIntentKind::ApplyRemoteDelete;
+        queue.add(removal, &["refs/heads/Foo/bar", "refs/heads/other"]);
+        queue.add(
+            PendingIntentKind::Download,
+            &["index", "HEAD", "refs/heads/foo"],
+        );
+        queue.waits.has_to_go_first(folder, branch);
+        queue.later(3);
+        let started = queue.start();
+        assert_eq!(queue.names(&started), ["index", "refs/heads/Foo/bar"]);
+        // When the branch is there, a later removal in such a folder waits as each one does.
+        queue.end(&started[0]);
+        queue.end(&started[1]);
+        queue.later(engine::REPOSITORY_LOOK_AGAIN_SECONDS);
+        let branch = queue.start();
+        assert_eq!(queue.names(&branch), ["refs/heads/foo"]);
+        queue.end(&branch[0]);
+        queue.add(removal, &["refs/heads/Foo/new"]);
+        queue.add(PendingIntentKind::Download, &["index", "HEAD"]);
+        queue.later(3);
+        let started = queue.start();
+        assert_eq!(queue.names(&started), ["index"]);
     }
 
     /// `.git-old` begins with the name of `.git`, and sorts right after it.

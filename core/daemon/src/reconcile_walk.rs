@@ -1077,10 +1077,14 @@ impl ReconcileWalker {
     /// of a name that left both sides.
     ///
     /// Two cloud entries that fold together are left to the collision
-    /// path, and so is a pair of different kinds.
+    /// path, and so is a pair of different kinds, with one exception in a
+    /// git repository. A synced folder here, with each file as it synced,
+    /// and one file in the cloud that has its name: the cloud put the file
+    /// in place of the folder, as with the same capitals. A branch under
+    /// another name would be none for git.
     fn settle_spellings(
         &mut self,
-        sync_mode: SyncMode,
+        (sync_mode, shown_in_part): (SyncMode, &BTreeSet<String>),
         state_db: &mut DurableStateDb,
         directory: &Path,
         pairs: &mut BTreeMap<String, EntryPair>,
@@ -1146,6 +1150,43 @@ impl ReconcileWalker {
             };
             let is_dir = local.is_dir;
             if is_dir != (remote.kind == RemoteEntryKind::Directory) {
+                if !is_dir
+                    || !crate::repository_order::is_of_a_repository(&local_path)
+                    || sync_mode != SyncMode::TwoWay
+                    || self.merge_without_deletions
+                    || shown_in_part.contains(remote_name)
+                {
+                    continue;
+                }
+                // The user is asked about the name, so nothing is decided for it.
+                let kind = crate::type_mismatch::DECISION_KIND;
+                if state_db
+                    .open_decision_question(kind, &local_path)?
+                    .is_some()
+                    || state_db
+                        .open_decision_question(kind, &cloud_spelled)?
+                        .is_some()
+                {
+                    pairs.remove(local_name);
+                    pairs.remove(remote_name);
+                    rows_kept.push(local_name.clone());
+                    continue;
+                }
+                let is_hidden = |path: &Path, is_folder| self.ignores(path, is_folder);
+                let swap = swap_made_by_one_side(state_db, &local_path, local, remote, &is_hidden)?;
+                // git leaves the folder of a removed branch behind.
+                let is_left_over = crate::executor::is_empty_folder(&local_path);
+                let children = match swap {
+                    Some(OneSidedSwap::FileInCloudOverSyncedFolder(children)) => children,
+                    _ if is_left_over => Vec::new(),
+                    _ => continue,
+                };
+                let removal = PendingIntentKind::ApplyRemoteDelete;
+                batch.extend(children.into_iter().map(|child| (child, removal, now)));
+                batch.push((cloud_spelled, PendingIntentKind::Download, now));
+                pairs.remove(local_name);
+                pairs.remove(remote_name);
+                rows_kept.push(local_name.clone());
                 continue;
             }
             let (synced_as_cloud_spells, synced_as_local_spells) = if is_dir {
@@ -3239,9 +3280,14 @@ impl ReconcileWalker {
             &mut listed,
             (listed_at, now),
         )?;
-        listed.extend(
-            self.settle_spellings(sync_mode, state_db, directory, &mut pairs, &mut batch, now)?,
-        );
+        listed.extend(self.settle_spellings(
+            (sync_mode, &shown_in_part),
+            state_db,
+            directory,
+            &mut pairs,
+            &mut batch,
+            now,
+        )?);
         // The holder pass compares one name, and a second look the held
         // names: the records of the other entries of the folder stay.
         let compared = match (&held_here, self.pass_in(directory)) {
@@ -9666,6 +9712,54 @@ mod tests {
             assert_eq!(fixture.queued_kinds().contains(&removal), goes, "{case}");
             let ends = question.filter(|_| goes).into_iter().collect::<Vec<_>>();
             assert_eq!(walker.take_questions_gone(), ends, "{case}");
+        }
+    }
+
+    /// The cloud has a file whose name a synced folder has here, in other capitals. In a git
+    /// repository it takes the place of the folder, as with the same capitals. Nothing is removed
+    /// when the folder holds more than what synced, or while the user is asked. Each other
+    /// folder stays, and the file gets a name of its own.
+    #[test]
+    fn a_cloud_file_takes_the_place_of_a_folder_in_other_capitals() {
+        let branches = "app/.git/refs/heads/Lib";
+        for (case, folder, goes, comes, gets_a_name) in [
+            ("as it synced", branches, true, true, false),
+            ("a branch that is gone", branches, false, true, false),
+            ("a file that never synced", branches, false, false, true),
+            ("a file that changed", branches, false, false, true),
+            ("a question", branches, false, false, false),
+            ("a folder of the user", "Lib", false, false, true),
+        ] {
+            let mut fixture = Fixture::new();
+            if !crate::name_collision::folds_case_at(&fixture.local_root) {
+                return;
+            }
+            let file = seed_synced_on_both_sides(&mut fixture, &format!("{folder}/one"), b"synced");
+            let here = fixture.local_root.join(folder);
+            let there = fixture.cloud_root.join(folder);
+            std::fs::remove_dir_all(&there).expect("the folder goes");
+            std::fs::write(there.with_file_name("lib"), b"a file").expect("the file");
+            match case {
+                "a file that never synced" => std::fs::write(here.join("two"), "new").expect("one"),
+                "a file that changed" => std::fs::write(&file, "another text").expect("an edit"),
+                "a question" => drop(ask_about(&mut fixture, &here, before_the_walk())),
+                "a branch that is gone" => {
+                    std::fs::remove_file(&file).expect("it is gone");
+                    fixture
+                        .state_db
+                        .remove_sync_index(&file)
+                        .expect("with its row");
+                }
+                _ => {}
+            }
+            walk_and_keep(&mut fixture, SyncMode::TwoWay, None);
+            let queued = fixture.queued_kinds();
+            let removal = (file, PendingIntentKind::ApplyRemoteDelete);
+            assert_eq!(queued.contains(&removal), goes, "{case}");
+            let download = (here.with_file_name("lib"), PendingIntentKind::Download);
+            assert_eq!(queued.contains(&download), comes, "{case}");
+            let copies = fixture.state_db.every_name_alias().expect("the names");
+            assert_eq!(copies.len(), usize::from(gets_a_name), "{case}: {copies:?}");
         }
     }
 
