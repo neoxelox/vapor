@@ -6882,6 +6882,38 @@ mod tests {
         assert_eq!(fs::read(&file).expect("at its name"), b"two");
     }
 
+    /// The removal of the folder saw it empty while the file was out of it.
+    #[test]
+    fn a_file_on_its_way_back_makes_its_folder_again() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        let provider = provider_at(&cloud);
+        let root = vapor_shared::paths::canonicalize(&cloud).expect("root");
+        let file = root.join("box/one.txt");
+        fs::create_dir(root.join("box")).expect("folder");
+        fs::write(&file, b"saved in that moment").expect("seed");
+        let taken_root = provider.taken_root(&root);
+        let open = taken_root.open().expect("open");
+        let taken = provider
+            .comparing
+            .take_in(&open, &file, Path::new("box/one.txt"))
+            .expect("taken out");
+        let folder = RemotePath::new("box").expect("path");
+        let seen = provider.stat(&folder).expect("stat").expect("the folder");
+        assert_eq!(
+            provider
+                .delete(&folder, "op-1", Some(&seen))
+                .expect("delete"),
+            DeleteOutcome::Removed
+        );
+
+        provider
+            .put_back(&taken_root, &taken, &file, deletions::When::InTheDeletion)
+            .expect("way back");
+
+        assert_eq!(fs::read(&file).expect("back"), b"saved in that moment");
+    }
+
     #[test]
     fn a_file_on_its_way_back_replaces_no_newer_file_and_becomes_a_copy_next_to_it() {
         let dir = tempfile::TempDir::new().expect("temp dir");

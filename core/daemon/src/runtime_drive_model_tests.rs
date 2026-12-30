@@ -7085,6 +7085,71 @@ fn what_goes_into_a_cloud_folder_that_leaves(part: Part) {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// The user removes a folder with one file. Vapor looks into the folder before the removal of
+/// the file is in the queue. With the run come the look and the removal, which wait, and the id
+/// of the file.
+fn a_folder_that_goes_with_its_file() -> (Run, u64, u64, String) {
+    let path = |name: &str| name.to_string();
+    let mut run = Run::in_sync();
+    run.step(Who::Here, &Step::MakeFolder(path("box")));
+    run.step(Who::Here, &write("box/one.txt", "own h00001"));
+    run.rest("the folder");
+    let folder = run.drive.book().at("box").expect("the folder");
+    let file = run.drive.book().at("box/one.txt").expect("the file");
+    run.step(Who::Here, &Step::Remove(path("box")));
+    let look = format!("GET files '{folder}' in parents and trashed = false");
+    run.reaches(&look, None, 250);
+    let look = run.waiting(&look);
+    let removal = format!("PATCH files/{file} into the trash");
+    run.reaches(&removal, Some(look), 250);
+    let removal = run.waiting(&removal);
+    (run, look, removal, file)
+}
+
+/// Another device saves the file in the moment in which Vapor puts it into the trash, and Vapor
+/// takes the save out again. Until that is over the folder is empty in each list. It stays, so
+/// the save is on both sides at the end.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_removed_folder_stays_while_a_save_in_it_comes_out_of_the_trash() {
+    let (mut run, look, removal, file) = a_folder_that_goes_with_its_file();
+    run.step(Who::Cloud, &write("box/one.txt", "own c00001"));
+    run.let_go(removal, Fault::None);
+    let way_back = format!("PATCH files/{file}");
+    run.reaches(&way_back, Some(look), 250);
+    let way_back = run.waiting(&way_back);
+    run.let_go(look, Fault::None);
+    for _ in 0..20 {
+        run.let_others_go(Some(way_back), None);
+        run.tick(1_000);
+    }
+    run.let_go(way_back, Fault::None);
+    assert_eq!(run.judge(), Vec::<String>::new());
+    assert!(run.cloud_has("box/one.txt", "own c00001"));
+}
+
+/// The removal of the file is done, but for ten minutes no question about that file gets an
+/// answer. The folder is empty and waits for so long. Then it goes.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_removed_folder_goes_when_a_long_removal_in_it_ends() {
+    let (mut run, look, removal, file) = a_folder_that_goes_with_its_file();
+    run.let_go(removal, Fault::AnswerLost);
+    run.let_go(look, Fault::None);
+    let of_the_file = format!("files/{file}|name = 'one.txt'");
+    let until = run.device.now_ms + 600_000;
+    while run.device.now_ms < until {
+        if run.let_others_go(None, Some(&of_the_file)) {
+            run.let_go(run.waiting(&of_the_file), Fault::NotMade);
+        } else if !run.waits_for_a_worker(None) {
+            run.tick(2_000);
+        }
+    }
+    assert!(run.drive.book().at("box").is_some(), "the folder waits");
+    assert_eq!(run.judge(), Vec::<String>::new());
+    assert_eq!(run.drive.book().at("box"), None);
+}
+
 /// This device makes a file, and another device removes it, or gives it another name,
 /// before the feed has told of it. The feed names the file one time, with its last
 /// state. It goes here too, and no scan has to find it.

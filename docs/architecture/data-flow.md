@@ -1639,7 +1639,10 @@ for the rules of its moment. With other rules the walk ends, and the folder
 is listed again. The hidden files are in the list where they count: in a
 mirror, for the question about a file that took the name of the folder, and
 for a deletion that an answer of the user made. With work under the folder
-in the queue, the removal waits and lists nothing. A folder that is on this
+in the queue, the removal waits and lists nothing. It asks for such work once
+more when the list comes back empty: a file that Vapor has just put into the
+trash is in no list, and it comes out again when another device saved it in
+that moment. A folder that is on this
 device again is not removed, so its deletion does not come back for what a
 full list left out: a scan of that folder takes the rest at once.
 

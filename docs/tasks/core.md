@@ -813,7 +813,13 @@ Vapor's trash off, such a file is gone at once.
       the cause is from reading the code. It waits for the time after the
       first release: it needs a save by another device in the second of a
       removal, a request with no answer or a folder that is replaced in that
-      moment, and both at one file (coordinator, 2026-12-25). Done when a
+      moment, and both at one file (coordinator, 2026-12-25). This device
+      can remove the folder itself too. While the removal of the file is in the
+      queue, the folder waits for it. But when its request lands and the answer
+      is lost, or the way back fails, or the daemon stops there, the next try
+      finds nothing at the path and ends. Then nothing holds the folder, and it
+      can go while a poll takes the file out of the trash (from reading the
+      code, 2026-12-30). Done when a
       test forces the order, with an answer and with none, and the save is on
       both sides. 2026-12-25.
 - [ ] P-256 (fault) Keep the text of now in four rare orders after a save
