@@ -49,6 +49,7 @@ when its area is next changed; there is no backfill.
 | Spec | What it decides |
 |---|---|
 | `2026-12-29-the-first-sync-ends-soon.md` | How a first sync gets through the night and does not wait for the person at the device: when Vapor keeps the device awake, what ends that, and which limits hold for a first sync. |
+| `2026-12-29-git-repositories.md` | How a git repository stays whole while it syncs: what goes first, that Vapor writes nothing into a `.git` while git works there, which of two states is the later one, one question when two devices worked in one repository, and which version keeps the name at a first contact |
 | `2026-12-29-message-from-the-daemon.md` | How the app learns of a change at once: what the daemon counts as a change, how often it says so, what the app reads then, and why the 30-second timer stays. |
 | `2026-12-29-names-and-twins.md` | What Vapor does with a name that one side cannot hold, with two files or folders of one name in Google Drive, and with two names that differ only in capitals: the new names, one question for a folder, and what goes with no question. |
 | `2026-12-29-numbers-of-a-long-sync.md` | What the numbers of a sync count (files done, files in all, bytes and time left), when they claim no total, when they say that nothing moves, and when a first sync is over. |

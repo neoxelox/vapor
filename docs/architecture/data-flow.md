@@ -26,6 +26,108 @@ A throttle state makes sync slower. Only `Suspended` stops it, and only critical
 
 Within one durable flush batch, key-config and code paths enqueue ahead of lockfile noise (reusing the debounce classification as the priority signal). `vapor reconcile` also opens a bounded 30s boost window: deferred reconciles release immediately (bypassing their not-before times) and the remote feed polls on the next tick. Execution still answers to the throttle ladder, so the boost speeds up scheduling, never resource impact. The scan that `vapor reconcile` or a change of the ignore rules queues holds no other work: a file that changes while it walks syncs next to it. Only a scan that rebuilds what the profile cannot trust holds the rest until it ends, for 60 seconds at most: the scan of a start after a stop that was not in order, and the one after a sync root came back or was attached again. A runtime that ends in order (a stop of the daemon, a profile that is disabled or composed again) first writes what it held in memory to the durable queue, and then a mark into its state database. It writes the mark only when nothing is left that the queue does not hold: a runtime that ends before its own rebuilding scan ended, or with a scan that still waits for its ignore rules, leaves none. The start that finds the mark takes it away and holds nothing behind its scan. A crash, a kill, a first start, and a database that was set aside leave no mark.
 
+## The order in a git repository
+
+git writes the objects of a commit first, and then what names them. The copy of
+a repository is whole at each moment only when the files arrive in that order
+too. So work in a `.git` waits for other work there
+(`core/daemon/src/repository_order.rs`). The same table holds for uploads and for
+downloads, and only the last row looks at both directions:
+
+| Work | Waits while one of these is on its way |
+|---|---|
+| an object, a pack, an object of LFS | nothing |
+| the `.idx` of a pack, the lists of packs, the commit graph, a table of `reftable` | objects and packs |
+| the index of the project or of a submodule, `shallow` | the rows above |
+| `packed-refs`, a ref, the `tables.list` of `reftable` | the rows above |
+| all other files, such as a reflog or the index of a linked worktree | objects and packs |
+| `HEAD` | all rows above but the last one |
+| the removal of a ref | `packed-refs` |
+| the removal of any other file | nothing |
+| the removal of an object or a pack | all other work in the repository, up and down, but for the removal of a folder that waits for the files in it. When the whole `.git` left this device, nothing that comes down |
+
+"On its way" is: in the queue or in work, failed for good while its file is
+here, reported by the watcher and not in the queue yet, or in a folder of the
+repository that a scan has still to list. A file that names objects also has to
+be the same for 2 seconds before it goes, so that the reports of its objects are
+here.
+
+- The repository of a submodule or of a linked worktree is inside the `.git` of
+  its project, and counts with it. The path says which file of a submodule it is.
+  One case has no answer in the path: the `HEAD` of a submodule whose folder is
+  named `logs` counts as a reflog, so it can be there some seconds before its
+  branch.
+- The wait is stored as the reason of each row
+  (`REPOSITORY_ORDER_WAIT_REASON`) and costs no attempt. One answer puts off all
+  that waits for the same, and it ends in the tick in which the last of what it
+  waited for lands. A look each 30 seconds is the fallback, and each 5 seconds
+  while something is not in the queue yet. The removal of an object has only that
+  look: a repository in use rests for a moment again and again, and there can be
+  tens of thousands of these rows.
+- A look costs the same in a small repository and in one with 30,000 rows: it is a
+  few steps in an index of the queue, and passes a folder in which nothing counts
+  in one of them. A long list of waiting rows is put off, and made due again, in
+  steps of 1,000.
+- A scan lists a `.git` in one go, before the folders that it found earlier, so a
+  branch waits only while the scan is in its repository. The scan of each day and
+  the one that the user asks for find nothing that was not reported, and hold no
+  branch before they come to its repository. Every other scan of everything can find
+  commits that nobody reported: the one after a start, after lost events or a storm,
+  after a gap in the feed of the cloud, for ignore rules that changed, or for a file
+  in the sync folder itself that failed again and again. The branches wait from the
+  first word of it until it passed their repository. With storms that never end, an
+  upload waits for the first scan of everything that began after its file was written,
+  and not for the ones behind it. A download waits until a scan has no other one behind
+  it. A program that writes 200 objects and more every two seconds keeps a scan of its
+  own folder busy, and the branches there wait until it slows down.
+- A folder can get other capitals in the cloud while an upload in it runs. The scan leaves
+  it out and looks again later. When the folder is not directly in the sync folder, that
+  look is a scan of the folder around it, and the branches in there wait until the upload
+  is over. The older ones stay in the cloud, and they are whole.
+- A burst of 200 objects and more, such as a large commit, is found by a scan of its
+  folder. The queue runs one scan at a time, so during a long scan of everything these
+  objects sync after it, and their branch with them.
+- An object can be one that never goes up: a file that nobody may read, or a name
+  that the cloud refuses. The branches of its repository then stay back until
+  somebody repairs it, because a branch without its commit is worse than an old
+  copy. The next one of them names that file ("waits for a file that cannot sync:
+  app/.git/objects/ab/cdef") and counts as blocked, so `vapor blocked` and the
+  app show it.
+- The index goes before the branch. A device can go off between the two, right
+  after a commit. With the branch and without the index, the next commit on
+  another device would take that commit back: its index is still the old one. With
+  the index and without the branch, `git status` shows the changes of the commit
+  as staged there, and nothing is lost.
+- A ref never waits for the removal or the transfer of another ref. A ref `a/x`
+  needs the place of the removed ref `a`, and a wait between them could have no
+  end.
+- A program that writes objects without a pause does not keep the branches back
+  for ever. A branch that waited for 10 minutes goes when for one more minute each
+  object on its way was a new one. The copy can then miss the objects of the last
+  moments, until they land. An object that is on its way for longer still holds
+  it: when the cloud takes the objects more slowly than the program writes them,
+  the cloud keeps the older branch, which is whole, until the program pauses.
+- git throws an object away when no branch here names it. A branch that comes from
+  another device can name it, and it can wait here for hours, while a rebase is
+  open. So the removal waits for both directions, and has no limit. In a
+  repository that never rests, the cloud keeps the old objects.
+- A repository that is removed as a whole, such as a submodule, leaves the other side
+  file by file and in any order. Until the last one is gone, what is left there is no
+  whole repository, and it stays so while this device is off.
+- A new version of the index, of `HEAD`, or of a ref takes its name in the moment
+  in which the old one leaves it, where the volume has such an exchange. git reads
+  these files at any time, and with no index it begins a new one.
+- The plan of a transfer asks this, and the last step of an upload asks again: a commit
+  can come in between. A download does not. It takes the content that the cloud has at
+  that moment, and another device can send its next commit between two looks at the
+  changes of the cloud. This device then has the new branch before the objects of that commit:
+  until the next look, which is a second away with a cloud folder on a disk and five
+  seconds with Google Drive, and while those objects come down. git can say there that
+  an object is missing, and some seconds later it does not. When this device goes off in
+  that moment, it lasts until the device is back.
+- The order is for git. The folders of Jujutsu, Mercurial, and Subversion, and a
+  bare repository with no `.git` in its path, sync file by file.
+
 ## Remote to local (bidirectional MVP)
 
 1. Provider poll fetches remote changes on throttle-aware cadence: each

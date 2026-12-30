@@ -483,6 +483,19 @@ Properties that exist:
   so Tier 1 draws 20 cases, the same ones each time, and the release
   gate draws new ones, a quarter of the count above. An order that lost
   a file stays in the same file as a fixed test.
+- **Orders in a git repository**
+  (`core/daemon/src/runtime/tests/repository_orders.rs`): commits, also
+  one with more objects than a burst, a `git gc`, the removal of the whole
+  project, scans, lost events, a file that cannot sync, a cloud that is
+  away, and a stop or a kill of the daemon, in a project, in its submodule,
+  and in a linked worktree, on this device or on another one. After each
+  step each branch and each index on the other side has its objects there,
+  and at the end no work waits. A commit that another device makes while this one
+  still takes in the one before can be here before its objects, and at the end
+  it has them. Tier 1 draws 16 cases, the same ones each
+  time, and the release gate a quarter of the count above. It knows one
+  device and its cloud folder: two devices that commit at the same time, a
+  Mac that sleeps, and a real Google Drive are the work of other tests.
 
 ### Platform trait contract tests (Tier 1; macOS CI + each shipping OS)
 

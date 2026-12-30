@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
@@ -299,6 +300,32 @@ impl BoundedEventIntentMaps {
                     .map_or(true, |quiet| quiet < quiet_window(record))
             })
             .map(|record| record.path.as_path())
+    }
+
+    /// The first file under `folder` after `after` that was reported as written
+    /// and that is not in the queue yet.
+    pub(crate) fn next_written(&self, folder: &Path, after: &Path) -> Option<&Path> {
+        let after = (Bound::Excluded(after), Bound::Unbounded);
+        let event = (self.event_map.range::<Path, _>(after))
+            .take_while(|(path, _)| path.starts_with(folder))
+            .find(|(_, event)| event.last_event_kind != FsEventKind::Removed)
+            .map(|(path, _)| path.as_path());
+        let intent = (self.intent_map.range::<Path, _>(after))
+            .take_while(|(path, _)| path.starts_with(folder))
+            .find(|(_, intent)| intent.kind != PendingIntentKind::Delete)
+            .map(|(path, _)| path.as_path());
+        event.into_iter().chain(intent).min()
+    }
+
+    /// The folders in which something changed that has to be found by a scan. An event
+    /// of the root itself says that others were lost.
+    pub(crate) fn folders_to_list(&self) -> impl Iterator<Item = &Path> {
+        let root = Some(&self.watch_root).filter(|root| self.event_map.contains_key(*root));
+        self.compacted_subtrees
+            .keys()
+            .chain(self.deferred_reconciles.keys())
+            .chain(root)
+            .map(PathBuf::as_path)
     }
 
     /// The paths of all changes that did not reach the queue yet.

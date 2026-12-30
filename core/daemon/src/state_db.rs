@@ -316,6 +316,8 @@ pub struct DurableStateDb {
     /// The folders whose scan was asked for while a row for it waited in the
     /// queue, since [`Self::take_scans_asked_again`].
     scans_asked_again: std::collections::BTreeSet<PathBuf>,
+    /// The folders that a scan was asked for, also one with a row of its own.
+    scans_asked_for: std::collections::BTreeSet<PathBuf>,
     /// The volume of the local root keeps the number of each file, so the rows
     /// hold them ([`Self::keep_the_numbers_of_files`]).
     keeps_file_numbers: bool,
@@ -398,6 +400,19 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn discards_of_this_thread() -> usize {
     DISCARDS.with(std::cell::Cell::get)
+}
+
+/// A row of the queue in a git repository.
+pub(crate) struct IntentInARepository {
+    pub id: i64,
+    pub path: PathBuf,
+    /// It waits; one that is not pending is in work.
+    pub is_pending: bool,
+    /// It failed so often that it counts as blocked.
+    pub is_blocked: bool,
+    /// The stored reason, when it waits for something.
+    pub waits_for: Option<String>,
+    pub available_at: SystemTime,
 }
 
 /// Where the folders of this device were before, as far as the index knows it.
@@ -709,6 +724,7 @@ impl DurableStateDb {
             rows_written: Vec::new(),
             moves_made: crate::moves_made::MovesMade::default(),
             scans_asked_again: std::collections::BTreeSet::new(),
+            scans_asked_for: std::collections::BTreeSet::new(),
             keeps_file_numbers: false,
             keeps_change_times: false,
             tally: crate::queue_tally::QueueTally::default(),
@@ -1187,6 +1203,118 @@ impl DurableStateDb {
         Ok(count as usize)
     }
 
+    /// The first intent of `kind` in the git repository of `git_folder` whose path
+    /// comes after `after` (the folder itself is before all of them), waiting or in work,
+    /// and queued in the time `queued`. Of two rows with one path the one that waits comes
+    /// first. The removal of a folder that waits for files in it is none: their rows count. The
+    /// caller names the path after which the next one is looked for, so it can pass a
+    /// folder of thousands of rows in one step.
+    pub(crate) fn next_in_a_repository(
+        &self,
+        git_folder: &Path,
+        after: &Path,
+        kind: PendingIntentKind,
+        queued: &std::ops::RangeInclusive<SystemTime>,
+    ) -> Result<Option<IntentInARepository>, StateDbError> {
+        let (lower, upper) = rows_under_bounds(git_folder)?;
+        let found = self
+            .connection
+            .prepare_cached(
+                "SELECT id, path_text, state = ?6, attempt_count, last_error, available_at_ms
+                 FROM queue_intents INDEXED BY idx_queue_intents_repository
+                 WHERE path_text LIKE '%.git%' AND kind = ?1
+                   AND path_text > ?2 AND path_text < ?3 AND path_text >= ?7
+                   AND enqueued_at_ms BETWEEN ?4 AND ?5 AND last_error IS NOT ?8
+                 ORDER BY path_text, state DESC LIMIT 1",
+            )?
+            .query_row(
+                params![
+                    intent_kind_label(kind),
+                    path_to_text(after)?,
+                    upper,
+                    system_time_to_millis(*queued.start())?,
+                    system_time_to_millis(*queued.end())?,
+                    STATE_PENDING,
+                    lower,
+                    constants::engine::FOLDER_DELETE_WAIT_REASON,
+                ],
+                |row| {
+                    let attempts: u32 = row.get(3)?;
+                    let found = IntentInARepository {
+                        id: row.get(0)?,
+                        path: PathBuf::from(row.get::<_, String>(1)?),
+                        is_pending: row.get(2)?,
+                        is_blocked: attempts >= constants::state::BLOCKED_AFTER_ATTEMPTS,
+                        waits_for: row.get(4)?,
+                        available_at: SystemTime::UNIX_EPOCH,
+                    };
+                    Ok((found, row.get(5)?))
+                },
+            )
+            .optional()?;
+        found
+            .map(|(found, available_at)| {
+                Ok(IntentInARepository {
+                    available_at: millis_to_system_time(available_at)?,
+                    ..found
+                })
+            })
+            .transpose()
+    }
+
+    /// Makes the waiting intents `ids` due at `at`, with `reason` as what they wait for.
+    pub(crate) fn make_due_at(
+        &mut self,
+        ids: &[i64],
+        at: SystemTime,
+        reason: Option<&str>,
+    ) -> Result<(), StateDbError> {
+        let at = system_time_to_millis(at)?;
+        let reason = reason.map(sanitize_persisted_error);
+        let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
+        {
+            let mut make_due = transaction.prepare_cached(
+                "UPDATE queue_intents SET available_at_ms = ?1, last_error = ?2
+                 WHERE id = ?3 AND state = ?4",
+            )?;
+            for id in ids {
+                make_due.execute(params![at, reason, id, STATE_PENDING])?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Shows `see` each intent under `folder` that failed for good.
+    pub(crate) fn each_failure_under(
+        &self,
+        folder: &Path,
+        see: &mut dyn FnMut(&Path, PendingIntentKind),
+    ) -> Result<(), StateDbError> {
+        let (lower, upper) = rows_under_bounds(folder)?;
+        let mut rows = self.connection.prepare_cached(
+            "SELECT path_text, kind FROM failed_intents WHERE path_text >= ?1 AND path_text < ?2",
+        )?;
+        let mut rows = rows.query(params![lower, upper])?;
+        while let Some(row) = rows.next()? {
+            let kind = intent_kind_from_label(row.get_ref(1)?.as_str().unwrap_or_default())?;
+            see(
+                Path::new(row.get_ref(0)?.as_str().unwrap_or_default()),
+                kind,
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether a scan of `folder` waits in the queue.
+    pub(crate) fn a_scan_waits_at(&self, folder: &Path) -> Result<bool, StateDbError> {
+        let scan = intent_kind_label(PendingIntentKind::ReconcileSubtree);
+        let mut at = self.connection.prepare_cached(
+            "SELECT 1 FROM queue_intents WHERE path_text = ?1 AND kind = ?2 AND state = ?3",
+        )?;
+        Ok(at.exists(params![path_to_text(folder)?, scan, STATE_PENDING])?)
+    }
+
     /// Whether a removal by the word of the cloud is queued or in work under `directory`, other
     /// than the intent `except_id`.
     pub(crate) fn a_removal_is_queued_under(
@@ -1280,7 +1408,9 @@ impl DurableStateDb {
     }
 
     /// The paths of the downloads strictly under `directory` that wait
-    /// because their folder is not on this device: one for each row, so
+    /// because their folder is not on this device, or for another file of
+    /// their git repository, which can wait for the folder or fail for good:
+    /// one for each row, so
     /// a path with two rows is here two times. One in work has ended
     /// its wait.
     pub fn downloads_waiting_for_their_folder_under(
@@ -1288,11 +1418,12 @@ impl DurableStateDb {
         directory: &Path,
     ) -> Result<Vec<PathBuf>, StateDbError> {
         let (lower, upper) = rows_under_bounds(directory)?;
-        let mut statement = self.connection.prepare_cached(
+        let mut statement = self.connection.prepare_cached(&format!(
             "SELECT path_text FROM queue_intents
              WHERE path_text >= ?1 AND path_text < ?2 AND kind = ?3 AND state = ?4
-               AND last_error = ?5",
-        )?;
+               AND (last_error IN (?5, ?6) OR {})",
+            is_blocked_by_its_reason()
+        ))?;
         let rows = statement.query_map(
             params![
                 lower,
@@ -1300,6 +1431,7 @@ impl DurableStateDb {
                 intent_kind_label(PendingIntentKind::Download),
                 STATE_PENDING,
                 sanitize_persisted_error(constants::engine::DOWNLOAD_FOLDER_WAIT_REASON),
+                sanitize_persisted_error(constants::engine::REPOSITORY_ORDER_WAIT_REASON),
             ],
             |row| row.get(0).map(path_from_text),
         )?;
@@ -1329,6 +1461,7 @@ impl DurableStateDb {
         path: &Path,
         now: SystemTime,
     ) -> Result<DurableIntentRecord, StateDbError> {
+        self.scans_asked_for.insert(path.to_path_buf());
         let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
         let path_text = path_to_text(path)?;
         let existing = transaction
@@ -3797,6 +3930,9 @@ impl DurableStateDb {
             crate::safeguards::IntentSource::Fresh,
         )?;
         self.tally.came(id, kind, path, true);
+        if kind == PendingIntentKind::ReconcileSubtree {
+            self.scans_asked_for.insert(path.to_path_buf());
+        }
         self.intent_record(id)?
             .ok_or(StateDbError::MissingIntentRecord(id))
     }
@@ -3847,6 +3983,9 @@ impl DurableStateDb {
         let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
         let mut inserted = 0usize;
         for (path, kind, observed_at) in intents {
+            if *kind == PendingIntentKind::ReconcileSubtree {
+                self.scans_asked_for.insert(path.clone());
+            }
             let path_text = path_to_text(path)?;
             let existing_pending = transaction
                 .prepare_cached(&format!(
@@ -3910,6 +4049,19 @@ impl DurableStateDb {
             }
             if source == crate::safeguards::IntentSource::Fresh {
                 wake_retries_of(&transaction, &path_text, *observed_at)?;
+            }
+            // A scan that is in the middle of a step began before this request.
+            let scan = PendingIntentKind::ReconcileSubtree;
+            let runs = "SELECT 1 FROM queue_intents
+                 WHERE path_text = ?1 AND kind = ?2 AND state = ?3";
+            if *kind == scan
+                && (transaction.prepare_cached(runs)?).exists(params![
+                    path_text,
+                    intent_kind_label(scan),
+                    STATE_LEASED
+                ])?
+            {
+                self.scans_asked_again.insert(path.clone());
             }
             let id = insert_intent(
                 &transaction,
@@ -4398,7 +4550,11 @@ impl SyncIndexEntry {
             && (self.is_of_another_file(version) || self.was_changed_since(version))
     }
 
-    fn has_the_size_and_the_time(&self, size_bytes: u64, version: Option<LocalVersion>) -> bool {
+    pub(crate) fn has_the_size_and_the_time(
+        &self,
+        size_bytes: u64,
+        version: Option<LocalVersion>,
+    ) -> bool {
         is_the_same_version(
             self.local_modified_at,
             self.size_bytes,
@@ -4480,6 +4636,11 @@ impl DurableStateDb {
     /// the change that the request is about.
     pub(crate) fn take_scans_asked_again(&mut self) -> std::collections::BTreeSet<PathBuf> {
         std::mem::take(&mut self.scans_asked_again)
+    }
+
+    /// The folders that a scan was asked for since the last call.
+    pub(crate) fn take_scans_asked_for(&mut self) -> std::collections::BTreeSet<PathBuf> {
+        std::mem::take(&mut self.scans_asked_for)
     }
 
     /// The rows that were written or moved since the last call. The row that
@@ -7874,8 +8035,8 @@ pub(crate) const ADMISSION_WAITS: [&str; 4] = [
 /// wait of a download for the move of its folder, the waits for a
 /// folder that is not at its path in the cloud, the wait for the
 /// ignore rules of a folder, the wait of a scan for its turn, and the
-/// wait of an upload for the older version of its file.
-const SELF_ENDING_WAIT_REASONS: [&str; 12] = [
+/// wait for the other files of a git repository or for the older version of a file.
+const SELF_ENDING_WAIT_REASONS: [&str; 13] = [
     constants::conflict::OLDER_VERSION_WAIT_REASON,
     constants::engine::CLOUD_ROOT_WAIT_REASON,
     constants::engine::CLOUD_REMOVAL_WAIT_REASON,
@@ -7885,6 +8046,7 @@ const SELF_ENDING_WAIT_REASONS: [&str; 12] = [
     constants::engine::SCAN_TURN_WAIT_REASON,
     constants::engine::SPELLING_WAIT_REASON,
     constants::engine::DOWNLOAD_FOLDER_WAIT_REASON,
+    constants::engine::REPOSITORY_ORDER_WAIT_REASON,
     FOLDER_WAIT_REASONS[0],
     FOLDER_WAIT_REASONS[1],
     FOLDER_WAIT_REASONS[2],
@@ -7934,6 +8096,11 @@ const UNKNOWN_RULES_PREFIXES: [&str; 2] = [
     constants::engine::UNLISTED_FOLDER_PREFIX,
 ];
 
+/// How the reason starts of a row that waits until the user repairs or ends
+/// something else, which the rest of the reason names. It is blocked from its
+/// first moment.
+const BLOCKED_BY_THEIR_REASON: [&str; 1] = [constants::engine::REPOSITORY_BLOCKED_PREFIX];
+
 /// Whether a stored error is the reason of such a row. A requeue that is
 /// no try keeps it, as it keeps a wait mark.
 pub(crate) fn is_unknown_rules_mark(last_error: &str) -> bool {
@@ -7978,12 +8145,13 @@ fn cannot_sync() -> String {
     // away.
     format!(
         "last_error IS NOT NULL
-         AND ({} OR (attempt_count + wait_count >= {tries}
+         AND ({} OR {} OR (attempt_count + wait_count >= {tries}
                      AND (attempt_count >= {tries}
                           OR available_at_ms - enqueued_at_ms >= {})
                      AND {}
                      AND last_error NOT IN ('{}')))",
         waits_for_unknown_rules(),
+        is_blocked_by_its_reason(),
         constants::state::BLOCKED_AFTER_WAIT_SECONDS * 1_000,
         is_no_wait(),
         ADMISSION_WAITS.join("', '"),
@@ -8013,14 +8181,22 @@ fn old_work_query() -> String {
                  ORDER BY available_at_ms, id LIMIT {ROWS}) AS due
              WHERE state = '{STATE_PENDING}' AND kind <> ?1 AND enqueued_at_ms <= ?2
                AND attempt_count < ?4
-               AND (last_error IS NULL OR ({} AND NOT {}))
+               AND (last_error IS NULL OR ({} AND NOT {} AND NOT {}))
                AND NOT EXISTS (
                    SELECT 1 FROM queue_intents AS runs
                    WHERE runs.path_text = due.path_text AND runs.state = '{STATE_LEASED}'))",
         without_prefix(constants::engine::SOURCE_CHANGED_WAIT_PREFIX),
         is_no_wait(),
         waits_for_unknown_rules(),
+        is_blocked_by_its_reason()
     )
+}
+
+/// SQL that holds for a row that waits until the user repairs or ends something else.
+fn is_blocked_by_its_reason() -> String {
+    let begins = BLOCKED_BY_THEIR_REASON
+        .map(|prefix| format!("substr(last_error, 1, {}) = '{prefix}'", prefix.len()));
+    format!("({})", begins.join(" OR "))
 }
 
 /// SQL that holds for a stored error that marks no wait ([`is_wait_mark`]).
@@ -9802,7 +9978,13 @@ pub(crate) fn create_missing_tables(connection: &Connection) -> Result<(), State
          -- path. The predicate must be spelled exactly as in the
          -- queries that name the index.
          CREATE INDEX IF NOT EXISTS idx_queue_intents_answer_deletions
-             ON queue_intents(path_text) WHERE kind = 'delete' AND approved != 0;",
+             ON queue_intents(path_text) WHERE kind = 'delete' AND approved != 0;
+         -- The work in git repositories: whether a commit is on its way
+         -- is asked for each branch, also with the thousands of rows
+         -- that a `git gc` makes.
+         CREATE INDEX IF NOT EXISTS idx_queue_intents_repository
+             ON queue_intents(kind, path_text, state DESC, enqueued_at_ms)
+             WHERE path_text LIKE '%.git%';",
     )?;
     Ok(())
 }
@@ -10165,11 +10347,11 @@ fn millis_to_system_time(millis: i64) -> Result<SystemTime, StateDbError> {
 }
 
 fn sanitize_persisted_error(raw: &str) -> String {
-    // The start of the reason of a folder with unknown ignore rules is a
-    // mark that its wait is found by. The path after it can hold a text
-    // that is taken for a secret.
+    // The start of such a reason is a mark that its wait is found by. The
+    // path after it can hold a text that is taken for a secret.
     let mark = UNKNOWN_RULES_PREFIXES
         .into_iter()
+        .chain(BLOCKED_BY_THEIR_REASON)
         .find(|prefix| raw.starts_with(prefix))
         .unwrap_or_default();
     let sanitized = sanitize_diagnostic_text(&raw[mark.len()..]);
@@ -11322,6 +11504,8 @@ mod tests {
             constants::engine::SOURCE_CHANGED_WAIT_PREFIX
         );
         let unknown = format!("{}no permission", UNKNOWN_RULES_PREFIXES[0]);
+        // Such as an open rebase, which can stay for days.
+        let repair = format!("{}app", BLOCKED_BY_THEIR_REASON[0]);
         // Each reason, with whether the row is old work while it is due and
         // while it runs. One that runs has what it waited for.
         for (reason, due, runs) in [
@@ -11330,6 +11514,7 @@ mod tests {
             (&*changes, false, false),
             (&*full, false, true),
             (SELF_ENDING_WAIT_REASONS[1], false, true),
+            (&*repair, false, true),
         ] {
             for (state, is_old) in [(STATE_LEASED, runs), (STATE_PENDING, due)] {
                 db.connection
@@ -12989,6 +13174,32 @@ mod tests {
         assert_eq!(database.blocked_depth().expect("depth"), 1);
     }
 
+    /// No try and no time ends such a wait. The reason says what stands in the way.
+    #[test]
+    fn a_row_that_waits_for_what_the_user_has_to_repair_is_blocked_at_once() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut database =
+            DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
+        let path = PathBuf::from("/tmp/vapor-root/app/.git/index");
+        let upload = PendingIntentKind::Upload;
+        let queued = database.enqueue_intent(&path, upload, timestamp_ms(0));
+        let id = queued.expect("enqueue").id;
+        let waits = constants::engine::REPOSITORY_ORDER_WAIT_REASON.to_string();
+        let blocked = BLOCKED_BY_THEIR_REASON.map(|prefix| format!("{prefix}app/.git/x"));
+        for (reason, depth) in std::iter::once((waits, 0)).chain(blocked.map(|text| (text, 1))) {
+            let leased = (database.lease_next_ready(timestamp_ms(0))).expect("lease");
+            assert_eq!(leased.expect("due").id, id);
+            (database.requeue_leased(id, timestamp_ms(0), Some(&reason))).expect("requeue");
+            assert_eq!(
+                database.blocked_depth().expect("blocked"),
+                depth,
+                "{reason}"
+            );
+            let list = database.files_that_cannot_sync(5).expect("list");
+            assert!(list.files.iter().all(|file| file.reason == reason));
+        }
+    }
+
     #[test]
     fn a_row_whose_wait_ends_by_itself_is_not_blocked() {
         for reason in [
@@ -12998,6 +13209,7 @@ mod tests {
             constants::engine::RENAME_HALF_SCAN_WAIT_REASON,
             constants::engine::SPELLING_WAIT_REASON,
             constants::engine::DOWNLOAD_FOLDER_WAIT_REASON,
+            constants::engine::REPOSITORY_ORDER_WAIT_REASON,
         ] {
             let temp_dir = TempDir::new().expect("temp dir");
             let mut database =

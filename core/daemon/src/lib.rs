@@ -71,6 +71,7 @@ pub mod reconcile_walk;
 pub(crate) mod remote_ids;
 pub(crate) mod remote_move;
 pub mod remote_sync;
+mod repository_order;
 pub mod resource_budget;
 pub mod retry;
 pub mod root_identity;
