@@ -38527,6 +38527,59 @@ mod tests {
         );
     }
 
+    /// Somebody removes a project in the cloud whose branches are all packed, while Vapor is off
+    /// here. Nothing of it stays on this device, and nothing comes back there.
+    #[test]
+    fn a_project_with_an_empty_refs_folder_that_left_the_cloud_leaves_here_too() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.converge(10);
+        let git = fixture.watch_root.join("app/.git");
+        for folder in ["refs/heads", "objects/pack"] {
+            std::fs::create_dir_all(git.join(folder)).expect("folder");
+        }
+        for (name, content) in [
+            ("app/.git/HEAD", "ref: refs/heads/main"),
+            ("app/.git/config", "[core]"),
+            ("app/.git/packed-refs", "main"),
+            ("app/.git/objects/pack/pack-1.pack", "a pack"),
+            ("app/readme", "text"),
+        ] {
+            fixture.write_local(name, content.as_bytes());
+        }
+        let there = fixture.cloud_root.join("app");
+        assert!(fixture.tick_until(1_000, |_| there.join(".git/HEAD").is_file()));
+        (0..60).for_each(|_| drop(fixture.tick(1_000)));
+        assert!(there.join(".git/refs").is_dir(), "git needs it there");
+
+        std::fs::remove_dir_all(&there).expect("somebody removes it");
+        let mut fixture = fixture.restarted(|provider| Box::new(provider));
+        let now = timestamp_ms(fixture.now_ms);
+        fixture
+            .runtime
+            .schedule_startup_reconcile(now)
+            .expect("a scan");
+        (0..300).for_each(|_| drop(fixture.tick(1_000)));
+        assert!(!there.exists(), "it came back in the cloud");
+        let here = fixture.watch_root.join("app");
+        assert!(
+            !here.exists(),
+            "a rest stays here: {:?}",
+            files_and_folders_in(&here)
+        );
+    }
+
+    fn files_and_folders_in(folder: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                found.extend(files_and_folders_in(&path));
+            }
+            found.push(path);
+        }
+        found
+    }
+
     /// Whether a scan of everything is asked for, waits, or runs that can find changes that
     /// nobody reported.
     fn looks_for_unknown_changes(fixture: &BidirectionalFixture) -> bool {

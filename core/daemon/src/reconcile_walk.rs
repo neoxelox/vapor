@@ -3462,6 +3462,7 @@ impl ReconcileWalker {
             folders_on_both_sides.extend(on_both.map(|(name, _)| name.clone()));
         }
         let mut sizes = QueuedSizes::default();
+        let has_a_head_in_the_cloud = (pairs.get("HEAD")).is_some_and(|pair| pair.remote.is_some());
         for (name, pair) in pairs {
             sizes.next_pair(&batch, &pair);
             if skipped_aliases.contains(&name) {
@@ -3769,8 +3770,29 @@ impl ReconcileWalker {
                 },
                 (Some(local), None) => match sync_mode {
                     SyncMode::TwoWay | SyncMode::PushOnly => {
+                        // Only a removal says who made a worktree outside of the sync folder.
+                        let asker = crate::git_at_work::Asker {
+                            state_db,
+                            own_op_ids: "",
+                        };
+                        let root = Some(self.scope_root.as_path());
+                        use crate::repository_removals::{
+                            LeftTheCloud, is_a_folder_that_git_needs, what_becomes_of,
+                        };
                         if local.is_dir {
+                            // With no `HEAD` there, its upload brings the folders along, or
+                            // somebody removed the project.
+                            if has_a_head_in_the_cloud && is_a_folder_that_git_needs(&local_path) {
+                                batch.push((local_path, PendingIntentKind::Upload, now));
+                            }
                             list_later(&mut self.pending_dirs, local.path);
+                        } else if sync_mode == SyncMode::TwoWay
+                            && !self.merge_without_deletions
+                            && crate::repository_order::is_an_object(&local_path)
+                            && deleted_in_cloud_while_away(state_db, &local_path, &local)?
+                            && what_becomes_of(asker, root, &local_path)? == LeftTheCloud::Stays
+                        {
+                            // Another device threw this object of git away.
                         } else if sync_mode == SyncMode::TwoWay
                             && !self.merge_without_deletions
                             && deleted_in_cloud_while_away(state_db, &local_path, &local)?
@@ -3798,7 +3820,13 @@ impl ReconcileWalker {
                             && state_db
                                 .sync_index(&local_path)?
                                 .is_some_and(|row| row.updated_at >= listed_at);
-                        if !newer_than_the_listing {
+                        let is_needed = has_a_head_in_the_cloud
+                            && local.is_dir
+                            && crate::repository_removals::is_a_folder_that_git_needs(&local_path);
+                        if is_needed {
+                            // git needs it also when it is empty, and what is in it is compared.
+                            list_later(&mut self.pending_dirs, local.path);
+                        } else if !newer_than_the_listing {
                             // Strict mirror: local-only content does not
                             // exist at the source of truth: remove it,
                             // recursively for directories.
@@ -4793,6 +4821,36 @@ mod tests {
         assert!(!folder.join("one.lock").exists());
         assert!(folder.join("two.lock").exists() && folder.join("three.lock").exists());
         assert!(beside.exists());
+    }
+
+    /// git packed all branches, so `refs` is empty. A copy that lacks it gets it, and a mirror
+    /// that has it keeps it. A project that somebody removed in the cloud gets none.
+    #[test]
+    fn an_empty_folder_that_git_needs_follows_its_head() {
+        for (mode, has_a_head_there, wanted) in [
+            (SyncMode::TwoWay, true, Some(PendingIntentKind::Upload)),
+            (SyncMode::TwoWay, false, None),
+            (SyncMode::PullOnly, true, None),
+        ] {
+            let mut fx = Fixture::new();
+            for root in [&fx.local_root, &fx.cloud_root] {
+                std::fs::create_dir_all(root.join("app/.git/objects/pack")).expect("folder");
+                std::fs::write(root.join("app/.git/config"), "[core]").expect("write");
+                if *root == fx.local_root || has_a_head_there {
+                    std::fs::write(root.join("app/.git/HEAD"), "ref: x").expect("write");
+                }
+            }
+            let refs = fx.local_root.join("app/.git/refs");
+            std::fs::create_dir_all(&refs).expect("folder");
+            fx.run_walk(mode);
+            let queued = fx.queued_kinds();
+            let found = queued.iter().find(|(path, _)| *path == refs);
+            assert_eq!(
+                found.map(|(_, kind)| *kind),
+                wanted,
+                "{mode:?}, {has_a_head_there}"
+            );
+        }
     }
 
     /// A stop between the landing of a new version and its row. The old version of a file

@@ -1302,7 +1302,7 @@ pub fn resolve_event_path_within_watch_root(watch_root: &Path, candidate: &Path)
     path_resolves_within_watch_root(watch_root, candidate)
 }
 
-fn normalize_absolute_path(path: PathBuf) -> Option<PathBuf> {
+pub(crate) fn normalize_absolute_path(path: PathBuf) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
     }

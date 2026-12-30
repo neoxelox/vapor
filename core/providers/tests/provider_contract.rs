@@ -412,6 +412,42 @@ fn contract_a_download_makes_no_folder_on_this_device() {
     }
 }
 
+/// git needs `refs/` in a repository also when it has no file.
+#[test]
+fn contract_a_folder_with_no_file_is_made_and_a_second_time_is_no_error() {
+    for subject in providers_under_test() {
+        let name = subject.name;
+        let scratch = tempfile::TempDir::new().expect("scratch");
+        let provider = subject.provider.as_ref();
+        let refs = RemotePath::new("app/.git/refs").expect("path");
+        for time in ["first", "second"] {
+            let made = provider.make_folder(&refs);
+            made.unwrap_or_else(|error| panic!("{name}: the {time} time: {error}"));
+        }
+        // An object store has no folders, and nothing to make.
+        if !name.starts_with("filesystem") {
+            continue;
+        }
+        let found = provider.stat(&refs).expect("a look").expect("the folder");
+        assert_eq!(found.kind, RemoteEntryKind::Directory, "{name}");
+        upload(
+            provider,
+            scratch.path(),
+            "notes",
+            b"a file",
+            RemotePrecondition::Absent,
+        )
+        .expect("upload");
+        for taken in ["notes", "notes/below"] {
+            let path = RemotePath::new(taken).expect("path");
+            assert!(provider.make_folder(&path).is_err(), "{name}: {taken}");
+        }
+        let notes = RemotePath::new("notes").expect("path");
+        let found = provider.stat(&notes).expect("a look").expect("the file");
+        assert_eq!(found.kind, RemoteEntryKind::File, "{name}: the file stays");
+    }
+}
+
 #[test]
 fn contract_delete_removes_only_the_object_that_was_seen() {
     // The engine reads an object, decides, and deletes later. A

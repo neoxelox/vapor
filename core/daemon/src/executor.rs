@@ -1090,6 +1090,8 @@ enum HeldDownload {
 /// Planner continuation state carried across a remote probe: which
 /// decision tree resumes when the probe result arrives.
 enum PendingPlan {
+    /// The worker makes a folder that git needs also with no file in it.
+    FolderForGit,
     /// Two-way upload guard: waiting on the remote stat (+ conditional
     /// hash) to pick the write precondition.
     Upload {
@@ -3153,6 +3155,16 @@ impl StagedExecutor {
                     {
                         continue_plan_download(env, state_db, &intent, plan, &probe, now)
                     }
+                    PendingPlan::FolderForGit => match probe.stat {
+                        Some(Err(error)) => {
+                            app.release_work(permit);
+                            self.resolve_provider_failure(
+                                app, state_db, &intent, error, now, report,
+                            )?;
+                            return Ok(None);
+                        }
+                        _ => PlanOutcome::Noop("git has its folder in the cloud"),
+                    },
                     PendingPlan::Upload { plan, index } => {
                         continue_plan_upload(env, state_db, plan, index, &probe, now)
                     }
@@ -6147,6 +6159,7 @@ impl StagedExecutor {
                 cloud_root_identity_of: None,
                 folder_if_absent: None,
                 own_object,
+                makes_the_folder: false,
             }),
         );
         ActiveExecution {
@@ -9477,6 +9490,39 @@ fn plan_intent(
                 return PlanOutcome::Noop("local file is stored under another spelling now");
             }
             match fs::symlink_metadata(&intent.path) {
+                Ok(metadata)
+                    if metadata.is_dir()
+                        && crate::repository_removals::is_a_folder_that_git_needs(&intent.path)
+                        // Somebody removed the project in the cloud.
+                        && !crate::repository_removals::leaves(
+                            state_db,
+                            &intent.path.with_file_name("HEAD"),
+                        )
+                        .unwrap_or(true)
+                        // A file in it brought the folder along.
+                        && !state_db
+                            .sync_index_has_unhidden_rows_under(&intent.path)
+                            .unwrap_or(true) =>
+                {
+                    PlanOutcome::Probe {
+                        request: Box::new(ProbeRequest {
+                            remote_path,
+                            want_stat: true,
+                            hidden: HiddenObject::Unasked,
+                            known: None,
+                            hash: ProbeHash::Never,
+                            subtree: None,
+                            stat_also: None,
+                            local_hashes_if_absent: None,
+                            local_hashes_if_a_file: None,
+                            cloud_root_identity_of: None,
+                            folder_if_absent: None,
+                            own_object: None,
+                            makes_the_folder: true,
+                        }),
+                        pending: Box::new(PendingPlan::FolderForGit),
+                    }
+                }
                 Ok(metadata) if metadata.is_dir() => {
                     PlanOutcome::Noop("directories materialize through their children")
                 }
@@ -9624,6 +9670,7 @@ fn plan_intent(
                     cloud_root_identity_of: None,
                     folder_if_absent: None,
                     own_object: None,
+                    makes_the_folder: false,
                 }),
                 pending: Box::new(PendingPlan::Download { plan }),
             }
@@ -9638,6 +9685,35 @@ fn plan_intent(
                 return PlanOutcome::Noop(
                     "this device stores the entry under another spelling; nothing to remove",
                 );
+            }
+            if env.sync_mode == vapor_shared::SyncMode::TwoWay && !intent.approved {
+                use crate::repository_removals::LeftTheCloud;
+                let own_op_ids = own_op_id_prefix(env.device_id, env.profile_id);
+                let asker = crate::git_at_work::Asker {
+                    state_db,
+                    own_op_ids: &own_op_ids,
+                };
+                let root = env.local_root;
+                match crate::repository_removals::what_becomes_of(asker, root, &intent.path) {
+                    Ok(LeftTheCloud::Goes) => {}
+                    Ok(LeftTheCloud::Stays) => {
+                        return PlanOutcome::Noop("git on this device can need it");
+                    }
+                    Ok(LeftTheCloud::Waits) => {
+                        return PlanOutcome::Hold {
+                            delay: Duration::from_secs(
+                                constants::engine::CLOUD_REMOVAL_SETTLE_SECONDS,
+                            ),
+                            reason: constants::engine::CLOUD_REMOVAL_WAIT_REASON,
+                        };
+                    }
+                    Err(error) => {
+                        return PlanOutcome::Fail {
+                            failure: RetryFailureKind::Transient,
+                            message: format!("cannot read the queue of a repository: {error}"),
+                        };
+                    }
+                }
             }
             // Such a removal asks the cloud nothing. The last step before the
             // removal looks at the question again.
@@ -9735,6 +9811,7 @@ fn plan_intent(
                         cloud_root_identity_of: env.cloud_root.map(str::to_owned),
                         folder_if_absent: None,
                         own_object: None,
+                        makes_the_folder: false,
                     }),
                     pending: Box::new(PendingPlan::ApplyRemoteDelete),
                 };
@@ -9761,6 +9838,7 @@ fn plan_intent(
                     cloud_root_identity_of: env.cloud_root.map(str::to_owned),
                     folder_if_absent: None,
                     own_object: None,
+                    makes_the_folder: false,
                 }),
                 pending: Box::new(PendingPlan::MirrorRemoteDelete),
             }
@@ -10023,6 +10101,7 @@ fn plan_delete(
             cloud_root_identity_of: None,
             folder_if_absent: None,
             own_object: None,
+            makes_the_folder: false,
         }),
         pending: Box::new(PendingPlan::Delete {
             plan,
@@ -11295,6 +11374,7 @@ fn plan_upload(
         cloud_root_identity_of: None,
         folder_if_absent: None,
         own_object: None,
+        makes_the_folder: false,
     });
     let pending = if mirror {
         PendingPlan::MirrorUpload { plan, index }
@@ -11486,6 +11566,11 @@ fn continue_plan_upload(
                 // is a new one.
                 match state_db.row_behind_a_cloud_removal(&plan.local_path) {
                     Ok(None) => {}
+                    // git here uses an old object again that left the cloud. It
+                    // stayed here, so its row is no sign of a removal.
+                    Ok(Some(_))
+                        if env.sync_mode == vapor_shared::SyncMode::TwoWay
+                            && crate::repository_order::is_an_object(&plan.local_path) => {}
                     Ok(Some(index)) => {
                         plan.last_synced_hash = Some(index.content_hash);
                         plan.remote_gone_since_sync = true;
@@ -12162,6 +12247,7 @@ fn wait_for_the_file_above(
                             cloud_root_identity_of: None,
                             folder_if_absent: None,
                             own_object: None,
+                            makes_the_folder: false,
                         }),
                         pending: Box::new(PendingPlan::UnderAFile { file }),
                     },
@@ -12524,6 +12610,7 @@ fn continue_plan_download(
                         cloud_root_identity_of: None,
                         folder_if_absent: None,
                         own_object: None,
+                        makes_the_folder: false,
                     }),
                     pending: Box::new(PendingPlan::DownloadOwnWriteCheck { plan, index }),
                 };
@@ -12562,6 +12649,7 @@ fn continue_plan_download(
                     cloud_root_identity_of: None,
                     folder_if_absent: None,
                     own_object: None,
+                    makes_the_folder: false,
                 }),
                 pending: Box::new(PendingPlan::DownloadUnchangedCheck { plan, index }),
             },
@@ -12605,6 +12693,7 @@ fn continue_plan_download(
                 cloud_root_identity_of: None,
                 folder_if_absent: None,
                 own_object: None,
+                makes_the_folder: false,
             }),
             pending: Box::new(PendingPlan::DownloadMoveCheck { plan, candidate }),
         };
@@ -12931,6 +13020,25 @@ fn keep_local_file_of_unchanged_remote(
     remote: &vapor_providers::RemoteEntry,
     now: SystemTime,
 ) -> PlanOutcome {
+    let is_gone_here = plan
+        .local_path
+        .symlink_metadata()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    if is_gone_here && crate::repository_order::is_an_object(&plan.local_path) {
+        // git threw it away here, and the row stayed. Somebody made the same object again
+        // since, so it comes down as one that was never here.
+        let again = [(plan.local_path.clone(), PendingIntentKind::Download, now)];
+        let queued = state_db.remove_sync_index(&plan.local_path).and_then(|_| {
+            state_db.enqueue_intents_coalesced(&again, crate::safeguards::IntentSource::Fresh)
+        });
+        return match queued {
+            Ok(_) => PlanOutcome::Noop("the cloud has an object again that git removed here"),
+            Err(error) => PlanOutcome::Fail {
+                failure: RetryFailureKind::Transient,
+                message: format!("cannot queue an object that is there again: {error}"),
+            },
+        };
+    }
     match record_unchanged_remote(
         state_db,
         &plan.local_path,
@@ -13943,10 +14051,28 @@ pub(crate) fn ask_about_folder_that_lost(
     if sync_mode != vapor_shared::SyncMode::TwoWay {
         return;
     }
-    let (Some(folder), Some(root)) = (gone.parent(), local_root) else {
+    for folder in crate::repository_removals::empty_folders_without_their_head(gone) {
+        ask_about_a_folder(state_db, local_root, filter, &folder, now);
+    }
+    if let Some(folder) = gone.parent() {
+        ask_about_a_folder(state_db, local_root, filter, folder, now);
+    }
+}
+
+fn ask_about_a_folder(
+    state_db: &mut DurableStateDb,
+    local_root: Option<&Path>,
+    filter: Option<&crate::fs_events::SharedEventPathFilter>,
+    folder: &Path,
+    now: SystemTime,
+) {
+    let Some(root) = local_root else {
         return;
     };
-    if folder == root || !folder.starts_with(root) {
+    if folder == root
+        || !folder.starts_with(root)
+        || crate::repository_removals::is_a_folder_that_git_needs(folder)
+    {
         return;
     }
     // One file is left, and no path stood for its object at the last look. It can have the name of
@@ -14969,6 +15095,8 @@ fn record_upload_index(
     last_op_id: &str,
     now: SystemTime,
 ) {
+    let folders = crate::repository_removals::folders_next_to(&plan.local_path)
+        .filter(|_| matches!(state_db.synced_row(&plan.local_path), Ok(None)));
     write_sync_index_entry(
         state_db,
         plan,
@@ -14979,6 +15107,19 @@ fn record_upload_index(
         last_op_id,
         now,
     );
+    // No file brings an empty one along, and nobody reports it.
+    let folders = folders.into_iter().flatten().filter(|at| at.is_dir());
+    let folders: Vec<_> = folders
+        .map(|at| (at, PendingIntentKind::Upload, now))
+        .collect();
+    let source = crate::safeguards::IntentSource::Fresh;
+    if let Err(error) = state_db.enqueue_intents_coalesced(&folders, source) {
+        // The next scan finds a folder that is missing next to the `HEAD`.
+        crate::logging::warning(
+            "Could not queue the folders of a git repository",
+            &[("error", error.to_string())],
+        );
+    }
 }
 
 /// Adds the row of a file whose upload or move landed at an earlier try
@@ -17705,6 +17846,13 @@ fn apply_downloaded_payload(
     rename(staging, &plan.local_path)?;
     #[cfg(test)]
     hooks::run(&hooks::AFTER_THE_LANDING);
+    for folder in (crate::repository_removals::folders_next_to(&plan.local_path))
+        .into_iter()
+        .flatten()
+    {
+        // One that is there is the usual case. git says what it lacks.
+        let _ = fs::create_dir(folder);
+    }
     // Tag after the rename: the side-file fallback must name the final
     // path, and the echo cache carries hash + size for the window
     // between rename and tag landing. A payload that came down
@@ -19051,6 +19199,11 @@ mod tests {
 
         /// Drives the executor until the given intent completes or the
         /// tick budget runs out. Returns the accumulated report.
+        fn enqueue_intent_now(&mut self, path: &Path, kind: PendingIntentKind) {
+            let queued = self.state_db.enqueue_intent(path, kind, self.now);
+            queued.expect("enqueue");
+        }
+
         fn run_to_quiescence(&mut self, max_ticks: usize) -> StagedExecutorReport {
             self.run_to_quiescence_at(fixture_now(), max_ticks)
         }
@@ -44299,6 +44452,8 @@ mod tests {
         let mut bodies: Vec<_> = names_in(folder)
             .into_iter()
             .filter(|name| !vapor_providers::filesystem::is_internal_file_name(name))
+            // Only a file has a body, and a folder that git needs has none.
+            .filter(|name| !folder.join(name).is_dir())
             .map(|name| {
                 let body = std::fs::read(folder.join(name)).expect("a file of the user");
                 String::from_utf8(body).expect("text")
@@ -44356,6 +44511,66 @@ mod tests {
                 queued_kinds(&fixture).contains(&(PendingIntentKind::Upload, copies[0].clone())),
                 "{case}: the copy goes up"
             );
+        }
+    }
+
+    /// The cloud can refuse the folder that git needs. The try waits, and the place in the
+    /// planner is free again: with a few places lost nothing would sync any more.
+    #[test]
+    fn a_folder_for_git_that_the_cloud_refuses_keeps_no_place_in_the_planner() {
+        let mut fixture = Fixture::new();
+        let git_folder = fixture.local_root.join("app/.git");
+        std::fs::create_dir_all(git_folder.join("refs")).expect("folder");
+        std::fs::write(git_folder.join("HEAD"), b"ref: refs/heads/main").expect("write");
+        std::fs::write(fixture.cloud_root.join("app"), b"a file has the name").expect("cloud");
+        let free = |fixture: &Fixture| fixture.app.workgate_snapshot().available_planner_workers();
+        let before = free(&fixture);
+        for _ in 0..2 * before {
+            let refs = git_folder.join("refs");
+            let intent = fixture.enqueue_and_lease(&refs, PendingIntentKind::Upload);
+            start(&mut fixture, intent);
+            let report = fixture.run_to_quiescence(4);
+            assert_eq!(report.completed, 0, "a file is in the way");
+            assert_eq!(free(&fixture), before);
+            let (at, now) = (fixture.now, fixture.now + Duration::from_secs(60));
+            assert!(now > at);
+            fixture.now = now;
+        }
+    }
+
+    /// `git gc` threw an object away here, and its row stayed. Another device makes the same
+    /// object again. It comes down, and the row does not say that it was removed here.
+    #[test]
+    fn an_object_that_somebody_makes_again_comes_down_again() {
+        for (name, comes) in [("app/.git/objects/ab/cdef", true), ("app/a.txt", false)] {
+            let mut fixture = Fixture::new();
+            let local = fixture.local_root.join(name);
+            seed_a_file_and_its_object(&mut fixture, &local, b"an object", 60);
+            std::fs::remove_file(&local).expect("it goes here");
+            let object = fixture.cloud_root.join(name);
+            std::fs::remove_file(&object).expect("it went there too");
+            std::fs::write(&object, b"an object").expect("and is there again");
+
+            fixture.enqueue_intent_now(&local, PendingIntentKind::Download);
+            for _ in 0..6 {
+                while let Some(leased) = (fixture.state_db)
+                    .lease_next_ready(fixture.now + Duration::from_secs(1))
+                    .expect("lease")
+                {
+                    if leased.kind == PendingIntentKind::ReconcileSubtree {
+                        fixture
+                            .state_db
+                            .complete_leased(leased.id)
+                            .expect("no scan here");
+                        continue;
+                    }
+                    start(&mut fixture, leased);
+                    fixture.run_to_quiescence(8);
+                }
+                fixture.now += Duration::from_secs(5);
+            }
+            assert_eq!(local.is_file(), comes, "{name}");
+            assert!(object.is_file(), "{name}");
         }
     }
 

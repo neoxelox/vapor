@@ -20,7 +20,7 @@ reasons in engine terms, are in
 | What | What you see on the other device | Why |
 |---|---|---|
 | Symbolic links | The link is missing. In a JavaScript project whose `node_modules` you chose to sync, `node_modules/.bin` is empty, so `npm run` fails there until you run an install on that device. | A link can point outside the synced folder, and following it would pull files in that you never chose. A cloud provider has nothing that stands for a link. |
-| Empty folders | The folder is missing until it holds a file. A repository made with `git init` is "not a git repository" on the other device until its first commit, because `.git/objects` and `.git/refs` are empty until then. | A folder is made on the other side by the first file inside it. Vapor has no object for a folder of its own, which keeps conflicts and deletions about content only. |
+| Empty folders | The folder is missing until it holds a file. The two that git needs in a `.git`, `objects` and `refs`, sync also when they are empty. | A folder is made on the other side by the first file inside it. Vapor has no object for a folder of its own, which keeps conflicts and deletions about content only. |
 | The holes of a sparse file | The file arrives with every byte written out. A sparse file of 64 MiB that takes 16 KiB on one device takes 64 MiB on the other. | A hole reads as zeros, and the zeros are what is transferred. |
 | Hard links | Two names of one file arrive as two files. | The link is a property of one disk. |
 | Pipes, sockets, and devices | Nothing. | They have no content to transfer. |
@@ -45,8 +45,6 @@ reasons in engine terms, are in
   folder where it is now, give it a profile of its own. In a one-way
   mode there is no question: `pull-only` puts the cloud folder in place
   of the link, and `push-only` removes the cloud folder.
-- Do not use a synced folder as the only copy of a git repository that
-  has no commit yet.
 - Keep a file that must stay sparse (a disk image) outside the synced
   folder, or add an ignore rule for it.
 - On a Mac, the deletion of a file that had two names can reach your

@@ -2611,6 +2611,23 @@ impl Provider for FilesystemProvider {
         )
     }
 
+    fn make_folder(&self, path: &RemotePath) -> Result<(), ProviderError> {
+        self.of_the_taken_root(
+            |taken| -> Result<(), ProviderError> {
+                let (resolved, root) = self.resolve_with_root(path)?;
+                if let Some(taken) = Self::taken_name(&root, &resolved, path) {
+                    return Err(ProviderError::name_taken(taken, path));
+                }
+                let made = (taken.at(&root).open())
+                    .and_then(|open| make_folders_below(&open, None, &resolved));
+                made.map_err(|error| {
+                    ProviderError::transient(format!("cannot make the folder {path}: {error}"))
+                })
+            },
+            |_| false,
+        )
+    }
+
     fn content_hash(&self, path: &RemotePath) -> Result<String, ProviderError> {
         self.of_the_taken_root(
             |taken| -> Result<String, ProviderError> {

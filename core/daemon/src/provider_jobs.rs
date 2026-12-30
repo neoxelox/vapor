@@ -539,6 +539,8 @@ pub(crate) struct ProbeRequest {
     /// For an upload of a file with a row: whether the object of the row is still there,
     /// asked only when another one is at the path and looks like it.
     pub own_object: Option<OwnObject>,
+    /// Makes the folder at the path before the stat.
+    pub makes_the_folder: bool,
 }
 
 /// The object that the row of a file names. Another one at the path of the file looks like
@@ -2215,6 +2217,9 @@ fn run_probe(
     let mut is_shadowed = false;
     let mut moved_to = None;
     let mut stat = request.want_stat.then(|| {
+        if request.makes_the_folder {
+            context.provider.make_folder(&request.remote_path)?;
+        }
         if request.hidden == HiddenObject::Unasked {
             return context.provider.stat(&request.remote_path);
         }
@@ -4579,6 +4584,7 @@ mod tests {
                 cloud_root_identity_of: None,
                 folder_if_absent: None,
                 own_object: None,
+                makes_the_folder: false,
             }),
         );
         let completed = pool.harvest();
@@ -4607,6 +4613,7 @@ mod tests {
                 cloud_root_identity_of: None,
                 folder_if_absent: None,
                 own_object: None,
+                makes_the_folder: false,
             };
             pool.dispatch(3, context(provider), ProviderJobKind::Probe(request));
             let completed = pool.harvest();
