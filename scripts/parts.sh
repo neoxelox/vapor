@@ -113,6 +113,9 @@ vapor_parts_of() {
   esac
   case "$file" in
     .github/workflows/soak.yml) echo "script soak" ;;
+    .github/workflows/search.yml) echo "script search" ;;
+    # How the random search counts the orders of a program.
+    core/daemon/src/runtime_drive_model_tests.rs) echo "script search" ;;
   esac
   case "$file" in
     # The test of this file searches them for one that reads a file of
@@ -142,7 +145,7 @@ vapor_parts_of() {
     scripts/release.sh) echo "script release"; known=true ;;
     scripts/rollback.sh) echo "script release"; echo "script rollback"; known=true ;;
     scripts/heavy.sh | scripts/dotenv.sh | scripts/notes.sh | scripts/proof.sh | scripts/scope.sh | \
-      scripts/soak.sh | scripts/titles.sh | scripts/try.sh)
+      scripts/search.sh | scripts/soak.sh | scripts/titles.sh | scripts/try.sh)
       name="${file##*/}"; echo "script ${name%.sh}"; known=true
       ;;
     scripts/changelog.sh) echo "script changelog"; echo "script version"; known=true ;;

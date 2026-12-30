@@ -56,6 +56,8 @@ vapor_work_of() {
     # a run that measures budgets gives that step another name.
     perf:macos) printf '%s\n' "Run performance gate" ;;
     fuzz:linux) printf '%s\n' "Run the fuzz targets" ;;
+    # This job is red when a machine of the search did not end.
+    search:linux) printf '%s\n' "Judge the search" ;;
     soak:macos | soak:linux) printf '%s\n' "Run the soak cells of this machine" ;;
     *) return 1 ;;
   esac

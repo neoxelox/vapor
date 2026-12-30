@@ -117,7 +117,10 @@ began = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3500))
 jobs = []
 for call, block in blocks(read("prove.yml")).items():
     workflow = re.search(r"^    uses: \./\.github/workflows/([\w-]+)\.yml$", block, re.M)[1]
-    for body in blocks(read(f"{workflow}.yml")).values():
+    for job, body in blocks(read(f"{workflow}.yml")).items():
+        # This one judges what all the other jobs of the search did.
+        if workflow == "search" and job != "verdict":
+            continue
         name = name_of(re.search(r"^    name: (.+)$", body, re.M)[1])
         legs = [{"os": system} for system in re.findall(r"^          - os: (\S+)$", body, re.M)] or [{}]
         parts = re.search(r"^        part: \[(.+)\]$", body, re.M)
@@ -329,6 +332,7 @@ the_list_is_the_one_of_the_workflows() {
       "test / daemon (windows-"*"|daemon|windows" | "test / others (windows-"*"|others|windows" | "test / test (windows-"*"|total|windows") ;;
       "perf / perf (macos-"*"|perf|macos" | "perf / fuzz|fuzz|linux") ;;
       "soak / soak (macos-"*"|soak|macos" | "soak / soak (ubuntu-"*"|soak|linux") ;;
+      "search / verdict|search|linux") ;;
       *) fail "$name is not a job of $workflow on $system" ;;
     esac
   done <<<"$listed"
@@ -353,17 +357,22 @@ read = lambda name: (folder / name).read_text(encoding="utf-8")
 prove = read("prove.yml")
 assert "\non:\n  workflow_call:\n  workflow_dispatch:\n\npermissions:\n  contents: read\n" in prove, "prove.yml has an input, or another start"
 assert "\n  actions: read\n" in prove[: prove.index("\njobs:\n")]
-calls = re.findall(r"^  ([\w-]+):\n    uses: \./\.github/workflows/([\w-]+)\.yml\n    with:\n((?:      .+\n)+)", prove, re.M)
+calls = re.findall(r"^  ([\w-]+):\n    uses: \./\.github/workflows/([\w-]+)\.yml\n(?:    with:\n((?:      .+\n)+))?", prove, re.M)
 assert [name for name, _, _ in calls] == re.findall(r"^  ([\w-]+):$", prove[prove.index("\njobs:\n") :], re.M), "a job of prove.yml has another form"
 want = {
     "lint": ["fresh: true"],
     "test": ["fresh: true"],
     "perf": ["fresh: true"],
     "soak": ["fresh: true"],
+    "search": [],
 }
 assert {name: [line.strip() for line in values.splitlines()] for name, _, values in calls} == want, "prove.yml gives another value to a workflow"
 for workflow in {workflow for _, workflow, _ in calls}:
     text = read(f"{workflow}.yml")
+    if workflow == "search":
+        assert "\non:\n  workflow_call:\n  workflow_dispatch:\n" in text, "a caller can make the search smaller"
+        assert "actions/cache" not in text, "search.yml has a cache"
+        continue
     called = text[text.index("  workflow_call:\n") :]
     assert called.startswith("  workflow_call:\n    inputs:\n      fresh:\n"), f"{workflow}.yml does not take `fresh`"
     asked = re.findall(r"        if: .*!inputs\.fresh.*\n        uses: actions/cache@", text)

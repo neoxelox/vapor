@@ -52,6 +52,7 @@ jobs_of_a_proof() {
   for ((n = 1; n <= 8; n++)); do
     echo "soak / soak (ubuntu-latest, short-$n)|soak|linux"
   done
+  echo "search / verdict|search|linux"
 }
 
 say() { echo "[proof] $1" >&2; }

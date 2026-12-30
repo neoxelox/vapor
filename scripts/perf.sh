@@ -194,6 +194,10 @@ for words, trace in [*red.items(), *known.items()]:
         for line in trace.split("\n")
         if re.match(r"  (LOST|TRASHED|SWAPPED|DIFFERENT|RESTLESS|NO END|FAILED|PANIC|UNKNOWN)", line)
     ]
+    # Each red run has a row, also with a fault that this list does not know yet. One
+    # with only the known faults of two equal files is no red run.
+    if words in red and not any(line.split()[0].rstrip(":") not in ("SWAPPED", "TRASHED") for line in wrong):
+        wrong.append("UNKNOWN: a fault with a name that scripts/perf.sh does not know")
     parts = words.split(":")
     for line in dict.fromkeys(wrong):
         kind = (*parts[:1], *parts[2:], re.match(r"[A-Z ]+", line)[0])

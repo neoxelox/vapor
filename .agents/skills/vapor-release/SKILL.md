@@ -94,9 +94,10 @@ form; the runbook wins on any disagreement.
 8. Every third-party action a workflow references is on the repository
    allowlist and SHA-pinned; add the pattern before the workflow
    references it, including actions nested in a composite action.
-9. The search for lost files ran on this `main`: `search.yml`, by hand,
-   with the numbers of `docs/operations/release-process.md` (step 1).
-   Somebody has read each red run. No script judges it.
+9. The large search for lost files ran on `main` since the last release,
+   also on an older commit: `search.yml`, by hand, with the numbers of
+   `docs/operations/release-process.md` (step 1). Somebody has read each
+   red run. `prove.yml` runs a shorter search with a verdict of its own.
 
 ## Version source of truth
 
@@ -153,7 +154,8 @@ The tag triggers `release.yml`: preflight (tag format, `VERSION` match,
 ancestry on `main`, the subject of the release commit, the changelog
 section, `./scripts/rollback.sh`: every published release still holds its
 installers, and `./scripts/proof.sh`: whether `prove.yml` tested this
-tree), then `prove.yml` with `lint`, `test`, `perf`, and `soak`. Later a
+tree), then `prove.yml` with `lint`, `test`, `perf`, `soak`, and
+`search`. Later a
 yes of `proof.sh` leaves them out. For now it is only written down
 (`COUNTS` in the file). Then one `package (<platform>)` job per shipping
 platform, each of which pauses for its environment's required reviewer

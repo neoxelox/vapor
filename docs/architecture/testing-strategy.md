@@ -413,11 +413,23 @@ random work on Google Drive).
 | `VAPOR_DRIVE_MODEL_STRICT` | Each file counts, also when its content is in another file or in the trash of this device |
 | `VAPOR_DRIVE_MODEL_LATE` | A file that is old until the next whole scan is red too |
 
-Tier 1 runs the same 8 seeds each time. New seeds are the work of `search.yml`, which
-somebody starts by hand, and a release needs one run of it
-(`docs/operations/release-process.md`). No script judges that run. It counts strictly,
-and some acts of a person look like a loss to the strict count, so about one seed in
-16 000 is red with no file lost. Somebody reads each red run.
+Tier 1 runs the same 8 seeds each time. New seeds are the work of `search.yml`. It
+counts strictly, and some acts of a person look like a loss to the strict count, so
+about 8 seeds in 100 000 are red with no new fault. The colour of one run says little
+for that reason.
+
+- **In each release** `prove.yml` runs about 300 000 new seeds, and
+  `./scripts/search.sh` judges them. Each red program runs 2 000 times more, here and on
+  the last published release. The job is red when a program is red more often here than
+  there, by more than chance, and also when far fewer programs are red than usual: a
+  test that sees nothing must not make a release green. A new fault in 1 of 100 000
+  programs makes it red in about 85 % of the releases, one in 1 of 500 000 in about
+  a third of them.
+- **Between two releases** somebody starts a large search on `main` by hand and reads
+  each red run (`docs/operations/release-process.md`).
+
+When the test learns to explain more acts of a person, fewer seeds are red. Count
+again then, and change `RED_IN_100_000` in `scripts/search.sh` in the same change.
 
 ### Property tests (Tier 1; every PR, bounded case count)
 
