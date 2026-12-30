@@ -82,6 +82,13 @@ pub fn scenarios() -> Vec<Scenario> {
             run: sign_in_refused,
         },
         Scenario {
+            id: "V200",
+            name: "drive-names-and-twins",
+            proves: "in Review, two files of one name in Google Drive are two cards with their dates and sizes, the second one says the name that Keep Both gives it, and that it goes to Trash once the first one is selected, and a click on the second one and on Keep This One leaves only that one on both sides; the menu window names their folder; several names are a list, and Keep the Newer of Each asks one more time with the number of files that go; names that are too long for this Mac say so, and Rename brings the files down",
+            guest: GuestKind::Drive,
+            run: names_and_twins,
+        },
+        Scenario {
             id: "V188",
             name: "drive-open-in-browser",
             proves: "a click on the Google Drive card of Home opens a page in the browser, and `vapor profiles link` gives the page of the folder that the profile syncs, by its id",
@@ -451,6 +458,131 @@ fn both_ways(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.settings_page(SettingsPage::Help)?;
     expect_link_speed(ctx)?;
     ctx.shot("help")
+}
+
+/// Whether the file at `path` in the local folder holds `text`.
+fn holds(ctx: &Ctx, path: &str, text: &str) -> bool {
+    ctx.guest.succeeds(&format!(
+        "test \"$(cat ~/{LOCAL_ROOT}/'{path}' 2>/dev/null)\" = '{text}'"
+    ))
+}
+
+fn names_and_twins(ctx: &mut Ctx) -> Result<(), Failure> {
+    use super::decisions::{
+        click, click_answer, open_decisions, part, wait_message, wait_questions,
+    };
+    use vapor_shared::constants::decision::{
+        KIND_FOLDER_NAMES, KIND_FOLDER_TWINS, OPTION_KEEP_NEWEST, OPTION_RENAME,
+    };
+
+    drive_profile(ctx, "V200")?;
+    let account = account(ctx)?;
+    let root = account.cloud_root("V200");
+    let folder = |name: &str| format!("{root}/{name}");
+    for name in ["Plans", "Invoices", "Letters"] {
+        account.make_folder(&folder(name))?;
+    }
+    for text in ["the first plan", "the second plan, which is longer"] {
+        account.make_file(&folder("Plans"), "Garden.txt", text.as_bytes())?;
+    }
+    for name in ["January.txt", "February.txt", "March.txt"] {
+        for text in ["older", "the newer one"] {
+            account.make_file(
+                &folder("Invoices"),
+                name,
+                format!("{name}: {text}").as_bytes(),
+            )?;
+        }
+    }
+    for count in 1..=3 {
+        let name = format!("{count} {}.txt", "a very long letter ".repeat(16));
+        account.make_file(&folder("Letters"), &name, name.as_bytes())?;
+    }
+    ctx.vapor_ok("reconcile")?;
+    let twins = wait_questions(ctx, DEFAULT, KIND_FOLDER_TWINS, 2)?;
+    let about = |folder: &str| {
+        let is_it = |question: &&Value| {
+            question["path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with(folder))
+        };
+        let found = twins.iter().find(is_it).cloned();
+        found.ok_or_else(|| Failure::new(format!("no question is about {folder}: {twins:?}")))
+    };
+    let (plans, invoices) = (about("/Plans")?, about("/Invoices")?);
+
+    open_decisions(ctx)?;
+    ctx.reveal(&format!("{}.keep-both", part("option", &invoices)))?;
+    ctx.shot("three-names-twice")?;
+    click_answer(ctx, &invoices, OPTION_KEEP_NEWEST)?;
+    let words = ctx
+        .copy
+        .of_drive()
+        .get("loss_twins_format")?
+        .replace("%lld", "3");
+    ctx.app().wait(
+        "id=question.text",
+        None,
+        READ_TIMEOUT,
+        "the second look to say how many files go",
+        |node| node.text().contains(&words),
+    )?;
+    ctx.shot("the-second-look")?;
+    ctx.app().click("id=decisions.confirm-answer", None)?;
+    wait_until(DRIVE_TIMEOUT, "the newer invoices on this Mac", || {
+        ["January.txt", "February.txt", "March.txt"]
+            .iter()
+            .all(|name| {
+                holds(
+                    ctx,
+                    &format!("Invoices/{name}"),
+                    &format!("{name}: the newer one"),
+                )
+            })
+    })?;
+
+    let letters = wait_questions(ctx, DEFAULT, KIND_FOLDER_NAMES, 1)?.remove(0);
+    ctx.reveal(&part("title", &letters))?;
+    ctx.shot("too-long-for-this-mac")?;
+    click_answer(ctx, &letters, OPTION_RENAME)?;
+    wait_until(DRIVE_TIMEOUT, "the letters on this Mac", || {
+        ctx.guest.succeeds(&format!(
+            "test \"$(ls ~/{LOCAL_ROOT}/Letters | wc -l | tr -d ' ')\" = 3"
+        ))
+    })?;
+
+    let what = text(ctx, "headline_question_twins_format", &["Plans"])?;
+    ctx.open_menu()?;
+    let needs_you = ctx.copy.get("headline_needs_you")?.to_string();
+    expect_state(ctx, &needs_you, &what, "the-menu-window")?;
+    ctx.close_menu()?;
+    let second = format!("{}.keep-2", part("option", &plans));
+    let copy = ctx.copy.of_drive();
+    let says = |ctx: &Ctx, key: &str| -> Result<(), Failure> {
+        let words = copy.get(key)?.replace("%@", "Garden (2).txt");
+        let what = format!("the second file to say \"{words}\"");
+        ctx.app()
+            .wait(&second, Some(MAIN_WINDOW), READ_TIMEOUT, &what, |node| {
+                node.text().ends_with(&words)
+            })
+            .map(drop)
+    };
+    ctx.reveal(&format!("{}.keep-both", part("option", &plans)))?;
+    says(ctx, "twin_new_name_format")?;
+    ctx.shot("two-files-of-one-name")?;
+    click(ctx, &format!("{}.keep-1", part("option", &plans)))?;
+    says(ctx, "twin_goes")?;
+    ctx.shot("the-first-one-selected")?;
+    click(ctx, &second)?;
+    ctx.reveal(&part("keep", &plans))?;
+    ctx.shot("the-second-one-selected")?;
+    click(ctx, &part("keep", &plans))?;
+    wait_message(ctx, "decisions_empty_title")?;
+    wait_until(DRIVE_TIMEOUT, "the second plan on this Mac", || {
+        holds(ctx, "Plans/Garden.txt", "the second plan, which is longer")
+    })?;
+    note_requests(ctx);
+    Ok(())
 }
 
 /// Waits until the page of the profile shows `expected` as the account. `what`

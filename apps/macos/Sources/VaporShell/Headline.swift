@@ -304,6 +304,10 @@ extension AppShellViewModel {
       localized("headline_question_type_format", name)
     case VaporConstants.Decision.unsyncableName:
       localized("headline_question_name_format", name)
+    case VaporConstants.Decision.folderNames:
+      localized("headline_question_names_format", name)
+    case VaporConstants.Decision.folderTwins:
+      localized("headline_question_twins_format", forKind: providerKind, name)
     case VaporConstants.Decision.cloudOnlyFiles:
       localized("headline_question_cloud_only_format", forKind: providerKind, name)
     case VaporConstants.Decision.oneWayMode: localized("headline_question_one_way")

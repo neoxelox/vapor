@@ -180,6 +180,8 @@ public enum AccessibilityID {
     public static func option(_ key: String, of number: Int64) -> String {
       "decisions.option.\(number).\(key)"
     }
+    /// How many names a question has that the card does not show.
+    public static func moreNames(_ number: Int64) -> String { "decisions.more-names.\(number)" }
     public static func reveal(_ number: Int64) -> String { "decisions.reveal.\(number)" }
     public static func answering(_ number: Int64) -> String { "decisions.answering.\(number)" }
   }

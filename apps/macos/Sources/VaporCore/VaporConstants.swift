@@ -405,6 +405,26 @@ public enum VaporConstants {
     /// other.
     public static let typeMismatch = "type-mismatch"
     public static let unsyncableName = "unsyncable-name"
+    /// Names in one folder that one of the two sides cannot hold.
+    public static let folderNames = "folder-names"
+    /// Names in one cloud folder that more than one object has.
+    public static let folderTwins = "folder-twins"
+    /// Its answer that keeps the newest file of each name. `keep-1` keeps the
+    /// first object of the one name that it lists, and so on.
+    public static let keepNewest = "keep-newest"
+    public static let keepOnePrefix = "keep-"
+    /// Why equal files of one name stay, in the evidence of `folder-twins`.
+    public static let whyOfSomebodyElse = "of-somebody-else"
+    public static let whyShared = "shared"
+    public static let whyRefused = "refused"
+    /// The answer of these three that leaves the names out of sync.
+    public static let skip = "skip"
+    /// The answer of `folder-names` and `unsyncable-name` that gives the names
+    /// new ones.
+    public static let rename = "rename"
+    /// Why the disk of this device refuses a name, in the evidence of
+    /// `folder-names`.
+    public static let whyDisk = "disk"
     /// A folder that the user removed here holds files in the cloud that
     /// never synced.
     public static let cloudOnlyFiles = "cloud-only-files"

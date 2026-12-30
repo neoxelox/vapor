@@ -56,6 +56,12 @@ impl TestAccount {
         self.run.make_folder(path)
     }
 
+    /// Makes a new file in the folder `path`, also when one has the name.
+    pub fn make_file(&self, path: &str, name: &str, bytes: &[u8]) -> Result<String, Failure> {
+        let folder = self.folder_id(path)?;
+        self.run.make_file(&folder, name, bytes)
+    }
+
     /// The id of the folder at `path`, from the top of the account. It goes
     /// into no text that a scenario writes.
     pub fn folder_id(&self, path: &str) -> Result<String, Failure> {
