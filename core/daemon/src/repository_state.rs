@@ -35,8 +35,8 @@ pub const PACKED_REFS: &str = "packed-refs";
 const REMOTES: &str = "refs/remotes/";
 const REFLOGS_OF_REMOTES: &str = "logs/refs/remotes/";
 const WORKTREES: &str = "worktrees/";
-const STASH: &str = "refs/stash";
-const REFLOG_OF_THE_STASH: &str = "logs/refs/stash";
+pub(crate) const STASH: &str = "refs/stash";
+pub(crate) const REFLOG_OF_THE_STASH: &str = "logs/refs/stash";
 
 /// Whether the file `name` of a git folder, written with `/`, belongs to its
 /// state. What a fetch wrote does not: the next one writes it again. Nor does a conflict copy
@@ -191,7 +191,7 @@ pub fn is_a_reflog(name: &str) -> bool {
 
 /// The name of a file inside of the folder of its linked worktree, which has an index and
 /// reflogs of its own, or `name` for a file of the project.
-fn in_its_folder(name: &str) -> &str {
+pub(crate) fn in_its_folder(name: &str) -> &str {
     worktree_of(name).map_or(name, |tree| &name[WORKTREES.len() + tree.len() + 1..])
 }
 
@@ -313,6 +313,21 @@ fn short(name: &str) -> String {
     short.unwrap_or(name).to_string()
 }
 
+/// A `HEAD` that is on no branch.
+fn short_of_a_head(head: &str) -> String {
+    let worktree = worktree_of(head).map(|name| format!("-{}", as_a_ref(name)));
+    format!("detached{}", worktree.unwrap_or_default())
+}
+
+/// The ref that keeps the commit of `name`, a ref or a `HEAD`, for `device`.
+pub(crate) fn name_that_keeps(device: &str, name: &str) -> String {
+    let short = match in_its_folder(name) {
+        "HEAD" => short_of_a_head(name),
+        _ => short(name),
+    };
+    format!("{REMOTES}{device}/{short}")
+}
+
 /// The refs that keep each commit of `one` that nothing in `after`, the refs of both from
 /// now on, names or leads to. `led_to(from, wanted)` says which of the wanted commits the
 /// others lead to. What cannot be read leads to nothing, so in doubt a commit gets a ref.
@@ -350,10 +365,7 @@ pub fn kept_after(
         .map(|(name, commit)| (short(name), commit));
     let stash = one.stash.iter().enumerate();
     let stash = stash.map(|(at, commit)| (format!("stash-{at}"), commit));
-    let heads = one.detached.iter().map(|(head, commit)| {
-        let worktree = worktree_of(head).map(|name| format!("-{}", as_a_ref(name)));
-        (format!("detached{}", worktree.unwrap_or_default()), commit)
-    });
+    let heads = (one.detached.iter()).map(|(head, commit)| (short_of_a_head(head), commit));
     let mut kept: Vec<(String, String)> = Vec::new();
     for (name, commit) in named.chain(stash).chain(heads) {
         let is_kept = kept.iter().any(|(_, own)| own == commit);

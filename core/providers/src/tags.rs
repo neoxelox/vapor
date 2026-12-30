@@ -94,6 +94,15 @@ impl OpIdTagStore {
         Self::op_id_in(&Self::side_file_path(path)).filter(|op_id| !op_id.is_empty())
     }
 
+    /// The tag that is in the file at `path` itself. A program that writes a new file in its place
+    /// makes one without it, and a side file would stay.
+    pub fn read_op_id_in_the_file(&self, path: &Path) -> Option<String> {
+        let tag = self
+            .caps
+            .read_tag(path, constants::provider::OP_ID_XATTR_NAME);
+        tag.ok().flatten().filter(|op_id| !op_id.is_empty())
+    }
+
     /// Removes both tag locations. Best-effort: absent tags are fine,
     /// real I/O failures on the side-file surface as errors.
     pub fn remove(&self, path: &Path) -> io::Result<()> {

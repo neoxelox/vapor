@@ -90,6 +90,8 @@ Three facts about git, tested the same day:
 | D16 | A file in the cloud that never synced, and that no device of Vapor sent, can be a copy of long ago. In doubt this device keeps its names, its `HEAD`, its index, and its open operation, with no question, and the commit of the cloud gets a ref. The cloud wins only when its commit has the one of this device in its history, and nothing is staged or open here. A ref whose commit is nowhere takes no name. An older reflog replaces none (coordinator, 2026-12-30). |
 | D17 | `1.0.0-alpha.3` has the decision of D14 to D16 only for an old copy that another program left in the cloud (D16). What another device of Vapor changed still goes file by file, as before. Random orders of git work found faults of the decision when somebody removes a project while another device sends a commit. The part for two devices, with the question of D5, comes in the next version (coordinator, 2026-12-30). |
 | D18 | For an old copy (D16) the files that a `git fetch` writes stay as they are on this device and go to the cloud: `refs/remotes/`, their reflogs, and `FETCH_HEAD`. A commit that only such a name of the old copy knew gets no new name, because the next fetch writes these names again. A ref that Vapor made under `refs/remotes/cloud/` is none of them. The lists and caches that git writes about the packs here (`info/refs`, `commit-graph`, and the like) get no conflict copy: the one of this device stays. `multi-pack-index` does not sync: it names the packs of one device, and git fails when one of them is not there (coordinator, 2026-12-30). |
+| D19 | The new lines of a reflog on this device go after the ones of the cloud. New are all lines when the file never synced here, as with a part that a rule of an older version hid. With a last sync new are the lines after it, and only when the file still begins with exactly the bytes that synced: then no line that somebody removed comes back. In each other case the file gets its copy, as before. The last line is the one of the commit that the ref has here, because git gives back the stash of the ref and then drops the last line. So the reflog waits for its ref and for `packed-refs`, and the stash gets a line when none names it (coordinator, 2026-12-30). |
+| D20 | D8 holds for each ref that goes file by file. Before the version of another device takes a ref, a detached `HEAD`, or `packed-refs`, each commit that only the version here names gets a ref under `refs/remotes/<device>/`. A name that only the list here has gets its own file. A stash gets its ref also when its reflog names it: a `git stash pop` between the two landings drops that line. A ref and `packed-refs` get no conflict copy then: git reads a copy in `refs/` as a ref and fails over its name. A ref of any device whose commit is nowhere takes no name, as in D16, and lands when the commit comes. When this device has its own version of that ref, its commit goes up under `refs/remotes/<device>/`, and the status names the ref as blocked. Nothing goes over the one in the cloud: its commit can still be on its way from the other device, and no look here can see that. The other files of the state keep their copies until the decision for two devices of D17 (coordinator, 2026-12-30). |
 
 ## Limits
 
@@ -99,6 +101,19 @@ Three facts about git, tested the same day:
   the lock of git and the write. For a ref Vapor holds the lock itself.
 - A commit that only a reflog names gets no name when the state of the other
   device wins.
+- With a `.git` that was hidden whole on two devices, the branch on the device
+  that updates second takes the commit of the first one, also when it was ahead.
+  Its own commit is under `refs/remotes/<device>/` then. The index and
+  `COMMIT_EDITMSG` get a conflict copy, with a question.
+- When the other device changes its list again before the joined one is up, the new
+  stash of this device is under `refs/remotes/<device>/stash` and not in the list,
+  and the joined list becomes a conflict copy.
+- When a device drops a stash and makes a new one before it syncs, and the list in
+  the cloud changed too, its list becomes a conflict copy. Each stash that only this
+  list names has a ref, `remotes/<device>/stash`, `stash-2`, and so on.
+- `git gc` on one device can throw a commit away that only the hidden reflog of the
+  other one names. After the join `git fsck` says "invalid reflog entry" there, and
+  `git gc` warns, until the line expires. Everything else works.
 - A `pre-commit` hook that runs for long leaves no sign that a commit is open. A
   branch that comes at that moment ends the commit with "cannot lock ref", and the
   next `git commit` works.
@@ -107,6 +122,6 @@ Three facts about git, tested the same day:
 
 Each fact that is repaired has a scenario of Tier E2E: S334 to S337 and S345 for
 the order and the wait for git, S341 to S343 for what git needs and for removals, and
-S327 for an old copy in the cloud. S338 to S340 are known gaps: they come with the
+S327 for an old copy in the cloud, S376 and S377 for D19 and D20. S338 to S340 are known gaps: they come with the
 state of two devices.
 The proof over a long time is TR-39.

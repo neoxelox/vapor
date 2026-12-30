@@ -258,7 +258,7 @@ impl Repository {
     /// Vapor is writing, or the temporary file of a daemon that was killed, which stays in
     /// the cloud for a day. And git keeps a list of commits, the commit graph, that can name
     /// one which it threw away.
-    fn faults(&self) -> Result<Vec<String>, Failure> {
+    pub fn faults(&self) -> Result<Vec<String>, Failure> {
         let (is_whole, said) = self.asked(&["fsck", "--full", "--strict", "--no-dangling"])?;
         let is_of_vapor = |line: &str| {
             line.split(['/', ' ', ':', '\'']).any(|name| {

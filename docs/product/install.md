@@ -125,11 +125,23 @@ so let Vapor run for some minutes after the update.
 - The branches, the history, the staged files, and the stash on this
   device stay as they are, also when the cloud has an older copy of the
   repository.
-- With Vapor on two devices, install the new version on both before you
-  work in one repository on both. Also after that, let one device sync
-  before you go on on the other one. When both changed the repository
-  before they synced, the `.git` can get a conflict copy, and git does not
-  understand that ([what syncs](what-syncs.md)).
+- With Vapor on two devices, the parts that a rule had hidden can differ.
+  After both are updated, `git stash list` has the stashes of both. A
+  branch that differs has the commit of the device that you updated first,
+  and the other commit is under `remotes/<device>/`: `git branch -r` shows
+  it, and `git merge` brings it back.
+- With a rule such as `*`, the second device can also get copies of other
+  files in the `.git`, with a question for each. git works with these
+  copies.
+  - For `index`, keep the file under its name. It fits the commit of the
+    branch. The other one would make your next commit take changes back.
+    What you had staged on that device is no longer staged, and the files
+    of the project stay as they are.
+  - For `config`, compare the two files before you answer, because each
+    can have other remotes.
+- Install the new version on both before you work in one repository on
+  both. Also after that, let one device sync before you go on on the other
+  one ([what syncs](what-syncs.md)).
 - A commit that only a branch, a tag, or the stash of an old copy names
   gets a name of its own, such as `cloud/main` or `cloud/stash-0`.
   `git branch -r` shows these names. One of them can be of a commit that

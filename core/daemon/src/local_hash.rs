@@ -33,7 +33,7 @@ fn file_state(path: &Path) -> Option<FileState> {
 
 /// The size and the version of a regular file that is in `local_root` with no
 /// link on the way to it, to compare with a row.
-fn version_in(local_root: Option<&Path>, path: &Path) -> Option<(u64, LocalVersion)> {
+pub(crate) fn version_in(local_root: Option<&Path>, path: &Path) -> Option<(u64, LocalVersion)> {
     let metadata = crate::executor::entry_here(local_root, path).ok()?;
     if !metadata.is_file() {
         return None;
@@ -78,6 +78,15 @@ impl LocalFileHash {
             .then_some(self.content_hash.as_str())
     }
 
+    /// The file is the version of `row`, so nobody has to read it.
+    pub fn of_a_row(row: &SyncIndexEntry, size_bytes: u64, version: LocalVersion) -> Option<Self> {
+        (row.is_the_version(size_bytes, Some(version))).then(|| Self {
+            size_bytes,
+            version,
+            content_hash: row.content_hash.clone(),
+        })
+    }
+
     /// Whether the file held `content` when it was read.
     pub fn was(&self, content: &str) -> bool {
         self.content_hash == content
@@ -104,7 +113,7 @@ fn hash_small_file(path: &Path, algorithm: HashAlgorithm) -> Option<LocalFileHas
 /// Reads one regular file of any size, a hash step at a time. `may_read` is
 /// asked before each step, and a read that has to stop begins again later.
 /// `None` when the file cannot be read or changed while it was read.
-fn hash_in_steps(
+pub(crate) fn hash_in_steps(
     path: &Path,
     algorithm: HashAlgorithm,
     may_read: &dyn Fn() -> bool,
@@ -259,6 +268,8 @@ pub(crate) struct DisplacedRead {
     pub is_packed_here: bool,
     /// The payload is a ref of git, and this commit of it is not here.
     pub lacks_its_commit: Option<String>,
+    /// The payload is a file of a git repository that both sides changed.
+    pub met: Option<Box<crate::repository_landing::Met>>,
 }
 
 /// The local file a download is about to displace.
@@ -270,6 +281,7 @@ pub(crate) struct DisplacedFileCheck {
     pub index: Option<SyncIndexEntry>,
     pub algorithm: HashAlgorithm,
     pub git_ref: Option<ComingRef>,
+    pub comes: Option<Box<crate::repository_landing::Comes>>,
 }
 
 /// A ref of git that comes down.
@@ -342,6 +354,18 @@ impl DisplacedFileCheck {
     pub fn is_packed_here(&self) -> bool {
         let has_no_file = self.local_path.symlink_metadata().is_err();
         has_no_file && (self.git_ref.as_ref()).is_some_and(ComingRef::is_packed_with_another)
+    }
+
+    /// Gives each commit a name that the file here is about to lose.
+    pub fn meets(
+        &self,
+        payload_hash: &str,
+        may_read: &dyn Fn() -> bool,
+    ) -> Result<Option<Box<crate::repository_landing::Met>>, HashingOnHold> {
+        let row = self.index.as_ref();
+        let met = (self.comes.as_ref())
+            .map(|comes| comes.meets((payload_hash, self.algorithm), row, may_read));
+        Ok(met.transpose()?.map(Box::new))
     }
 
     pub fn lacks_its_commit(&self) -> Option<String> {
@@ -586,6 +610,7 @@ mod tests {
             index: None,
             algorithm: HashAlgorithm::Sha256,
             git_ref: None,
+            comes: None,
         }
         .run(size, &|| true);
         assert!(matches!(displaced, Ok(None)));
@@ -648,6 +673,7 @@ mod tests {
             index,
             algorithm: HashAlgorithm::Sha256,
             git_ref: None,
+            comes: None,
         };
 
         let read = |check: DisplacedFileCheck, incoming| {
@@ -691,6 +717,7 @@ mod tests {
             index: Some(row),
             algorithm: HashAlgorithm::Sha256,
             git_ref: None,
+            comes: None,
         };
         let opened = check(row(version.modified_at, earlier));
         let steps = std::cell::Cell::new(0);
@@ -726,6 +753,7 @@ mod tests {
             index,
             algorithm: HashAlgorithm::Sha256,
             git_ref: None,
+            comes: None,
         };
 
         // Only the content can say, and nothing may be read.

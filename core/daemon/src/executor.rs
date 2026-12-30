@@ -2726,7 +2726,7 @@ impl StagedExecutor {
                     ProviderJobKind::ResumeTransfer {
                         session,
                         direction: TransferDirection::Download,
-                        displaced: displaced_file_check(env, state_db, &plan),
+                        displaced: displaced_file_check(env, state_db, &self.repositories, &plan)?,
                     },
                 );
                 Ok(Some(ActiveExecution {
@@ -4877,13 +4877,15 @@ impl StagedExecutor {
                     let sender = plan.remote_op_id.as_deref();
                     let is_unsaid =
                         nothing_vouches_for_it(env, state_db, &plan.local_path, sender)?;
-                    let lacks = read.lacks_its_commit.as_ref().filter(|_| is_unsaid);
+                    let waits = waits_for_a_commit(env, state_db, &plan.local_path, sender)?;
+                    let lacks = read.lacks_its_commit.as_ref().filter(|_| waits);
                     let is_new_here = !read.is_packed_here
                         && entry_here(env.local_root, &plan.local_path).is_err();
                     if let Some(commit) = lacks
                         && is_new_here
                     {
                         discard_staged_payload(env.local_root, &plan);
+                        let commit = (commit.as_str(), None);
                         self.waits_for_its_commit(state_db, &intent, commit, now, report)?;
                         return Ok(None);
                     }
@@ -4897,6 +4899,15 @@ impl StagedExecutor {
                     }
                     if let Some(commit) = lacks {
                         discard_staged_payload(env.local_root, &plan);
+                        let there = outcome.content_hash.as_str();
+                        let has_its_own =
+                            differs_from_both(env, state_db, &plan.local_path, there, &read)?;
+                        // The commit of this device goes up under another name meanwhile.
+                        if let Some(met) = &read.met {
+                            keep_the_refs(state_db, &plan.local_path, &met.kept, now)?;
+                        }
+                        let ours = has_its_own.then(|| shown_in_root(env, &plan.local_path));
+                        let commit = (commit.as_str(), ours);
                         self.waits_for_its_commit(state_db, &intent, commit, now, report)?;
                         return Ok(None);
                     }
@@ -4908,18 +4919,41 @@ impl StagedExecutor {
                         self.complete(state_db, &intent, report)?;
                         return Ok(None);
                     }
+                    let met = read.met.as_deref().cloned().unwrap_or_default();
+                    if let Some(message) = &met.failure {
+                        discard_staged_payload(env.local_root, &plan);
+                        let failure = RetryFailureKind::Transient;
+                        self.resolve_failure(
+                            app, state_db, &intent, failure, message, now, report,
+                        )?;
+                        return Ok(None);
+                    }
                     // git can have begun since the plan. For a ref its own lock
-                    // keeps it out until the new version is in place.
+                    // keeps it out until the new version is in place. git holds the one of
+                    // the ref also while it writes the reflog.
                     let git_works = git_works_at(env, state_db, &plan.local_path);
+                    let locked = crate::repositories::ref_of_the_reflog(&plan.local_path);
+                    let locked = locked.as_deref().unwrap_or(&plan.local_path);
                     let lock = match git_works {
                         true => Err(std::io::ErrorKind::AlreadyExists.into()),
-                        false => crate::git_at_work::RefLock::take(&plan.local_path),
+                        false => crate::git_at_work::RefLock::take(locked),
                     };
                     if let Err(error) = &lock
                         && error.kind() == std::io::ErrorKind::AlreadyExists
                     {
                         discard_staged_payload(env.local_root, &plan);
                         self.put_back_for_git(state_db, env, &intent, now, report)?;
+                        return Ok(None);
+                    }
+                    keep_the_refs(state_db, &plan.local_path, &met.kept, now)?;
+                    // Somebody moved the ref or its reflog since the worker read them.
+                    if !met.still_holds() {
+                        drop(lock);
+                        discard_staged_payload(env.local_root, &plan);
+                        let path = plan.local_path.display();
+                        let why = format!("git writes {path} each time its cloud version comes");
+                        wait_for_the_file_to_stay(state_db, &intent, &why, now)?;
+                        report.retried += 1;
                         return Ok(None);
                     }
                     let there = (outcome.content_hash.as_str(), plan.remote_op_id.as_deref());
@@ -4956,7 +4990,7 @@ impl StagedExecutor {
                             &intent,
                             &plan,
                             &outcome.content_hash,
-                            (displaced.as_ref(), changed_in_work),
+                            (displaced.as_ref(), changed_in_work, met.told.as_ref()),
                             now,
                         )
                     } else {
@@ -5027,6 +5061,15 @@ impl StagedExecutor {
                                 now,
                             )?;
                             report.retried += 1;
+                            Ok(None)
+                        }
+                        // It has lines that the cloud does not have.
+                        Ok(DownloadApply::Landed(landed)) if met.is_joined => {
+                            if landed.kept_both {
+                                report.conflict_paths.push(plan.local_path.clone());
+                            }
+                            the_cloud_has_the_older_version(state_db, &plan, &outcome, now)?;
+                            self.complete(state_db, &intent, report)?;
                             Ok(None)
                         }
                         Ok(DownloadApply::Landed(landed)) => {
@@ -6418,6 +6461,10 @@ impl StagedExecutor {
         };
         // A mirror removes also what no row is about.
         let compares = env.sync_mode == vapor_shared::SyncMode::TwoWay;
+        let rests_on = match compares {
+            true => what_a_joined_reflog_rests_on(state_db, intent)?,
+            false => Vec::new(),
+        };
         let held = self.repository_waits.hold(
             state_db,
             &env.changes_not_queued,
@@ -6440,6 +6487,8 @@ impl StagedExecutor {
                         && state_db.sync_index_knows_nothing_at_or_under(path)?
                         && state_db.upload_record(path)?.is_none())
                 },
+                rests_on: &rests_on,
+                is_no_part: &|other| self.repositories.holds_ours(other),
             },
             now,
         )?;
@@ -6704,7 +6753,7 @@ impl StagedExecutor {
                 local_root: env.local_root.map(Path::to_path_buf),
                 make_folder,
                 size: plan.remote_size,
-                displaced: displaced_file_check(env, state_db, &plan),
+                displaced: displaced_file_check(env, state_db, &self.repositories, &plan)?,
                 cloud_root_if_missing: (env.sync_mode == vapor_shared::SyncMode::PullOnly)
                     .then(|| env.cloud_root.map(str::to_owned))
                     .flatten(),
@@ -6787,6 +6836,13 @@ impl StagedExecutor {
         self.repository_waits.work_ended(intent);
         if intent.kind == PendingIntentKind::Download {
             self.repositories.came_down(&intent.path);
+            if self.repositories.holds_ours_no_more(&intent.path) && intent.path.is_file() {
+                let now = self.clock.now_system();
+                state_db.enqueue_intents_coalesced(
+                    &[(intent.path.clone(), PendingIntentKind::Upload, now)],
+                    crate::safeguards::IntentSource::Fresh,
+                )?;
+            }
         }
         self.the_older_version_is_settled(state_db, intent)?;
         report
@@ -6882,23 +6938,42 @@ impl StagedExecutor {
         &mut self,
         state_db: &mut DurableStateDb,
         intent: &DurableIntentRecord,
-        commit: &str,
+        (commit, ours): (&str, Option<String>),
         now: SystemTime,
         report: &mut StagedExecutorReport,
     ) -> Result<(), StateDbError> {
-        let waits =
-            (self.repositories).waits_for_its_commit(state_db, &intent.path, commit, now)?;
-        if let Some(until) = waits {
-            let reason = constants::engine::REPOSITORY_ORDER_WAIT_REASON;
-            state_db.requeue_leased(intent.id, until, Some(reason))?;
-            report.retried += 1;
-            return Ok(());
-        }
-        crate::logging::info(
-            "A ref of a git repository in the cloud names a commit that is not there; it stays in the cloud",
-            &[("path", intent.path.display().to_string())],
-        );
-        self.complete(state_db, intent, report)
+        use crate::repositories::WithNoCommit;
+        let path = &intent.path;
+        let has_its_own = (commit, ours.is_some());
+        let ends = (self.repositories).waits_for_its_commit(state_db, path, has_its_own, now)?;
+        let order = constants::engine::REPOSITORY_ORDER_WAIT_REASON;
+        let named = [
+            ("path", path.display().to_string()),
+            ("commit", commit.to_string()),
+        ];
+        let (until, reason) = match ends {
+            WithNoCommit::WaitsUntil(until) => (until, order.to_string()),
+            WithNoCommit::HoldsOurs { until, is_new } => {
+                if is_new {
+                    crate::logging::info(
+                        "A ref of a git repository in the cloud names a commit that is not there; the one of this device waits for it",
+                        &named,
+                    );
+                }
+                let blocked = constants::engine::REPOSITORY_BLOCKED_PREFIX;
+                (until, format!("{blocked}{}", ours.unwrap_or_default()))
+            }
+            WithNoCommit::Stays => {
+                crate::logging::info(
+                    "A ref of a git repository in the cloud names a commit that is not there; it stays in the cloud",
+                    &named,
+                );
+                return self.complete(state_db, intent, report);
+            }
+        };
+        state_db.requeue_leased(intent.id, until, Some(&reason))?;
+        report.retried += 1;
+        Ok(())
     }
 
     /// Whether `intent` waits for git, which works in its repository. It goes
@@ -9045,6 +9120,136 @@ fn has_another_version_here(
         && crate::repositories::says_more_than_its_name(path))
 }
 
+/// The file of a git repository at `path` that names commits, when the `payload` with the tag
+/// `op_id` can come over another version of it here, and it goes file by file.
+fn comes_over_a_version_here(
+    env: &ExecutionEnv<'_>,
+    state_db: &DurableStateDb,
+    repositories: &crate::repositories::Repositories,
+    (path, payload): (&Path, PathBuf),
+    op_id: Option<&str>,
+) -> Result<Option<crate::repository_landing::Comes>, StateDbError> {
+    let names_commits =
+        |(_, name): &(PathBuf, String)| crate::repository_landing::names_commits(name);
+    let place = crate::repositories::repository_of(path).filter(names_commits);
+    let is_two_way = env.sync_mode == vapor_shared::SyncMode::TwoWay;
+    let (Some((git, name)), Some(root)) = (place, env.local_root.filter(|_| is_two_way)) else {
+        return Ok(None);
+    };
+    let synced = state_db.synced_content(path)?.map(|(_, hash)| hash);
+    // An old copy is decided over as a whole, or the files that a fetch writes stay here.
+    let is_decided_over =
+        || !crate::repositories::is_of_a_state(path) || !repositories.goes_file_by_file(&git);
+    if synced.is_none() && is_of_no_other_device(env, op_id) && is_decided_over() {
+        return Ok(None);
+    }
+    Ok(Some(crate::repository_landing::Comes {
+        local_root: root.to_path_buf(),
+        device_id: env.device_id.to_string(),
+        // git writes a ref as a new file, which has no tag, and it appends to a reflog.
+        came_with_no_row: match synced {
+            None if !crate::repository_landing::is_a_reflog(&name) => {
+                version_from_elsewhere(env, state_db, path)?
+                    .and_then(|(is, came)| came.then_some(is))
+            }
+            _ => None,
+        },
+        pack: what_is_known_of_the_pack(env, state_db, &git)?,
+        git,
+        name,
+        payload,
+        synced,
+    }))
+}
+
+/// What the row says about the `packed-refs` in the folder `git`.
+fn what_is_known_of_the_pack(
+    env: &ExecutionEnv<'_>,
+    state_db: &DurableStateDb,
+    git: &Path,
+) -> Result<Option<crate::repository_landing::Pack>, StateDbError> {
+    let path = git.join(crate::repository_state::PACKED_REFS);
+    let Some((version, came)) = version_from_elsewhere(env, state_db, &path)? else {
+        return Ok(None);
+    };
+    let row = state_db.synced_row(&path)?;
+    let row = row.filter(|row| !is_sent_by_this_device(env, row));
+    Ok(Some(crate::repository_landing::Pack {
+        version,
+        came,
+        sent_by_another: row.map(|row| row.content_hash),
+    }))
+}
+
+/// The version of the file of a git repository at `path`, and whether another device sent it. After
+/// a stop right after its landing no row says so, but the tag that Vapor wrote into the file:
+/// git writes a new file, which has none.
+fn version_from_elsewhere(
+    env: &ExecutionEnv<'_>,
+    state_db: &DurableStateDb,
+    path: &Path,
+) -> Result<Option<(crate::repository_landing::Version, bool)>, StateDbError> {
+    let here = entry_here(env.local_root, path).ok();
+    let Some((here, version)) = here.and_then(|here| Some((here.len(), LocalVersion::of(&here)?)))
+    else {
+        return Ok(None);
+    };
+    let came = match state_db.synced_row(path)? {
+        Some(row) => row.is_the_version(here, Some(version)) && !is_sent_by_this_device(env, &row),
+        None => env.tags.read_op_id_in_the_file(path).is_some(),
+    };
+    Ok(Some(((here, version), came)))
+}
+
+/// The files that say which commit is the last one of the reflog that `intent` brings, when this
+/// device has lines of its own in it.
+fn what_a_joined_reflog_rests_on(
+    state_db: &DurableStateDb,
+    intent: &DurableIntentRecord,
+) -> Result<Vec<PathBuf>, StateDbError> {
+    let of = crate::repositories::ref_of_the_reflog(&intent.path);
+    let here = intent.path.symlink_metadata().ok();
+    let (Some(of), Some(here), PendingIntentKind::Download) = (of, here, intent.kind) else {
+        return Ok(Vec::new());
+    };
+    if (state_db.synced_row(&intent.path)?).is_some_and(|row| row.is_the_file(&here)) {
+        return Ok(Vec::new());
+    }
+    let list = crate::repositories::pack_of_refs_of(&intent.path);
+    Ok([Some(of), list].into_iter().flatten().collect())
+}
+
+/// The refs `kept` keep commits that the version of the cloud at `path` would hide.
+fn keep_the_refs(
+    state_db: &mut DurableStateDb,
+    path: &Path,
+    kept: &[PathBuf],
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    // A ref that waits is asked again and again, and its commit keeps its name.
+    let mut uploads = Vec::new();
+    for at in kept {
+        let here = at.symlink_metadata().ok();
+        let row = state_db.synced_row(at)?.zip(here);
+        if !row.is_some_and(|(row, here)| row.is_the_file(&here)) {
+            uploads.push((at.clone(), PendingIntentKind::Upload, now));
+        }
+    }
+    if uploads.is_empty() {
+        return Ok(());
+    }
+    state_db.enqueue_intents_coalesced(&uploads, crate::safeguards::IntentSource::Fresh)?;
+    let names: Vec<_> = kept.iter().map(|path| path.display().to_string()).collect();
+    crate::logging::info(
+        "Both sides changed a ref of a git repository; the commit that loses its name has another one",
+        &[
+            ("path", path.display().to_string()),
+            ("kept", names.join(", ")),
+        ],
+    );
+    Ok(())
+}
+
 fn is_sent_by_this_device(env: &ExecutionEnv<'_>, row: &crate::state_db::SyncIndexEntry) -> bool {
     device_of_an_op_id(&row.last_op_id) == Some(env.device_id)
 }
@@ -9126,6 +9331,18 @@ fn nothing_vouches_for_it(
         && crate::repositories::is_of_a_state(path)
         && is_of_no_other_device(env, op_id)
         && state_db.synced_content(path)?.is_none())
+}
+
+/// Whether a ref of git at `path` with the tag `op_id` waits in the cloud while its commit is not
+/// here. The `git gc` of one device can have thrown a commit away for which another device makes
+/// a ref, and an old copy can name one of long ago. git fails over a ref to nothing.
+fn waits_for_a_commit(
+    env: &ExecutionEnv<'_>,
+    state_db: &DurableStateDb,
+    path: &Path,
+    op_id: Option<&str>,
+) -> Result<bool, StateDbError> {
+    Ok(!is_of_no_other_device(env, op_id) || nothing_vouches_for_it(env, state_db, path, op_id)?)
 }
 
 fn is_of_no_other_device(env: &ExecutionEnv<'_>, op_id: Option<&str>) -> bool {
@@ -15026,7 +15243,14 @@ impl StagedExecutor {
                 }
             }
         }
-        if self.repositories.keeps_a_commit_at(&intent.path) {
+        let keeps_a_commit = self.repositories.keeps_a_commit_at(&intent.path);
+        // The worker that brings the version of the cloud keeps what only this one names.
+        let is_told = || {
+            let place = (&*intent.path, PathBuf::new());
+            comes_over_a_version_here(env, state_db, &self.repositories, place, op_id)
+                .is_ok_and(|comes| comes.is_some())
+        };
+        if keeps_a_commit || there.is_some() && is_told() {
             // The ref of the cloud keeps its name, and the one of this device gets another one.
             self.repositories.gives_another_name(&intent.path, now);
             let download = [(intent.path.clone(), PendingIntentKind::Download, now)];
@@ -15399,15 +15623,28 @@ fn take_a_report_that_waits(
 fn displaced_file_check(
     env: &ExecutionEnv<'_>,
     state_db: &DurableStateDb,
+    repositories: &crate::repositories::Repositories,
     plan: &TransferPlan,
-) -> Option<DisplacedFileCheck> {
-    (env.sync_mode != vapor_shared::SyncMode::PushOnly).then(|| DisplacedFileCheck {
+) -> Result<Option<DisplacedFileCheck>, StateDbError> {
+    if env.sync_mode == vapor_shared::SyncMode::PushOnly {
+        return Ok(None);
+    }
+    let comes = match plan.staging_path.clone() {
+        Some(payload) => {
+            let op_id = plan.remote_op_id.as_deref();
+            let place = (&*plan.local_path, payload);
+            comes_over_a_version_here(env, state_db, repositories, place, op_id)?
+        }
+        None => None,
+    };
+    Ok(Some(DisplacedFileCheck {
         local_root: env.local_root.map(Path::to_path_buf),
         local_path: plan.local_path.clone(),
         index: state_db.synced_row(&plan.local_path).ok().flatten(),
         algorithm: env.hash_algorithm,
         git_ref: ref_that_comes(env, plan),
-    })
+        comes: comes.map(Box::new),
+    }))
 }
 
 /// Tells the provider about a write of this device whose outcome the
@@ -18335,6 +18572,8 @@ fn apply_downloaded_payload(
             ],
         );
     }
+    #[cfg(test)]
+    hooks::run(&hooks::AFTER_THE_TAG);
     Ok(version)
 }
 
@@ -18379,13 +18618,14 @@ fn apply_downloaded_payload_keep_both(
     intent: &DurableIntentRecord,
     plan: &TransferPlan,
     incoming_hash: &str,
-    (displaced_hash, changed_in_work): (Option<&LocalFileHash>, bool),
+    (displaced_hash, changed_in_work, told): (Option<&LocalFileHash>, bool, Option<&LocalFileHash>),
     now: SystemTime,
 ) -> Result<DownloadApply, String> {
     // The file can have changed after the worker read it, and look the same. The
     // download waits one time for the report of it, when the file can still be the
     // one that synced last or the one that comes. Then the worker reads the file
-    // again. With another report by then, both versions stay.
+    // again. With another report by then, both versions stay. git does not understand
+    // a second version of a ref, so a file whose commits are safe waits each time.
     let changed_since = take_a_report_that_waits(env, state_db, &plan.local_path, now)
         .map_err(|error| format!("cannot note a changed file: {error}"))?
         || changed_in_work;
@@ -18393,7 +18633,7 @@ fn apply_downloaded_payload_keep_both(
         .is_some_and(|text| text.starts_with(constants::engine::SOURCE_CHANGED_WAIT_PREFIX));
     let can_need_no_copy = displaced_hash.is_some_and(|hash| hash.was(incoming_hash))
         || has_the_size_of_its_row(state_db, &plan.local_path)?;
-    if changed_since && !waited_for_it && can_need_no_copy {
+    if changed_since && (told.is_some() || !waited_for_it && can_need_no_copy) {
         return Ok(DownloadApply::NameTaken { kept_both: false });
     }
     let displaced_hash = displaced_hash.filter(|_| !changed_since);
@@ -18428,7 +18668,8 @@ fn apply_downloaded_payload_keep_both(
         tries += 1;
         if tries == 1
             && crate::repository_order::is_read_by_git(&plan.local_path)
-            && let Some((file, version)) = exchange_with_the_payload(env, plan, index.as_ref())?
+            && let Some((file, version)) =
+                exchange_with_the_payload(env, plan, (index.as_ref(), told))?
         {
             set_aside.push(file);
             break Ok(version);
@@ -18466,6 +18707,7 @@ fn apply_downloaded_payload_keep_both(
         index: index.as_ref(),
         incoming_hash,
         displaced_hash,
+        told,
     };
     let mut displaced = Displaced::Nothing;
     let mut kept_both = false;
@@ -18499,21 +18741,36 @@ fn apply_downloaded_payload_keep_both(
 ///
 /// A daemon can end between the two steps. A version that synced is under the staging
 /// name then, and a cleanup takes it. One that is an edit has a name of its own before the
-/// exchange, so the next walk finds two versions and keeps both.
+/// exchange, so the next walk finds two versions and keeps both. A version of a file of a git
+/// repository whose commits all have another name keeps the staging name: the next walk would
+/// give it the name of a copy, and git fails over that.
 fn exchange_with_the_payload(
     env: &mut ExecutionEnv<'_>,
     plan: &TransferPlan,
-    row: Option<&crate::state_db::SyncIndexEntry>,
+    (row, told): (
+        Option<&crate::state_db::SyncIndexEntry>,
+        Option<&LocalFileHash>,
+    ),
 ) -> Result<Option<(SetAside, Option<LocalVersion>)>, String> {
     let found = fs::symlink_metadata(&plan.local_path).ok();
     let Some(metadata) = found.filter(fs::Metadata::is_file) else {
         return Ok(None);
     };
-    let aside = crate::conflict::aside_path(&plan.local_path, &plan.op_id);
     let rename = fs_ops::noclobber_rename_on_this_device;
+    let is_told = told.is_some_and(|told| {
+        let version = LocalVersion::of(&metadata);
+        told.of_file_with(metadata.len(), version).is_some()
+    });
+    let aside = match &plan.staging_path {
+        Some(staging) if is_told => staging.clone(),
+        _ => crate::conflict::aside_path(&plan.local_path, &plan.op_id),
+    };
     let has_synced = row.is_some_and(|row| row.is_the_file(&metadata));
     let is_undone = std::cell::Cell::new(true);
     let exchange = |staging: &Path, name: &Path| {
+        if is_told {
+            return fs_ops::atomic_swap(staging, name);
+        }
         if has_synced {
             fs_ops::atomic_swap(staging, name)?;
             return rename(staging, &aside)
@@ -18603,6 +18860,8 @@ struct JudgeOfTheSetAside<'a> {
     incoming_hash: &'a str,
     /// The hash of the local file that the download worker read.
     displaced_hash: Option<&'a LocalFileHash>,
+    /// The version of a file of a git repository whose commits all have another name.
+    told: Option<&'a LocalFileHash>,
 }
 
 impl JudgeOfTheSetAside<'_> {
@@ -18628,6 +18887,9 @@ impl JudgeOfTheSetAside<'_> {
             .and_then(|hash| hash.of_file_with(size_bytes, version));
         if hash == Some(self.incoming_hash) {
             return Some(Displaced::SameBytes);
+        }
+        if (self.told).is_some_and(|told| told.of_file_with(size_bytes, version).is_some()) {
+            return Some(Displaced::OtherBytes);
         }
         let index = self.index?;
         (index.is_the_version(size_bytes, version) || hash == Some(index.content_hash.as_str()))
@@ -18697,6 +18959,22 @@ fn waits_to_go(env: &ExecutionEnv<'_>, file: &SetAside) -> bool {
     true
 }
 
+/// The daemon ends right after the next landing gave the payload its name, or its tag.
+#[cfg(test)]
+pub(crate) fn ends_after_the_next_landing(has_its_tag: bool) {
+    let ends = || panic!("the daemon ends after a landing");
+    match has_its_tag {
+        true => hooks::set(&hooks::AFTER_THE_TAG, ends),
+        false => hooks::set(&hooks::AFTER_THE_LANDING, ends),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn lands_as_ever() {
+    hooks::set(&hooks::AFTER_THE_LANDING, || {});
+    hooks::set(&hooks::AFTER_THE_TAG, || {});
+}
+
 /// What a test does at one moment of a step on this device, as a program
 /// that saves a file right then. A hook runs each time its moment comes.
 #[cfg(test)]
@@ -18710,6 +18988,7 @@ mod hooks {
         pub(super) static AT_THE_END_OF_A_TRANSFER: Hook = const { RefCell::new(None) };
         pub(super) static BEFORE_THE_LANDING: Hook = const { RefCell::new(None) };
         pub(super) static AFTER_THE_LANDING: Hook = const { RefCell::new(None) };
+        pub(super) static AFTER_THE_TAG: Hook = const { RefCell::new(None) };
         pub(super) static BEFORE_AN_ASIDE_GOES: Hook = const { RefCell::new(None) };
         pub(super) static BEFORE_A_LOCAL_MOVE: Hook = const { RefCell::new(None) };
         pub(super) static BEFORE_AN_EMPTIED_FOLDER_GOES: Hook = const { RefCell::new(None) };
@@ -20848,6 +21127,8 @@ mod tests {
                         .enqueue_intent(&sides[0], kind, timestamp_ms(0))
                         .expect("enqueue");
                     run_the_queue(&mut fixture);
+                    // The version of the cloud comes down some moments after the refused upload.
+                    run_the_queue_at(&mut fixture, fixture_now() + Duration::from_secs(600));
                     let copies = names_in(sides[0].parent().expect("a folder"));
                     let has_a_copy = copies.iter().any(|name| name.contains("~conflict"));
                     assert_eq!(has_a_copy, wins == a_copy, "{what}: {copies:?}");
@@ -32831,6 +33112,7 @@ mod tests {
             index: None,
             algorithm: vapor_providers::HashAlgorithm::Sha256,
             git_ref: None,
+            comes: None,
         }
         .run(10, &|| true)
         .expect("hashing is allowed")
@@ -32911,7 +33193,7 @@ mod tests {
             &intent,
             &plan,
             &hash_hex_of_bytes(b"same bytes"),
-            (Some(&displaced), false),
+            (Some(&displaced), false, None),
             fixture_now(),
         )
         .expect("apply");
@@ -36300,6 +36582,7 @@ mod tests {
             index: Some(index.clone()),
             algorithm: fixture.app.provider().content_hash_algorithm(),
             git_ref: None,
+            comes: None,
         };
         let read = check.run(9, &|| true).expect("hashing is allowed");
         assert!(read.is_some(), "the worker reads a touched file");

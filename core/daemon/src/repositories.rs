@@ -85,6 +85,8 @@ pub(crate) struct Repositories {
     refs_that_stayed: BTreeMap<PathBuf, String>,
     /// Those of them whose commit can be here since.
     refs_to_ask: BTreeSet<PathBuf>,
+    /// The refs whose commit is nowhere, and of which this device has its own version.
+    refs_that_hold_ours: BTreeSet<PathBuf>,
     /// Tells the worker that the daemon ends.
     stops: Arc<Stops>,
     /// Those whose files go one by one, and until when.
@@ -122,6 +124,23 @@ pub(crate) struct Around<'a> {
     pub now: SystemTime,
 }
 
+/// What becomes of a ref in the cloud whose commit is not here. git fails over such a ref, so it
+/// does not land.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum WithNoCommit {
+    WaitsUntil(SystemTime),
+    /// Nothing of its repository is on its way any more. It stays in the cloud, and with its commit
+    /// it is asked again.
+    Stays,
+    /// The same, and this device has its own version, which cannot go up under that name. The
+    /// user has to know. Nobody here can say that the commit is not on its way from the device
+    /// that has it, so nothing goes over it.
+    HoldsOurs {
+        until: SystemTime,
+        is_new: bool,
+    },
+}
+
 /// What the runtime has to say.
 #[derive(Debug)]
 pub(crate) enum Event {
@@ -135,7 +154,7 @@ pub(crate) enum Event {
 
 /// The repository of the file at `path`, and the name of the file in it. A linked
 /// worktree belongs to the repository of its project.
-fn repository_of(path: &Path) -> Option<(PathBuf, String)> {
+pub(crate) fn repository_of(path: &Path) -> Option<(PathBuf, String)> {
     let mut git = git_dir_of(path)?;
     let folder = git.parent()?;
     if folder.file_name()? == "worktrees" {
@@ -207,6 +226,12 @@ pub(crate) fn says_more_than_its_name(path: &Path) -> bool {
     repository_of(path).is_some_and(|(_, name)| {
         name == crate::repository_state::PACKED_REFS || crate::repository_state::is_a_reflog(&name)
     })
+}
+
+/// The ref, or the `HEAD`, whose reflog is at `path`.
+pub(crate) fn ref_of_the_reflog(path: &Path) -> Option<PathBuf> {
+    let (git, name) = repository_of(path)?;
+    crate::repository_landing::ref_of_the_reflog(&git, &name)
 }
 
 /// The git folder of the ref at `path`, and the name of the ref.
@@ -294,6 +319,12 @@ impl Repositories {
         Ok(true)
     }
 
+    /// Whether the files of the repository `git` go one by one, because the decision over its two
+    /// states had no answer.
+    pub(crate) fn goes_file_by_file(&self, git: &Path) -> bool {
+        self.file_by_file.contains_key(git)
+    }
+
     /// Whether the ref at `path` keeps a commit that loses its name. The repository waits for
     /// its upload.
     pub(crate) fn keeps_a_commit_at(&self, path: &Path) -> bool {
@@ -338,38 +369,50 @@ impl Repositories {
         }
     }
 
-    /// The ref at `path` came down and `commit`, the one that it names, is not here. Says until
-    /// when it waits, and `None` when the commit stays away: git fails over such a ref, so it
-    /// does not land.
+    /// The ref at `path` came down and `commit`, the one that it names, is not here.
     pub(crate) fn waits_for_its_commit(
         &mut self,
         state_db: &DurableStateDb,
         path: &Path,
-        commit: &str,
+        (commit, has_its_own): (&str, bool),
         now: SystemTime,
-    ) -> Result<Option<SystemTime>, StateDbError> {
-        let since = *(self.refs_with_no_commit)
+    ) -> Result<WithNoCommit, StateDbError> {
+        let since = (self.refs_with_no_commit)
             .entry(path.to_path_buf())
             .or_insert(now);
+        // The clock can go back.
+        *since = now.min(*since);
+        let since = *since;
         let waited = now.duration_since(since).unwrap_or_default();
         let next = now + next_look(since, now);
         let is_over = waited >= Duration::from_secs(repository::OBJECTS_COME_WITHIN_SECONDS);
-        let is_over = is_over
-            && match ref_at(path) {
-                Some((git, _)) => !objects_are_on_their_way(state_db, &git)?,
-                None => true,
-            };
-        if is_over {
-            self.refs_with_no_commit.remove(path);
-            (self.refs_that_stayed).insert(path.to_path_buf(), commit.to_string());
-            return Ok(None);
+        let Some((git, _)) = ref_at(path).filter(|_| is_over) else {
+            return Ok(WithNoCommit::WaitsUntil(next));
+        };
+        if objects_are_on_their_way(state_db, &git)? {
+            return Ok(WithNoCommit::WaitsUntil(next));
         }
-        Ok(Some(next))
+        if has_its_own {
+            return Ok(WithNoCommit::HoldsOurs {
+                until: next,
+                is_new: self.refs_that_hold_ours.insert(path.to_path_buf()),
+            });
+        }
+        self.refs_with_no_commit.remove(path);
+        (self.refs_that_stayed).insert(path.to_path_buf(), commit.to_string());
+        Ok(WithNoCommit::Stays)
+    }
+
+    /// Whether the version of this device waits at `path`, a ref whose commit in the cloud is
+    /// nowhere. Nothing else of its repository waits for it.
+    pub(crate) fn holds_ours(&self, path: &Path) -> bool {
+        self.refs_that_hold_ours.contains(path)
     }
 
     /// The ref at `path` waits for no commit any more.
     pub(crate) fn has_its_commit(&mut self, path: &Path) {
         self.refs_with_no_commit.remove(path);
+        self.refs_that_hold_ours.remove(path);
         self.refs_that_stayed.remove(path);
     }
 
@@ -390,6 +433,16 @@ impl Repositories {
             false => outermost_git(at) == outermost_git(path),
         });
         self.refs_to_ask.extend(asked.map(|(at, _)| at));
+    }
+
+    /// The download of the file at `path` ended, whatever its end. Whether it held a version of
+    /// this device back, which can go up now: the ref can have left the cloud.
+    pub(crate) fn holds_ours_no_more(&mut self, path: &Path) -> bool {
+        let did_hold = self.refs_that_hold_ours.remove(path);
+        if did_hold {
+            self.refs_with_no_commit.remove(path);
+        }
+        did_hold
     }
 
     /// Somebody changed the file at `path` on one side. With a file of a state that waits, the
@@ -1339,9 +1392,19 @@ mod tests {
         let waits = |device: &mut Device, seconds: u64| {
             let now = device.now + Duration::from_secs(seconds);
             let commit = id('e');
-            let until =
-                (device.repositories).waits_for_its_commit(&device.state_db, &at, &commit, now);
-            until.expect("the queue").map(|until| until > now)
+            let ends = (device.repositories).waits_for_its_commit(
+                &device.state_db,
+                &at,
+                (&commit, false),
+                now,
+            );
+            match ends.expect("the queue") {
+                WithNoCommit::WaitsUntil(until) => Some(until > now),
+                ends => {
+                    assert_eq!(ends, WithNoCommit::Stays);
+                    None
+                }
+            }
         };
         let least = repository::OBJECTS_COME_WITHIN_SECONDS;
         for seconds in [0, least - 1, 10 * least] {
@@ -1351,6 +1414,10 @@ mod tests {
         let row = row.expect("the queue").expect("the object");
         assert!((device.state_db).complete_leased(row.id).expect("it came"));
         assert_eq!(waits(&mut device, 10 * least), None);
+        // The clock was an hour ahead when the wait began.
+        assert_eq!(waits(&mut device, 3_600), Some(true));
+        assert_eq!(waits(&mut device, 0), Some(true));
+        assert_eq!(waits(&mut device, least), None);
         let (e, others) = (id('e'), "../../lib/.git/objects/pack/pack-1.idx");
         let its_own = format!("objects/ee/{}", &e[2..]);
         for (came, asks) in [

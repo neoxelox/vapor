@@ -2938,10 +2938,39 @@ Vapor's trash off, such a file is gone at once.
       log, the log keeps its bound, and a daemon with a slow disk
       (`tools/e2e/src/slow_disk.rs`) goes on with its ticks. 2026-12-30.
 
+- [ ] P-416 (fault) Let a joined reflog that is not up yet be joined again. The new lines of this
+      device go after the ones of the cloud, and only the lines after the bytes that synced last
+      count as new (D19 in the spec of the git work). When the ref has the commit of the other
+      device, the join moves the line of that commit to the end. So the file does not begin with
+      the synced bytes any more. When the other device changes its reflog again before this one is
+      up, the file here gets a conflict copy. A new stash of this device is then under
+      `refs/remotes/<device>/stash` and not in `git stash list`. A commit that only a line of a
+      branch or of `HEAD` names, for example after `git commit --amend`, has no name that git
+      reads. Forced: 56 of 160 orders with a stash on each of two devices end with such a copy, and
+      no stash loses its name. Before the join, all 160 lost the name of one. A repair: the state
+      remembers the joined file next to the version that it was joined with. When the file here
+      begins with it, the lines of this device in it are new too. Done when these 56 orders end with
+      both stashes in the list and no copy, and a dropped stash still stays away. A limit next to it: a
+      branch whose commit is nowhere stays in the cloud, and a `HEAD` of the other device that names
+      it lands all the same. `git status` says "No commits yet" then.
+      What the last read of that change left open, each one read and not forced: (1) one device
+      holds a branch because the commit of the other one is nowhere, or both moved a branch; the
+      other device runs `git gc` and goes off. Its list of refs lands with no look at the lines
+      that a file here hides, and the next `git gc` here drops the line. Then the commit of the
+      other device has no ref. It was so before the change too. A repair: when a `packed-refs`
+      lands, each line that a changed file here hides gets a ref under the name of the other
+      device. Only a file that this device changed counts: git has a ref in two places after each
+      `git gc`, and a new device gets both. (2) A pack that `git gc`
+      replaced here still waits for its removal from the cloud, and the only copy of the commit
+      is in it. The removal does not wait for the ref that names it. The other device still has
+      the commit. (3) While the commit of a held branch comes down, `HEAD` of the other device can
+      land some seconds before that branch. (4) `git pack-refs` with no `git gc` brings a ref to
+      a commit that is nowhere as a line of the list, and nobody checks these lines. 2026-12-30.
+
 - [ ] P-395 (fault) Let one state of a git repository win as a whole when two devices of Vapor
-      changed it. Today each file of the `.git` goes for itself. So a branch or the index can get a
-      conflict copy, git refuses one in `refs/`, and `git status` in an editor is enough for one of
-      the index. Known gaps: S338 (both have a commit on one branch), S339 (six commits on two
+      changed it. Today each file of the `.git` goes for itself. So the index can get a conflict
+      copy, and `git status` in an editor is enough for one. A branch has the commit of one
+      device, and the other commit is under `refs/remotes/<device>/`. Known gaps: S338 (both have a commit on one branch), S339 (six commits on two
       devices that were off), and S340 (a branch on each device). Two more scenarios are written: a
       second device with an old copy of a repository, and `git status` all the time next to the
       commits of another device. The decision is in `core/daemon/src/repository_merge.rs` and
