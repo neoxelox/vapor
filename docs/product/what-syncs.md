@@ -57,14 +57,14 @@ reasons in engine terms, are in
   files this way too, and Vapor looks in each `.git` for the ones that
   git removed when the new pack is in the cloud. A bare repository, with
   no `.git`, waits for the scan.
+- After you take away a disk that was mounted inside a synced folder
+  or inside a cloud folder, run `vapor reconcile` (Sync Now in the
+  app). Nothing tells Vapor that a disk left, so the files under that
+  folder sync again at the next scan of everything: one runs at each
+  start and one each day.
 - After `git gc`, when you go to another branch and delete the one that
   you were on, the copy in the cloud can name a branch that is gone, until
   the next file goes up. git says there that the repository has no commit.
   In a cloud folder on a disk that took 0.01 to 0.03 seconds. With Google
   Drive it is the time of one small upload. It lasts longer when Vapor ends
   or the network goes at that moment. No commit is lost.
-- After you take away a disk that was mounted inside a synced folder
-  or inside a cloud folder, run `vapor reconcile` (Sync Now in the
-  app). Nothing tells Vapor that a disk left, so the files under that
-  folder sync again at the next scan of everything: one runs at each
-  start and one each day.
