@@ -15907,10 +15907,21 @@ mod tests {
             };
             for entry in entries.flatten() {
                 let path = entry.path();
-                let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                // Every tick of a device in a test looks at its whole tree. The
+                // listing of Windows has what this needs of a file, and to open
+                // each one took nearly a tenth of the time of all tests there.
+                // The time of a folder in it can be an old one. So can the size
+                // and the time of a file that a handle holds open, or that
+                // changed through another hard link. A test with such a file
+                // has to look at the file itself.
+                let Ok(mut metadata) = entry.metadata() else {
                     continue;
                 };
                 if metadata.is_dir() {
+                    let Ok(now) = std::fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    metadata = now;
                     pending.push(path.clone());
                 }
                 state.insert(
