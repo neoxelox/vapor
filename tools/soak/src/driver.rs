@@ -2306,12 +2306,34 @@ impl Driver {
             if kind == "conflict" {
                 continue;
             }
+            let in_the_cloud = match (kind.as_str(), &self.drive) {
+                ("folder-names", None) => self.names_in_the_cloud(&decision),
+                _ => String::new(),
+            };
             return Err(Failure::new(format!(
-                "the daemon opened a {kind} decision (#{id}) the driver cannot answer: {}",
+                "the daemon opened a {kind} decision (#{id}) the driver cannot answer: {}{in_the_cloud}",
                 decision["question"].as_str().unwrap_or_default()
             )));
         }
         Ok(())
+    }
+
+    /// What the cloud folder holds for the names of a question about names. The load
+    /// makes no two names that a disk takes for one, so such a question is wrong, or
+    /// Vapor made the second name.
+    fn names_in_the_cloud(&self, decision: &serde_json::Value) -> String {
+        let folder = Path::new(decision["path"].as_str().unwrap_or_default());
+        let below = folder.strip_prefix(&self.home.local).unwrap_or(folder);
+        let there = fs::read_dir(self.home.cloud.join(below)).map(|entries| {
+            let names = entries.flatten().map(|entry| entry.file_name());
+            names
+                .map(|name| name.to_string_lossy().into_owned())
+                .collect()
+        });
+        match there {
+            Ok(there) => same_names(&decision["evidence"], there),
+            Err(error) => format!(" [the cloud folder could not be read: {error}]"),
+        }
     }
 
     fn keep_set_aside_logs(&mut self) {
@@ -3079,9 +3101,40 @@ fn first_word(file: &Path) -> Option<u64> {
     std::str::from_utf8(&start).ok()?.parse().ok()
 }
 
+/// The names `there` that a disk with no capitals takes for a name of the question.
+fn same_names(evidence: &serde_json::Value, mut there: Vec<String>) -> String {
+    let fold = vapor_shared::paths::fold_name_fully;
+    let asked = evidence["names"].as_array().into_iter().flatten();
+    let asked: std::collections::BTreeSet<String> = asked
+        .flat_map(|one| [&one["name"], &one["nextTo"]])
+        .filter_map(|name| Some(fold(name.as_str()?)))
+        .collect();
+    there.retain(|name| asked.contains(&fold(name)));
+    there.sort();
+    format!(" [the cloud folder has {there:?} for these names]")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_question_about_names_says_which_ones_the_cloud_folder_has() {
+        let evidence = serde_json::json!({ "names": [
+            { "name": "gen-107.txt", "newName": "gen-107 (2).txt", "nextTo": "Gen-107.txt" },
+        ] });
+        let said =
+            |there: &[&str]| same_names(&evidence, there.iter().map(|&n| n.into()).collect());
+        // Its conflict copy has another name, so no second file is there.
+        let one = said(&["other.txt", "gen-107~conflict-mac-1.txt", "Gen-107.txt"]);
+        assert!(one.contains("has [\"Gen-107.txt\"] for"), "{one}");
+        let both = said(&["gen-107.txt", "Gen-107.txt"]);
+        assert!(
+            both.contains("has [\"Gen-107.txt\", \"gen-107.txt\"] for"),
+            "{both}"
+        );
+        assert!(said(&[]).contains("has [] for"));
+    }
 
     #[test]
     fn a_log_file_set_aside_stays_and_is_searched_one_time() {

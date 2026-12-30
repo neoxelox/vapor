@@ -323,7 +323,7 @@ impl DiskImage {
         // of this attach, so it takes the disk away here.
         if Self::device(&self.image_path)?.is_none() {
             run(Command::new("hdiutil")
-                .args(["detach", "-quiet", "-force"])
+                .args(["detach", "-force"])
                 .arg(&self.mount_point))?;
             self.attached = false;
             return Err(Failure::new(format!(
@@ -413,7 +413,7 @@ impl DiskImage {
             sudo(&["umount", "--lazy", &mount_point]).map(drop)
         } else {
             let disk = disk.unwrap_or(&mount_point);
-            run(Command::new("hdiutil").args(["detach", "-quiet", "-force", disk])).map(drop)
+            run(Command::new("hdiutil").args(["detach", "-force", disk])).map(drop)
         };
         if let Err(error) = &done {
             println!("[e2e]   {error}");
@@ -455,11 +455,16 @@ impl DiskImage {
             return Ok(sudo(&["umount", force, &device]).is_ok());
         }
         let detach = Command::new("hdiutil")
-            .args(["detach", "-quiet"])
+            .arg("detach")
             .args(force.then_some("-force"))
             .arg(device)
-            .status()?;
-        Ok(detach.success() && Self::device(image)?.is_none())
+            .output_in_turn()?;
+        if !detach.status.success() {
+            let refusal = String::from_utf8_lossy(&detach.stderr);
+            println!("[e2e]   hdiutil detach: {}", refusal.trim());
+            return Ok(false);
+        }
+        Ok(Self::device(image)?.is_none())
     }
 
     /// The device that the image has now (`/dev/disk8`, `/dev/loop8`), or
@@ -674,13 +679,10 @@ image-alias     : /sandbox/S96/disk.dmg
             let first = disk(&format!("first-{round}"));
             let number = device(&first);
             assert!(number.is_some(), "the first disk is attached");
-            // Something else takes the first disk away.
-            let gone = Command::new("hdiutil")
-                .args(["detach", "-quiet"])
-                .args(&number)
-                .status()
-                .expect("hdiutil");
-            assert!(gone.success(), "the first disk is detached");
+            // Something else takes the first disk away. macOS can refuse a new
+            // disk for a moment, so one try is not enough.
+            let is_gone = DiskImage::take_away(&first.image_path);
+            assert!(is_gone, "the first disk is detached");
             let second = disk(&format!("second-{round}"));
             let same = device(&second) == number;
             same.then_some((first, second, number))
@@ -710,11 +712,15 @@ image-alias     : /sandbox/S96/disk.dmg
         let mut refused = make();
         refused.disconnect().expect("the disk leaves");
         let left = Command::new("hdiutil")
-            .args(["attach", "-nomount", "-quiet"])
+            .args(["attach", "-nomount"])
             .arg(&refused.image_path)
-            .status()
+            .output_in_turn()
             .expect("hdiutil");
-        assert!(left.success(), "the disk of the refused try is attached");
+        let refusal = String::from_utf8_lossy(&left.stderr);
+        assert!(
+            left.status.success(),
+            "the disk of the refused try is attached: {refusal}"
+        );
         std::fs::remove_file(&refused.image_path).expect("the image goes");
         assert!(device(&refused).is_some(), "its disk stays");
 

@@ -8,12 +8,13 @@ use vapor_providers::gdrive::md5_hex_of_bytes;
 use super::*;
 use crate::person::{
     Act, Desk, Hands, Setting, Step, Story, Text, Tree, UNTITLED, another_folder_took_the_name,
-    device_name, its_folder_moved, old_texts, renamed_there_and_saved_here, story,
-    the_cloud_left_after_a_rename, wrong,
+    device_name, is_a_copy_from_before, its_folder_moved, old_texts, renamed_there_and_saved_here,
+    story, the_cloud_left_after_a_rename, wrong,
 };
 
-/// The desks of the rounds that ended right and whose folders are still there.
-type Days = std::collections::BTreeMap<u64, Desk>;
+/// The desks of the rounds that ended right and whose folders are still there, each with
+/// the time of its end in Unix milliseconds.
+type Days = std::collections::BTreeMap<u64, (Desk, u64)>;
 
 /// How long a person's file may take to come to the other device before the round
 /// is red, and how long both sides may take to come to rest after the last action.
@@ -150,8 +151,8 @@ impl Driver {
                 break;
             }
         }
-        for (number, desk) in days {
-            self.look_at_a_day_again(number, &desk)?;
+        for (number, (desk, ended_ms)) in days {
+            self.look_at_a_day_again(number, &desk, ended_ms)?;
         }
         self.judge_the_work(self.rounds.len(), "round(s) of one person");
         // The rounds of people side by side are counted together at the end.
@@ -177,9 +178,41 @@ impl Driver {
     }
 
     /// A round that was right must stay so while the person goes on with others.
-    fn look_at_a_day_again(&mut self, number: u64, desk: &Desk) -> Result<(), Failure> {
+    fn look_at_a_day_again(
+        &mut self,
+        number: u64,
+        desk: &Desk,
+        ended_ms: u64,
+    ) -> Result<(), Failure> {
         let story = self.story(number);
-        let found = self.patiently(|driver| driver.what_is_wrong(&story.day, desk))?;
+        let mut found = self.patiently(|driver| driver.what_is_wrong(&story.day, desk))?;
+        if !found.is_empty() {
+            let log = self.log_since(ended_ms);
+            let trees = self.patiently(|driver| {
+                let tree = |side| driver.tree(side, &story.day);
+                Ok([tree(Side::Local)?, tree(Side::Cloud)?])
+            })?;
+            let hash_of = |bytes: &[u8]| self.hash_in_trees(bytes);
+            let old_versions: Vec<Violation> = (found)
+                .extract_if(.., |violation| {
+                    is_an_old_version_later(violation, &log, desk, self.cfg.seed, &trees, &hash_of)
+                })
+                .collect();
+            let copies: std::collections::BTreeSet<&str> = (old_versions.iter())
+                .map(|copy| copy.path.as_str())
+                .collect();
+            for copy in copies {
+                self.note(format!(
+                    "round {number}: known, some rounds later: {OLD_VERSION_MOVED}: `{copy}`"
+                ));
+            }
+            if let Some(record) = (self.rounds.iter_mut()).find(|record| record.round == number)
+                && !old_versions.is_empty()
+            {
+                let known = record.known.entry(OLD_VERSION_MOVED.to_string());
+                known.or_default().extend(old_versions);
+            }
+        }
         let found: Vec<Violation> = (found.into_iter())
             .map(|violation| Violation {
                 kind: "changed-later".to_string(),
@@ -216,8 +249,8 @@ impl Driver {
         self.phase_index = number as usize;
         self.phase_name = format!("round {number}");
         let old = number.checked_sub(KEEPS_ROUNDS * self.cfg.rounds.share.1);
-        if let Some((old, desk)) = old.and_then(|old| days.remove_entry(&old)) {
-            self.look_at_a_day_again(old, &desk)?;
+        if let Some((old, (desk, ended_ms))) = old.and_then(|old| days.remove_entry(&old)) {
+            self.look_at_a_day_again(old, &desk, ended_ms)?;
         }
         let old_day = old
             .map(|old| format!("Day {old:04}"))
@@ -319,7 +352,7 @@ impl Driver {
             }
             (waited, true) => {
                 record.story.clear();
-                days.insert(number, desk);
+                days.insert(number, (desk, unix_ms()));
                 self.note(format!(
                     "round {number}: {} actions, right after {:.1} s",
                     record.actions,
@@ -1013,13 +1046,31 @@ fn is_an_old_version(violation: &Violation, log: &str) -> bool {
         "a-scan-broke-it" => violation.detail.contains("(needless-copy)"),
         kind => kind == "needless-copy",
     };
-    let copy = format!("/{}", violation.path);
-    is_a_copy
-        && log.lines().any(|line| {
-            line.contains(
-                "Recovered a local item that was set aside before a crash as a conflict copy",
-            ) && line.ends_with(&copy)
-        })
+    is_a_copy && was_taken_for_the_rest_of_a_crash(&violation.path, log)
+}
+
+fn was_taken_for_the_rest_of_a_crash(copy: &str, log: &str) -> bool {
+    let copy = format!("/{copy}");
+    log.lines().any(|line| {
+        line.contains("Recovered a local item that was set aside before a crash as a conflict copy")
+            && line.ends_with(&copy)
+    })
+}
+
+/// Whether `violation`, which was not there at the end of its round, is such a copy: the
+/// daemon says so of this very file in the `log` since that end, and it is a copy as
+/// [`is_a_copy_from_before`] knows it.
+fn is_an_old_version_later(
+    violation: &Violation,
+    log: &str,
+    desk: &Desk,
+    seed: u64,
+    trees: &[Tree; 2],
+    hash_of: &dyn Fn(&[u8]) -> String,
+) -> bool {
+    ["old-text", "needless-copy"].contains(&violation.kind.as_str())
+        && was_taken_for_the_rest_of_a_crash(&violation.path, log)
+        && is_a_copy_from_before(desk, seed, trees, &violation.path, hash_of)
 }
 
 /// Whether a device could not name its new folder, because the daemon removed it. The
@@ -1086,6 +1137,32 @@ fn told(story: &Story) -> Vec<String> {
     steps.map(|step| step.words(&story.day)).collect()
 }
 
+/// Each known fault that a run met, with the number of its files and its rounds.
+fn what_was_excused(rounds: &[RoundRecord]) -> String {
+    let mut met = std::collections::BTreeMap::<&str, (usize, Vec<String>)>::new();
+    for round in rounds {
+        for (name, found) in &round.known {
+            // A folder that vanished before it had its name has no path.
+            let files: std::collections::BTreeSet<&str> = (found.iter())
+                .map(|one| one.path.as_str())
+                .filter(|path| !path.is_empty())
+                .collect();
+            let of_it = met.entry(name).or_default();
+            of_it.0 += files.len();
+            of_it.1.push(round.round.to_string());
+        }
+    }
+    let lines = met.iter().map(|(name, (files, rounds))| {
+        let rounds = rounds.join(", ");
+        let files = match files {
+            0 => String::new(),
+            files => format!("files: {files}, "),
+        };
+        format!("; excused as known, {files}rounds: {rounds}: {name}")
+    });
+    lines.collect()
+}
+
 /// How the rounds went, in one line.
 pub fn summary(rounds: &[RoundRecord]) -> String {
     let red = rounds.iter().filter(|round| !round.violations.is_empty());
@@ -1140,12 +1217,17 @@ pub fn summary(rounds: &[RoundRecord]) -> String {
             format!("; {kept} files kept the text from before a rename and a save at the same time")
         }
     };
-    format!("{} rounds, {red}; {waits}{kept}", rounds.len())
+    format!(
+        "{} rounds, {red}; {waits}{kept}{}",
+        rounds.len(),
+        what_was_excused(rounds)
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::person::SaveStyle;
 
     fn step(device: Side, act: Act, on_both: Option<usize>) -> Step {
         Step {
@@ -1261,6 +1343,26 @@ mod tests {
         }
         let said = summary(&rounds(20, 2));
         assert!(said.contains("none is red, 2 wait for a repair"), "{said}");
+        assert!(!said.contains("excused"), "{said}");
+        // Both sides name each file.
+        let mut met = rounds(20, 0);
+        for (round, paths) in [(3, vec!["a", "a", "b"]), (7, vec!["c"])] {
+            let files = paths
+                .into_iter()
+                .map(|path| found("needless-copy", path, ""));
+            let known = met[round].known.entry(OLD_VERSION_MOVED.to_string());
+            known.or_default().extend(files);
+        }
+        let vanished = met[9].known.entry(NEW_FOLDER_VANISHED.to_string());
+        vanished
+            .or_default()
+            .push(found("not-as-the-person-left-it", "", ""));
+        let said = summary(&met);
+        let vanished = format!("known, rounds: {}: a new folder vanishes", met[9].round);
+        assert!(said.contains(&vanished), "{said}");
+        let numbers = [3, 7].map(|at: usize| met[at].round.to_string()).join(", ");
+        let excused = format!("excused as known, files: 3, rounds: {numbers}: an old version");
+        assert!(said.contains(&excused), "{said}");
     }
 
     #[test]
@@ -1289,6 +1391,94 @@ mod tests {
         assert_eq!(known("needless-copy", "", &log("Day 0001/plan.txt")), None);
         assert_eq!(known("needless-copy", "", ""), None);
         assert_eq!(known("missing", by_a_scan, &log(path)), None);
+    }
+
+    /// The other device saved the file while this one moved its folder. Rounds later a
+    /// scan finds the old version that went along.
+    #[test]
+    fn a_later_copy_is_known_only_with_the_line_of_the_daemon_and_an_earlier_text() {
+        let text = |version: u64| Text::for_a_test("plan.txt", version);
+        let save = |version: u64, is_new: bool| {
+            let act = Act::Save {
+                paper: 1,
+                at: vec!["Day/new/plan.txt".to_string()],
+                text: text(version),
+                style: SaveStyle::InPlace,
+                is_new,
+            };
+            step(Side::Cloud, act, None)
+        };
+        let mut desk = Desk::default();
+        desk.apply(&save(1, true), None);
+        desk.apply(&save(2, false), None);
+        let copy = "Day/new/plan~conflict-mac-1798657021382.txt";
+        let seed = 1;
+        let hash = |version: u64| sha256_hex(&text(version).bytes(seed));
+        let tree = |at_the_name: u64, in_the_copy: u64| {
+            Tree::from([
+                ("Day/new/plan.txt".to_string(), hash(at_the_name)),
+                (copy.to_string(), hash(in_the_copy)),
+            ])
+        };
+        let line = |path: &str| {
+            format!(
+                "1 [INFO] (vapord): Recovered a local item that was set aside before a crash as \
+                 a conflict copy. conflict_copy=/a/{path}\n"
+            )
+        };
+        let is_known = |kind: &str, log: &str, trees: [Tree; 2]| {
+            let one = found(kind, copy, "");
+            is_an_old_version_later(&one, log, &desk, seed, &trees, &sha256_hex)
+        };
+        let both = |tree: Tree| [tree.clone(), tree];
+        for kind in ["old-text", "needless-copy"] {
+            assert!(is_known(kind, &line(copy), both(tree(2, 1))), "{kind}");
+        }
+        for kind in [
+            "missing",
+            "wrong-content",
+            "lost-text",
+            "broken-file",
+            "stray-file",
+            "came-back",
+            "too-many-copies",
+            "sides-differ",
+        ] {
+            assert!(!is_known(kind, &line(copy), both(tree(2, 1))), "{kind}");
+        }
+        let red = |log: &str, trees: [Tree; 2]| !is_known("needless-copy", log, trees);
+        assert!(red("", both(tree(2, 1))), "the daemon says nothing");
+        let other = line("Day/new/plan~conflict-mac-1798657021383.txt");
+        assert!(red(&other, both(tree(2, 1))), "it names another copy");
+        assert!(
+            red(&line(copy), both(tree(1, 2))),
+            "the name has the old text"
+        );
+        assert!(
+            red(&line(copy), both(tree(2, 2))),
+            "a copy of the newest text"
+        );
+        assert!(
+            red(&line(copy), both(tree(2, 3))),
+            "a text of no earlier save"
+        );
+        assert!(
+            red(&line(copy), [tree(2, 1), tree(1, 1)]),
+            "one side is wrong"
+        );
+        assert!(
+            red(&line(copy), [tree(2, 1), Tree::new()]),
+            "one side has none"
+        );
+        // Two earlier texts, one on each side.
+        desk.apply(&save(3, false), None);
+        let one = found("needless-copy", copy, "");
+        let is_later = |here: u64, there: u64| {
+            let trees = [tree(3, here), tree(3, there)];
+            is_an_old_version_later(&one, &line(copy), &desk, seed, &trees, &sha256_hex)
+        };
+        assert!(is_later(1, 1) && is_later(2, 2));
+        assert!(!is_later(1, 2) && !is_later(2, 1), "the copies differ");
     }
 
     #[test]
