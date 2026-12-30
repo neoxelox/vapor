@@ -25,7 +25,7 @@ use std::io;
 
 use crate::repository_state::{
     Content, PACKED_REFS, Refs, Side, Which, comes_with_no_fetch, commits_of_a_reflog, folder_of,
-    is_state, packed,
+    has_place, is_a_reflog, is_state, packed,
 };
 
 const HEAD: &str = "HEAD";
@@ -102,6 +102,9 @@ pub struct Unsaid {
     pub files: BTreeSet<String>,
     /// The commits that only such files name, and whose object is nowhere.
     pub commits: BTreeSet<String>,
+    /// This device sent the `HEAD` in the cloud. So it has the whole repository since then, and
+    /// what it lacks is not on its way.
+    pub is_next_to_ours: bool,
 }
 
 impl Unsaid {
@@ -247,6 +250,7 @@ impl Both<'_> {
         let of_the_project = of_the_trees.get("").copied();
         let (work_tree, other_had_work) = of_the_project.unwrap_or((Which::There, false));
         let files = self.files(last, &names, &of_the_trees, work_tree, stash)?;
+        let files = self.with_the_other_reflogs(last, files, &names, &left, stash);
         Ok(Ok(Merged {
             refs: self.refs_from_now_on(&names, &of_the_trees, stash),
             files,
@@ -660,6 +664,45 @@ impl Both<'_> {
         Ok(files)
     }
 
+    /// The files with each reflog that nothing says goes. One goes with its ref, when that was there
+    /// at the last sync. Next to a repository that this device sent, one that only the cloud has
+    /// is of long ago when its branch is at another commit here or nowhere. Each other one stays
+    /// or comes, when it has room: on a new device its ref can still be on its way.
+    fn with_the_other_reflogs(
+        &self,
+        last: &Known<'_>,
+        mut files: BTreeMap<String, Content>,
+        names: &Names,
+        left: &BTreeSet<String>,
+        stash: Which,
+    ) -> BTreeMap<String, Content> {
+        let has_a_stash = !self.refs[stash as usize].stash.is_empty();
+        let is_symbolic = |of: &str| self.refs.iter().any(|refs| refs.symbolic.contains(of));
+        let has_its_ref =
+            |of: &str| names.contains_key(of) || is_symbolic(of) || of == STASH[0] && has_a_stash;
+        let is_of_long_ago = |of: &str| {
+            let moved = matches!(names.get(of), Some((_, Some(Which::Here))));
+            self.unsaid.is_next_to_ours && (moved || !has_its_ref(of))
+        };
+        for (side, state) in [Which::Here, Which::There].into_iter().zip(self.sides) {
+            for (log, path) in state.files.iter().filter(|(name, _)| is_a_reflog(name)) {
+                let of = log.strip_prefix("logs/").unwrap_or_default();
+                let is_of_a_ref = of.starts_with("refs/");
+                let goes = is_of_a_ref
+                    && (last.has(of) && !has_its_ref(of)
+                        || side == Which::There && is_of_long_ago(of));
+                if files.contains_key(log) || left.contains(of) || goes {
+                    continue;
+                }
+                let others = files.keys().chain(self.sides[0].files.keys());
+                if side == Which::Here || has_place(log, others) {
+                    files.insert(log.clone(), Content::Of(path.clone()));
+                }
+            }
+        }
+        files
+    }
+
     fn refs_from_now_on(
         &self,
         names: &Names,
@@ -841,6 +884,12 @@ impl<'a> Known<'a> {
                 (self.packed.as_ref()).is_some_and(|packed| packed.get(name) == commit)
             }
         }
+    }
+
+    /// Whether the ref `name` was there.
+    fn has(&self, name: &str) -> bool {
+        let is_packed = |packed: &BTreeMap<String, String>| packed.contains_key(name);
+        self.files.contains_key(name) || self.packed.as_ref().is_some_and(is_packed)
     }
 
     /// Whether the file `name` is the one of the last sync, or was not there then too.
@@ -1758,6 +1807,7 @@ mod tests {
             // The rule hid the reflog, so it never synced.
             let _ = (case.last.as_mut()).map(|last| last.files.remove(STASH[1]));
             case.unsaid.files.insert(STASH[1].to_string());
+            case.unsaid.is_next_to_ours = true;
             let merged = case.merged(None).expect("a merge");
             let stash: String = merged
                 .refs

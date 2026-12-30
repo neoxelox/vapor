@@ -91,6 +91,18 @@ fn git_dir_of_an_object(path: &Path) -> Option<&Path> {
     }
 }
 
+/// Whether git wrote the file at `path` about the packs of this copy: a `multi-pack-index`, or
+/// what is next to it for it. It says nothing to the user, and goes with its folder.
+pub(crate) fn is_a_list_of_packs(path: &Path) -> bool {
+    let is_among_packs = |at: &&Path| {
+        at.parent()
+            .is_some_and(|folder| folder.ends_with("objects/pack"))
+    };
+    let entry = path.ancestors().find(is_among_packs);
+    let name = entry.and_then(Path::file_name).and_then(OsStr::to_str);
+    is_of_a_repository(path) && name.is_some_and(|name| name.starts_with("multi-pack-index"))
+}
+
 /// Whether git takes the `.git` for no repository without the folder at `path`:
 /// `objects/` and `refs/` next to a `HEAD`. git leaves `refs/` with no file when it
 /// packed every branch.

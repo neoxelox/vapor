@@ -222,7 +222,10 @@ again and that would otherwise dominate the sync:
   `~$*` and `.~lock.*`;
 - a few parts of a `.git` that only this device can use: `rr-cache/`, the
   `*.lock` files that git makes in it, in a linked worktree, and in a
-  submodule, `objects/tmp_objdir-*/`, the indexes that T3 Code writes for a
+  submodule, the files in which git writes a new object or pack before it
+  gets its name (`objects/tmp_objdir-*/`, `objects/*/tmp_obj_*`,
+  `objects/pack/tmp_*`), its list of the packs on this device
+  (`objects/pack/multi-pack-index`), the indexes that T3 Code writes for a
   checkpoint, and the search index of Cursor. Every ref syncs, also the
   checkpoints of an agent, except a branch named like `x.LOCK` on a disk
   that ignores capitals. Do not hide a ref or `.git/worktrees/` with

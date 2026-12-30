@@ -41,18 +41,28 @@ const IN_THE_SUITE: Size = Size {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Next {
     Nothing,
+    /// Another program put each `.git` into the cloud before the first start, and git
+    /// worked on.
+    AnOldCopy,
     /// A second device that gets everything and does nothing.
     ADevice,
 }
 
 impl Next {
     fn of(seed: u64) -> Self {
-        match seed != DEFAULT_SEED && Draw::new(seed, 9).below(4) == 3 {
-            true => Self::ADevice,
-            false => Self::Nothing,
+        match (seed, Draw::new(seed, 9).below(4)) {
+            (DEFAULT_SEED, _) | (_, 0) => Self::Nothing,
+            (_, 1 | 2) => Self::AnOldCopy,
+            _ => Self::ADevice,
         }
     }
 }
+
+/// The steps before the old copy, and the steps between it and the first start.
+const STEPS_TO_AN_OLD_COPY: usize = 20;
+
+/// Where Vapor puts the names of the old copy that lost theirs.
+const OF_THE_OLD_COPY: &str = "refs/remotes/cloud/";
 
 /// Then git rests in the repository until its copy has the newest commits, and until
 /// [`LOOKS_IN_A_REST`] saw it. `HEAD` goes up last, so with no rest a look can find no copy
@@ -326,21 +336,64 @@ impl<'a> Pair<'a> {
         }
     }
 
+    /// Another program copies the `.git` into the cloud, and git works on. Gives the names of
+    /// the refs in that copy.
+    fn leaves_an_old_copy(&mut self, copy: &Repository) -> Result<BTreeSet<String>, Failure> {
+        (0..STEPS_TO_AN_OLD_COPY).try_for_each(|_| self.next_step())?;
+        copy_tree(&self.here.folder.join(".git"), &copy.folder.join(".git"))?;
+        let mut names = BTreeSet::new();
+        for place in [Place::Project, Place::Submodule] {
+            let list = self.sides(place)[0].git(&["for-each-ref", "--format=%(refname)"])?;
+            names.extend(list.lines().map(str::to_string));
+        }
+        (0..STEPS_TO_AN_OLD_COPY).try_for_each(|_| self.next_step())?;
+        Ok(names)
+    }
+
     /// What differs from the control: the project, the worktree, and the submodule have its
-    /// commits, branches, reflogs, staged files, and stashes.
-    fn differs_from_its_control(&self) -> Result<Vec<String>, Failure> {
+    /// commits, branches, reflogs, staged files, and stashes. Only a name of the old copy can be
+    /// left over: of a branch or a stash that is gone here, or of a commit that lost its name.
+    fn differs_from_its_control(
+        &self,
+        of_the_old_copy: &BTreeSet<String>,
+    ) -> Result<Vec<String>, Failure> {
         let mut wrong = Vec::new();
         for place in [Place::Project, Place::Worktree, Place::Submodule] {
             let [here, control] = self.sides(place);
+            let list = &["for-each-ref"];
+            let (mine, right) = (here.git(list)?, control.git(list)?);
+            let [mine, right] = [&mine, &right].map(|refs| refs.lines().collect::<BTreeSet<_>>());
+            let missing = right.difference(&mine);
+            wrong.extend(missing.map(|line| format!("{place:?} has not the ref {line:?}")));
+            let mut reflogs = vec!["log".to_string(), "--walk-reflogs".to_string()];
+            for line in mine.difference(&right) {
+                let name = line.split('\t').next_back().unwrap_or(line);
+                reflogs.push(format!("--exclude={name}"));
+                let is_known = of_the_old_copy.contains(name)
+                    || !of_the_old_copy.is_empty() && name.starts_with(OF_THE_OLD_COPY);
+                if !is_known {
+                    wrong.push(format!("only {place:?} has the ref {line:?}"));
+                }
+            }
+            if !of_the_old_copy.is_empty() {
+                reflogs.push("--exclude=refs/stash".to_string());
+            }
+            reflogs.push("--all".to_string());
+            let reflogs: Vec<&str> = reflogs.iter().map(String::as_str).collect();
             for list in [
-                &["for-each-ref"][..],
-                &["log", "--walk-reflogs", "--all"],
+                &reflogs[..],
+                &["stash", "list", "--format=%H"],
                 &["ls-files", "--stage"],
-                &["stash", "list"],
                 &["status", "--porcelain"],
             ] {
-                if here.git(list)? != control.git(list)? {
-                    wrong.push(format!("{place:?}: git {list:?} differs"));
+                let (mine, right) = (here.git(list)?, control.git(list)?);
+                // The stash of the old copy can come below the one of this device.
+                let has_an_old_stash = list[0] == "stash" && !of_the_old_copy.is_empty();
+                if mine != right && !(has_an_old_stash && mine.starts_with(&right)) {
+                    let (mine, right) = (mine.lines().count(), right.lines().count());
+                    wrong.push(format!(
+                        "{place:?}: git {list:?} says {mine} lines and not the {right} of the control"
+                    ));
                 }
             }
         }
@@ -527,11 +580,17 @@ pub(super) fn run(ctx: &mut Ctx) -> Result<(), Failure> {
     };
     let mut pairs = Vec::new();
     let mut copies = Vec::new();
+    let mut old_refs = Vec::new();
     const NAMES: [&str; 3] = ["one", "two", "three"];
     for (number, name) in NAMES.into_iter().enumerate() {
         let draw = Draw::new(seed, number as u64 + 1);
-        pairs.push(Pair::at(&home, name, &library, draw)?);
+        let mut pair = Pair::at(&home, name, &library, draw)?;
         let copy = Repository::at(&home, home.cloud.join("code").join(name));
+        old_refs.push(match next {
+            Next::AnOldCopy => pair.leaves_an_old_copy(&copy)?,
+            _ => BTreeSet::new(),
+        });
+        pairs.push(pair);
         copies.push(copy);
     }
     let mut second_daemon = None;
@@ -630,11 +689,12 @@ pub(super) fn run(ctx: &mut Ctx) -> Result<(), Failure> {
     let mut took = [Duration::ZERO; 2];
     let mut wrong = Vec::new();
     for (number, pair) in pairs.iter().enumerate() {
-        let mut found = pair.differs_from_its_control()?;
+        let mut found = pair.differs_from_its_control(&old_refs[number])?;
         for name in pair.here.files()?.keys() {
-            // Vapor tags each file that it writes on this device.
+            // Vapor tags each file that it writes on this device. What only the old copy has
+            // comes down.
             let writer = tags.read_op_id(&pair.here.folder.join(".git").join(name));
-            if writer.is_some() {
+            if writer.is_some() && next != Next::AnOldCopy {
                 found.push(format!("Vapor wrote {name} into a `.git` of this device"));
             }
         }

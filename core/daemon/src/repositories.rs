@@ -27,7 +27,7 @@ use crate::git_at_work::git_dir_of;
 use crate::local_version::LocalVersion;
 use crate::provider_jobs::{ProviderCall, ProviderCallMode};
 use crate::repository_order::{each_intent, since};
-use crate::repository_state::{is_state, says_what_was_done};
+use crate::repository_state::{as_a_ref, is_state, says_what_was_done};
 use crate::repository_work::{
     After, Failure, Kept, Look, Names, Settled, Step, Stops, Waited, Work,
 };
@@ -154,20 +154,51 @@ pub(crate) fn is_of_a_state(path: &Path) -> bool {
     repository_of(path).is_some_and(|(git, name)| is_state(&name) && !git.join("reftable").is_dir())
 }
 
+/// Whether the file at `path` is one that git writes about this copy of the repository.
+pub(crate) fn is_about_this_copy(path: &Path) -> bool {
+    repository_of(path).is_some_and(|(_, name)| crate::repository_state::is_about_this_copy(&name))
+}
+
+/// Whether the next `git fetch` writes the file at `path` again. It does not know a ref that
+/// Vapor made to keep a commit of the cloud or of `device`, this one. The name says which it is.
+pub(crate) fn is_of_a_fetch(path: &Path, device: &str) -> bool {
+    repository_of(path).is_some_and(|(_, name)| {
+        let of = name.strip_prefix("logs/").unwrap_or(&name);
+        let remote = of.strip_prefix("refs/remotes/");
+        let remote = remote.and_then(|of| of.split('/').next());
+        let made_here = |remote: &str| {
+            [repository::UNKNOWN_DEVICE, &as_a_ref(device)]
+                .iter()
+                .any(|name| {
+                    let more = remote.strip_prefix(*name);
+                    more.is_some_and(|more| more.is_empty() || more.starts_with("-vapor"))
+                })
+        };
+        crate::repository_state::is_of_a_fetch(&name) && !remote.is_some_and(made_here)
+    })
+}
+
 /// Whether the repository of `path` is whole on this device. Its `HEAD` comes down last, so one
 /// without it is still on its way, and nobody can have worked in it.
 pub(crate) fn is_whole_here(path: &Path) -> bool {
     repository_of(path).is_some_and(|(git, _)| git.join("HEAD").is_file())
 }
 
+/// The `HEAD` of the repository of `path`.
+pub(crate) fn head_of(path: &Path) -> Option<PathBuf> {
+    repository_of(path).map(|(git, _)| git.join("HEAD"))
+}
+
+/// The `packed-refs` of the repository of `path`.
+pub(crate) fn pack_of_refs_of(path: &Path) -> Option<PathBuf> {
+    repository_of(path).map(|(git, _)| git.join(crate::repository_state::PACKED_REFS))
+}
+
 /// Whether the file at `path` says something of names that can be elsewhere on this device: the
 /// list of the packed refs does, and a reflog, whose ref can be packed or gone.
 pub(crate) fn says_more_than_its_name(path: &Path) -> bool {
-    repository_of(path).is_some_and(|(_, of_the_project)| {
-        let of_a_worktree = of_the_project.strip_prefix("worktrees/");
-        let name = of_a_worktree.and_then(|name| name.split_once('/'));
-        let name = name.map_or(of_the_project.as_str(), |(_, name)| name);
-        name == crate::repository_state::PACKED_REFS || name.starts_with("logs/")
+    repository_of(path).is_some_and(|(_, name)| {
+        name == crate::repository_state::PACKED_REFS || crate::repository_state::is_a_reflog(&name)
     })
 }
 
@@ -931,6 +962,37 @@ mod tests {
                     self.now,
                 )
                 .expect("a row");
+        }
+    }
+
+    /// A submodule is a repository of its own, also the one of a linked worktree, and has each
+    /// name of a state. A linked worktree is of the repository of its project.
+    #[test]
+    fn a_submodule_has_each_name_of_a_state() {
+        use crate::repository_state::tests::NAMES;
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let git = temp.path().join("app/.git");
+        let submodule = git.join("modules/libs/one");
+        let in_a_worktree = git.join("worktrees/wt/modules/one");
+        for folder in [&git, &submodule, &in_a_worktree] {
+            std::fs::create_dir_all(folder.join("objects")).expect("folder");
+            std::fs::write(folder.join("HEAD"), "x").expect("write");
+        }
+        for folder in [&git, &submodule, &in_a_worktree] {
+            for (name, is_in_a_worktree) in NAMES {
+                let path = folder.join(name);
+                assert_eq!(
+                    repository_of(&path),
+                    Some((folder.clone(), name.to_string()))
+                );
+                assert!(is_of_a_state(&path), "{}", path.display());
+                if is_in_a_worktree {
+                    let name = format!("worktrees/two/{name}");
+                    let path = folder.join(&name);
+                    assert_eq!(repository_of(&path), Some((folder.clone(), name)));
+                    assert!(is_of_a_state(&path), "{}", path.display());
+                }
+            }
         }
     }
 

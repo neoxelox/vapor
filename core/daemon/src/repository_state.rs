@@ -69,6 +69,18 @@ pub fn is_of_a_fetch(name: &str) -> bool {
     name.starts_with(REMOTES) || name.starts_with(REFLOGS_OF_REMOTES) || name == "FETCH_HEAD"
 }
 
+/// Whether the file `name` of a git folder is a list or a cache that git writes about the refs
+/// and the packs that are here. The one of another device says nothing that is not elsewhere too.
+pub fn is_about_this_copy(name: &str) -> bool {
+    [
+        "info/refs",
+        "objects/info/packs",
+        "objects/info/commit-graph",
+        "objects/info/commit-graphs/commit-graph-chain",
+    ]
+    .contains(&name)
+}
+
 /// What git keeps while an operation is open, in the folder of the project and in the
 /// one of each linked worktree.
 const OPEN: [&str; 8] = [
@@ -169,8 +181,18 @@ pub fn names_a_commit(name: &str) -> bool {
 /// Whether the file `name` of a state says what was done: it names a commit, or it is an
 /// index or a reflog.
 pub fn says_what_was_done(name: &str) -> bool {
-    let is_an_index = name == "index" || worktree_of(name).is_some() && name.ends_with("/index");
-    names_a_commit(name) || is_an_index || is_state(name) && name.starts_with("logs/")
+    names_a_commit(name) || in_its_folder(name) == "index" || is_a_reflog(name)
+}
+
+/// Whether the file `name` of a state is a reflog, also one of a linked worktree.
+pub fn is_a_reflog(name: &str) -> bool {
+    is_state(name) && in_its_folder(name).starts_with("logs/")
+}
+
+/// The name of a file inside of the folder of its linked worktree, which has an index and
+/// reflogs of its own, or `name` for a file of the project.
+fn in_its_folder(name: &str) -> &str {
+    worktree_of(name).map_or(name, |tree| &name[WORKTREES.len() + tree.len() + 1..])
 }
 
 /// The refs of a `packed-refs`, each with its commit.
@@ -242,14 +264,14 @@ impl Refs {
                 None => refs.is_unclear = true,
             }
         }
-        let reflog = side.text(REFLOG_OF_THE_STASH)?.unwrap_or_default();
-        refs.stash = (commits_of_a_reflog(&reflog).rev())
-            .map(str::to_string)
-            .collect();
-        if let Some(newest) = refs.commits.remove(STASH)
-            && !refs.stash.contains(&newest)
-        {
-            refs.stash.insert(0, newest);
+        // With no `refs/stash` git has no stash, whatever the reflog says.
+        if let Some(newest) = refs.commits.remove(STASH) {
+            let reflog = side.text(REFLOG_OF_THE_STASH)?.unwrap_or_default();
+            let entries = commits_of_a_reflog(&reflog).rev();
+            refs.stash = entries.map(str::to_string).collect();
+            if !refs.stash.contains(&newest) {
+                refs.stash.insert(0, newest);
+            }
         }
         Ok(refs)
     }
@@ -274,7 +296,7 @@ impl Refs {
 /// Whether a ref `name` can stand next to the refs of `others`. In git a ref `a`
 /// and a ref `a/b` cannot both be. Two names with other capitals are one file on
 /// most Macs.
-fn has_place<'a>(name: &str, mut others: impl Iterator<Item = &'a String>) -> bool {
+pub(crate) fn has_place<'a>(name: &str, mut others: impl Iterator<Item = &'a String>) -> bool {
     let name = name.to_lowercase();
     !others.any(|other| {
         let other = other.to_lowercase();
@@ -432,6 +454,38 @@ pub enum Content {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// Each kind of name that a state has: in the folder of the project, in a submodule, and,
+    /// with the second value, in the folder of a linked worktree.
+    pub(crate) const NAMES: [(&str, bool); 27] = [
+        ("HEAD", true),
+        ("index", true),
+        ("packed-refs", false),
+        ("refs/heads/main", false),
+        ("refs/heads/topic/x", false),
+        ("refs/tags/v1", false),
+        ("refs/stash", false),
+        ("refs/notes/commits", false),
+        ("refs/bisect/bad", true),
+        ("refs/worktree/one", true),
+        ("logs/HEAD", true),
+        ("logs/refs/heads/main", false),
+        ("logs/refs/stash", false),
+        ("logs/refs/notes/commits", false),
+        ("ORIG_HEAD", true),
+        ("COMMIT_EDITMSG", true),
+        ("MERGE_HEAD", true),
+        ("MERGE_MSG", true),
+        ("CHERRY_PICK_HEAD", true),
+        ("REVERT_HEAD", true),
+        ("REBASE_HEAD", true),
+        ("BISECT_LOG", true),
+        ("AUTO_MERGE", true),
+        ("rebase-merge/head-name", true),
+        ("rebase-apply/head-name", true),
+        ("sequencer/todo", true),
+        ("SQUASH_MSG", true),
+    ];
+
     use super::*;
     use std::fs;
 
@@ -582,6 +636,7 @@ pub(crate) mod tests {
                 ("refs/heads/only", "d"),
                 ("refs/heads/topic/x", "e"),
                 ("refs/tags/v1", "f"),
+                ("refs/stash", "2"),
                 ("logs/refs/stash", &reflog("12")),
                 ("HEAD", "7"),
                 ("worktrees/a b/HEAD", "8"),
@@ -595,6 +650,7 @@ pub(crate) mod tests {
                 ("refs/heads/same", "c"),
                 ("refs/heads/topic", "9"),
                 ("refs/tags/v1", "6"),
+                ("refs/stash", "2"),
                 ("logs/refs/stash", &reflog("2")),
             ],
         );

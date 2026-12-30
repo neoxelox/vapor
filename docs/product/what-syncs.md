@@ -63,11 +63,32 @@ reasons in engine terms, are in
   parts of a `.git` that an ignore rule covered. A commit that only the
   old copy had gets a name that begins with `cloud/`, such as
   `cloud/main` or `cloud/stash-0`. So does one that you amended or
-  dropped in the same minutes. These names stay until you remove
-  them: `git branch -r` lists them, and `git branch -dr cloud/stash-0`
-  removes one. When you add a git remote with the name `cloud` later,
+  dropped in the same minutes, or took back with `git reset` just
+  before the update. You need no name for such a commit of your own.
+  These names stay until you remove them: `git branch -r` lists them,
+  and `git branch -dr cloud/stash-0` removes one. When you add a git
+  remote with the name `cloud` later,
   `git fetch --prune cloud` removes them too. A branch that you deleted,
   and that the old copy still has, comes back one time.
+- An old copy of a repository can be from the middle of a merge or a
+  rebase. Its files come to this device then, and `git status` says that
+  a merge or a rebase is open, although you began none. End it with
+  `git merge --quit` or `git rebase --quit`. Both leave your branch and
+  your files as they are.
+- When git says "cannot read commit object", "unable to read tree", or
+  "failed to load pack" in a project that you use on two devices, an
+  older version of Vapor may have copied a list of packs from the other
+  device. Remove it, and git works again. Run this in the project:
+  `rm "$(git rev-parse --git-path objects/pack/multi-pack-index)"`. git
+  writes the list anew when it needs it. From `1.0.0-alpha.3` on, this
+  file stays on its device, unless you saved a list of ignore rules of
+  your own in `vapor.json`. When you remove such a project later, its
+  folder can stay on the other device with this one file. Remove it by
+  hand.
+- When a second computer syncs the same folder with another program, a
+  new commit from there can end up at `cloud/main` and not on `main`,
+  after a `git gc` on this device. `git merge cloud/main` brings it
+  back. Let Vapor sync such a repository on both computers.
 - Two devices with Vapor that work in one git repository at the same time
   can still disturb it. When both changed a file of the `.git` before they
   synced, Vapor keeps both versions of that file, and git does not

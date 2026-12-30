@@ -2747,6 +2747,62 @@ Vapor's trash off, such a file is gone at once.
       removes the old objects from the cloud, and nobody sends them again: their rows say that
       they were sent. The copy in the cloud is not whole then, and this device keeps everything.
       After P-395, which makes that order possible. 2026-12-30.
+- [ ] P-403 (fault) Take no old file of a work tree from an old copy of a repository. The index
+      and the files of an open merge or rebase (`MERGE_HEAD`, `rebase-merge/`) follow the
+      `HEAD` next to them. Two cases are open:
+      1. Only the cloud has such a file, from the middle of a merge long ago. It comes, as each
+         file that this device lacks. What a user sees: `git status` says that a merge or a
+         rebase is open, which they did not begin, and changes of other devices wait until it
+         ends (`docs/product/what-syncs.md` says how).
+      2. `HEAD` is as both sides had it last, and only such a file in the cloud is an old one,
+         because a rule hid that name alone. It takes the place of the one here, also of
+         `ORIG_HEAD` and `COMMIT_EDITMSG`. What a user sees: other files count as staged. No
+         commit is lost.
+      Nothing tells case 1 from the open rebase of a repository that is still on its way to a new
+      device, or case 2 from the work of another program on a second device. There the file has
+      to come. A rule for case 2 was tried and taken out for that. Done when a forced test has
+      all four. 2026-12-30.
+- [ ] P-404 (fault) Let the branch of another device wait for its object also after a kill next
+      to `git gc`. The order, with two devices of Vapor:
+      1. `git gc` removes the folder `objects/01` on this device, because its objects are in a
+         pack now.
+      2. The other device sends a commit whose object goes into `objects/01`, and its branch.
+      3. The daemon here is killed before it saw either.
+      4. The scan of the start finds that the folder is gone here and queues its removal. The new
+         object is in no queue until that removal lists the folder. So nothing seems to be on its
+         way, and the branch comes down first.
+      What a user sees: git on this device says for about 40 seconds that the object of the new
+      branch is missing. Then the object is there. Nothing is lost. Random orders found it one
+      time in about 1,300 (`AnOldCopy(1), Ticks(2, 1_000), ACommitComes(1), Gc(1, false),
+      Restart(false)`), and it is red 12 of 12 times when forced. Done when that order is green in
+      `the_orders_that_showed_a_fault_are_right`. 2026-12-30.
+- [ ] P-405 (fault) Give no name to a commit that the user took back. The order:
+      1. This device sent a branch, and a `git reset` moves it back here.
+      2. The worker for an old copy starts before the branch went up. The cloud still has it as
+         it synced last, so this device wins, which is right (`side_of` with `last.had`).
+      3. The old commit gets the ref `refs/remotes/cloud/<name>`, although the reflog here names
+         it. `side_in_doubt` looks into the reflog for that, and this way does not.
+      What a user sees: one branch `cloud/<name>` too many, which they can remove. Nothing is
+      lost. Seen one time in 6 updates while git worked. In doubt a commit keeps its name, so
+      the repair needs the reflog as evidence. Done when a forced test has a commit in the
+      reflog and one that is nowhere, and only the second one gets a ref. 2026-12-30.
+- [ ] P-406 (fault) Take the new commit of another sync program for a new one. The order:
+      1. This device sent a repository. `git gc` packed `main` here, so no side has a file for it.
+      2. A second computer syncs the same folder with another program and commits. The cloud gets
+         the objects, the index, the reflogs, and a new `refs/heads/main`.
+      3. The index and the reflogs come here first and get their rows. Then the branch comes.
+      4. No row and no sender vouch for the branch, and `packed-refs` has another commit. So the
+         worker starts, and `side_in_doubt` lets this device win, because it wants a `HEAD` and
+         an index in the cloud that never synced.
+      What a user sees: `main` is one commit back, here and then on the second computer, and the
+      new commit is at `cloud/main` (`docs/product/what-syncs.md` says how to bring it back).
+      No commit is lost. With two devices of Vapor it does not happen, because the op-id says who
+      sent the branch.
+      A way to do it: the cloud wins too when its commit has the one here in its history and its
+      index fits that commit, also when that index has synced already. The index here can be the
+      same one by then. That lets the cloud win more often, so an old copy of the branch next to
+      a synced index has to lose as before. Done when forced tests have both, and a branch that
+      is not checked out. 2026-12-30.
 - [ ] P-384 (fault) Send no half-written file from a queue that is slow. An upload
       can wait in the queue for a while, as in a first sync. The order:
       1. A file is quiet, and its upload goes into the queue.

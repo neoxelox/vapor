@@ -313,9 +313,12 @@ impl Work {
                 && !self.synced.contains_key(*name)
                 && self.sender_of(cloud, name).is_none()
         });
+        let sender = (cloud.objects.get("HEAD"))
+            .and_then(|(head, _)| crate::executor::device_of_an_op_id(head.op_id.as_deref()?));
         let unsaid = Unsaid {
             files: unsaid.cloned().collect(),
             commits: BTreeSet::new(),
+            is_next_to_ours: sender == Some(self.device_id.as_str()),
         };
         let refs = [Refs::of(here)?, unsaid.refs_of(&cloud.side)?];
         Ok(Both {
@@ -1173,6 +1176,8 @@ pub(crate) mod tests {
         sent: Kept,
         /// The state that both sides had last.
         synced: BTreeMap<String, String>,
+        /// Whether the worker decides over what another device did too.
+        decides_over_devices: bool,
     }
 
     impl Fixture {
@@ -1197,6 +1202,7 @@ pub(crate) mod tests {
                 kept: Kept::new(),
                 sent: Kept::new(),
                 synced: BTreeMap::new(),
+                decides_over_devices: true,
             };
             for (commit, parents) in [("a", ""), ("b", "a"), ("c", "a"), ("5", "a"), ("6", "a")] {
                 fixture.commit(commit, parents);
@@ -1229,6 +1235,17 @@ pub(crate) mod tests {
                     ("ORIG_HEAD", "a"),
                 ],
             );
+            fixture
+        }
+
+        /// The same repository with its commits, and no state on either side.
+        fn with_no_state() -> Self {
+            let fixture = Self::new();
+            for git in [fixture.git(), fixture.cloud_git()] {
+                for (_, path) in Side::here(&git).expect("the state").files {
+                    fs::remove_file(path).expect("a file");
+                }
+            }
             fixture
         }
 
@@ -1279,6 +1296,14 @@ pub(crate) mod tests {
             said
         }
 
+        /// The file in the cloud is one that this device sent.
+        fn this_device_sent(&self, name: &str) {
+            let caps = vapor_platform::NativeFilesystemCapabilities::for_current_host();
+            let tags = OpIdTagStore::new(Arc::new(caps));
+            tags.write_op_id(&self.cloud_git().join(name), "laptop-p01020304-op7-a0-t1")
+                .expect("a tag");
+        }
+
         /// Another program puts files of a state into the cloud: no device sent them.
         pub(crate) fn another_program_writes(&self, files: &[(&str, &str)]) {
             let caps = vapor_platform::NativeFilesystemCapabilities::for_current_host();
@@ -1315,7 +1340,7 @@ pub(crate) mod tests {
 
         fn work(&self, ends_before: isize) -> Work {
             Work {
-                decides_over_devices: true,
+                decides_over_devices: self.decides_over_devices,
                 git: self.git(),
                 there: RemotePath::new("app/.git").expect("a path"),
                 local_root: self.temp.path().join("local"),
@@ -1586,6 +1611,7 @@ pub(crate) mod tests {
             fixture.both_are_in_step();
             fixture.state("local", &[("logs/HEAD", &own_log)]);
             fixture.another_program_writes(&hidden);
+            fixture.this_device_sent("HEAD");
             fixture
         };
         let waited = Waited {
@@ -1632,6 +1658,169 @@ pub(crate) mod tests {
             );
             if is_done {
                 break;
+            }
+        }
+    }
+
+    /// An old version of one file of the state is in the cloud, and no device sent it. For each
+    /// `HEAD`, ref, and reflog, and for all names of a state together, every file here stays as it
+    /// is, and the old ones give way. The index and the other files of a work tree follow its
+    /// `HEAD`: where both sides have the same one, those of the cloud come.
+    #[test]
+    fn an_old_copy_of_no_name_takes_the_place_of_the_one_here() {
+        use crate::repository_state::{is_a_reflog, tests::NAMES};
+        let of_a_worktree = NAMES
+            .iter()
+            .filter(|(_, is_in_a_worktree)| *is_in_a_worktree);
+        let of_a_worktree = of_a_worktree.map(|(name, _)| *name);
+        let of_a_worktree = of_a_worktree.chain(["gitdir", "commondir", "locked"]);
+        let of_a_worktree = of_a_worktree.map(|name| format!("worktrees/one/{name}"));
+        let names = NAMES.iter().map(|(name, _)| name.to_string());
+        let names: Vec<String> = names.chain(of_a_worktree).collect();
+        let is_a_name = |name: &&String| names_a_commit(name) && *name != "packed-refs";
+        let each_alone = (names.iter())
+            .filter(|name| is_a_name(name) || is_a_reflog(name))
+            .map(|name| vec![name.clone()]);
+        let mut wrong = Vec::new();
+        for old_ones in each_alone.chain([names.clone()]) {
+            let mut fixture = Fixture::with_no_state();
+            fixture.decides_over_devices = false;
+            for side in ["local", "cloud"] {
+                fixture.state(
+                    side,
+                    &[
+                        ("HEAD", "ref: refs/heads/main\n"),
+                        ("refs/heads/main", "b"),
+                        ("refs/heads/own", "5"),
+                        ("worktrees/one/HEAD", "ref: refs/heads/own\n"),
+                    ],
+                );
+                fixture.index(side, "index", '1');
+                fixture.index(side, "worktrees/one/index", '1');
+                // A reflog has its ref, and a stash its reflog.
+                for (name, with, text) in [
+                    ("refs/stash", "logs/refs/stash", reflog("6b")),
+                    ("logs/refs/stash", "refs/stash", text_of("b")),
+                    (
+                        "logs/refs/notes/commits",
+                        "refs/notes/commits",
+                        text_of("b"),
+                    ),
+                ] {
+                    if old_ones.iter().any(|old| old == name) {
+                        fixture.state(side, &[(with, &text)]);
+                    }
+                }
+            }
+            let what_was_written = |name: &str| {
+                let last = name.rsplit('/').next().expect("a name");
+                let packed = |commit| format!("{} refs/heads/packed\n", id(commit));
+                match last {
+                    _ if name.contains("logs/") => (reflog("6b"), reflog("a")),
+                    "packed-refs" => (packed('b'), packed('a')),
+                    "HEAD" if name == "HEAD" => ("ref: refs/heads/main\n".into(), text_of("a")),
+                    "HEAD" => ("ref: refs/heads/own\n".into(), text_of("a")),
+                    _ if name.contains("refs/") || last.ends_with("_HEAD") => {
+                        (text_of("b"), text_of("a"))
+                    }
+                    _ => ("of this device".to_string(), "of long ago".to_string()),
+                }
+            };
+            let is_an_index = |name: &&String| name.ends_with("index");
+            for name in old_ones.iter().filter(|name| !is_an_index(name)) {
+                fixture.state("local", &[(name, &what_was_written(name).0)]);
+            }
+            fixture.both_are_in_step();
+            for name in &old_ones {
+                fixture.synced.remove(name);
+                fixture.another_program_writes(&[(name, &what_was_written(name).1)]);
+            }
+            for name in old_ones.iter().filter(is_an_index) {
+                let staged = index_with(2, &[(0o100_644, "a.txt", '2', 0)], None);
+                fs::write(fixture.cloud_git().join(name), staged).expect("write");
+            }
+            let before = Side::here(&fixture.git()).expect("the state");
+            let texts: Vec<Vec<u8>> = (before.files.values())
+                .map(|path| fs::read(path).expect("a file"))
+                .collect();
+            let what = match old_ones.len() {
+                1 => &old_ones[0],
+                _ => "all together",
+            };
+            let settled = match fixture.settle(-1, None) {
+                Ok(settled) => settled,
+                Err(failure) => {
+                    wrong.push(format!("{what}: {failure}"));
+                    continue;
+                }
+            };
+            for ((name, path), text) in before.files.iter().zip(texts) {
+                if fs::read(path).unwrap_or_default() != text {
+                    wrong.push(format!("{what}: {name} is another one"));
+                }
+            }
+            for name in &old_ones {
+                let path = fixture.git().join(name);
+                let after = settled.files.iter().find(|(at, _)| *at == path);
+                if !matches!(after, Some((_, After::GoesUp { over: Some(_) }))) {
+                    wrong.push(format!("{what}: {name} does not go up"));
+                }
+            }
+        }
+        assert_eq!(wrong, Vec::<String>::new());
+    }
+
+    /// The old copy has a branch and its reflog in the place of a folder here, or the other way
+    /// round. Neither has room, and the run ends. The old reflog of a branch that names another
+    /// one comes: nothing says that it goes.
+    #[test]
+    fn an_old_reflog_with_no_room_here_stops_nothing() {
+        for (here, there) in [("room/x", "room"), ("room", "room/x"), ("Room", "room")] {
+            for is_sent in [false, true] {
+                let what = format!("{here} here, {there} in the cloud, sent: {is_sent}");
+                let mut fixture = Fixture::with_no_state();
+                fixture.decides_over_devices = false;
+                for side in ["local", "cloud"] {
+                    fixture.state(
+                        side,
+                        &[
+                            ("HEAD", "ref: refs/heads/main\n"),
+                            ("refs/heads/main", "b"),
+                            ("refs/heads/master", "ref: refs/heads/main\n"),
+                        ],
+                    );
+                    fixture.index(side, "index", '1');
+                }
+                let [branch, log] =
+                    ["refs/heads", "logs/refs/heads"].map(|of| format!("{of}/{here}"));
+                fixture.state("local", &[(&branch, "b"), (&log, &reflog("b"))]);
+                fixture.both_are_in_step();
+                fixture.synced.retain(|name, _| !name.ends_with(here));
+                let [branch, log] =
+                    ["refs/heads", "logs/refs/heads"].map(|of| format!("{of}/{there}"));
+                fixture.another_program_writes(&[
+                    (&branch, "a"),
+                    (&log, &reflog("a")),
+                    ("logs/HEAD", &reflog("a")),
+                    ("logs/refs/heads/master", &reflog("a")),
+                ]);
+                if is_sent {
+                    fixture.this_device_sent("HEAD");
+                }
+                let settled = fixture.settle(-1, None);
+                assert!(settled.is_ok(), "{what}: {settled:?}");
+                assert_eq!(
+                    fixture.text(&format!("refs/heads/{here}")).trim(),
+                    id('b'),
+                    "{what}"
+                );
+                let own = fixture.text(&format!("logs/refs/heads/{here}"));
+                assert_eq!(own, reflog("b"), "{what}");
+                assert_eq!(
+                    fixture.text("logs/refs/heads/master"),
+                    reflog("a"),
+                    "{what}"
+                );
             }
         }
     }

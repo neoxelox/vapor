@@ -761,12 +761,14 @@ impl World {
                 true => 0,
                 false => quiet + 1,
             };
-            // A look comes each 30 seconds. A limit of minutes would end this one too.
+            // The removals of a project can wait one after the other, each until its next look 30
+            // seconds later. That ends after some of them. Two that hold each other go on for 300
+            // seconds, until the wait for a folder is over.
             held = match self.two_waits_hold_each_other() {
                 true => held + 1,
                 false => 0,
             };
-            if held > 6 {
+            if held > 16 {
                 let waits = self.device().runtime.state_db().queued_summaries();
                 return Err(format!("these hold each other: {waits:#?}"));
             }
