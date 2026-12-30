@@ -1799,7 +1799,9 @@ the copy, and the alias is released when either side deletes. The cloud
 keeps its two objects; the device holds the kept name and the copy, and
 a `collision` timeline event names both. Among remote-only names that
 fold to one key the lexically first one takes the name and the rest are
-materialized the same way. Two *directories* are both entered, because one
+materialized the same way. The `folder-names` question asks about such a
+copy as soon as it is here, and gives it a number on both sides. No answer
+removes it, because it is another file. Two *directories* are both entered, because one
 with nothing to bring down would keep the name for good: the first file
 that lands takes it. When the index has rows under one of them, this
 device had that one and removed it, and the other one waits until the
@@ -1832,13 +1834,26 @@ in the folder that is not here costs the listing of the folder above and a
 walk of the folder that has the name here, one time for a page of the
 feed.
 
-The `conflict` decision of a conflict copy offers only the local file
-that holds the folded name, and answering it
-removes the cloud's other object; moving the copy onto the kept name
-would only swap which cloud object is stranded. A deletion of the copy
-looks for a file with the own name of the copy first, when it is planned
-and right before its request. When one is here, somebody gave the copy
-that name and nothing was deleted.
+Such a copy is another file and no version of the first one, so no
+`conflict` decision asks which of the two stays. The `folder-names`
+question of the folder lists it, and its answer gives the copy a number
+on both sides. When the other file leaves, by the user, by another
+device, or with a new name, the real name of the copy is free. The same
+question then lists the copy with the name of now and its real name, and
+`rename` gives it. Vapor gives it no name by itself, because a program
+that writes `start.S` would write into `start.s` then, as on every disk
+that folds capitals. The question comes when the sync index has no row of
+the other file, so its removal is synced, and when nothing in the queue
+has that name in any spelling: in a first sync the other file can still be
+on its way. It ends when a file has the name again, and it comes in a
+mirror too, because the cloud has the file under that name. A copy that an
+ignore rule hides is not in it: under the other name no rule can hide it,
+and what the user wrote into it would go to the cloud. When the user gives
+the copy its real name by hand, the next look takes it as that same file.
+A deletion of the copy looks for a file with the own name
+first, when it is planned and right before its request: when one is here,
+nothing was deleted. A file next to a folder that differs only in capitals
+gets no question: the file is here as a copy.
 
 **A name that the cloud folder holds under another spelling.** A cloud
 folder on a disk that folds case holds `Photos` or `photos`, never both.
@@ -4731,7 +4746,13 @@ say which reading is right. The rules:
   (`FilesystemCapabilities::refuses_name`). The walk asks the disk about
   each name that only the cloud has, before anything is downloaded. A
   download of such a name, and a removal of it here, end with nothing done:
-  no file here can have it. The evidence lists each name with its side, its key at the provider or its
+  no file here can have it. And most disks take two names that differ only in capitals, or in the form
+  of an accent, for one name. The second file is here as a conflict copy
+  then (§Directory and symlink semantics), and it is in the list with the
+  name that it has in the cloud. `rename` gives that copy its number here,
+  and the upload of the new name moves the same object in the cloud. When
+  the first file is gone, the copy is in the list with its name of now and
+  its real name (`why` is `real-name`). The evidence lists each name with its side, its key at the provider or its
   bytes here, and the new name (`core/shared/src/new_name.rs`): a `-` for
   each sign that cannot be saved, a cut between whole letters for a name
   that is too long, and a number before the ending for a name that the
@@ -4741,7 +4762,14 @@ say which reading is right. The rules:
   so it keeps its versions, its shares, and its link. Here it is a rename
   that replaces nothing. A new name that something took since gets the
   next number. What has another name, another place, or is gone since the
-  question is not touched. A walk of the folder follows: it syncs what has
+  question is not touched. While a download of a copy that gets a new name
+  is queued or runs, the answer waits: the newer text comes to the name
+  that the copy has now. The wait ends with the download, also with one
+  that fails for good, and after 10 minutes in any case
+  (`NEWER_TEXT_WAIT_SECONDS`). Then the copy gets the new name with the
+  text that is here, and the newer text comes down as one more copy. A copy
+  that an ignore rule hides is in no such question and keeps its name, and
+  an answer waits while the ignore files are read. A walk of the folder follows: it syncs what has
   a good name, and what is left or came new is asked about again. An
   answer that a hold or a stop ended goes on from the start: what was
   renamed has another name by then. A name that the disk or the backend
@@ -4752,7 +4780,10 @@ say which reading is right. The rules:
   names of the list, and about no other one. A `pull-only` profile
   changes nothing on either side, so it offers only `skip`, and so does
   `push-only` for a name in the cloud, because the mirror would remove the
-  renamed file. Nobody is asked two times about one file: an entry that an
+  renamed file. Each mode gives a copy its real name, because the cloud has
+  the file under it. A copy gets that name or none, and never a number: of
+  several copies whose real names this device takes for one, the question
+  offers it to the first, and the others are pairs again after the answer. Nobody is asked two times about one file: an entry that an
   open `cloud-only-files` question of the folder lists is not in this one,
   whichever of the two came first, and a look at the names after the answer
   to that question asks about what is left. Nothing waits for the answer: each file stays on

@@ -2047,6 +2047,9 @@ pub struct DaemonRuntime {
     stale_temp_folders: Vec<PathBuf>,
     stale_temp_reap: Option<crate::provider_jobs::ProviderCall<()>>,
     last_conflict_sync_inst: Option<Instant>,
+    /// The second spellings of a name that this run asked for a look at. One look is
+    /// enough: it tells of the name, or a rule hides it.
+    second_spellings_seen: std::collections::BTreeSet<PathBuf>,
     /// Bumped whenever this runtime opens or closes a decision, so the
     /// status publisher knows the open count moved without querying it
     /// on every idle tick.
@@ -4231,6 +4234,10 @@ impl DaemonRuntime {
             .filter(|copy| copy.is_file())
             .filter_map(|copy| crate::conflict::original_path(copy))
             .collect();
+        self.ask_about_second_spellings(&originals, now)?;
+        // Such a copy is another file with a name of its own, and no version.
+        let real_names = self.ask_about_real_names(now)?;
+        let is_another_file = |original: &Path| real_names.contains(original) && !original.exists();
         let trash_enabled = self
             .trash
             .as_ref()
@@ -4243,7 +4250,11 @@ impl DaemonRuntime {
             let Some(original) = decision.path.clone() else {
                 continue;
             };
-            let conflict = match self.conflict_over(&original, trash_enabled) {
+            // The look at the folder says whether it is the one of the profile: with its disk
+            // away every name is free.
+            let is_another_file = is_another_file(&original);
+            let found = self.conflict_over(&original, trash_enabled);
+            let conflict = match found.map(|found| found.filter(|_| !is_another_file)) {
                 Ok(found) => found,
                 Err(error) => {
                     // Cannot look (an unplugged drive, another one in
@@ -4263,7 +4274,7 @@ impl DaemonRuntime {
             let Some((conflict, fresh)) = conflict else {
                 self.withdraw_decision(decision.id, now)?;
                 logging::info(
-                    "Closed a conflict question: no copy is left",
+                    "Closed a conflict question: no version is left to choose",
                     &[("decision_id", decision.id.to_string())],
                 );
                 continue;
@@ -4294,6 +4305,9 @@ impl DaemonRuntime {
 
         let mut opened = Vec::new();
         for original in originals.difference(&asked) {
+            if is_another_file(original) {
+                continue;
+            }
             // A keep-both moves this device's edit aside before the
             // cloud's version lands under the name; ask once both are
             // there. While the name is still empty, a copy made by
@@ -4347,6 +4361,198 @@ impl DaemonRuntime {
             self.announce_decisions(&opened, now);
         }
         Ok(())
+    }
+
+    /// Asks for a look at the names of each folder that has a copy for a file whose own
+    /// name it cannot hold next to another one, until the user was told of it, and one time
+    /// more when such a pair ends. The copy comes down after the walk that found the name.
+    fn ask_about_second_spellings(
+        &mut self,
+        originals: &std::collections::BTreeSet<PathBuf>,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        use crate::folder_names::{Side, was_told};
+        let mut folders = std::collections::BTreeSet::new();
+        let is_second =
+            |original: &Path| crate::name_collision::colliding_local_path(original).is_some();
+        // A pair that ended, with a file that went or got another name, can end the question.
+        let seen = std::mem::take(&mut self.second_spellings_seen);
+        let (seen, ended): (std::collections::BTreeSet<_>, std::collections::BTreeSet<_>) = seen
+            .into_iter()
+            .partition(|original| originals.contains(original) && is_second(original));
+        self.second_spellings_seen = seen;
+        let kind = crate::folder_names::DECISION_KIND;
+        for folder in ended.iter().filter_map(|original| original.parent()) {
+            if self.state_db.open_decision(kind, Some(folder))?.is_some() {
+                folders.insert(folder.to_path_buf());
+            }
+        }
+        for original in originals {
+            let (Some(folder), Some(name)) = (
+                original.parent(),
+                original.file_name().and_then(|name| name.to_str()),
+            ) else {
+                continue;
+            };
+            if !self.second_spellings_seen.contains(original) && is_second(original) {
+                self.second_spellings_seen.insert(original.clone());
+                if !was_told(&self.state_db, folder, Side::Local, name)? {
+                    folders.insert(folder.to_path_buf());
+                }
+            }
+        }
+        for folder in folders {
+            self.look_at_the_names_of(&folder, now)?;
+        }
+        Ok(())
+    }
+
+    /// A file can be here as a conflict copy only because this device cannot hold its name
+    /// next to the one of another file. When that file is gone, the question about the names
+    /// of the folder offers the copy its real name. While the profile admits no work, nothing
+    /// changes. Gives the real names of all such copies that are here.
+    fn ask_about_real_names(
+        &mut self,
+        now: SystemTime,
+    ) -> Result<std::collections::BTreeSet<PathBuf>, DaemonRuntimeError> {
+        use crate::folder_names::{DECISION_KIND, NamesOfAFolder, Why, from_evidence};
+        let mut real_names = std::collections::BTreeSet::new();
+        let Some(root) = self.sync_scope.local_root.clone() else {
+            return Ok(real_names);
+        };
+        let may_act = !self.admits_no_work()
+            && crate::root_identity::local_root_is_adopted(&self.state_db, &root);
+        if may_act {
+            self.take_the_real_names_that_copies_got(now)?;
+        }
+        let mut copies: std::collections::BTreeMap<PathBuf, Vec<_>> = Default::default();
+        for (copy, own) in self.copies_and_their_real_names()? {
+            if let (true, Some(folder)) = (copy.is_file(), copy.parent()) {
+                real_names.insert(own.clone());
+                let in_it = copies.entry(folder.to_path_buf()).or_default();
+                in_it.push((copy, own));
+            }
+        }
+        if !may_act {
+            return Ok(real_names);
+        }
+        // The file of a copy that a question lists can be gone, with no copy left in the folder.
+        for folder in self.state_db.paths_not_applied(DECISION_KIND)? {
+            copies.entry(folder).or_default();
+        }
+        for (folder, copies) in copies {
+            let open = self.state_db.open_decision(DECISION_KIND, Some(&folder))?;
+            let listed = open.map_or_else(Vec::new, |open| from_evidence(&open.evidence));
+            let (listed, names): (Vec<_>, Vec<_>) =
+                (listed.into_iter()).partition(|bad| bad.why == Why::RealName);
+            if self.free_real_names(&folder, &copies, &listed)? != listed {
+                self.ask_about_folder_names(vec![NamesOfAFolder { folder, names }], false, now)?;
+            }
+        }
+        Ok(real_names)
+    }
+
+    /// A conflict copy that has its real name now, by an answer or by hand, is the same file
+    /// in the cloud. A copy that is still here, or here again, is a file for itself then.
+    fn take_the_real_names_that_copies_got(&mut self, now: SystemTime) -> Result<(), StateDbError> {
+        for (copy, own) in self.copies_and_their_real_names()? {
+            if !own.is_file() || !crate::name_collision::exactly_present(&own) {
+                continue;
+            }
+            match is_not_here(&copy) {
+                true => self.state_db.give_a_copy_its_own_name(&copy, &own)?,
+                false => self.state_db.let_go_of_a_copy(&copy)?,
+            }
+            logging::info(
+                "A conflict copy has the name of its cloud file",
+                &[
+                    ("copy", copy.display().to_string()),
+                    ("path", own.display().to_string()),
+                ],
+            );
+            let both = [own, copy].map(|path| (path, PendingIntentKind::ReconcileSubtree, now));
+            self.state_db
+                .enqueue_intents_coalesced(&both, crate::safeguards::IntentSource::Fresh)?;
+        }
+        Ok(())
+    }
+
+    /// Each conflict copy that stands in for a cloud file of another name, with the path that
+    /// this name has here. The folder of a copy can have another name than in the cloud for a
+    /// while, and such a copy is left out.
+    fn copies_and_their_real_names(&self) -> Result<Vec<(PathBuf, PathBuf)>, StateDbError> {
+        let Some(root) = self.sync_scope.local_root.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let aliases = self.state_db.every_name_alias()?.into_iter();
+        let with_names = aliases.filter_map(|(copy, remote)| {
+            let own = crate::executor::own_name_of(&remote, root, &copy)?;
+            (own.parent() == copy.parent()).then_some((copy, own))
+        });
+        Ok(with_names.collect())
+    }
+
+    /// Those of `copies`, the copies of `folder` with their real names, whose real name is free
+    /// now, without those that the user skipped. Of several whose names this device takes for
+    /// one, the first can have its name. The open question lists `asked`: while the ignore rules
+    /// are read again, it stays as it is.
+    fn free_real_names(
+        &self,
+        folder: &Path,
+        copies: &[(PathBuf, PathBuf)],
+        asked: &[crate::folder_names::BadName],
+    ) -> Result<Vec<crate::folder_names::BadName>, StateDbError> {
+        if !self.the_rules_are_known_in(folder) {
+            return Ok(asked.to_vec());
+        }
+        let mut free = Vec::new();
+        for (copy, own) in copies {
+            let (Some(name), Some(real_name)) = (copy.file_name(), own.file_name()) else {
+                continue;
+            };
+            if let Some(bad) = crate::folder_names::BadName::with_a_free_name(name, real_name)
+                && self.is_free_for_a_copy(own, copy, asked.contains(&bad))?
+            {
+                free.push(bad);
+            }
+        }
+        let mut free = crate::folder_names::without_the_skipped(&self.state_db, folder, free)?;
+        free.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut taken = std::collections::HashSet::new();
+        free.retain(|bad| {
+            let real_name = bad.new_name.as_deref().unwrap_or_default();
+            taken.insert(vapor_shared::paths::fold_name_fully(real_name))
+        });
+        Ok(free)
+    }
+
+    /// Whether nothing is or was synced at `own`, the real name of the file `copy`, under any
+    /// spelling. The question comes only while nothing is queued for one of them: in a first
+    /// sync the file that has the name can come down after the copy. No name is free for a
+    /// copy that a rule hides: with a name that the rule does not hide, what the user wrote
+    /// into it goes to the cloud.
+    fn is_free_for_a_copy(
+        &self,
+        own: &Path,
+        copy: &Path,
+        was_asked: bool,
+    ) -> Result<bool, StateDbError> {
+        let hides = |path: &Path| {
+            let filter = self.path_filter.as_ref();
+            filter.is_some_and(|filter| filter.should_ignore_kind(path, false))
+        };
+        Ok(is_not_here(own)
+            && !hides(copy)
+            && !hides(own)
+            && (self.state_db.sync_index_row_spelled_otherwise(own)?).is_none()
+            && (was_asked || !self.state_db.has_work_at_a_spelling_of(own)?))
+    }
+
+    /// Whether the ignore rules for the files of `folder` are read.
+    fn the_rules_are_known_in(&self, folder: &Path) -> bool {
+        let a_file_in_it = folder.join(vapor_shared::new_name::NAME_OF_NOTHING);
+        (self.path_filter.as_ref())
+            .is_none_or(|filter| filter.may_touch(&a_file_in_it, PendingIntentKind::Upload))
     }
 
     /// The conflict over `original` as the adopted local folder has it,
@@ -5199,6 +5405,7 @@ impl DaemonRuntime {
             stale_temp_folders: Vec::new(),
             stale_temp_reap: None,
             last_conflict_sync_inst: None,
+            second_spellings_seen: std::collections::BTreeSet::new(),
             decision_changes: 0,
             decision_retries: std::collections::HashMap::new(),
             decision_discards: std::collections::HashMap::new(),
@@ -10916,9 +11123,30 @@ impl DaemonRuntime {
         whole_scope: bool,
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
-        use crate::folder_names::{DECISION_KIND, evidence, options, question};
-        for crate::folder_names::NamesOfAFolder { folder, names } in found {
+        use crate::folder_names::{
+            DECISION_KIND, Side, Why, evidence, from_evidence, options, question,
+        };
+        if found.is_empty() {
+            return Ok(());
+        }
+        let copies = self.copies_and_their_real_names()?;
+        for crate::folder_names::NamesOfAFolder { folder, mut names } in found {
             self.end_old_questions_about(&folder, names.iter().map(|bad| bad.name.as_str()), now)?;
+            let open = self.state_db.open_decision(DECISION_KIND, Some(&folder))?;
+            let mut asked = open.map_or_else(Vec::new, |open| from_evidence(&open.evidence));
+            asked.retain(|bad| bad.why == Why::RealName);
+            let in_it = copies
+                .iter()
+                .filter(|(copy, _)| copy.parent() == Some(folder.as_path()) && copy.is_file());
+            let in_it: Vec<_> = in_it.cloned().collect();
+            let mut free = self.free_real_names(&folder, &in_it, &asked)?;
+            // The row of a pair that ended can be here still, for the same copy.
+            let again: std::collections::HashSet<_> =
+                free.iter().map(|bad| bad.id.clone()).collect();
+            names.retain(|bad| {
+                bad.why != Why::RealName && (bad.side == Side::Cloud || !again.contains(&bad.id))
+            });
+            names.append(&mut free);
             let names = crate::folder_names::without_the_skipped(&self.state_db, &folder, names)?;
             let names = self.without_those_that_only_the_cloud_has(&folder, names)?;
             if whole_scope {
@@ -11238,7 +11466,7 @@ impl DaemonRuntime {
         decision: &crate::state_db::DecisionRecord,
         now: SystemTime,
     ) -> Result<Option<String>, String> {
-        use crate::folder_names::{Side, may_rename, rename_here};
+        use crate::folder_names::{Side, rename_here};
         if self.name_worker_runs(decision.id) {
             return Ok(None);
         }
@@ -11248,8 +11476,21 @@ impl DaemonRuntime {
         let (folder, names) = Self::names_of_the_answer(decision)?;
         let sync_mode = self.sync_scope.sync_mode;
         let names: Vec<_> = (names.into_iter())
-            .filter(|bad| may_rename(sync_mode, bad.side))
+            .filter(|bad| bad.may_change(sync_mode))
             .collect();
+        if !self.name_workers.contains_key(&decision.id) {
+            let wait = Duration::from_secs(constants::conflict::NEWER_TEXT_WAIT_SECONDS);
+            let is_fresh = decision
+                .resolved_at
+                .is_none_or(|at| now.duration_since(at).unwrap_or_default() < wait);
+            let waits = !self.the_rules_are_known_in(&folder)
+                || is_fresh
+                    && (self.a_newer_text_comes_to_one_of(&folder, &names))
+                        .map_err(|error| error.to_string())?;
+            if waits {
+                return Ok(None);
+            }
+        }
         let there: Vec<_> = (names.iter())
             .filter(|bad| bad.side == Side::Cloud)
             .filter_map(|bad| {
@@ -11262,13 +11503,25 @@ impl DaemonRuntime {
             .collect();
         let provider = self.app.provider_handle();
         let (here, remote) = (folder.clone(), self.cloud_path_of(&folder));
+        let (filter, local_root) = (self.path_filter.clone(), root.clone());
         let work: NameWork = Box::new(move |go_on| {
+            let hides = |name: &str, is_folder: bool| {
+                let filter = filter.as_ref();
+                filter.is_some_and(|filter| filter.should_ignore_kind(&here.join(name), is_folder))
+            };
             let mut done =
-                rename_here(&root, &here, &names, go_on).ok_or_else(the_renames_stopped)?;
+                rename_here(&root, &here, &names, &hides, go_on).ok_or_else(the_renames_stopped)?;
             rename_there(provider.as_ref(), remote.as_ref(), &there, go_on, &mut done)?;
             Ok(Some(done.summary()))
         });
-        self.on_a_name_worker(decision.id, folder, work, now)
+        let done = self.on_a_name_worker(decision.id, folder, work, now)?;
+        // Before the walk, which brings the cloud file down again under the name of the copy.
+        if done.is_some()
+            && crate::root_identity::local_root_is_adopted(&self.state_db, &local_root)
+        {
+            (self.take_the_real_names_that_copies_got(now)).map_err(|error| error.to_string())?;
+        }
+        Ok(done)
     }
 
     /// Carries out an answer about objects of the cloud that have one name. Only
@@ -11357,6 +11610,29 @@ impl DaemonRuntime {
             self.twins_done.remove(&decision.id);
         }
         done
+    }
+
+    /// Whether a newer text is on its way to one of the conflict copies that `names` lists in
+    /// `folder`. It comes to the name that the copy has now. With another name the copy would
+    /// keep the old text, and the new one would come down as one more copy.
+    fn a_newer_text_comes_to_one_of(
+        &self,
+        folder: &Path,
+        names: &[crate::folder_names::BadName],
+    ) -> Result<bool, StateDbError> {
+        use crate::folder_names::{Side, key_of};
+        let here = names.iter().filter(|bad| bad.side == Side::Local);
+        let here: std::collections::HashSet<&str> = here.map(|bad| bad.id.as_str()).collect();
+        for (copy, _) in self.state_db.every_name_alias()? {
+            let is_listed = copy.parent() == Some(folder)
+                && (copy.file_name()).is_some_and(|name| here.contains(key_of(name).as_str()));
+            if is_listed
+                && (self.state_db.queued_kinds_at(&copy)?).contains(&PendingIntentKind::Download)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether the worker of the answer `id` has no result yet.
@@ -15061,6 +15337,11 @@ impl DaemonRuntime {
         }
         Ok(())
     }
+}
+
+/// Whether nothing has the name `path`. A look that fails is no answer.
+fn is_not_here(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// What tells the folder that is at `root` now from another one, if
@@ -27178,16 +27459,10 @@ mod tests {
     }
 
     /// The cloud folder on a disk held `start.S` and `start.s`, and the second one is here as a
-    /// copy. The first one is gone on both sides. The user answers each question about the copy.
-    /// The file is here and in the cloud folder at the end, under its own name.
+    /// copy. The first one is gone on both sides. Nothing gets another name by itself, and the
+    /// answer gives the file its own name here and leaves it as it is in the cloud folder.
     #[test]
     fn the_second_of_two_files_stays_in_a_cloud_folder_on_a_disk() {
-        for picks_the_last in [false, true] {
-            the_second_file_stays_on_a_disk(picks_the_last);
-        }
-    }
-
-    fn the_second_file_stays_on_a_disk(picks_the_last: bool) {
         let mut fixture = BidirectionalFixture::new().watching_the_local_tree();
         fixture.tick(6_000);
         let name = format!(
@@ -27218,35 +27493,27 @@ mod tests {
             .record_name_alias("start.s", &copy, &hash, now)
             .expect("the copy stands in for it");
 
-        for _ in 0..6 {
+        let runs = |fixture: &mut BidirectionalFixture| {
             for _ in 0..20 {
                 fixture.tick(6_000);
             }
-            let Some(asked) = conflict_questions(&fixture).pop() else {
-                continue;
-            };
-            let answer = if picks_the_last {
-                asked.options.last()
-            } else {
-                asked.options.first()
-            };
-            let choice = &answer.expect("an answer").key;
-            let versions = crate::conflict::Conflict::find_in(None, &here).expect("the folder");
-            if let Some(versions) = versions {
-                crate::conflict::keep(&versions, choice, |version, _| {
-                    std::fs::remove_file(version)
-                })
-                .expect("the answer");
-            }
-            let now = timestamp_ms(fixture.now_ms);
-            let database = &mut fixture.runtime.state_db;
-            database
-                .resolve_decision(asked.id, choice, now)
-                .expect("the answer");
-            database
-                .mark_decision_applied(asked.id, now)
-                .expect("its end");
-        }
+            let open = fixture.runtime.state_db().decisions(false);
+            open.expect("the questions")
+        };
+        let asked = runs(&mut fixture);
+        let [asked] = asked.as_slice() else {
+            panic!("one question: {asked:?}");
+        };
+        let names = crate::folder_names::from_evidence(&asked.evidence);
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert_eq!(names[0].new_name.as_deref(), Some("start.s"));
+        assert!(copy.is_file() && !here.exists());
+        let now = timestamp_ms(fixture.now_ms);
+        let database = &mut fixture.runtime.state_db;
+        database
+            .resolve_decision(asked.id, crate::folder_names::OPTION_RENAME, now)
+            .expect("the answer");
+        assert_eq!(runs(&mut fixture), []);
         let text_of = |path: &Path| std::fs::read(path).ok();
         assert_eq!(
             (text_of(&here), text_of(&there)),
@@ -27254,7 +27521,6 @@ mod tests {
             "here, and in the cloud folder"
         );
         assert!(!copy.exists());
-        assert!(conflict_questions(&fixture).is_empty());
     }
 
     /// `report.md` and one copy of it, indexed the way a synced copy is.
@@ -27518,6 +27784,31 @@ mod tests {
         let mut asked = conflict_questions(fixture);
         assert_eq!(asked.len(), 1, "{asked:?}");
         (original, copy, asked.remove(0))
+    }
+
+    /// The copy is here only because its name differs from the one of another file in capitals.
+    /// With the disk away its own name is free, and that says nothing.
+    #[test]
+    fn a_question_about_another_file_stays_while_the_local_root_is_away() {
+        let mut fixture = BidirectionalFixture::new();
+        let (_, copy, asked) = synced_conflict(&mut fixture);
+        let now = timestamp_ms(fixture.now_ms);
+        (fixture.runtime.state_db)
+            .record_name_alias("report.md", &copy, "hash", now)
+            .expect("the copy stands in for a cloud file");
+        let away = local_root_leaves(&mut fixture);
+        // Another folder is at the path, with a copy of that name and no other file.
+        crate::root_identity::another_folder_at(&fixture.watch_root);
+        std::fs::write(&copy, b"own").expect("a file of the other folder");
+        for step in [250, 6_000, 6_000, 6_000] {
+            fixture.tick(step);
+            let open = conflict_questions(&fixture);
+            assert_eq!(open, std::slice::from_ref(&asked), "after {step} ms");
+        }
+        local_root_returns(&fixture, &away);
+        fixture.tick(constants::engine::ROOT_CHECK_INTERVAL_SECONDS * 1_000);
+        assert_eq!(conflict_questions(&fixture), std::slice::from_ref(&asked));
+        assert!(copy.exists());
     }
 
     #[test]

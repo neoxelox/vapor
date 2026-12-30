@@ -89,6 +89,13 @@ pub fn scenarios() -> Vec<Scenario> {
             run: names_and_twins,
         },
         Scenario {
+            id: "V201",
+            name: "drive-names-that-differ-only-in-capitals",
+            proves: "in Review, a file in Google Drive whose name differs from the one of a file of this Mac only in capitals is a card with both names, and Rename gives it a number on both sides; when the first file is gone and the second one has the name of a conflict copy, the card asks for its real name, and Rename gives it",
+            guest: GuestKind::Drive,
+            run: names_that_differ_only_in_capitals,
+        },
+        Scenario {
             id: "V188",
             name: "drive-open-in-browser",
             proves: "a click on the Google Drive card of Home opens a page in the browser, and `vapor profiles link` gives the page of the folder that the profile syncs, by its id",
@@ -580,6 +587,86 @@ fn names_and_twins(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_message(ctx, "decisions_empty_title")?;
     wait_until(DRIVE_TIMEOUT, "the second plan on this Mac", || {
         holds(ctx, "Plans/Garden.txt", "the second plan, which is longer")
+    })?;
+    note_requests(ctx);
+    Ok(())
+}
+
+fn names_that_differ_only_in_capitals(ctx: &mut Ctx) -> Result<(), Failure> {
+    use super::decisions::{click_answer, open_decisions, part, wait_message, wait_questions};
+    use vapor_shared::constants::decision::{KIND_FOLDER_NAMES, OPTION_RENAME};
+
+    drive_profile(ctx, "V201")?;
+    let account = account(ctx)?;
+    let root = account.cloud_root("V201");
+    // Waits for the one card, which asks for the reason `why` and has `key` as its title, and
+    // takes a picture of it.
+    let card = |ctx: &mut Ctx, why: &str, key: &str, values: &[&str], step: &str| {
+        let title = text(ctx, key, values)?;
+        let mut asked = Value::Null;
+        wait_until(DRIVE_TIMEOUT, &format!("a question for `{why}`"), || {
+            let mut open = wait_questions(ctx, DEFAULT, KIND_FOLDER_NAMES, 1).unwrap_or_default();
+            asked = open.pop().unwrap_or_default();
+            asked["evidence"]["names"][0]["why"] == why
+        })?;
+        ensure!(
+            asked["options"][0]["label"] == "Rename",
+            "the first answer gives a new name: {asked}"
+        );
+        open_decisions(ctx)?;
+        ctx.app().wait(
+            &part("title", &asked),
+            Some(MAIN_WINDOW),
+            READ_TIMEOUT,
+            &format!("the card to say \"{title}\""),
+            |node| node.text() == title,
+        )?;
+        ctx.reveal(&part("title", &asked))?;
+        ctx.shot(step)?;
+        Ok::<Value, Failure>(asked)
+    };
+    let makes = |ctx: &Ctx, folder: &str, names: &[&str]| {
+        let folder = format!("{root}/{folder}");
+        account.make_folder(&folder)?;
+        for name in names {
+            account.make_file(&folder, name, name.as_bytes())?;
+        }
+        ctx.vapor_ok("reconcile").map(drop)
+    };
+
+    let names = ["start.S", "start.s"];
+    makes(ctx, "Code", &names)?;
+    let asked = card(ctx, "spelling", "question_pair_format", &names, "two-names")?;
+    click_answer(ctx, &asked, OPTION_RENAME)?;
+    wait_message(ctx, "decisions_empty_title")?;
+    wait_until(DRIVE_TIMEOUT, "both files with a name of their own", || {
+        holds(ctx, "Code/start.S", "start.S") && holds(ctx, "Code/start (2).s", "start.s")
+    })?;
+
+    let names = ["Garden.txt", "garden.txt", "Plan.txt", "plan.txt"];
+    makes(ctx, "Notes", &names)?;
+    let (title, names) = ("question_pairs_format", ["2", "Notes"]);
+    let asked = card(ctx, "spelling", title, &names, "two-pairs")?;
+    click_answer(ctx, &asked, OPTION_RENAME)?;
+    wait_message(ctx, "decisions_empty_title")?;
+
+    let names = ["Sam.txt", "sam.txt"];
+    makes(ctx, "Letters", &names)?;
+    card(
+        ctx,
+        "spelling",
+        "question_pair_format",
+        &names,
+        "the-other-one-is-here",
+    )?;
+    (ctx.guest).sh_ok(&format!("rm ~/{LOCAL_ROOT}/Letters/Sam.txt"))?;
+    let title = "question_real_name_format";
+    let asked = card(ctx, "real-name", title, &["Letters"], "its-real-name")?;
+    click_answer(ctx, &asked, OPTION_RENAME)?;
+    wait_message(ctx, "decisions_empty_title")?;
+    wait_until(DRIVE_TIMEOUT, "the one file with its real name", || {
+        holds(ctx, "Letters/sam.txt", "sam.txt")
+            && (ctx.guest).succeeds(&format!("test \"$(ls ~/{LOCAL_ROOT}/Letters)\" = sam.txt"))
     })?;
     note_requests(ctx);
     Ok(())

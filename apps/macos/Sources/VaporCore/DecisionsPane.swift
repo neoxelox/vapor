@@ -90,8 +90,14 @@ extension OpenQuestion {
     public var newName: String?
     public var isFolder: Bool
     public var isInTheCloud: Bool
-    /// The disk of this device refuses it, and another one can take it.
+    /// The disk of this device refuses it, alone or next to another one. Another disk can
+    /// take it.
     public var isRefusedByTheDisk: Bool
+    /// The other file of the folder that has the name in other capitals, or with the
+    /// other form of an accent: this device cannot hold both names.
+    public var nextTo: String?
+    /// The file is here under the name of a copy, and nothing has its real name any more.
+    public var canHaveItsRealName: Bool
   }
 
   /// In the order that the Finder shows them.
@@ -104,10 +110,13 @@ extension OpenQuestion {
       guard let name = bad["name"]?.string else {
         return nil
       }
+      let (why, nextTo) = (bad["why"]?.string, bad["nextTo"]?.string)
       return BadName(
         name: name, newName: bad["newName"]?.string, isFolder: bad["folder"] == .bool(true),
-        isInTheCloud: bad["side"]?.string == VaporConstants.Decision.sideCloud,
-        isRefusedByTheDisk: bad["why"]?.string == VaporConstants.Decision.whyDisk)
+        // The name next to another one is the one that the cloud has.
+        isInTheCloud: bad["side"]?.string == VaporConstants.Decision.sideCloud || nextTo != nil,
+        isRefusedByTheDisk: why == VaporConstants.Decision.whyDisk || nextTo != nil,
+        nextTo: nextTo, canHaveItsRealName: why == VaporConstants.Decision.whyRealName)
     }
     .sorted { comesFirst($0.name, before: $1.name) }
   }

@@ -428,8 +428,8 @@ pub(crate) fn answer_conflict(
         return Err(Refusal {
             code: codes::REFUSAL_QUESTION_CLOSED,
             message: format!(
-                "no conflict copy of {} is left, so there is nothing to decide; the question is \
-                 closed",
+                "no version of {} is left to choose, so there is nothing to decide; the question \
+                 is closed",
                 original.display()
             ),
         });

@@ -2513,7 +2513,12 @@ impl ReconcileWalker {
         entries: &[RemoteEntry],
         unsyncable_there: &[vapor_providers::UnsyncableRemoteName],
     ) -> Option<crate::folder_names::NamesOfAFolder> {
-        if unsyncable_there.is_empty() && !self.folders_asked_about.contains(directory) {
+        // A pass over the name of nothing is a look at all names.
+        let nothing = crate::name_collision::widest_fold(vapor_shared::new_name::NAME_OF_NOTHING);
+        if unsyncable_there.is_empty()
+            && !self.folders_asked_about.contains(directory)
+            && self.pass_in(directory) != Some(&nothing)
+        {
             return None;
         }
         // A folder that nobody can read says nothing about its names.
@@ -2526,6 +2531,8 @@ impl ReconcileWalker {
             .iter()
             .filter_map(|one| self.bad_name_here(one))
             .collect();
+        let copies = here.iter().map(fs::DirEntry::file_name);
+        bad.extend(copies.filter_map(|copy| self.second_spelling(directory, &copy)));
         bad.extend(self.bad_names_there(directory, unsyncable_there));
         if sync_mode != SyncMode::PushOnly {
             bad.extend(entries.iter().filter_map(|entry| {
@@ -2555,6 +2562,16 @@ impl ReconcileWalker {
         BadName::new(name.to_string(), Side::Cloud, is_folder, Why::Disk, id)
     }
 
+    /// The file that is here as the conflict copy `copy` because `directory` cannot hold its
+    /// name next to another one, when no rule hides it.
+    fn second_spelling(&self, directory: &Path, copy: &std::ffi::OsStr) -> Option<BadName> {
+        let bad = BadName::of_a_copy(directory, copy)?;
+        // A rule can hide the copies alone.
+        let hidden = self.ignores(&directory.join(&bad.name), false)
+            || self.ignores(&directory.join(copy), false);
+        (!hidden).then_some(bad)
+    }
+
     /// The names of `directory` that one of the two sides cannot hold, each with a new name
     /// that none of `others` has. A folder with an open question and no such name any more
     /// is told of too.
@@ -2571,7 +2588,10 @@ impl ReconcileWalker {
             }
         } else {
             names.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
-            crate::folder_names::with_new_names(&mut names, &self.scope_root, sync_mode, others());
+            let hides =
+                |name: &str, is_folder: bool| self.ignores(&directory.join(name), is_folder);
+            let root = &self.scope_root;
+            crate::folder_names::with_new_names(&mut names, root, sync_mode, others(), &hides);
         }
         Some(crate::folder_names::NamesOfAFolder {
             folder: directory.to_path_buf(),
@@ -2906,6 +2926,7 @@ impl ReconcileWalker {
                     {
                         continue;
                     }
+                    bad_names.extend(self.second_spelling(directory, &entry.file_name()));
                     if vapor_providers::filesystem::is_internal_file_name(&name) {
                         if let Some(original) = crate::conflict::set_aside_original_name(&name) {
                             // An old file that nobody needs. It holds no

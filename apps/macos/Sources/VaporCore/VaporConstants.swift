@@ -425,6 +425,8 @@ public enum VaporConstants {
     /// Why the disk of this device refuses a name, in the evidence of
     /// `folder-names`.
     public static let whyDisk = "disk"
+    /// Why a file that is here as a copy can have the name that it has in the cloud.
+    public static let whyRealName = "real-name"
     /// A folder that the user removed here holds files in the cloud that
     /// never synced.
     public static let cloudOnlyFiles = "cloud-only-files"

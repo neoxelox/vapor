@@ -41,12 +41,13 @@ pub fn new_name(
             sign => sign,
         })
         .collect();
-    let clean = match with_number(&clean, 1) {
-        long if refuses(&long) => cut(&clean, "", SHORTEST_CUT),
+    let that_fits = |name: &str, number: u64| match with_number(name, number) {
+        long if refuses(&long) => cut(name, &shown(number), SHORTEST_CUT),
         fits => fits,
     };
+    let clean = that_fits(&clean, 1);
     (1..)
-        .map(|number| with_number(&clean, number))
+        .map(|number| that_fits(&clean, number))
         .find(|candidate| !is_taken(candidate))
         .unwrap_or(clean)
 }
@@ -55,13 +56,17 @@ pub fn new_name(
 /// gives the name itself, as long as a disk takes it.
 pub fn with_number(name: &str, number: u64) -> String {
     let (stem, ending) = split(name);
-    let shown = match number {
-        1 => String::new(),
-        number => format!(" ({number})"),
-    };
+    let shown = shown(number);
     match format!("{stem}{shown}{ending}") {
         whole if units(&whole) <= LONGEST_ON_A_DISK => whole,
         _ => cut(name, &shown, LONGEST_AFTER_A_CUT),
+    }
+}
+
+fn shown(number: u64) -> String {
+    match number {
+        1 => String::new(),
+        number => format!(" ({number})"),
     }
 }
 
@@ -73,11 +78,16 @@ fn split(name: &str) -> (&str, &str) {
     }
 }
 
-/// `name` with `number` before its ending, and `longest` units at most.
+/// `name` with `number` before its ending, and `longest` units at most. A start of only
+/// spaces is no name, and one or two dots stand for a place.
 fn cut(name: &str, number: &str, longest: usize) -> String {
     let (stem, ending) = split(name);
     let room = longest - units(number) - units(ending);
-    format!("{}{number}{ending}", the_start_of(stem, room).trim_end())
+    let start = match the_start_of(stem, room).trim_end() {
+        "" | "." | ".." => "-",
+        start => start,
+    };
+    format!("{start}{number}{ending}")
 }
 
 /// The longest start of `text` that has `room` UTF-16 units at most and ends
@@ -169,6 +179,21 @@ mod tests {
         ] {
             assert_eq!(with(name, taken), new, "{name:?}");
         }
+    }
+
+    #[test]
+    fn a_cut_never_leaves_an_empty_name_or_a_place() {
+        for name in [" ".repeat(300), format!("..{}x", " ".repeat(300))] {
+            assert_eq!(new_name(&name, |_| false, |_| false, |_| false), "-");
+        }
+    }
+
+    /// A disk that counts bytes takes a name of 85 Chinese letters, and not with a number.
+    #[test]
+    fn a_number_fits_on_a_disk_that_counts_bytes() {
+        let name = "\u{8a71}".repeat(85);
+        let new = new_name(&name, |_| false, |name| name.len() > 255, |new| new == name);
+        assert!(new.len() <= 255 && new.ends_with(" (2)"), "{new}");
     }
 
     /// The length is the one that a disk counts, so a cut never parts a letter of two units.

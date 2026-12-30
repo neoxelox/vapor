@@ -457,7 +457,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S33",
             name: "case-collision-conflict-copy",
-            proves: "two cloud files whose names differ only by case both materialize on a case-insensitive local filesystem, the second as a conflict copy",
+            proves: "two cloud files whose names differ only by case both materialize on a case-insensitive local filesystem, the second as a conflict copy; one question offers Rename, and that gives the copy a number on both sides",
             needs: &[
                 Need::NativeWatcher,
                 Need::Filesystem,
@@ -4767,6 +4767,7 @@ fn case_collision_untouched(ctx: &mut Ctx) -> Result<(), Failure> {
     );
     ctx.allow_warning("collides with a differently-cased local file");
     ctx.allow_warning("differ only by case");
+    ctx.allow_warning("has names that one side cannot hold");
     ctx.set_oracle(OracleMode::Skip(
         "cloud root is case-sensitive and the local root is not".to_string(),
     ));
@@ -4848,11 +4849,31 @@ fn case_collision(ctx: &mut Ctx) -> Result<(), Failure> {
         cloud_names.len() == 2,
         "the cloud keeps exactly its two objects, got {cloud_names:?}"
     );
-    // The two trees cannot match by construction on this pair of
-    // filesystems; the assertions above are the oracle.
-    ctx.set_oracle(OracleMode::Skip(
-        "cloud root is case-sensitive and the local root is not".to_string(),
-    ));
+    // The copy gets a number on both sides, and then the two trees are the same.
+    let cli = ctx.cli_for(&home);
+    let mut asked = Vec::new();
+    ctx.wait_until(CONVERGE_TIMEOUT, "one question about both files", || {
+        asked = open_decisions(&cli).unwrap_or_default();
+        asked.len() == 1 && asked[0]["options"][0]["label"] == "Rename"
+    })?;
+    crate::scenarios::cli::answer_with_its_mark(
+        &cli,
+        &asked[0],
+        vapor_shared::constants::decision::OPTION_RENAME,
+    )?;
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "both files under names of their own",
+        || {
+            let numbered = |root: &Path| {
+                let name = aliased_cloud.file_name().and_then(|name| name.to_str());
+                name.is_some_and(|name| root.join(name.replace(".md", " (2).md")).is_file())
+            };
+            numbered(&home.local) && numbered(&home.cloud) && !copy.exists()
+        },
+    )?;
+    ctx.settle_home(&home, Duration::from_secs(3), Duration::from_secs(60))?;
+    ctx.allow_warning("has names that one side cannot hold");
     // Keep the image alive until the daemons are stopped by the
     // epilogue; then the drop detaches it.
     ctx.keep_alive(Box::new(image));

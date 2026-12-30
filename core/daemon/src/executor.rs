@@ -9371,7 +9371,13 @@ fn plan_intent(
                 // local root for a while.
                 let is_here = !entry_here(Some(local_root), &intent.path)
                     .is_err_and(|error| nothing_is_there(&error));
-                return a_name_that_no_path_can_carry(state_db, &intent.path, is_here, now);
+                return a_name_that_no_path_can_carry(
+                    state_db,
+                    local_root,
+                    &intent.path,
+                    is_here,
+                    now,
+                );
             }
             None => {
                 return PlanOutcome::Fail {
@@ -9855,13 +9861,16 @@ fn plan_intent(
 /// of its folder asks about it, one time. When it is gone, the walk ends the question.
 fn a_name_that_no_path_can_carry(
     state_db: &mut DurableStateDb,
+    local_root: &Path,
     path: &Path,
     is_here: bool,
     now: SystemTime,
 ) -> PlanOutcome {
     let has_the_sign = |name: &std::ffi::OsStr| name.to_string_lossy().contains('\\');
+    // The path of the root can have the sign too, and nothing above the root is asked about.
     let first = path
         .ancestors()
+        .take_while(|entry| *entry != local_root)
         .filter(|entry| entry.file_name().is_some_and(has_the_sign))
         .last();
     let Some((folder, name)) = first.and_then(|entry| entry.parent().zip(entry.file_name())) else {
@@ -9886,24 +9895,10 @@ fn a_name_that_the_disk_refuses(
     path: &Path,
     now: SystemTime,
 ) -> Option<PlanOutcome> {
-    let (folder, name) = the_first_refused_name(local_root, path)?;
+    let (folder, name) = crate::folder_names::first_refused_name(local_root, path)?;
     let side = crate::folder_names::Side::Cloud;
-    let is_settled = crate::folder_names::was_told(state_db, &folder, side, name);
+    let is_settled = crate::folder_names::was_told(state_db, &folder, side, &name);
     Some(compare_the_names_of(state_db, &folder, is_settled, now))
-}
-
-/// The first name on the way from `local_root` to `path`, `path` included, that the disk of
-/// this device refuses, with the folder that would hold it.
-fn the_first_refused_name<'a>(local_root: &Path, path: &'a Path) -> Option<(PathBuf, &'a str)> {
-    let mut folder = local_root.to_path_buf();
-    for name in path.strip_prefix(local_root).ok()?.iter() {
-        let text = name.to_str()?;
-        if crate::folder_names::the_disk_refuses(local_root, text) {
-            return Some((folder, text));
-        }
-        folder.push(name);
-    }
-    None
 }
 
 /// Whether no entry of this device can be at `path`, because the disk refuses its name or the
@@ -9911,7 +9906,7 @@ fn the_first_refused_name<'a>(local_root: &Path, path: &'a Path) -> Option<(Path
 /// for another reason than that nothing is there.
 fn no_entry_here_can_have_the_name(local_root: &Path, path: &Path) -> bool {
     fs::symlink_metadata(path).is_err_and(|error| !nothing_is_there(&error))
-        && the_first_refused_name(local_root, path).is_some()
+        && crate::folder_names::first_refused_name(local_root, path).is_some()
 }
 
 fn compare_the_names_of(
@@ -10214,11 +10209,13 @@ pub(crate) fn own_name_of_a_copy(
     copy: &Path,
 ) -> Result<Option<PathBuf>, StateDbError> {
     let remote = state_db.alias_remote_for_local(copy)?;
-    let remote = remote.and_then(|remote| RemotePath::new(remote).ok());
-    let own = remote
-        .zip(local_root)
-        .map(|(remote, root)| remote.to_local(root));
-    Ok(own.filter(|own| own != copy))
+    Ok(remote.and_then(|remote| own_name_of(&remote, local_root?, copy)))
+}
+
+/// [`own_name_of_a_copy`] for a copy that stands in for the cloud file at `remote`.
+pub(crate) fn own_name_of(remote: &str, local_root: &Path, copy: &Path) -> Option<PathBuf> {
+    let own = RemotePath::new(remote).ok()?.to_local(local_root);
+    (own != copy).then_some(own)
 }
 
 /// The copy `copy` stood in for a cloud file whose name this device could not hold. When a
@@ -19020,6 +19017,21 @@ mod tests {
             .iter()
             .map(|met| (met.link.clone(), met.cloud_is_folder))
             .collect()
+    }
+
+    /// The path of the sync root can have a backslash in it too. A bad name in the root is
+    /// asked about there, and nothing above the root is walked.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_no_path_can_carry_is_looked_for_in_the_root_only() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let mut db = DurableStateDb::open(temp.path().join("vapor.sqlite")).expect("open");
+        let root = Path::new("/home/sam/my\\folder/Vapor");
+        let path = root.join("Plans/1\\2.txt");
+        a_name_that_no_path_can_carry(&mut db, root, &path, true, SystemTime::UNIX_EPOCH);
+        let queued = db.list_queue_intents(4).expect("the queue");
+        let walks: Vec<_> = queued.into_iter().map(|intent| intent.path).collect();
+        assert_eq!(walks, [root.join("Plans")]);
     }
 
     struct Fixture {

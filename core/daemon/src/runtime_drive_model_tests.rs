@@ -1790,6 +1790,8 @@ enum Fault {
     Late(u64),
     /// Google Drive says that it is busy, and did nothing.
     Busy,
+    /// Google Drive refuses it for good.
+    Refused,
 }
 
 #[derive(Default)]
@@ -1928,6 +1930,7 @@ impl HttpTransport for Drive {
                 Err(lost())
             }
             Fault::Busy => Ok(json_answer(503, &json!({"error": {"code": 503}}))),
+            Fault::Refused => Ok(json_answer(403, &json!({"error": {"code": 403}}))),
         };
         self.gate.is_done();
         let date = ("Date".to_string(), http_date(self.book().now_ms));

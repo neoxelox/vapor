@@ -96,14 +96,41 @@ extension AppShellViewModel {
       return QuestionWords(title: localized("question_other"))
     }
     let isOne = names.count == 1
-    let isTheDisk = names.allSatisfy(\.isRefusedByTheDisk)
-    let title =
-      isOne
-      ? localized(isTheDisk ? "question_names_mac_one_format" : "question_names_one_format", folder)
-      : localized(
-        isTheDisk ? "question_names_mac_format" : "question_names_format", Int64(names.count),
-        folder)
     let canRename = names.contains { $0.newName != nil }
+    if isOne, let other = names[0].nextTo {
+      let place = localized("question_twin_place_format", forKind: provider, folder)
+      return QuestionWords(
+        title: localized("question_pair_format", other, names[0].name),
+        detail: canRename ? place : sentences(place, localized("question_pair_leave")))
+    }
+    if names.allSatisfy({ $0.nextTo != nil }) {
+      // Two forms of an accent are one text in Swift, and "ß" is no capital of "ss".
+      let areCapitals = names.allSatisfy {
+        $0.name != $0.nextTo && $0.name.lowercased() == $0.nextTo?.lowercased()
+      }
+      return QuestionWords(
+        title: localized("question_pairs_format", Int64(names.count), folder),
+        detail: sentences(
+          localized(areCapitals ? "question_pairs_capitals" : "question_pairs_same"),
+          localized(
+            canRename ? "question_names_rename_cloud" : "question_names_leave_cloud",
+            forKind: provider)))
+    }
+    // A file that can have its real name syncs already, so no title counts it with the others.
+    let bad = names.filter { !$0.canHaveItsRealName }
+    let isTheDisk = bad.allSatisfy(\.isRefusedByTheDisk)
+    let title =
+      switch bad.count {
+      case 0 where isOne: localized("question_real_name_format", folder)
+      case 0: localized("question_real_names_format", Int64(names.count), folder)
+      case 1:
+        localized(
+          isTheDisk ? "question_names_mac_one_format" : "question_names_one_format", folder)
+      default:
+        localized(
+          isTheDisk ? "question_names_mac_format" : "question_names_format", Int64(bad.count),
+          folder)
+      }
     let inTheCloud = names.count { $0.isInTheCloud }
     guard inTheCloud == 0 || inTheCloud == names.count else {
       // A mirror gives no new name, or only one to those of this Mac.
@@ -202,9 +229,9 @@ extension AppShellViewModel {
   private func words(forConflict question: OpenQuestion, name: String) -> QuestionWords {
     let versions = question.versions
     if question.options.count == 1 {
-      // One answer for several versions: their names differ only in what
-      // this device does not tell apart, and the text of the daemon lists
-      // them.
+      // One answer for several versions: a question of an earlier version of
+      // Vapor, before the daemon looked at the folder. The names differ only
+      // in what this device does not tell apart.
       guard versions.count == 1 else {
         return QuestionWords(title: localized("question_alike"))
       }
