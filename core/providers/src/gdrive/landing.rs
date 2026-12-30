@@ -357,7 +357,13 @@ impl Landings {
         let is_there = (handle.folder_is_under_the_root(&place.folder_id, &place.root_id))
             .map_err(no_outcome)?;
         if is_there {
-            (self.state().there).insert(place.folder_id.clone(), asked_at);
+            let mut state = self.state();
+            state.there.insert(place.folder_id.clone(), asked_at);
+            // The path does not lead there any more, so the next write does not go
+            // along.
+            if place.on_the_way.is_some() {
+                state.doubts.push(place.object.clone());
+            }
         }
         Ok(is_there)
     }

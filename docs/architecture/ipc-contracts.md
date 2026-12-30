@@ -550,7 +550,8 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
     exhausted, or the throttle disallows hashing).
   - `hashing`: being hashed.
   - `waiting-to-upload`: hashed (or needing no hash), waiting for an
-    upload permit.
+    upload permit, or for another upload that looks for the cloud folder
+    of the file or makes it. The reason says which.
   - `uploading`: being uploaded.
   - `waiting-to-download`: a cloud change waiting for a download permit.
   - `downloading`: being downloaded.

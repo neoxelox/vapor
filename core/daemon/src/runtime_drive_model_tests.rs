@@ -1767,6 +1767,8 @@ enum Fault {
 struct GateState {
     /// Every request goes on: the daemon ends.
     open: bool,
+    /// No request goes out any more: the daemon is killed.
+    is_killed: bool,
     next: u64,
     arrived: u64,
     done: u64,
@@ -1801,7 +1803,13 @@ impl Gate {
     fn pass(&self, waiting: Waiting) -> Fault {
         let mut state = self.state();
         state.arrived += 1;
-        if std::thread::current().id() == self.owner || state.open {
+        if std::thread::current().id() == self.owner {
+            return Fault::None;
+        }
+        if state.is_killed {
+            return Fault::NotMade;
+        }
+        if state.open {
             return Fault::None;
         }
         let ticket = state.next;
@@ -2850,6 +2858,8 @@ struct Run {
     faults: bool,
     /// See [`FAULTS`].
     one_write_in: Option<u64>,
+    /// What happens to such a write.
+    unanswered: Vec<Fault>,
     told: Told,
     /// See [`STRICT`].
     strict: bool,
@@ -2891,6 +2901,7 @@ impl Run {
             rng: Rng(plan.seed ^ 0x0bad_cafe),
             faults: false,
             one_write_in: plan.one_write_in,
+            unanswered: vec![Fault::AnswerLost, Fault::Late(200), Fault::Late(6_000)],
             told,
             strict: true,
             written: 0,
@@ -2926,6 +2937,7 @@ impl Run {
     }
 
     fn start(&mut self) {
+        self.drive.gate.state().is_killed = false;
         self.drive.gate.set_open(false);
         self.device.start();
         self.waker = Arc::default();
@@ -2944,6 +2956,12 @@ impl Run {
         let now = self.now();
         let runtime = &mut self.device.running().runtime;
         runtime.flush_for_shutdown(now).expect("the last save");
+    }
+
+    /// The daemon is killed and starts again. What is on its way still arrives.
+    fn is_killed_and_starts(&mut self) {
+        self.drive.gate.state().is_killed = true;
+        self.restart();
     }
 
     fn restart(&mut self) {
@@ -3187,10 +3205,7 @@ impl Run {
         let many = self.one_write_in.filter(|_| waiting.writes);
         let one_in = many.unwrap_or(12) as usize;
         let fault = match any_fault && self.faults && self.rng.one_in(one_in) {
-            true if many.is_some() => {
-                let unanswered = [Fault::AnswerLost, Fault::Late(200), Fault::Late(6_000)];
-                self.rng.pick(&unanswered)
-            }
+            true if many.is_some() => self.rng.pick(&self.unanswered),
             true if waiting.writes => self.rng.pick(&[
                 Fault::NotMade,
                 Fault::AnswerLost,
@@ -4436,6 +4451,8 @@ fn the_whole_table_of_orders_on_google_drive() {
     two_files_stay_when_a_move_has_no_answer(Part::All);
     two_devices_make_one_new_folder(Part::All);
     a_removal_while_two_folders_become_one(Part::All);
+    new_folders_with_lost_answers_and_stops(Part::All);
+    a_new_folder_at_the_place_of_a_moved_one(Part::All);
     a_write_with_the_old_date_goes_up_when_its_folder_took_a_name(Part::All);
     a_list_and_a_rename_of_this_device(Part::All);
     a_save_with_no_answer_that_lands_in_the_trash(Part::All);
@@ -6215,11 +6232,11 @@ fn a_save_during_a_try_that_fails_goes_up_from_one_row() {
 }
 
 /// The write of a new file lands late, and Vapor sent it again: Google Drive has two
-/// objects of one name then. Vapor knows the one of its second try. When only that one
-/// goes, Vapor takes the late one for a new file and brings it down, and nothing is lost.
+/// objects of one name then. The feed tells of the late one, and Vapor takes one of the
+/// two out. When the other one goes too, the file is lost.
 #[test]
 #[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
-fn a_file_with_two_objects_is_lost_with_both() {
+fn a_late_new_file_leaves_one_object_and_is_lost_with_it() {
     let mut run = Run::in_sync();
     run.step(Who::Here, &write("lib/x.txt", "own h00001"));
     let makes = "POST files name x.txt";
@@ -6229,7 +6246,7 @@ fn a_file_with_two_objects_is_lost_with_both() {
     assert_eq!(run.judge(), Vec::<String>::new());
     let (_, there) = run.both_sides();
     let objects = there.iter().filter(|(name, _)| name == "lib/x.txt");
-    assert_eq!(objects.count(), 2, "{there:?}");
+    assert_eq!(objects.count(), 1, "{there:?}");
     lose(&run, "lib/x.txt");
     let wrong = run.judge();
     let is_red = wrong
@@ -9708,13 +9725,17 @@ const WHAT_MOVES: [(&str, &str, bool); 4] = [
     ("lib", "src/h0", false),
 ];
 
-/// A device in sync. `lib` holds only folders, so some orders of the first sync leave it
-/// with no id in the index until the next scan. The engine knows it by its files then.
+/// A device in sync. A folder can have no id in the index until the next scan. The
+/// engine knows it by its files then.
 fn in_sync_where_the_index_has(an_id: bool, name: &str) -> Run {
-    (1..=200)
-        .map(Run::in_sync_after)
-        .find(|run| the_index_has_an_id(run, name) == an_id)
-        .expect("a first sync that leaves it so")
+    let mut run = Run::in_sync();
+    if !an_id {
+        let here = run.device.local(name);
+        let state_db = run.device.running().runtime.state_db_mut();
+        state_db.forget_the_record_of(&here);
+    }
+    assert_eq!(the_index_has_an_id(&run, name), an_id, "{name}");
+    run
 }
 
 fn the_index_has_an_id(run: &Run, name: &str) -> bool {
@@ -13453,7 +13474,7 @@ fn two_devices_make_one_new_folder(part: Part) {
     let made_by_vapor =
         || BTreeMap::from([("vaporMade".to_string(), "the-other-device".to_string())]);
     let (mut wrong, mut ours_stayed, mut theirs_stayed) = (String::new(), 0, 0);
-    for order in (0..100).filter(|order| part.takes(*order, 12)) {
+    for order in (0..100).filter(|order| part.takes(*order, 31)) {
         let mut run = Run::in_sync_after(order as u64 + 1);
         let mut expected = run.both_sides().0;
         for file in 0..6 {
@@ -13555,7 +13576,7 @@ fn two_devices_that_make_one_new_folder_end_with_one_folder_and_every_file() {
 /// is in. The removal reaches the cloud all the same.
 fn a_removal_while_two_folders_become_one(part: Part) {
     let (mut wrong, mut halfway) = (String::new(), 0);
-    for moment in (0..48).filter(|moment| part.takes(*moment, 6)) {
+    for moment in (0..48).filter(|moment| part.takes(*moment, 13)) {
         let mut run = Run::in_sync_after(moment as u64 + 1);
         let mut expected = run.both_sides().0;
         for file in 0..10 {
@@ -13612,7 +13633,8 @@ fn a_removal_while_two_folders_become_one(part: Part) {
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
-    assert!(halfway > 2, "the merge was halfway {halfway} times");
+    let least = if part == Part::All { 3 } else { 1 };
+    assert!(halfway >= least, "the merge was halfway {halfway} times");
 }
 
 #[test]
@@ -13630,11 +13652,10 @@ fn a_file_that_the_user_removes_while_two_folders_become_one_stays_removed() {
 /// second case Vapor is not paused, and the feed is a minute late. The old file and the
 /// new one have one size, so the removal of the old one waits for the upload and does not
 /// look at the folder first.
-#[test]
-fn a_new_folder_at_the_place_of_a_moved_one_keeps_its_files() {
+fn a_new_folder_at_the_place_of_a_moved_one(part: Part) {
     let mut wrong = String::new();
     for is_paused in [true, false] {
-        for seconds in 6..12 {
+        for seconds in (6..12u64).filter(|seconds| part.takes(*seconds as usize - 6, 5)) {
             let mut run = Run::in_sync();
             let kept = run.both_sides().0;
             let step = |run: &mut Run, who, path: &str, body: &str| {
@@ -13646,7 +13667,9 @@ fn a_new_folder_at_the_place_of_a_moved_one_keeps_its_files() {
                 run.tick(250);
                 run.grant(false);
             }
-            run.run_for(1_000);
+            // The first poll after a pause shows each object that it did not tell of yet
+            // at its place of now. So the pause starts when the feed told of the folder.
+            run.run_for(if is_paused { 15_000 } else { 1_000 });
             let pause = |run: &mut Run, state| {
                 let app = &mut run.device.running().runtime.app;
                 app.set_run_state(state, "the test");
@@ -13658,7 +13681,7 @@ fn a_new_folder_at_the_place_of_a_moved_one_keeps_its_files() {
             let told_before = run.drive.book().log.len();
             let away = Step::Rename("new".to_string(), "kept/new".to_string());
             run.step(Who::Cloud, &away);
-            let told_at = run.device.now_ms + if is_paused { 6_000 } else { 60_000 };
+            let told_at = run.device.now_ms + if is_paused { 20_000 } else { 60_000 };
             for (at, _) in &mut run.drive.book().log[told_before..] {
                 *at = told_at;
             }
@@ -13689,6 +13712,313 @@ fn a_new_folder_at_the_place_of_a_moved_one_keeps_its_files() {
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
+}
+
+#[test]
+fn a_new_folder_at_the_place_of_a_moved_one_keeps_its_files() {
+    a_new_folder_at_the_place_of_a_moved_one(match std::env::var(ORDERS) {
+        Ok(_) => Part::All,
+        Err(_) => Part::TierOne,
+    });
+}
+
+/// The upload of one file hangs before it says anything about its folder. The other
+/// files of the folder wait some seconds for it, the status says why, and then they go.
+#[test]
+fn a_request_that_hangs_holds_the_files_of_its_folder_for_some_seconds_only() {
+    let mut run = Run::in_sync();
+    run.step(Who::Here, &write("docs/first.txt", "own h00001"));
+    run.rest("the first file is up");
+    run.run_for(60_000);
+    let mut expected = run.both_sides().0;
+    expected.retain(|(path, _)| path != "docs/first.txt");
+    expected.push(("docs/first.txt".to_string(), "own h00002".to_string()));
+    run.step(Who::Here, &write("docs/first.txt", "own h00002"));
+    let others: Vec<_> = (3..9)
+        .map(|file| (format!("docs/g{file}.txt"), format!("own h0000{file}")))
+        .collect();
+    for (path, body) in &others {
+        run.step(Who::Here, &write(path, body));
+    }
+    let uploads = |run: &Run| {
+        let active = run.device.runtime().staged_executor.active_stages();
+        let is_up = |one: &&crate::executor::ActiveStageDiagnostic| {
+            one.3 == crate::executor::ExecutionStage::Upload
+        };
+        active.iter().filter(is_up).count()
+    };
+    // The plans of the others wait, so the first one looks for the folder. The look of
+    // its own plan can confirm the folder, and that is over when the upload begins.
+    while uploads(&run) == 0 {
+        run.let_all_go_but("name = 'g");
+        run.tick(6_000);
+    }
+    let its_object = run.drive.book().at("docs/first.txt").expect("its object");
+    let its_look = run.all_waiting(&format!("GET files/{its_object}"));
+    let hangs = its_look.into_iter().next();
+    assert!(hangs.is_some(), "{:?}", run.told);
+    let mut is_told = false;
+    for _ in 0..60 {
+        run.let_others_go(hangs, None);
+        run.tick(250);
+        let now = run.now();
+        let items = run.device.runtime().work_items("", 100, now);
+        is_told |= items
+            .iter()
+            .any(|item| item.reason.contains("looks for the cloud folder"));
+    }
+    for (path, body) in &others {
+        assert!(run.cloud_has(path, body), "{path}: {:?}", run.told);
+    }
+    assert!(is_told, "the status never named the wait: {:?}", run.told);
+    expected.extend(others);
+    run.rest("the request ends");
+    expected.sort();
+    assert_eq!(run.both_sides(), (expected.clone(), expected));
+}
+
+/// The request that makes a folder hangs, with a user at the device. Two uploads wait
+/// for its end with a lane, the others of the folder with none, and the files of
+/// another folder go up.
+#[test]
+fn a_folder_whose_create_hangs_leaves_lanes_for_the_others() {
+    let mut run = Run::in_sync();
+    run.step(Who::Here, &write("known/first.txt", "own h00001"));
+    run.rest("the first file is up");
+    run.device.host.user_active = true;
+    let files = |folder: &str, from: usize| -> Vec<(String, String)> {
+        let name = |file| (format!("{folder}/f{file}.txt"), format!("own h{file:05}"));
+        (from..from + 10).map(name).collect()
+    };
+    let (new, known) = (files("hangs", 10), files("known", 20));
+    let mut expected = run.both_sides().0;
+    for (path, body) in &new {
+        run.step(Who::Here, &write(path, body));
+    }
+    let mut hangs = None;
+    for _ in 0..60 {
+        if run.let_others_go(None, Some("POST files name hangs")) {
+            hangs = run.all_waiting("POST files name hangs").into_iter().next();
+            break;
+        }
+        run.tick(250);
+    }
+    assert!(hangs.is_some(), "{:?}", run.told);
+    let wait = |run: &mut Run, seconds: usize| {
+        for _ in 0..seconds {
+            run.let_others_go(hangs, None);
+            run.tick(1_000);
+        }
+    };
+    wait(&mut run, 40);
+    for (path, body) in &known {
+        run.step(Who::Here, &write(path, body));
+    }
+    wait(&mut run, 30);
+    for (path, body) in &known {
+        assert!(run.cloud_has(path, body), "{path}: {:?}", run.told);
+    }
+    expected.extend(new);
+    expected.extend(known);
+    run.rest("the request ends");
+    expected.sort();
+    assert_eq!(run.both_sides(), (expected.clone(), expected));
+}
+
+/// Files in many new folders: some branches, each with some folders, each with files.
+/// The name of a folder is there one time only.
+fn a_new_tree(
+    run: &mut Run,
+    branches: usize,
+    folders: usize,
+    files: usize,
+) -> Vec<(String, String)> {
+    let mut made = Vec::new();
+    for branch in 0..branches {
+        for folder in 0..folders {
+            for file in 0..files {
+                let path = format!("tree/b{branch}/b{branch}n{folder}/f{file}.txt");
+                let body = format!("own t{branch}{folder}{file:03}");
+                run.step(Who::Here, &write(&path, &body));
+                made.push((path, body));
+            }
+        }
+    }
+    made
+}
+
+/// The requests that make a folder of [`a_new_tree`] and that wait now, by its name.
+fn folders_on_their_way(run: &Run) -> Vec<String> {
+    let state = run.drive.gate.state();
+    let names = (state.waiting.values()).filter_map(|one| {
+        let (_, name) = one.label.split_once("POST files name ")?;
+        (!name.contains('.')).then(|| name.to_string())
+    });
+    names.collect()
+}
+
+/// The paths at which the cloud has more than one live folder.
+fn folders_of_one_name(run: &Run) -> Vec<String> {
+    let book = run.drive.book();
+    let live = (book.objects.values()).filter(|one| one.folder && !one.trashed);
+    let mut paths: Vec<String> = live.filter_map(|one| book.path_of(&one.id)).collect();
+    paths.sort();
+    let mut twice = paths.clone();
+    twice.dedup();
+    for path in twice {
+        let at = paths
+            .iter()
+            .position(|one| *one == path)
+            .expect("it is there");
+        paths.remove(at);
+    }
+    paths
+}
+
+/// Each folder is made one time, the ones next to each other at one time, and one inside
+/// another when that one is there. The upload that makes a folder has a lane, and the
+/// other files of the folder leave theirs to the files of other folders. With a user at
+/// the device six lanes are open and 24 files are planned at one time. Those are four
+/// folders here, with six files each: one after the other they would fill every lane.
+#[test]
+fn new_folders_are_made_next_to_each_other_and_each_one_time() {
+    let all: &[&str] = &["b0", "b1", "b2"];
+    for (user_active, first, at_one_time) in [(false, all, 12), (true, &all[..1], 4)] {
+        let mut run = Run::in_sync();
+        run.device.host.user_active = user_active;
+        let mut expected = run.both_sides().0;
+        expected.extend(a_new_tree(&mut run, 3, 4, 6));
+        let folders_that_wait = |run: &mut Run| {
+            for _ in 0..60 {
+                run.tick(250);
+                run.let_all_go_but("POST files name b");
+            }
+            let mut names = folders_on_their_way(run);
+            names.sort();
+            names
+        };
+        let branches = folders_that_wait(&mut run);
+        assert_eq!(branches, first, "{user_active}");
+        for ticket in run.all_waiting("POST files name b") {
+            run.let_go(ticket, Fault::None);
+        }
+        let folders = folders_that_wait(&mut run);
+        assert_eq!(folders.len(), at_one_time, "{user_active}: {folders:?}");
+        run.rest("the tree is up");
+        expected.sort();
+        assert_eq!(
+            run.both_sides(),
+            (expected.clone(), expected),
+            "{user_active}"
+        );
+        // A second request would have made a second object.
+        let book = run.drive.book();
+        let of_the_tree = book.objects.values().filter(|one| one.folder);
+        let mut names: Vec<&String> = of_the_tree.map(|one| &one.name).collect();
+        let count = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), count, "{names:?}");
+    }
+}
+
+/// Requests with no answer, requests that Google Drive does later, and a stop with
+/// several folders on their way. In the end each folder is there one time.
+fn new_folders_with_lost_answers_and_stops(part: Part) {
+    let (mut wrong, mut most_at_a_stop) = (String::new(), 0);
+    for order in (0..120).filter(|order| part.takes(*order, 29)) {
+        let mut run = Run::in_sync_after(order as u64 + 1);
+        let mut expected = run.both_sides().0;
+        expected.extend(a_new_tree(&mut run, 3, 3, 2));
+        run.faults = true;
+        run.one_write_in = Some(4);
+        run.unanswered.push(Fault::NotMade);
+        let stop_after = (order % 5 != 0).then_some(4 + order % 41);
+        for granted in 0..160 {
+            if Some(granted) == stop_after {
+                // Every second stop comes when each folder that can be made is on its way.
+                for _ in 0..if order % 2 == 0 { 40 } else { 0 } {
+                    run.tick(250);
+                    run.let_all_go_but("POST files name b");
+                }
+                most_at_a_stop = most_at_a_stop.max(folders_on_their_way(&run).len());
+                // A tick stores the record of each request that is out. One that is not
+                // stored yet cannot help after a crash.
+                run.tick(250);
+                run.is_killed_and_starts();
+            }
+            if !run.grant(true) {
+                run.tick(250);
+            }
+        }
+        run.faults = false;
+        run.rest("the tree is up");
+        run.run_for(300_000);
+        run.asks_for_a_scan();
+        run.rest("the scan");
+        expected.sort();
+        let (here, there) = run.both_sides();
+        let twice = folders_of_one_name(&run);
+        if here != expected || there != expected || !twice.is_empty() {
+            wrong += &format!("\n{order}: twice {twice:?}\nhere {here:?}\nthere {there:?}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+    assert!(
+        most_at_a_stop > 2,
+        "at most {most_at_a_stop} folders on their way at a stop"
+    );
+}
+
+#[test]
+fn new_folders_are_there_one_time_after_lost_answers_and_stops() {
+    new_folders_with_lost_answers_and_stops(match std::env::var(ORDERS) {
+        Ok(_) => Part::All,
+        Err(_) => Part::TierOne,
+    });
+}
+
+/// Google Drive refuses one folder again and again. Its files wait as after any failure,
+/// and the files of the other folders go up meanwhile.
+#[test]
+fn a_folder_that_is_refused_again_and_again_holds_no_other_file() {
+    for refusal in [Fault::NotMade, Fault::Busy] {
+        let mut run = Run::in_sync();
+        let mut expected = run.both_sides().0;
+        for file in 0..60 {
+            let (path, body) = (format!("refused/f{file}.txt"), format!("own r{file:05}"));
+            run.step(Who::Here, &write(&path, &body));
+            expected.push((path, body));
+        }
+        let others = a_new_tree(&mut run, 2, 4, 3);
+        expected.extend(others.clone());
+        let (mut refused, mut ticks) = (0, 0);
+        while !others.iter().all(|(path, body)| run.cloud_has(path, body)) {
+            ticks += 1;
+            assert!(ticks < 400, "{refusal:?}: the others stand still");
+            run.tick(1_000);
+            while let Some((ticket, is_the_one)) = {
+                let state = run.drive.gate.state();
+                let next = state.waiting.iter().next();
+                next.map(|(ticket, one)| (*ticket, one.label.ends_with("POST files name refused")))
+            } {
+                refused += usize::from(is_the_one);
+                run.let_go(ticket, if is_the_one { refusal } else { Fault::None });
+            }
+        }
+        assert!(refused >= 2, "{refusal:?}: refused {refused} times");
+        // Each file asks one time, and then it waits longer from time to time.
+        assert!(refused <= ticks + 60, "{refused} requests in {ticks} s");
+        // Google Drive takes it from now on.
+        run.rest("the folder is there");
+        expected.sort();
+        assert_eq!(
+            run.both_sides(),
+            (expected.clone(), expected),
+            "{refusal:?}"
+        );
+        assert_eq!(folders_of_one_name(&run), Vec::<String>::new());
+    }
 }
 
 /// Many small files in deep folders. Each one costs the planner a list for its name, the

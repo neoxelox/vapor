@@ -299,6 +299,95 @@ pub(crate) struct JobContext {
     /// a move, or a removal starts, whatever was asked before it was
     /// sent. `None` for a job that starts none of them.
     pub rules_are_unknown: Option<Box<dyn Fn() -> bool + Send>>,
+    /// For an upload into a folder that the provider does not know.
+    pub folder_on_its_way: Option<FolderOnItsWay>,
+}
+
+/// How long the uploads into one folder wait for the one that looks for it. A request
+/// whose connection is dead can take two minutes, so a second upload looks too after
+/// this time. After a look that found the folder, all of them go for as long: on a slow
+/// link the provider can have forgotten the folder by the end of the look, and they
+/// would stand in a line.
+const WAIT_FOR_THE_FOLDER_OF_AN_UPLOAD: Duration = Duration::from_secs(5);
+
+/// How many uploads look for one folder at one time. When the request that hangs makes
+/// the folder, the second one waits for it in the provider, and a third one would only
+/// take one more lane from the files of other folders.
+const LOOKS_FOR_ONE_FOLDER: usize = 2;
+
+/// The cloud folders that uploads look for, or make, at this moment, and the ones that
+/// they found a moment ago.
+#[derive(Clone, Default)]
+struct FoldersOnTheirWay(Arc<Mutex<FolderLooks>>);
+
+#[derive(Default)]
+struct FolderLooks {
+    of: HashMap<RemotePath, FolderLook>,
+    next: u64,
+}
+
+struct FolderLook {
+    /// The numbers of the uploads that look for the folder.
+    under_way: Vec<u64>,
+    /// The start of the newest look, or the moment when one had the folder.
+    since: Instant,
+    has_the_folder: bool,
+}
+
+impl FolderLook {
+    fn is_of_this_moment(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.since) < WAIT_FOR_THE_FOLDER_OF_AN_UPLOAD
+    }
+
+    fn holds_the_others(&self, now: Instant) -> bool {
+        !self.has_the_folder
+            && (self.is_of_this_moment(now) || self.under_way.len() >= LOOKS_FOR_ONE_FOLDER)
+    }
+}
+
+impl FoldersOnTheirWay {
+    fn looks(&self) -> std::sync::MutexGuard<'_, FolderLooks> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// The word of an upload that it looks for its folder. The job says when it has the
+/// folder. In every other case the word goes with the job: a request that fails, a
+/// panic, a job that never runs.
+pub(crate) struct FolderOnItsWay {
+    folder: RemotePath,
+    number: u64,
+    all: FoldersOnTheirWay,
+    waker: Option<Arc<TickWaker>>,
+}
+
+impl FolderOnItsWay {
+    fn has_the_folder(self, now: Instant) {
+        let look = FolderLook {
+            under_way: Vec::new(),
+            since: now,
+            has_the_folder: true,
+        };
+        self.all.looks().of.insert(self.folder.clone(), look);
+    }
+}
+
+impl Drop for FolderOnItsWay {
+    fn drop(&mut self) {
+        let mut looks = self.all.looks();
+        if let Some(look) = looks.of.get_mut(&self.folder) {
+            look.under_way.retain(|number| *number != self.number);
+            if look.under_way.is_empty() && !look.has_the_folder {
+                looks.of.remove(&self.folder);
+            }
+        }
+        drop(looks);
+        if let Some(waker) = &self.waker {
+            waker.notify();
+        }
+    }
 }
 
 /// The reads of the cloud root's identity that the workers of one pool
@@ -1086,6 +1175,7 @@ enum PoolMode {
 pub(crate) struct ProviderJobPool {
     gates: Arc<TransferGates>,
     mode: PoolMode,
+    folders_on_their_way: FoldersOnTheirWay,
     /// Uploads, and moves with a record, dispatched while a hold is on, in
     /// their order. They go to the workers at [`Self::release_held`].
     held: Option<Vec<QueuedJob>>,
@@ -1109,6 +1199,48 @@ impl ProviderJobPool {
         &self.gates.meter
     }
 
+    /// Whether another upload looks for the folder of `path`, or makes it, and an upload
+    /// to `path` waits for it.
+    pub fn is_the_folder_on_its_way(&self, path: &RemotePath, now: Instant) -> bool {
+        let looks = self.folders_on_their_way.looks();
+        let look = path.parent().and_then(|folder| looks.of.get(&folder));
+        look.is_some_and(|look| look.holds_the_others(now))
+    }
+
+    /// Notes that an upload to `path` looks for its folder. `None` when another one
+    /// does, or found it a moment ago.
+    pub fn looks_for_the_folder_of(
+        &self,
+        path: &RemotePath,
+        now: Instant,
+    ) -> Option<FolderOnItsWay> {
+        let folder = path.parent()?;
+        let mut looks = self.folders_on_their_way.looks();
+        (looks.of).retain(|_, look| !look.has_the_folder || look.is_of_this_moment(now));
+        looks.next += 1;
+        let number = looks.next;
+        let look = looks.of.entry(folder.clone()).or_insert(FolderLook {
+            under_way: Vec::new(),
+            since: now,
+            has_the_folder: false,
+        });
+        let is_held = !look.under_way.is_empty() && look.holds_the_others(now);
+        if look.has_the_folder || is_held {
+            return None;
+        }
+        look.under_way.push(number);
+        look.since = now;
+        Some(FolderOnItsWay {
+            folder,
+            number,
+            all: self.folders_on_their_way.clone(),
+            waker: match &self.mode {
+                PoolMode::Threaded { waker, .. } => waker.clone(),
+                PoolMode::Inline { .. } => None,
+            },
+        })
+    }
+
     /// Deterministic pool: jobs run synchronously on the calling
     /// thread, at dispatch, or at the release of a held upload.
     pub fn inline() -> Self {
@@ -1117,6 +1249,7 @@ impl ProviderJobPool {
             mode: PoolMode::Inline {
                 pending: VecDeque::new(),
             },
+            folders_on_their_way: FoldersOnTheirWay::default(),
             held: None,
             out: HashMap::new(),
             with_no_outcome: Vec::new(),
@@ -1146,6 +1279,7 @@ impl ProviderJobPool {
                 waker,
                 in_flight: 0,
             },
+            folders_on_their_way: FoldersOnTheirWay::default(),
             held: None,
             out: HashMap::new(),
             with_no_outcome: Vec::new(),
@@ -1468,7 +1602,7 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
     let QueuedJob {
         intent_id,
         generation,
-        context,
+        mut context,
         kind,
         #[cfg(test)]
         ahead,
@@ -1629,20 +1763,28 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
             }
         },
         ProviderJobKind::LocalWork(work) => ProviderJobOutcome::LocalWork(work()),
-        ProviderJobKind::Upload(request) => match context.provider.begin_upload(request) {
-            Ok(session) => run_transfer(
-                &context,
-                gates,
-                generation,
-                session,
-                TransferDirection::Upload,
-                None,
-            ),
-            Err(error) => ProviderJobOutcome::TransferFailed {
-                error,
-                phase: TransferPhase::Begin,
-            },
-        },
+        ProviderJobKind::Upload(request) => {
+            let begun = context.provider.begin_upload(request);
+            // The other uploads into the folder wait for this no longer.
+            match context.folder_on_its_way.take() {
+                Some(look) if begun.is_ok() => look.has_the_folder(context.clock.now()),
+                look => drop(look),
+            }
+            match begun {
+                Ok(session) => run_transfer(
+                    &context,
+                    gates,
+                    generation,
+                    session,
+                    TransferDirection::Upload,
+                    None,
+                ),
+                Err(error) => ProviderJobOutcome::TransferFailed {
+                    error,
+                    phase: TransferPhase::Begin,
+                },
+            }
+        }
         ProviderJobKind::Download {
             request,
             local_root,
@@ -3029,7 +3171,46 @@ mod tests {
             device_room: None,
             profile_id: String::new(),
             rules_are_unknown: Some(Box::new(|| false)),
+            folder_on_its_way: None,
         }
+    }
+
+    #[test]
+    fn uploads_wait_for_the_one_that_looks_for_their_folder() {
+        let pool = ProviderJobPool::inline();
+        let path = |path: &str| RemotePath::new(path).expect("path");
+        let (one, other) = (path("docs/a.txt"), path("docs/b.txt"));
+        let began = Instant::now();
+        let at = |seconds: u64| began + Duration::from_secs(seconds);
+        let waits = |seconds| pool.is_the_folder_on_its_way(&other, at(seconds));
+        assert!(!waits(0));
+
+        let hangs = pool.looks_for_the_folder_of(&one, at(0)).expect("a look");
+        assert!(waits(0) && waits(4));
+        assert!(pool.looks_for_the_folder_of(&other, at(4)).is_none());
+        let elsewhere = path("docs/deep/c.txt");
+        assert!(!pool.is_the_folder_on_its_way(&elsewhere, at(0)));
+
+        // The look takes too long. One more upload looks, and the others wait for the two.
+        assert!(!waits(5));
+        let second = pool.looks_for_the_folder_of(&other, at(5)).expect("a look");
+        assert!(waits(5) && waits(60));
+        assert!(pool.looks_for_the_folder_of(&other, at(60)).is_none());
+        drop(hangs);
+        assert!(waits(6), "the end of the first look ends no other one");
+
+        // A look that failed: the next upload looks.
+        drop(second);
+        assert!(!waits(6));
+        let third = pool.looks_for_the_folder_of(&one, at(6)).expect("a look");
+        assert!(waits(6));
+
+        // A look that had the folder: nobody waits, also when the provider forgot it.
+        third.has_the_folder(at(7));
+        assert!(!waits(7));
+        assert!(pool.looks_for_the_folder_of(&other, at(11)).is_none());
+        assert!(!waits(11));
+        assert!(pool.looks_for_the_folder_of(&other, at(12)).is_some());
     }
 
     /// Each try of a move whose pair rests on files reads them. With the cloud

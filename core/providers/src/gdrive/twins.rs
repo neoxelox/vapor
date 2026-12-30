@@ -35,10 +35,10 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     API_BASE, DUPLICATE_NAME_PAGE, FILE_FIELDS, FOLDER_ID_TRUST, FOLDER_MIME, GdFile, GdFileList,
-    GoogleDriveProvider, NEW_FOLDER_TRUST, OP_ID_PROPERTY, OP_MOVED_PROPERTY,
-    REPLACED_CHECK_MAX_AGE, REPLACED_WORK_ATTEMPTS, REPLACED_WORK_PER_POLL, WalkFrom, bare_change,
-    epoch_millis_now, escape_query, is_google_native_non_folder, moved_mark, names_the_path_first,
-    oauth, parse_rfc3339_millis,
+    GoogleDriveProvider, LATE_WRITE_WITHIN, NEW_FOLDER_TRUST, OP_ID_PROPERTY, OP_MOVED_PROPERTY,
+    REPLACED_CHECK_MAX_AGE, REPLACED_WORK_ATTEMPTS, REPLACED_WORK_PER_POLL, WAITING_CHECKS_MAX,
+    WalkFrom, bare_change, epoch_millis_now, escape_query, is_google_native_non_folder, moved_mark,
+    names_the_path_first, oauth, parse_rfc3339_millis,
 };
 use crate::{FollowUpChange, ProviderError, RemoteChange, RemoteChangeKind, RemotePath, logging};
 
@@ -269,6 +269,10 @@ impl TwinRecord {
     /// that long (a sign-in that never came back) ends, and a pair
     /// that it leaves is asked about like any two objects of one name.
     fn is_out_of_date(&self, now: SystemTime) -> bool {
+        self.is_older_than(REPLACED_CHECK_MAX_AGE, now)
+    }
+
+    fn is_older_than(&self, age: Duration, now: SystemTime) -> bool {
         let Some(since) =
             SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(self.made_at_ms()))
         else {
@@ -278,7 +282,7 @@ impl TwinRecord {
             Ok(age) => age,
             Err(ahead) => ahead.duration(),
         };
-        apart > REPLACED_CHECK_MAX_AGE
+        apart > age
     }
 
     /// Whether this create made `object`: it carries the tag of the
@@ -420,6 +424,9 @@ struct Made {
     /// The feed gave an entry of the object. Its place is the feed's
     /// to keep from then on.
     in_the_feed: bool,
+    /// The create had no answer, and its check found no object. Drive can still make
+    /// it ([`LATE_WRITE_WITHIN`]), and the feed tells of it then.
+    can_come_late: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -460,6 +467,7 @@ impl Made {
             attempts: 0,
             of_an_earlier_run: false,
             in_the_feed: false,
+            can_come_late: false,
         }
     }
 }
@@ -556,6 +564,39 @@ impl TwinState {
         self.last_made_at_ms
     }
 
+    /// Ends the check of the create `key`, which found no object of it. With no
+    /// answer to the create, Drive can still make the object: the record waits for the
+    /// feed then. It holds no other check back meanwhile, and no look at the name: a
+    /// folder that this check did not find joined no other one.
+    pub(super) fn end_with_no_object(&mut self, key: &str) {
+        let Some(made) = self.made.get_mut(key) else {
+            return;
+        };
+        if made.record.id().is_some() {
+            return self.end(key);
+        }
+        made.can_come_late = true;
+        made.of_an_earlier_run = false;
+        made.due = None;
+        let waiting = self.made.iter().filter(|(_, made)| made.can_come_late);
+        let mut waiting: Vec<(u64, String)> = waiting
+            .map(|(key, made)| (made.record.made_at_ms(), key.clone()))
+            .collect();
+        if waiting.len() > WAITING_CHECKS_MAX {
+            waiting.sort();
+            let oldest = waiting.swap_remove(0).1;
+            self.end(&oldest);
+        }
+    }
+
+    /// Ends the check of the create `key` with what became of its object.
+    fn end_after(&mut self, key: &str, finish: &Finish) {
+        match finish {
+            Finish::NoObject => self.end_with_no_object(key),
+            _ => self.end(key),
+        }
+    }
+
     /// Ends the check of the create of the record `key`.
     fn end(&mut self, key: &str) {
         let Some(made) = self.made.remove(key) else {
@@ -626,8 +667,12 @@ impl TwinState {
                 Some(id) => id == made.record.parent_id(),
                 // A folder whose id this run does not know (the answer
                 // of its create did not come) can be the one that
-                // holds anything made after it.
-                None => other.due.is_some() && other.record.made_at_ms() < made.record.made_at_ms(),
+                // holds anything made after it, but what is next to it.
+                None => {
+                    other.due.is_some()
+                        && other.record.made_at_ms() < made.record.made_at_ms()
+                        && other.record.parent_id() != made.record.parent_id()
+                }
             }
         })
     }
@@ -1029,6 +1074,8 @@ enum CameIn {
 
 /// What the finish of a removal found.
 enum Finish {
+    /// No object of the create is under its name or in the trash there.
+    NoObject,
     /// Nothing of the create is in the trash by a removal of this
     /// device, or the object stays there: the removal is done.
     Done,
@@ -1046,7 +1093,7 @@ impl Finish {
     fn own(&self) -> Option<&GdFile> {
         match self {
             Self::PutBack(own) | Self::Live(own) => Some(own),
-            Self::Done | Self::Later => None,
+            Self::NoObject | Self::Done | Self::Later => None,
         }
     }
 }
@@ -1084,6 +1131,43 @@ impl GoogleDriveProvider {
             .made
             .values()
             .any(|made| made.record.id() == Some(id))
+    }
+
+    #[cfg(test)]
+    pub(super) fn how_many_can_come_late(&self) -> usize {
+        let state = self.twin_state();
+        state
+            .made
+            .values()
+            .filter(|made| made.can_come_late)
+            .count()
+    }
+
+    /// The feed starts again after some entries that nobody read. One of them can tell of
+    /// an object that came late, so the names are checked again.
+    pub(super) fn look_again_at_late_creates(&self) {
+        let mut state = self.twin_state();
+        for made in (state.made.values_mut()).filter(|made| made.can_come_late) {
+            made.can_come_late = false;
+            made.due = Some(crate::time::instant());
+        }
+    }
+
+    /// The feed tells of `file`. When it is the object of a create that had no answer
+    /// and whose check found nothing, its name is checked again: the next try can have
+    /// made another object under it.
+    pub(super) fn note_an_object_that_came_late(&self, file: &GdFile) {
+        let mut state = self.twin_state();
+        let late =
+            (state.made.iter()).find(|(_, made)| made.can_come_late && made.record.made(file));
+        let Some((key, record)) = late.map(|(key, made)| (key.clone(), made.record.clone())) else {
+            return;
+        };
+        let key = state.replace(&key, record.with_the_id(&file.id));
+        if let Some(made) = state.made.get_mut(&key) {
+            made.can_come_late = false;
+            made.due = Some(crate::time::instant());
+        }
     }
 
     /// The place that the create of a file by this device gave the
@@ -1185,6 +1269,13 @@ impl GoogleDriveProvider {
                 joins.then(|| id.to_string())
             })
             .collect()
+    }
+
+    /// Whether a create of this provider under `name` in the folder `parent_id` is on
+    /// record: one that is on its way, had no answer, or whose check is owed.
+    pub(super) fn made_an_object_named(&self, parent_id: &str, name: &str) -> bool {
+        (self.twin_state().made.values())
+            .any(|made| made.record.parent_id() == parent_id && made.record.name() == name)
     }
 
     /// How long a request that found the folder `path` counts. It is a shorter
@@ -1913,8 +2004,11 @@ impl GoogleDriveProvider {
             .made
             .iter()
             .filter(|(_, made)| {
-                made.due.is_some()
-                    && (made.record.root_id() != root_id || made.record.is_out_of_date(wall))
+                let is_late =
+                    made.can_come_late && made.record.is_older_than(LATE_WRITE_WITHIN, wall);
+                let is_over = made.record.root_id() != root_id
+                    || made.record.is_older_than(REPLACED_CHECK_MAX_AGE, wall);
+                is_late || (made.due.is_some() && is_over)
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -2107,7 +2201,7 @@ impl GoogleDriveProvider {
                                 )
                                 .and_then(|gone| match gone {
                                     Some(gone) => self.finish_the_removal_of(&record, gone, None),
-                                    None => Ok(Finish::Done),
+                                    None => Ok(Finish::NoObject),
                                 }),
                                 Some(Err(error)) => Err(error.clone()),
                                 None => continue,
@@ -2127,7 +2221,7 @@ impl GoogleDriveProvider {
                                     self.keep_the_place_of_a_create_the_feed_did_not_give(&key);
                                 }
                                 if !self.goes_on_with_its_join(&key, &record, finish.own()) {
-                                    self.twin_state().end(&key);
+                                    self.twin_state().end_after(&key, &finish);
                                 }
                             }
                             Err(error) => failures.push((key, error)),
@@ -2225,7 +2319,7 @@ impl GoogleDriveProvider {
         };
         match gone {
             Some(gone) => self.finish_the_removal_of(record, gone, into),
-            None => Ok(Finish::Done),
+            None => Ok(Finish::NoObject),
         }
     }
 
@@ -2670,7 +2764,7 @@ impl GoogleDriveProvider {
                             if self.goes_on_with_its_join(&child_key, &child_record, own) {
                                 a_join_goes_on = true;
                             } else {
-                                self.twin_state().end(&child_key);
+                                self.twin_state().end_after(&child_key, &finish);
                             }
                         }
                     }
@@ -3170,27 +3264,81 @@ impl GoogleDriveProvider {
     /// what the path holds: a scan would take a file that is not back yet
     /// for removed. After a start, before the first check of the record, the
     /// note on the own folder says that its join was under way, and an own
-    /// folder that is not under its name can be in the trash by such a join.
+    /// folder that is not under its name can be in the trash by such a join. When
+    /// its create had no answer, Drive may never have made it, so the trash is read
+    /// right here: with no own folder in it, nothing joins, and nothing waits.
     pub(super) fn the_join_has_to_end(
         &self,
         (parent_id, joining): (&str, &[String]),
         name: &str,
         found: Option<&GdFile>,
     ) -> Result<(), ProviderError> {
-        let is_under_way = self.twin_state().made.values().any(|made| {
+        let mut with_no_answer = Vec::new();
+        let mut is_under_way = self.twin_state().made.iter().any(|(key, made)| {
             let TwinRecord::NewFolder(record) = &made.record else {
                 return false;
             };
-            let is_own = found.is_some_and(|found| record.id.as_deref() == Some(&*found.id));
+            let is_own = found.is_some_and(|found| match &record.id {
+                Some(id) => *id == found.id,
+                None => made.record.made(found),
+            });
             let has_its_name = record.name == name
                 && (record.parent_id == parent_id || joining.contains(&record.parent_id));
             match (&made.merge, found) {
                 (Some(merge), Some(found)) => merge.into != found.id && (is_own || has_its_name),
                 (None, Some(found)) => is_own && property(found, JOINS_PROPERTY).is_some(),
                 (Some(_), None) => has_its_name,
+                (None, None) if made.of_an_earlier_run && record.id.is_none() => {
+                    if has_its_name {
+                        with_no_answer.push((key.clone(), made.record.clone()));
+                    }
+                    false
+                }
                 (None, None) => has_its_name && made.of_an_earlier_run,
             }
         });
+        // A check that runs right now can take the folder out of the trash before this
+        // read, so none runs next to it. What an earlier check changed counts.
+        let reads_the_trash = !with_no_answer.is_empty() && !is_under_way;
+        let checks = reads_the_trash.then(|| self.twins_running.try_lock());
+        let _checks = match checks {
+            None => None,
+            Some(Ok(checks)) => Some(checks),
+            Some(Err(std::sync::TryLockError::Poisoned(poisoned))) => Some(poisoned.into_inner()),
+            Some(Err(std::sync::TryLockError::WouldBlock)) => {
+                is_under_way = true;
+                None
+            }
+        };
+        let mut in_the_trash = BTreeMap::new();
+        for (key, record) in with_no_answer {
+            let waits = |made: &Made| made.of_an_earlier_run && made.merge.is_none();
+            if is_under_way || !self.twin_state().made.get(&key).is_some_and(waits) {
+                is_under_way = true;
+                break;
+            }
+            let (parent_id, name) = record.place();
+            let shown = match in_the_trash.remove(&parent_id) {
+                Some(shown) => Some(shown),
+                None => self.list_name_in_the_trash(&parent_id, &name)?,
+            };
+            let Some(shown) = shown else {
+                is_under_way = true;
+                break;
+            };
+            let own = Self::left_in_the_trash(&record, Some(&shown))?;
+            in_the_trash.insert(parent_id, shown);
+            let mut state = self.twin_state();
+            if let Some(own) = own {
+                // With its id on record the next look needs no read.
+                state.replace(&key, record.with_the_id(&own.id));
+                is_under_way = true;
+                break;
+            }
+            if let Some(made) = state.made.get_mut(&key) {
+                made.of_an_earlier_run = false;
+            }
+        }
         match is_under_way {
             true => Err(ProviderError::transient(
                 "a folder of this device joined another one that left the name, and what moved \

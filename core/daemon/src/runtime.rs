@@ -5526,6 +5526,12 @@ impl DaemonRuntime {
                     workgate.active_read_tokens,
                     workgate.caps.read_tokens
                 ),
+                crate::executor::ExecutionStage::WaitingForUpload
+                    if self.staged_executor.waits_for_its_folder(intent_id) =>
+                {
+                    "another upload looks for the cloud folder of this file, or makes it"
+                        .to_string()
+                }
                 crate::executor::ExecutionStage::WaitingForUpload => format!(
                     "upload concurrency {}/{} in use{}",
                     workgate.active_uploads,
