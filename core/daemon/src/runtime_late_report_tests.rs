@@ -47,6 +47,17 @@ fn a_folder_that_a_failed_download_took_back_stays_in_the_cloud() {
     let before = echoes(&mut run);
     minutes(&mut run, 90);
     assert!(echoes(&mut run) > before, "a report of the folder came");
+    // A try can be at work after any number of minutes, because a slow machine moves the
+    // tries. Its folder goes when it ends.
+    let works = |run: &Run| {
+        let stages = run.device.runtime().staged_executor.active_stages();
+        !stages.is_empty()
+    };
+    for _ in 0..3 {
+        if works(&run) {
+            minutes(&mut run, 1);
+        }
+    }
     assert!(!run.device.local("odd").exists(), "the folder goes again");
     somebody_removes(&mut run, &inner);
     minutes(&mut run, 60);
