@@ -549,11 +549,11 @@ pub(crate) fn nothing_is_there(error: &std::io::Error) -> bool {
     )
 }
 
-/// `error` in words for a user.
+/// Why a read failed, in words for a user.
 pub(crate) fn cause_of(error: &std::io::Error) -> String {
-    match error.kind() {
-        std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
-        _ => error.to_string(),
+    match vapor_platform::fs_ops::Refusal::of_a_read(error) {
+        Some(refusal) => refusal.cause().to_string(),
+        None => error.to_string(),
     }
 }
 

@@ -117,6 +117,8 @@ public final class AppShellViewModel: ObservableObject {
   /// The same for the setup window, and the way to close it.
   public var presentSetup: () -> Void = {}
   public var dismissSetup: () -> Void = {}
+  /// Opens a page of another app.
+  public var openPage: (URL) -> Void = { _ in }
   /// The sidebar items of this build, by their accessibility
   /// identifiers. The app sets them, because the panes are its views.
   public var panes: [String] = []

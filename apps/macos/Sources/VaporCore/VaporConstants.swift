@@ -317,6 +317,19 @@ public enum VaporConstants {
     ]
   }
 
+  /// The words in the reason of a profile that name why the system refuses a
+  /// read. Mirrors the `refusal` module of `core/shared/src/constants.rs` per
+  /// AGENTS.md §8.6.
+  public enum FolderRefusal {
+    public static let macOS = "macOS keeps Vapor out"
+    public static let permissions = "permission denied"
+    /// Privacy & Security › Files and Folders. A macOS that does not know the
+    /// page opens Privacy & Security.
+    public static let settings = URL(
+      string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
+        + "?Privacy_FilesAndFolders")!
+  }
+
   /// Values `vapor … --json` prints. Every value is kebab-case and every
   /// key camelCase. Mirrors the `run_state`, `throttle_state`,
   /// `reconcile_state`, `decision`, and `service` modules of

@@ -1,0 +1,268 @@
+//! A synced folder that the system does not let Vapor read.
+//!
+//! macOS asks a person before a program reads Documents, the Desktop, or
+//! Downloads. A guest has System Integrity Protection off, and macOS asks
+//! nothing there. So the scenario runs the daemon in a sandbox that refuses the
+//! folder: the daemon gets the same error number as from a privacy rule. The
+//! permissions of a folder give another one.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use vapor_e2e::wait::{hold_for, wait_until};
+use vapor_e2e::{Failure, ensure};
+
+use super::settings::DEFAULT;
+use super::window::wait_profile_state;
+use crate::scenario::{
+    APP_PATH, CLOUD_ROOT, Ctx, GuestKind, MAIN_WINDOW, MENU, MENU_STATE_ACTION, MENU_STATUS,
+    OVERVIEW_ACTION, OVERVIEW_STATUS, OVERVIEW_STATUS_DETAIL, PROCESS_TIMEOUT, STATUS_TIMEOUT,
+    Scenario,
+};
+
+pub fn scenarios() -> Vec<Scenario> {
+    vec![Scenario {
+        id: "V219",
+        name: "a-folder-that-macos-keeps-from-vapor",
+        proves: "when macOS keeps the daemon out of the synced folder in Documents, Home, the menu, `vapor status`, and `vapor doctor` all name macOS, and the button of Home and of the menu opens Files and Folders in System Settings; when the permissions of the folder refuse it, they name these and no System Settings; no question comes, nothing is deleted or replaced on either side, a new file of the cloud waits, and with the folder readable again sync goes on by itself",
+        guest: GuestKind::Fresh,
+        run: a_folder_that_macos_keeps_from_vapor,
+    }]
+}
+
+const SYNCED: &str = "Documents/Vapor";
+const FILES: usize = 12;
+/// The daemon looks at a folder that it cannot read each 15 seconds.
+const LOOKS_AGAIN: Duration = Duration::from_secs(40);
+/// These words are the ones of the daemon.
+const MACOS: &str = "macOS keeps Vapor out";
+const PERMISSIONS: &str = "permission denied";
+/// The page of System Settings, in the words of macOS.
+const PAGE: &str = "Files & Folders";
+
+/// Each file under a folder of the guest, with its number, its time, and its size.
+fn files(ctx: &Ctx, folder: &str) -> Result<BTreeMap<String, String>, Failure> {
+    let list = ctx.guest.sh_ok(&format!(
+        "cd ~/{folder} && find . -type f ! -path '*/.vapor*' ! -name .DS_Store \
+         -exec stat -f '%N|%i %m %z' {{}} +"
+    ))?;
+    Ok(list
+        .lines()
+        .filter_map(|line| line.split_once('|'))
+        .map(|(name, what)| (name.to_string(), what.to_string()))
+        .collect())
+}
+
+fn is_quiet(ctx: &Ctx) -> bool {
+    ctx.status()
+        .is_some_and(|status| status["reconcile"]["state"] == "idle" && status["queued"] == 0)
+}
+
+fn stop_the_daemon(ctx: &Ctx) -> Result<(), Failure> {
+    ctx.vapor_ok("service stop")?;
+    wait_until(PROCESS_TIMEOUT, "the daemon to stop", || {
+        !ctx.process_runs("vapord")
+    })
+}
+
+/// Puts a script in the place of the daemon that starts the real one in a
+/// sandbox with no right to read or change Documents.
+fn keep_the_daemon_out(ctx: &Ctx) -> Result<(), Failure> {
+    let daemon = format!("{APP_PATH}/Contents/MacOS/vapord");
+    ctx.guest.sh_ok(&format!(
+        "mkdir -p ~/kept-out && sudo mv '{daemon}' ~/kept-out/vapord && \
+         printf '(version 1)(allow default)(deny file-read-data file-write* (subpath \"%s\"))' \
+           \"$HOME/Documents\" > ~/kept-out/rules.sb && \
+         printf '#!/bin/sh\\nexec /usr/bin/sandbox-exec -f %s %s \"$@\"\\n' \
+           \"$HOME/kept-out/rules.sb\" \"$HOME/kept-out/vapord\" > ~/kept-out/start && \
+         chmod 755 ~/kept-out/start && sudo cp ~/kept-out/start '{daemon}'"
+    ))?;
+    Ok(())
+}
+
+fn let_the_daemon_in(ctx: &Ctx) -> Result<(), Failure> {
+    ctx.guest
+        .sh_ok(&format!(
+            "sudo rm '{APP_PATH}/Contents/MacOS/vapord' && \
+             sudo mv ~/kept-out/vapord '{APP_PATH}/Contents/MacOS/vapord'"
+        ))
+        .map(drop)
+}
+
+fn open_questions(ctx: &Ctx) -> Result<usize, Failure> {
+    let list: serde_json::Value = serde_json::from_str(&ctx.vapor_ok("decisions list --json")?)?;
+    let list = list["decisions"].as_array();
+    list.map(Vec::len)
+        .ok_or_else(|| Failure::new("the CLI does not list the questions"))
+}
+
+/// The daemon holds the profile for `cause` and changes nothing, and each
+/// place says `why`. The file `waits` comes to the cloud in this time.
+fn holds(ctx: &mut Ctx, cause: &str, why: &str, waits: &str) -> Result<(), Failure> {
+    wait_profile_state(ctx, DEFAULT, "error")?;
+    ctx.guest
+        .sh_ok(&format!("echo {waits} > ~/{CLOUD_ROOT}/{waits}"))?;
+    let before = [files(ctx, SYNCED), files(ctx, CLOUD_ROOT)];
+    let [here, cloud] = before;
+    let (here, cloud) = (here.ok(), cloud?);
+    hold_for(LOOKS_AGAIN, "both folders stay as they are", || {
+        files(ctx, CLOUD_ROOT).is_ok_and(|now| now == cloud) && files(ctx, SYNCED).ok() == here
+    })?;
+    ensure!(
+        open_questions(ctx)? == 0,
+        "a question about a folder that is there"
+    );
+
+    let status = ctx.vapor_ok("status")?;
+    // A check that fails is the exit code of the doctor too.
+    let doctor = String::from_utf8_lossy(&ctx.vapor("doctor")?.stdout).into_owned();
+    for (what, text) in [("vapor status", &status), ("vapor doctor", &doctor)] {
+        let line = text.lines().find(|line| line.contains(cause));
+        let other = if cause == MACOS { PERMISSIONS } else { MACOS };
+        ensure!(
+            line.is_some() && !text.contains(other),
+            "`{what}` does not name \"{cause}\" alone:\n{text}"
+        );
+        ctx.note(format!("{what}: {}", line.unwrap_or_default().trim()));
+    }
+
+    let window = Some(MAIN_WINDOW);
+    ctx.open_main_window()?;
+    ctx.wait_text(
+        OVERVIEW_STATUS,
+        window,
+        "headline_cannot_read",
+        STATUS_TIMEOUT,
+    )?;
+    let detail = ctx.app().wait_for(OVERVIEW_STATUS_DETAIL, window)?;
+    ensure!(detail.text() == why, "Home says \"{}\"", detail.text());
+    let name = if cause == MACOS {
+        "macos"
+    } else {
+        "permissions"
+    };
+    ctx.shot(&format!("home-{name}"))?;
+    ctx.open_menu()?;
+    let title = ctx.copy.get("headline_cannot_read")?.to_string();
+    let menu = Some(MENU);
+    ensure!(
+        ctx.app().says(&title, menu) && ctx.app().says(why, menu),
+        "the menu does not say \"{title}\" and \"{why}\""
+    );
+    ctx.app().wait_for(MENU_STATUS, menu)?;
+    ctx.shot(&format!("menu-{name}"))?;
+    ctx.close_menu()
+}
+
+/// The button of Home and the one of the menu each open the page.
+fn each_button_opens_the_page(ctx: &mut Ctx) -> Result<(), Failure> {
+    for place in ["home", "menu"] {
+        ctx.guest.sh_ok("pkill -x 'System Settings'; true")?;
+        wait_until(PROCESS_TIMEOUT, "System Settings to end", || {
+            !ctx.process_runs("System Settings")
+        })?;
+        if place == "home" {
+            ctx.open_main_window()?;
+            ctx.app().click(OVERVIEW_ACTION, Some(MAIN_WINDOW))?;
+        } else {
+            ctx.click_menu_item(MENU_STATE_ACTION)?;
+        }
+        let mut titles = Vec::new();
+        wait_until(
+            STATUS_TIMEOUT,
+            "System Settings to show the page Files & Folders",
+            || {
+                titles = crate::ui::windows(ctx.guest)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|window| window.owner == "System Settings")
+                    .map(|window| window.title)
+                    .collect();
+                titles.iter().any(|title| title == PAGE)
+            },
+        )
+        .map_err(|failure| Failure::new(format!("{failure}; its windows are {titles:?}")))?;
+        ctx.shot(&format!("the-page-from-{place}"))?;
+    }
+    ctx.guest
+        .sh_ok("pkill -x 'System Settings'; true")
+        .map(drop)
+}
+
+/// Sync goes on with no act of a person in Vapor, and `waited` comes down.
+fn goes_on(ctx: &Ctx, waited: &str) -> Result<(), Failure> {
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    wait_until(STATUS_TIMEOUT * 2, "the file that waited to come", || {
+        ctx.guest.succeeds(&format!("test -f ~/{SYNCED}/{waited}"))
+    })?;
+    wait_until(STATUS_TIMEOUT * 2, "the profile to end its work", || {
+        is_quiet(ctx)
+    })?;
+    ensure!(
+        open_questions(ctx)? == 0,
+        "a question after the folder came back"
+    );
+    let waits = ctx.copy.get("headline_cannot_read")?;
+    wait_until(STATUS_TIMEOUT, "Home to say it no more", || {
+        !ctx.app().says(waits, Some(MAIN_WINDOW))
+    })
+}
+
+fn a_folder_that_macos_keeps_from_vapor(ctx: &mut Ctx) -> Result<(), Failure> {
+    ctx.install()?;
+    ctx.guest.sh_ok(&format!(
+        "mkdir -p ~/{SYNCED}/letters ~/{CLOUD_ROOT} && cd ~/{SYNCED} && \
+         for n in $(seq 1 {FILES}); do echo \"letter $n\" > letters/letter-$n.txt; done"
+    ))?;
+    ctx.vapor_ok(&format!("config set localRoot \"$HOME/{SYNCED}\""))?;
+    ctx.vapor_ok(&format!("config set cloudRoot \"$HOME/{CLOUD_ROOT}\""))?;
+    ctx.launch_app()?;
+    ctx.wait_service_running()?;
+    wait_until(STATUS_TIMEOUT * 2, "the letters to reach the cloud", || {
+        files(ctx, CLOUD_ROOT).is_ok_and(|there| there.len() >= FILES) && is_quiet(ctx)
+    })?;
+    let before = [files(ctx, SYNCED)?, files(ctx, CLOUD_ROOT)?];
+
+    let first = "came-while-macos-kept-vapor-out.txt";
+    stop_the_daemon(ctx)?;
+    keep_the_daemon_out(ctx)?;
+    ctx.vapor_ok("service start")?;
+    let kept_out = ctx.copy.get("headline_kept_out_format")?;
+    let kept_out = kept_out.replacen("%@", "Documents", 1);
+    holds(ctx, MACOS, &kept_out, first)?;
+    each_button_opens_the_page(ctx)?;
+    stop_the_daemon(ctx)?;
+    let_the_daemon_in(ctx)?;
+    ctx.vapor_ok("service start")?;
+    goes_on(ctx, first)?;
+
+    let second = "came-while-the-permissions-refused.txt";
+    let no_permission = ctx.copy.get("headline_no_permission_format")?;
+    let no_permission = no_permission.replacen("%@", "Vapor", 1);
+    stop_the_daemon(ctx)?;
+    ctx.guest.sh_ok(&format!("chmod 000 ~/{SYNCED}"))?;
+    ctx.vapor_ok("service start")?;
+    let outcome = holds(ctx, PERMISSIONS, &no_permission, second);
+    // Nobody starts the daemon again.
+    ctx.guest.sh_ok(&format!("chmod 700 ~/{SYNCED}"))?;
+    outcome?;
+    goes_on(ctx, second)?;
+
+    for (what, folder, before) in [
+        ("this Mac", SYNCED, &before[0]),
+        ("the cloud", CLOUD_ROOT, &before[1]),
+    ] {
+        let now = files(ctx, folder)?;
+        let changed: Vec<&String> = (before.iter())
+            .filter(|(name, was)| now.get(*name) != Some(*was))
+            .map(|(name, _)| name)
+            .collect();
+        ensure!(
+            changed.is_empty() && now.len() == before.len() + 2,
+            "{what} has {} files, before it had {}; gone or written again: {changed:?}",
+            now.len(),
+            before.len()
+        );
+    }
+    ctx.shot("sync-goes-on")
+}

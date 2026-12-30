@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 import VaporTestSupport
 
@@ -378,6 +379,66 @@ func theNoticeOfAPauseSaysWhatIsWrongAndChangesNoOtherPause() async throws {
     action: .resume, profileId: nil, reason: "launchd said no")
   let notice = app.viewModel.menuContent.items[.notice]
   #expect(notice?.detail?.contains("launchd said no") == true)
+}
+
+/// Home and the menu say who keeps Vapor out, and only macOS has a page where a
+/// person allows it. Each reason is in the words of the daemon.
+@MainActor
+@Test(arguments: [
+  (
+    "cannot list the folder /Users/sam/Documents/Vapor: macOS keeps Vapor out; it syncs when "
+      + "Vapor can list it; allow Vapor to read the folder in System Settings > …",
+    "macOS keeps Vapor out of “Documents”", true
+  ),
+  (
+    "cannot read filesystem cloud root /Volumes/Disk/Backup: Operation not permitted (os error 1); "
+      + "macOS keeps Vapor out; allow Vapor to read the folder in System Settings > …",
+    "macOS keeps Vapor out of “Backup”", true
+  ),
+  (
+    "cannot read /Users/sam/Documents/Vapor: permission denied; change the permissions of the …",
+    "The permissions of “Vapor” don’t allow it", false
+  ),
+])
+func aFolderThatVaporCannotReadSaysWhy(reason: String, why: String, macOS: Bool) throws {
+  let app = try AppFixture()
+  var opened: [URL] = []
+  app.viewModel.openPage = { opened.append($0) }
+  app.viewModel.apply(
+    DaemonReading(
+      service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
+      status: .sample(profiles: [.sample(runState: "error", runReason: reason)])))
+
+  let words = Headline(title: "Vapor can’t read your folder", detail: why)
+  #expect(app.viewModel.headline == words)
+  let menu = app.viewModel.menuContent
+  #expect(menu.items[.status]?.title == words.title && menu.items[.status]?.detail == why)
+  #expect(menu.items[.stateAction]?.title == (macOS ? "Open System Settings" : nil))
+  let action = try #require(app.viewModel.headlineAction(of: app.viewModel.homeState))
+  #expect(action == (macOS ? .state(.allowTheFolder) : .showHelp))
+  #expect(app.viewModel.helpDetail.contains(macOS ? "keeps Vapor out" : "permission denied"))
+
+  app.viewModel.choose(.stateAction)
+  app.viewModel.act(on: action)
+  let page = VaporConstants.FolderRefusal.settings
+  #expect(opened == (macOS ? [page, page] : []))
+}
+
+@MainActor
+@Test
+func anotherErrorOfAFolderIsNoRefusal() throws {
+  let app = try AppFixture()
+  for reason in [
+    "cannot read /Users/sam/Vapor: Input/output error (os error 5)",
+    "cannot make the local root /Volumes/Disk/Vapor: permission denied; change the …",
+    "the cloud refused the sign-in: permission denied",
+  ] {
+    app.viewModel.apply(
+      DaemonReading(
+        service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
+        status: .sample(profiles: [.sample(runState: "error", runReason: reason)])))
+    #expect(app.viewModel.headline.title == "Something went wrong", "\(reason)")
+  }
 }
 
 @MainActor

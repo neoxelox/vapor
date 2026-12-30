@@ -244,8 +244,10 @@ vapor init --provider filesystem --local ~/Vapor --cloud /mnt/backup/Vapor
 
 - **macOS asks before any app reads Documents, Desktop, Downloads,
   iCloud Drive, or a removable drive.** If your sync folder is in one
-  of them, say yes when it asks. `vapor doctor` tells you when a folder
-  is out of reach.
+  of them, say yes when it asks. An update can lose that answer while the
+  builds are not signed. Vapor then says that it can’t read your folder,
+  and its button opens the page of System Settings where you allow it.
+  `vapor doctor` tells you too when a folder is out of reach.
 - **A crashed daemon comes back on its own**, with the app open or
   closed. Every install registers a small supervisor next to the
   daemon for it (`docs/operations/macos/launchagent-policy.md`).

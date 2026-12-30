@@ -2391,7 +2391,7 @@ impl Provider for FilesystemProvider {
                 )));
             }
             Err(error) => {
-                return Err(root_failure(
+                return Err(root_read_failure(
                     &error,
                     format!(
                         "cannot read filesystem cloud root {}: {error}",
@@ -3611,7 +3611,7 @@ fn marker_identity(folder: &Path) -> Result<Option<String>, ProviderError> {
     crate::root_marker::read_marker(folder)
         .map(|marker| marker.map(|marker| marker.root_id))
         .map_err(|error| {
-            root_failure(
+            root_read_failure(
                 &error,
                 format!(
                     "cannot read the root marker in {}: {error}",
@@ -3633,6 +3633,17 @@ pub(crate) fn root_failure(error: &io::Error, message: String) -> ProviderError 
     } else {
         failure.lasting()
     }
+}
+
+/// [`root_failure`] of a read, with what a person can do about a refusal.
+pub(crate) fn root_read_failure(error: &io::Error, message: String) -> ProviderError {
+    root_failure(
+        error,
+        match fs_ops::Refusal::of_a_read(error) {
+            Some(refusal) => format!("{message}; {}", refusal.words()),
+            None => message,
+        },
+    )
 }
 
 /// Whether `error` is one of a disk or a share that is busy or does not

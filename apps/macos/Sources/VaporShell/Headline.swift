@@ -148,6 +148,8 @@ extension AppShellViewModel {
       return localized(inMenu ? "menubar_start_sync" : "home_turn_on")
     case .setUp:
       return localized("setup_open")
+    case .allowTheFolder:
+      return localized("home_open_system_settings")
     }
   }
 
@@ -208,6 +210,13 @@ extension AppShellViewModel {
         return Headline(
           title: whatIsFull(inCloud: inCloud, providerKind: providerKind),
           detail: localized("headline_full_detail"))
+      }
+      if case .cannotRead(let path, let byMacOS)? = cause {
+        return Headline(
+          title: localized("headline_cannot_read"),
+          detail: byMacOS
+            ? localized("headline_kept_out_format", Self.nameInSystemSettings(of: path))
+            : localized("headline_no_permission_format", Self.name(of: path)))
       }
       return words("sync_state_error")
     case .checking:
@@ -316,6 +325,21 @@ extension AppShellViewModel {
   }
 
   // MARK: Names
+
+  /// The name under which macOS lists what holds the folder at `path`. It asks
+  /// about Documents, and not about a folder in it.
+  static func nameInSystemSettings(of path: String) -> String {
+    if path.contains("/Library/Mobile Documents/com~apple~CloudDocs") {
+      return "iCloud Drive"
+    }
+    let parts = path.split(separator: "/")
+    guard parts.count > 2, parts[0] == "Users",
+      ["Desktop", "Documents", "Downloads"].contains(parts[2])
+    else {
+      return name(of: path)
+    }
+    return String(parts[2])
+  }
 
   /// The names of the two folders of a profile, and the two in words, with
   /// the way that the changes go.

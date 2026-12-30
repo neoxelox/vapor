@@ -38,6 +38,7 @@ use std::fs;
 use std::path::Path;
 
 use serde::Serialize;
+use vapor_platform::fs_ops::Refusal;
 use vapor_shared::constants;
 
 use super::daemon_binary;
@@ -174,6 +175,13 @@ pub fn run() -> DoctorReport {
             .ok()
             .as_deref(),
     ));
+    if let Ok(status) = super::ipc::status() {
+        let profiles = status.profiles.iter();
+        take_refusals_of_the_daemon(
+            &mut checks,
+            profiles.map(|profile| (profile.id.as_str(), &profile.run)),
+        );
+    }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     checks.push(check_auto_launch(known_auto_launch(&config), &service));
     #[cfg(target_os = "macos")]
@@ -312,6 +320,24 @@ fn check_daemon_binary(found: Option<daemon_binary::DaemonBinary>) -> DoctorChec
 }
 
 /// The profile set, then one row for each profile that can run.
+/// macOS gives each program its own answer for a folder. So this command can
+/// read one that the daemon cannot, and the word of the daemon counts.
+fn take_refusals_of_the_daemon<'a>(
+    checks: &mut [DoctorCheck],
+    profiles: impl Iterator<Item = (&'a str, &'a vapor_ipc::StateReason)>,
+) {
+    for (id, run) in profiles {
+        let name = format!("{}{id}", constants::doctor::CHECK_PROFILE_PREFIX);
+        if run.state == constants::run_state::ERROR
+            && run.reason.contains(constants::refusal::MACOS)
+            && let Some(check) = checks.iter_mut().find(|check| check.name == name)
+        {
+            check.status = DoctorCheckStatus::Failure;
+            check.detail = format!("the daemon {}", run.reason);
+        }
+    }
+}
+
 fn check_profiles(
     load: &vapor_shared::config::VaporConfigLoadResult,
     secrets: Option<&dyn vapor_platform::SecretStore>,
@@ -427,20 +453,19 @@ fn check_profile(
     }
 }
 
-/// A permission error with what to do about it on macOS, where a
-/// background process needs the user's consent for some folders.
-fn describe_access_error(error: &std::io::Error) -> String {
-    if error.kind() == std::io::ErrorKind::PermissionDenied {
-        format!("permission denied; {}", constants::FOLDER_ACCESS_HINT)
-    } else {
-        error.to_string()
-    }
+/// `error`, or its refusal with what to do about it.
+fn describe_access_error(error: &std::io::Error, refusal: Option<Refusal>) -> String {
+    refusal.map_or_else(|| error.to_string(), Refusal::words)
 }
 
 fn folder_can_be_listed(folder: &Path) -> Result<(), String> {
-    fs::read_dir(folder)
-        .map(|_| ())
-        .map_err(|error| format!("cannot be listed: {}", describe_access_error(&error)))
+    fs::read_dir(folder).map(|_| ()).map_err(|error| {
+        let refusal = Refusal::of_a_read(&error);
+        format!(
+            "cannot be listed: {}",
+            describe_access_error(&error, refusal)
+        )
+    })
 }
 
 /// Creates and removes one file under Vapor's own temp prefix, which
@@ -451,8 +476,13 @@ fn folder_can_be_written(folder: &Path) -> Result<(), String> {
         constants::provider::TEMP_FILE_PREFIX,
         std::process::id()
     ));
-    let written = fs::write(&probe, b"")
-        .map_err(|error| format!("cannot be written: {}", describe_access_error(&error)));
+    let written = fs::write(&probe, b"").map_err(|error| {
+        let refusal = Refusal::of_a_change(&error, folder);
+        format!(
+            "cannot be written: {}",
+            describe_access_error(&error, refusal)
+        )
+    });
     let _ = fs::remove_file(&probe);
     written
 }
@@ -955,9 +985,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_folder_that_macos_keeps_from_the_daemon_fails_the_check_of_its_profile() {
+        let ok = |id: &str| DoctorCheck {
+            name: format!("profile:{id}"),
+            status: DoctorCheckStatus::Ok,
+            detail: "local root /Users/sam/Vapor reads and writes".to_string(),
+        };
+        let run = |state: &str, reason: &str| vapor_ipc::StateReason {
+            state: state.to_string(),
+            reason: reason.to_string(),
+        };
+        let kept_out = run(
+            "error",
+            "cannot read /Users/sam/Documents/Vapor: macOS keeps Vapor out; allow Vapor",
+        );
+        let runs = run("running", "watching /Users/sam/Vapor");
+        let mut checks = [ok("home"), ok("work")];
+        take_refusals_of_the_daemon(
+            &mut checks,
+            [("home", &runs), ("work", &kept_out), ("gone", &kept_out)].into_iter(),
+        );
+        assert_eq!(checks[0], ok("home"));
+        assert_eq!(checks[1].status, DoctorCheckStatus::Failure);
+        assert_eq!(
+            checks[1].detail,
+            "the daemon cannot read /Users/sam/Documents/Vapor: macOS keeps Vapor out; allow Vapor"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
-    fn a_root_that_cannot_be_read_names_where_to_allow_it() {
+    fn a_root_that_cannot_be_read_names_what_to_change() {
         use std::os::unix::fs::PermissionsExt;
         let temp = TempDir::new().expect("temp");
         let local = temp.path().join("local");
@@ -979,8 +1038,9 @@ mod tests {
         );
         assert_eq!(check.status, DoctorCheckStatus::Failure);
         assert!(
-            check.detail.contains("permission denied")
-                && check.detail.contains("Privacy & Security"),
+            check
+                .detail
+                .contains("permission denied; change the permissions of the folder"),
             "{}",
             check.detail
         );

@@ -5,6 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use vapor_platform::fs_caps::NativeFilesystemCapabilities;
+use vapor_platform::fs_ops::Refusal;
 use vapor_platform::fs_watch::native_watcher_available;
 use vapor_providers::Provider;
 use vapor_providers::root_marker::DiskNames;
@@ -2861,18 +2862,14 @@ impl DaemonRuntime {
                         }
                         // The root itself: nothing under it can sync,
                         // and status has to say why.
-                        if let Some((root, kind)) = unreadable_dirs.iter().find(|(directory, _)| {
-                            self.sync_scope.local_root.as_ref() == Some(directory)
-                        }) {
-                            let reason = if *kind == std::io::ErrorKind::PermissionDenied {
-                                format!(
-                                    "cannot read {}: permission denied; {}",
-                                    root.display(),
-                                    constants::FOLDER_ACCESS_HINT
-                                )
-                            } else {
-                                format!("cannot read {}: {kind}", root.display())
-                            };
+                        if let Some((root, cause)) =
+                            unreadable_dirs.iter().find(|(directory, _)| {
+                                self.sync_scope.local_root.as_ref() == Some(directory)
+                            })
+                        {
+                            let cause =
+                                Refusal::named(cause).map_or_else(|| cause.clone(), Refusal::words);
+                            let reason = format!("cannot read {}: {cause}", root.display());
                             if !is_paused {
                                 self.app.set_run_state(RunState::Error, reason.clone());
                             }
@@ -2905,8 +2902,8 @@ impl DaemonRuntime {
                             &gone,
                             crate::safeguards::IntentSource::ReconcileBacklog,
                         )?;
-                        let unreadable = unreadable.into_iter().map(|(directory, kind)| {
-                            UnknownRules::unlisted_folder(&directory, kind.to_string())
+                        let unreadable = unreadable.into_iter().map(|(directory, cause)| {
+                            UnknownRules::unlisted_folder(&directory, cause)
                         });
                         // The hold of the profile stands for the local
                         // root, and a scan follows it.
@@ -15478,12 +15475,9 @@ fn queue_walks_that_wait_for_rules(
 /// root are not known.
 fn root_rules_reason(unknown: &UnknownRules) -> String {
     let reason = unknown.reason();
-    // A root that cannot be listed can be one that macOS keeps from
-    // Vapor.
-    if unknown.ignore_file.is_none() && unknown.cause == "permission denied" {
-        format!("{reason}; {}", constants::FOLDER_ACCESS_HINT)
-    } else {
-        reason
+    match Refusal::named(&unknown.cause) {
+        Some(refusal) if unknown.ignore_file.is_none() => format!("{reason}; {}", refusal.hint()),
+        _ => reason,
     }
 }
 
@@ -26603,8 +26597,10 @@ mod tests {
         assert_eq!(snapshot.run_state, RunState::Error);
         assert!(
             snapshot.reason.contains("permission denied")
-                && snapshot.reason.contains("Privacy & Security"),
-            "the reason names the cause and where to allow it: {:?}",
+                && snapshot
+                    .reason
+                    .contains("change the permissions of the folder"),
+            "the reason names the cause and what to do: {:?}",
             snapshot.reason
         );
 

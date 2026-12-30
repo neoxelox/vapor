@@ -16,6 +16,7 @@ pub mod drive;
 pub mod finder;
 pub mod icon;
 pub mod install;
+pub mod kept_out;
 pub mod keychain;
 pub mod login_item;
 pub mod long_sync;
@@ -84,6 +85,7 @@ pub fn all() -> Vec<Scenario> {
     list.extend(install::scenarios());
     list.extend(app::scenarios());
     list.extend(awake::scenarios());
+    list.extend(kept_out::scenarios());
     list.extend(activity::scenarios());
     list.extend(analytics::scenarios());
     list.extend(click::scenarios());

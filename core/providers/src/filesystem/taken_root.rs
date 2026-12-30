@@ -335,7 +335,7 @@ impl TakenRoot {
                     "cannot read the root marker in {}: {error}",
                     self.path.display()
                 );
-                let failure = super::root_failure(&error, message);
+                let failure = super::root_read_failure(&error, message);
                 Err(if failure.lasting {
                     ProviderError::cloud_root_unavailable(failure.message)
                 } else {

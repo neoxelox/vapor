@@ -9,6 +9,10 @@ public enum StateCause: Equatable, Codable, Sendable {
   /// it is about, and how many of them the profile has.
   case question(kind: String, path: String?, count: Int)
   case signIn
+  /// The system does not let Vapor read the folder at `path`: macOS, by a rule
+  /// that a person changes in System Settings, or else the permissions of the
+  /// folder.
+  case cannotRead(path: String, byMacOS: Bool)
   /// The pause after repeated crashes.
   case crashLoop
   /// Vapor starts the background service by itself after this time.

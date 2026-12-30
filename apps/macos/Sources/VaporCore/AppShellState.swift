@@ -113,6 +113,8 @@ public enum StateAction: Equatable, Sendable {
   case turnOnStartAtLogin
   /// No profile exists: the setup makes the first one.
   case setUp
+  /// macOS keeps Vapor out of a folder until a person allows it.
+  case allowTheFolder
 }
 
 /// What waits for the user while sync goes on, so the state does not
@@ -405,7 +407,12 @@ public struct AppShellState: Equatable, Codable, Sendable {
       return autoLaunchEnabled ? .start : .turnOnStartAtLogin
     case .notSetUp:
       return .setUp
-    case .error, .paused, .suspended, .checking, .filesCannotSync, .throttled, .syncing, .idle:
+    case .error:
+      if case .cannotRead(_, byMacOS: true)? = cause {
+        return .allowTheFolder
+      }
+      return nil
+    case .paused, .suspended, .checking, .filesCannotSync, .throttled, .syncing, .idle:
       return nil
     }
   }

@@ -79,7 +79,7 @@ Inside one profile the first line that holds gives the state:
 | `needsYou` | the provider refused the sign-in | Sign in to Google Drive | the run reason, when the profile is in error |
 | `folderNotFound` | a question about a missing or a replaced sync folder holds the profile | Folder not found, or This is another folder | the question |
 | `needsYou` | another question holds the profile | Vapor needs you, and what it is about | the question |
-| `error` | the run state is `error`, or changes failed | Something went wrong, or the count of the changes | the run reason, or the count of the changes |
+| `error` | the run state is `error`, or changes failed | Something went wrong, the count of the changes, what is full, or that Vapor can’t read the folder and why | the run reason, or the count of the changes |
 | `needsYou` | a question waits that holds only its files | Vapor needs you, and what it is about | the question |
 | `paused` | `vapor pause` holds the profile | Paused | the run reason |
 | `suspended` | the throttle state is `suspended` | Taking a break | the throttle reason |
@@ -87,6 +87,11 @@ Inside one profile the first line that holds gives the state:
 | `filesCannotSync` | `blocked` is not zero; the words have the count, except when Vapor cannot read the ignore rules of a folder and nobody knows how many files wait | 1 file can’t sync | the first file and why |
 | `throttled`, `syncing` | changes are queued, or a scan waits or runs | Syncing 3 items, or Looking for changes; `throttled` adds "Going easy on this Mac." | the line of the scan, or the throttle reason |
 | `idle` | nothing of the above | Up to date, and when the last file synced | the run reason |
+
+A folder that the daemon cannot read has two causes (`StateCause.cannotRead`).
+When macOS keeps Vapor out of it, the button of Home and of the menu opens
+System Settings at Files and Folders. When the permissions of the folder
+refuse it, the button leads to Help, as for each other error.
 
 While the cloud is out of reach, the app says that in place of the last
 three.

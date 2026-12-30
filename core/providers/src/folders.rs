@@ -13,6 +13,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use vapor_platform::fs_ops::Refusal;
 use vapor_shared::constants::folders::LEVEL_MAX;
 use vapor_shared::paths::stored_name;
 
@@ -255,18 +256,22 @@ fn room_for(folder: &Path) -> Result<FolderState, FolderError> {
     }
     vapor_platform::fs_ops::may_make_an_entry_in(nearest)
         .map(|()| FolderState::New)
-        .map_err(|error| failed(nearest, &error))
+        .map_err(|error| failed_for(nearest, &error, Refusal::of_a_change(&error, nearest)))
 }
 
+/// `folder` could not be read.
 fn failed(folder: &Path, error: &io::Error) -> FolderError {
+    failed_for(folder, error, Refusal::of_a_read(error))
+}
+
+fn failed_for(folder: &Path, error: &io::Error, refusal: Option<Refusal>) -> FolderError {
     let at = folder.display();
+    if let Some(refusal) = refusal {
+        return FolderError::Refused(format!("cannot use {at}: {}", refusal.words()));
+    }
     match error.kind() {
         io::ErrorKind::NotFound => FolderError::Gone(format!("there is no folder {at}")),
         io::ErrorKind::NotADirectory => FolderError::NotAFolder(format!("{at} is not a folder")),
-        io::ErrorKind::PermissionDenied => FolderError::Refused(format!(
-            "cannot use {at}: permission denied; {}",
-            vapor_shared::constants::FOLDER_ACCESS_HINT
-        )),
         io::ErrorKind::ReadOnlyFilesystem => {
             FolderError::Refused(format!("cannot use {at}: the disk is read-only"))
         }
