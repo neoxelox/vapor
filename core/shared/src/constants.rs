@@ -2478,6 +2478,9 @@ pub mod engine {
     /// while its files are in the queue, and while they are not yet.
     pub const REPOSITORY_LOOK_AGAIN_SECONDS: u64 = 30;
     pub const REPOSITORY_NOT_QUEUED_SECONDS: u64 = 5;
+    /// When a branch, an index, or `HEAD` looks again while it waits for something with no
+    /// row, such as a scan: no transfer tells of its end.
+    pub const REPOSITORY_LOOK_SOON_SECONDS: u64 = 1;
     /// After this long a branch waits for no object any more that was queued in
     /// the last moments (`REPOSITORY_RECENT_SECONDS`): a program that commits
     /// without a pause must not keep it back for ever.
