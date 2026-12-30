@@ -56,6 +56,7 @@ and HFS+.
 | D14 | Two files whose names differ only in capitals: "Keep Both" is the first answer, and one gets a number (owner, 2026-12-29). |
 | D15 | The answer that keeps one of the two says that the other one is another file. With several pairs in one folder there is only "Keep Both": newer means nothing between a source and what a compiler made of it (coordinator, 2026-12-29). |
 | D16 | An entry is in one question at a time. A folder that the user removed here, and that stays in the cloud because it holds files that cannot sync, has the question about these files. The question about its names leaves them out until that one is over, whichever came first (coordinator, 2026-12-30). |
+| D19 | The card for two files of one name says it of two files, and not of two places. The owner, 2026-12-30, about the card with "is in Google Drive twice" and with "Also on this Mac" and "Only in Google Drive" on the two tiles: "it says garden.txt is in google drive twice, but below that it shows me 'also on this mac' and 'only in google drive' options? i dont understand the options with the question". So the title is "Two files are named “Garden.txt”", and the line under it names the folder in Google Drive. Each tile has the name, the date, and the size of its file, and the file that syncs has the tag "On this Mac". What the main button does stands on the file that it changes: "Becomes “Garden (2).txt”", and with the other one selected "Goes to Trash in Google Drive" (coordinator, 2026-12-30). |
 
 ## Design
 

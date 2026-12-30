@@ -63,7 +63,7 @@ Available now:
 - 🔌 **Unplug-safe.** An unplugged drive, a swapped sync folder, or a disk mounted inside it never turns into deletions.
 - 🗑️ **Trash.** Everything Vapor removes on your device waits in a trash you can restore from. A cloud folder on a disk keeps what a deletion removes there too. The Mac app and `vapor trash` restore from both.
 - ✂️ **Move detection.** A file or a whole folder that you rename or move syncs as a move, never as a new upload.
-- 🔤 **Case-safe names.** Two files that differ only in capitals never overwrite each other.
+- 🔤 **Names that fit both sides.** A name that one side cannot hold gets a new one with one click. Two files that differ only in capitals never overwrite each other, and two equal files under one name in the cloud become one.
 - 🔂 **Loop prevention.** Vapor's own writes never bounce back as new changes.
 - ⏮️ **Offline catch-up.** Edits, renames, and deletions made while Vapor was off sync at the next start.
 - 🔀 **Sync modes.** Two-way, or a one-way mirror for backups, which runs only after you confirm it.
