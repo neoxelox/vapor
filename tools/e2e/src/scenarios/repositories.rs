@@ -12,7 +12,8 @@ use vapor_shared::constants;
 use crate::host::Need;
 use crate::process::InTurn;
 use crate::sandbox::{Home, pin_home};
-use crate::scenario::{CONVERGE_TIMEOUT, Ctx, Expect, Scenario, write_file};
+use crate::scenario::{CONVERGE_TIMEOUT, Ctx, Expect, SETTLE_QUIET, Scenario, write_file};
+use crate::scenarios::sync::set_mode;
 use crate::{Failure, ensure};
 
 pub fn scenarios() -> Vec<Scenario> {
@@ -54,12 +55,113 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S344",
             name: "a-pack-that-git-replaced-leaves-the-cloud",
-            proves: "a `git repack` puts a new pack of 20 MB in the place of the old one and of the loose objects, and macOS does not report that these are gone: they leave the cloud long before the next scan of everything, on macOS the old pack not before the new one is there, and the copy is a whole repository",
+            proves: "a `git repack` puts a new pack of 20 MB in the place of the old one and of the loose objects, and macOS does not report that these are gone: they leave the cloud long before the next scan of everything, the old pack not before the new one is there, and the copy is a whole repository",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: a_pack_that_git_replaced_leaves_the_cloud,
         },
+        Scenario {
+            id: "S334",
+            name: "the-copy-of-a-repository-is-whole-at-each-moment",
+            proves: "while five commits of fifteen files go up and come down on a second device, the copy in the cloud and the one of that device are repositories that `git fsck` takes at each look: no branch, reflog, or index is there before its objects",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: the_copy_is_whole_at_each_moment,
+        },
+        Scenario {
+            id: "S335",
+            name: "a-stop-in-a-commit-leaves-a-whole-copy",
+            proves: "the daemon is killed at the moment in which the cloud took no object of a commit yet, and could take everything else: the copy is a repository that `git fsck` takes, and a second device that gets that state can commit in it",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::PosixMode],
+            expect: Expect::Pass,
+            run: a_stop_in_a_commit_leaves_a_whole_copy,
+        },
+        Scenario {
+            id: "S336",
+            name: "a-branch-waits-for-its-pack",
+            proves: "in the first sync of a repository with a large pack, and after a `git repack`, no branch is in the cloud before the pack that holds its objects",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: a_branch_waits_for_its_pack,
+        },
+        Scenario {
+            id: "S337",
+            name: "a-rebase-runs-to-its-end",
+            proves: "another device sends a commit of the branch while `git rebase` runs here: the rebase ends with no error",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::KnownGap(
+                "Vapor writes into a `.git` while git works there, so a rebase can stop with an error",
+            ),
+            run: a_rebase_runs_to_its_end,
+        },
+        Scenario {
+            id: "S338",
+            name: "both-sides-had-a-commit",
+            proves: "both sides had a commit on one branch: git works here (`fsck`, `gc`, `log --all`), a ref leads to each of the two commits, no conflict copy is in the `.git`, and there is at most one question for the repository",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::KnownGap(
+                "files of a `.git` that differ on both sides get a conflict copy each, and git refuses the ones in `refs/`",
+            ),
+            run: both_sides_had_a_commit,
+        },
+        Scenario {
+            id: "S339",
+            name: "two-devices-commit-offline",
+            proves: "two devices with one cloud commit on one branch while Vapor is stopped: on each device a ref leads to all six commits, and git works",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::KnownGap(
+                "the device that syncs second loses its commits from every branch",
+            ),
+            run: two_devices_commit_offline,
+        },
+        Scenario {
+            id: "S340",
+            name: "each-device-stays-on-its-branch",
+            proves: "two devices commit on two branches while Vapor is stopped: both branches are right on both devices, the second device is still on its own branch, and no conflict copy is in a `.git`",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::KnownGap("the second device is put on the branch of the first one"),
+            run: each_device_stays_on_its_branch,
+        },
+        Scenario {
+            id: "S341",
+            name: "the-copy-has-the-empty-folders-that-git-needs",
+            proves: "after a `git gc` that left `.git/refs` with no file, and for a repository with no commit, git takes the copy as a repository",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::KnownGap(
+                "an empty folder does not sync, and git takes a `.git` without `refs/` or `objects/` for no repository",
+            ),
+            run: the_copy_has_the_empty_folders_that_git_needs,
+        },
+        Scenario {
+            id: "S342",
+            name: "a-linked-worktree-outlives-a-removal-in-the-cloud",
+            proves: "somebody removes `.git/worktrees` in the cloud while Vapor is stopped: the linked worktree on this device goes on working",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::KnownGap(
+                "a removal in the cloud takes the data of a linked worktree away that this device still uses",
+            ),
+            run: a_linked_worktree_outlives_a_removal_in_the_cloud,
+        },
+        Scenario {
+            id: "S343",
+            name: "an-object-stays-when-it-leaves-the-cloud",
+            proves: "an object that only a hidden ref names leaves the cloud, as after a `git gc` on another device: it stays on this device",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::KnownGap(
+                "an object that another device threw away is removed here too, also when a hidden ref of this device names it",
+            ),
+            run: an_object_stays_when_it_leaves_the_cloud,
+        },
     ]
+}
+
+/// What `look` gave; `None` when nothing was there.
+fn if_there<T>(look: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match look {
+        Ok(found) => Ok(Some(found)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// A git repository in the sandbox. Its git reads no setting of the
@@ -98,6 +200,11 @@ impl<'a> Repository<'a> {
         let output = command
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_OPTIONAL_LOCKS", "0")
+            // A folder that is no repository is not one of the checkout around it.
+            .env(
+                "GIT_CEILING_DIRECTORIES",
+                self.folder.parent().unwrap_or(&self.folder),
+            )
             .envs(variables.iter().copied())
             .arg("-C")
             .arg(&self.folder)
@@ -121,26 +228,90 @@ impl<'a> Repository<'a> {
         Ok(said)
     }
 
+    /// Runs git and gives what it said, whatever its end.
+    fn asked(&self, args: &[&str]) -> Result<(bool, String), Failure> {
+        Ok(match self.git(args) {
+            Ok(said) => (true, said),
+            Err(failure) => (false, failure.to_string()),
+        })
+    }
+
+    /// What git finds wrong with the repository; `None` for a whole one. The
+    /// files that Vapor is writing are not a part of it.
+    fn fault(&self) -> Result<Option<String>, Failure> {
+        let (_, said) = self.asked(&["fsck", "--connectivity-only", "--no-dangling"])?;
+        let is_a_fault = |line: &&str| {
+            ["error", "fatal", "missing", "broken"]
+                .iter()
+                .any(|word| line.contains(word))
+                && !line.contains(constants::provider::TEMP_FILE_PREFIX)
+                && !line.starts_with("git [")
+        };
+        Ok(said.lines().find(is_a_fault).map(str::to_string))
+    }
+
+    /// The commits of `ids` that no ref leads to.
+    fn unreachable(&self, ids: &[String]) -> Result<Vec<String>, Failure> {
+        let mut reached = String::new();
+        for name in self.git(&["for-each-ref", "--format=%(refname)"])?.lines() {
+            reached.push_str(&self.asked(&["rev-list", name])?.1);
+        }
+        Ok(ids
+            .iter()
+            .filter(|id| !reached.contains(*id))
+            .cloned()
+            .collect())
+    }
+
+    fn conflict_copies(&self) -> Result<Vec<String>, Failure> {
+        let marked = |path: &String| path.contains(constants::conflict::COPY_MARKER);
+        Ok(self.files()?.into_keys().filter(marked).collect())
+    }
+
+    /// Writes `files` files and commits them. Gives the id of the commit.
+    fn commit_files(&self, message: &str, files: usize) -> Result<String, Failure> {
+        for file in 0..files {
+            let path = self.folder.join(format!("src/{message}-{file}.txt"));
+            write_file(&path, format!("{message} {file}\n"))?;
+        }
+        self.commit(message)?;
+        Ok(self.git(&["rev-parse", "HEAD"])?.trim().to_string())
+    }
+
     fn commit(&self, message: &str) -> Result<(), Failure> {
         self.git(&["add", "--all"])?;
         self.git(&["commit", "--quiet", "--allow-empty", "-m", message])?;
         Ok(())
     }
 
-    /// Each file of `.git` with its bytes, by its path under `.git`.
+    /// Each file of `.git` with its bytes, by its path under `.git`. A file that
+    /// Vapor writes, and an old version that it is about to remove, have a name of
+    /// Vapor and are no part of the repository.
     fn files(&self) -> Result<BTreeMap<String, Vec<u8>>, Failure> {
         let root = self.folder.join(".git");
         let mut files = BTreeMap::new();
         let mut folders = vec![root.clone()];
         while let Some(folder) = folders.pop() {
-            for entry in fs::read_dir(&folder)? {
-                let path = entry?.path();
+            // Vapor can take a file or a folder away during the look.
+            let Some(entries) = if_there(fs::read_dir(&folder))? else {
+                continue;
+            };
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                let name = entry.file_name();
+                let prefix = constants::provider::TEMP_FILE_PREFIX;
+                if name.to_string_lossy().starts_with(prefix) {
+                    continue;
+                }
                 if path.is_dir() {
                     folders.push(path);
                 } else {
                     let below = path.strip_prefix(&root).expect("a path of the walk");
                     let below = below.to_string_lossy().replace('\\', "/");
-                    files.insert(below, fs::read(&path)?);
+                    if let Some(bytes) = if_there(fs::read(&path))? {
+                        files.insert(below, bytes);
+                    }
                 }
             }
         }
@@ -502,13 +673,10 @@ fn a_pack_that_git_replaced_leaves_the_cloud(ctx: &mut Ctx) -> Result<(), Failur
         new != old,
         "the scenario needs a repack that makes a new pack"
     );
-    // Elsewhere the watcher reports the removal itself, and the queue has no
-    // order for the two.
-    let must_have_one = cfg!(target_os = "macos");
     let mut had_none = false;
     ctx.wait_until(CONVERGE_TIMEOUT, "the old pack to leave the cloud", || {
         let there = packs(&there).unwrap_or_default();
-        had_none |= must_have_one && there.is_empty();
+        had_none |= there.is_empty();
         had_none || there == new
     })?;
     ensure!(
@@ -526,4 +694,442 @@ fn a_pack_that_git_replaced_leaves_the_cloud(ctx: &mut Ctx) -> Result<(), Failur
         "the folder of a removed object stayed in the cloud"
     );
     here.is_whole_in(&there, None)
+}
+
+/// The project of this device and its copy in the cloud, with two commits.
+fn project_and_copy(home: &Home) -> Result<(Repository<'_>, Repository<'_>), Failure> {
+    let here = Repository::init(home, home.local.join("project"))?;
+    for message in ["one", "two"] {
+        here.commit_files(message, 10)?;
+    }
+    Ok((here, Repository::at(home, home.cloud.join("project"))))
+}
+
+/// A second device with the same folder in the cloud.
+fn second_device(ctx: &mut Ctx) -> Result<Home, Failure> {
+    let mut home = ctx.new_home("second")?;
+    home.cloud = ctx.primary.cloud.clone();
+    ctx.register_home(home.clone());
+    ctx.configure_scope(&home)?;
+    Ok(home)
+}
+
+/// Looks at the copies until they have the files of `here`. The first fault
+/// ends the look.
+fn whole_until_equal(here: &Repository, copies: &[&Repository]) -> Result<(), Failure> {
+    let deadline = std::time::Instant::now() + CONVERGE_TIMEOUT * 2;
+    loop {
+        for copy in copies {
+            if copy.folder.join(".git/HEAD").exists()
+                && let Some(fault) = copy.fault()?
+            {
+                return Err(Failure::new(format!(
+                    "for a moment {} was no whole repository: {fault}",
+                    copy.folder.display()
+                )));
+            }
+        }
+        let files = here.files()?;
+        let mut differ = Vec::new();
+        for copy in copies {
+            let there = copy.files()?;
+            let names: BTreeSet<&String> = files.keys().chain(there.keys()).collect();
+            let names = names
+                .into_iter()
+                .filter(|name| files.get(*name) != there.get(*name));
+            differ.extend(names.map(|name| format!("{}: {name}", copy.folder.display())));
+        }
+        if differ.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "a copy did not come to the state of this device; these files differ: {differ:?}"
+        );
+    }
+}
+
+fn the_copy_is_whole_at_each_moment(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    let (here, copy) = project_and_copy(&home)?;
+    let second = second_device(ctx)?;
+    let on_second = Repository::at(&second, second.local.join("project"));
+    let kind = ctx.paths.daemon_kind;
+    ctx.start_daemon()?;
+    ctx.start_daemon_in(&second, kind, true)?;
+    whole_until_equal(&here, &[&copy, &on_second])?;
+    for round in 0..5 {
+        here.commit_files(&format!("round-{round}"), 15)?;
+        whole_until_equal(&here, &[&copy, &on_second])?;
+    }
+    Ok(())
+}
+
+/// Lets no file or folder come under `objects`, or lets them come again.
+fn close_the_objects(objects: &Path, is_closed: bool) -> Result<(), Failure> {
+    let mode = if is_closed { 0o555 } else { 0o755 };
+    for entry in fs::read_dir(objects)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            set_mode(&path, mode)?;
+        }
+    }
+    set_mode(objects, mode)
+}
+
+fn a_stop_in_a_commit_leaves_a_whole_copy(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    ctx.skip_oracle("the first device stopped in the middle of its work");
+    ctx.tolerate_failed_intents(&home.label);
+    ctx.allow_warning("objects");
+    let (here, copy) = project_and_copy(&home)?;
+    let daemon = ctx.start_daemon()?;
+    ctx.wait_exists(&copy.folder.join(".git/index"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    // The stop is where no object of the commit has come yet: the cloud
+    // refuses them, and takes everything else.
+    let objects = copy.folder.join(".git/objects");
+    close_the_objects(&objects, true)?;
+    let id = here.commit_files("stopped", 15)?;
+    let branch = copy.folder.join(".git/refs/heads/main");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    while std::time::Instant::now() < deadline
+        && fs::read_to_string(&branch).is_ok_and(|text| text.trim() != id)
+    {
+        std::thread::sleep(crate::wait::POLL_INTERVAL);
+    }
+    ctx.kill_daemon(daemon)?;
+    close_the_objects(&objects, false)?;
+    let fault = copy.fault()?;
+    ensure!(
+        fault.is_none(),
+        "the stop left a copy that is no whole repository: {fault:?}"
+    );
+
+    let second = second_device(ctx)?;
+    let kind = ctx.paths.daemon_kind;
+    ctx.start_daemon_in(&second, kind, true)?;
+    let there = Repository::at(&second, second.local.join("project"));
+    ctx.wait_exists(&there.folder.join(".git/index"), CONVERGE_TIMEOUT)?;
+    ctx.settle_home(&second, SETTLE_QUIET, CONVERGE_TIMEOUT)?;
+    let (is_made, said) = there.asked(&["commit", "--quiet", "--allow-empty", "-m", "there"])?;
+    ensure!(is_made, "a commit on the second device fails: {said}");
+    Ok(())
+}
+
+fn a_branch_waits_for_its_pack(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    let (here, copy) = project_and_copy(&home)?;
+    write_file(&here.folder.join("photo.bin"), noise(30, 11))?;
+    here.commit("photo")?;
+    here.git(&["gc", "--quiet"])?;
+    ctx.start_daemon()?;
+    whole_until_equal(&here, &[&copy])?;
+    here.commit_files("after", 3)?;
+    here.git(&["repack", "-a", "-d", "-f", "-q"])?;
+    whole_until_equal(&here, &[&copy])
+}
+
+/// A commit that another device made on the state of the copy, not sent yet.
+struct CommitElsewhere {
+    id: String,
+    /// The files of `.git` that it changed, the objects first.
+    changed: Vec<(String, Vec<u8>)>,
+    scratch: PathBuf,
+}
+
+impl CommitElsewhere {
+    fn on(copy: &Repository, scratch: PathBuf) -> Result<Self, Failure> {
+        let other = Repository::at(copy.home, scratch.join("other-device"));
+        copy_tree(&copy.folder, &other.folder)?;
+        let before = other.files()?;
+        let id = other.commit_files("theirs", 1)?;
+        let mut changed: Vec<(String, Vec<u8>)> = (other.files()?.into_iter())
+            .filter(|(path, bytes)| before.get(path) != Some(bytes))
+            .collect();
+        changed.sort_by_key(|(path, _)| !path.starts_with("objects/"));
+        Ok(Self {
+            id,
+            changed,
+            scratch,
+        })
+    }
+
+    /// Gives the cloud what the commit changed, with a rename for each file.
+    fn send_to(&self, copy: &Repository) -> Result<(), Failure> {
+        for (path, bytes) in &self.changed {
+            let staged = self.scratch.join("staged");
+            let target = copy.folder.join(".git").join(path);
+            write_file(&staged, bytes)?;
+            fs::create_dir_all(target.parent().expect("a folder"))?;
+            fs::rename(&staged, &target)?;
+        }
+        let file = "src/theirs-0.txt";
+        fs::copy(
+            self.scratch.join("other-device").join(file),
+            copy.folder.join(file),
+        )?;
+        Ok(())
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<(), Failure> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+fn a_rebase_runs_to_its_end(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    ctx.skip_oracle("both sides worked, and the two trees may differ");
+    ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
+    let (here, copy) = project_and_copy(&home)?;
+    here.git(&["switch", "--quiet", "--create", "topic"])?;
+    for number in 0..6 {
+        here.commit_files(&format!("topic-{number}"), 1)?;
+    }
+    here.git(&["switch", "--quiet", "main"])?;
+    here.commit_files("main-moves", 1)?;
+    here.git(&["switch", "--quiet", "topic"])?;
+    ctx.start_daemon()?;
+    ctx.wait_exists(&copy.folder.join(".git/index"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let theirs = CommitElsewhere::on(&copy, ctx.sandbox.root.join("scratch"))?;
+    // The rebase stands in its first step until the file `go` is there.
+    let go = ctx.sandbox.root.join("go");
+    let step = format!("until [ -e '{}' ]; do sleep 0.1; done", go.display());
+    let topic = here.folder.join(".git/refs/heads/topic");
+    let is_written = || fs::read_to_string(&topic).is_ok_and(|text| text.trim() == theirs.id);
+    let (ended, said) = std::thread::scope(|scope| {
+        let rebase = scope.spawn(|| here.asked(&["rebase", "--exec", &step, "main"]));
+        let looks = || -> Result<(), Failure> {
+            ctx.wait_exists(&here.folder.join(".git/rebase-merge"), CONVERGE_TIMEOUT)?;
+            theirs.send_to(&copy)?;
+            // Vapor writes into the `.git`, or it leaves it alone for a while.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while !is_written() && std::time::Instant::now() < deadline {
+                std::thread::sleep(crate::wait::POLL_INTERVAL);
+            }
+            // The rest of what it writes comes with it.
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            Ok(())
+        };
+        let looked = looks();
+        // In each case, or the rebase stands for ever.
+        fs::write(&go, "")?;
+        let ended = rebase.join().expect("the rebase does not panic");
+        looked.and(ended)
+    })?;
+    ensure!(
+        ended,
+        "git rebase failed while another device sent a commit: {said}"
+    );
+    Ok(())
+}
+
+/// Fails unless git works in `repository`, a ref leads to each of `commits`,
+/// and no file of the `.git` has a conflict copy.
+fn git_works_with(repository: &Repository, commits: &[String]) -> Result<(), Failure> {
+    let copies = repository.conflict_copies()?;
+    ensure!(
+        copies.is_empty(),
+        "conflict copies are in the `.git`: {copies:?}"
+    );
+    let lost = repository.unreachable(commits)?;
+    ensure!(
+        lost.is_empty(),
+        "no ref leads to {} of {} commits",
+        lost.len(),
+        commits.len()
+    );
+    for args in [
+        &["fsck"][..],
+        &["log", "--all", "--oneline"],
+        &["gc", "--quiet"],
+    ] {
+        repository.git(args)?;
+    }
+    Ok(())
+}
+
+fn both_sides_had_a_commit(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    ctx.skip_oracle("the user has not chosen yet, and the two trees may differ");
+    ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
+    let (here, copy) = project_and_copy(&home)?;
+    let first = ctx.start_daemon()?;
+    ctx.wait_exists(&copy.folder.join(".git/index"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.stop_daemon(first)?;
+    let elsewhere = CommitElsewhere::on(&copy, ctx.sandbox.root.join("scratch"))?;
+    elsewhere.send_to(&copy)?;
+    let mine = here.commit_files("mine", 3)?;
+    ctx.start_daemon()?;
+    ctx.wait_exists(&here.folder.join("src/theirs-0.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    git_works_with(&here, &[mine, elsewhere.id])?;
+    let questions = ctx.cli().json(&["decisions", "list", "--json"])?;
+    let asked = questions["decisions"].as_array().map_or(0, Vec::len);
+    ensure!(
+        asked <= 1,
+        "{asked} questions for one repository: {questions}"
+    );
+    Ok(())
+}
+
+/// Two devices that hold the project, both stopped.
+fn two_stopped_devices(ctx: &mut Ctx, home: &Home) -> Result<Home, Failure> {
+    ctx.configure_scope(home)?;
+    ctx.skip_oracle("the user has not chosen yet, and the trees may differ");
+    ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
+    let second = second_device(ctx)?;
+    let kind = ctx.paths.daemon_kind;
+    let first_daemon = ctx.start_daemon()?;
+    ctx.wait_exists(&home.cloud.join("project/.git/index"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let second_daemon = ctx.start_daemon_in(&second, kind, true)?;
+    ctx.wait_exists(&second.local.join("project/.git/index"), CONVERGE_TIMEOUT)?;
+    ctx.settle_home(&second, SETTLE_QUIET, CONVERGE_TIMEOUT)?;
+    ctx.stop_daemon(first_daemon)?;
+    ctx.stop_daemon(second_daemon)?;
+    Ok(second)
+}
+
+/// Starts the first device, and the second one when the first is done.
+fn sync_one_after_the_other(ctx: &mut Ctx, second: &Home) -> Result<(), Failure> {
+    let kind = ctx.paths.daemon_kind;
+    ctx.start_daemon()?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.start_daemon_in(second, kind, true)?;
+    ctx.settle_home(second, SETTLE_QUIET, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.settle_home(second, SETTLE_QUIET, CONVERGE_TIMEOUT)
+}
+
+fn two_devices_commit_offline(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let (here, _) = project_and_copy(&home)?;
+    let second = two_stopped_devices(ctx, &home)?;
+    let there = Repository::at(&second, second.local.join("project"));
+    let mut commits = Vec::new();
+    for number in 0..3 {
+        commits.push(here.commit_files(&format!("first-{number}"), 2)?);
+        commits.push(there.commit_files(&format!("second-{number}"), 2)?);
+    }
+    sync_one_after_the_other(ctx, &second)?;
+    git_works_with(&here, &commits)?;
+    git_works_with(&there, &commits)
+}
+
+fn each_device_stays_on_its_branch(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let (here, _) = project_and_copy(&home)?;
+    for branch in ["topic-one", "topic-two"] {
+        here.git(&["branch", branch])?;
+    }
+    let second = two_stopped_devices(ctx, &home)?;
+    let there = Repository::at(&second, second.local.join("project"));
+    here.git(&["switch", "--quiet", "topic-one"])?;
+    there.git(&["switch", "--quiet", "topic-two"])?;
+    let commits = [
+        here.commit_files("on-one", 2)?,
+        there.commit_files("on-two", 2)?,
+    ];
+    sync_one_after_the_other(ctx, &second)?;
+    for (repository, branch) in [(&here, "topic-one"), (&there, "topic-two")] {
+        let on = repository.git(&["rev-parse", "--abbrev-ref", "HEAD"])?;
+        ensure!(
+            on.trim() == branch,
+            "a device that worked on {branch} is on {} now",
+            on.trim()
+        );
+    }
+    for repository in [&here, &there] {
+        for (name, commit) in ["topic-one", "topic-two"].iter().zip(&commits) {
+            let is = repository.git(&["rev-parse", name])?;
+            ensure!(is.trim() == commit, "{name} is not at its last commit");
+        }
+        git_works_with(repository, &commits)?;
+    }
+    Ok(())
+}
+
+fn the_copy_has_the_empty_folders_that_git_needs(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    let (packed, _) = project_and_copy(&home)?;
+    packed.git(&["gc", "--quiet"])?;
+    let fresh = Repository::init(&home, home.local.join("fresh"))?;
+    ctx.start_daemon()?;
+    for repository in [&packed, &fresh] {
+        let name = repository.folder.file_name().expect("a name");
+        let copy = Repository::at(&home, home.cloud.join(name));
+        ctx.wait_exists(&copy.folder.join(".git/HEAD"), CONVERGE_TIMEOUT)?;
+        ctx.settle(CONVERGE_TIMEOUT)?;
+        let (is_one, said) = copy.asked(&["status", "--short"])?;
+        ensure!(is_one, "git does not take the copy of {name:?}: {said}");
+    }
+    Ok(())
+}
+
+fn a_linked_worktree_outlives_a_removal_in_the_cloud(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    ctx.skip_oracle("a part of the repository is on this device only");
+    let (here, copy) = project_and_copy(&home)?;
+    here.git(&["worktree", "add", "--quiet", "../linked", "-b", "linked"])?;
+    let linked = Repository::at(&home, home.local.join("linked"));
+    let first = ctx.start_daemon()?;
+    ctx.wait_exists(
+        &copy.folder.join(".git/worktrees/linked/HEAD"),
+        CONVERGE_TIMEOUT,
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.stop_daemon(first)?;
+    fs::remove_dir_all(copy.folder.join(".git/worktrees"))?;
+    ctx.start_daemon()?;
+    ctx.cli().reconcile()?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let (works, said) = linked.asked(&["status", "--short"])?;
+    ensure!(works, "the linked worktree stopped working: {said}");
+    Ok(())
+}
+
+fn an_object_stays_when_it_leaves_the_cloud(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    ctx.skip_oracle("an object is on this device only");
+    let (here, copy) = project_and_copy(&home)?;
+    write_file(&here.folder.join(".vaporignore"), ".git/refs/private/\n")?;
+    let made = ["commit-tree", "-m", "private", "HEAD^{tree}", "-p", "HEAD"];
+    let id = here.git(&made)?.trim().to_string();
+    here.git(&["update-ref", "refs/private/one", &id])?;
+    let object = PathBuf::from(format!(".git/objects/{}/{}", &id[..2], &id[2..]));
+    ctx.start_daemon()?;
+    ctx.wait_exists(&copy.folder.join(&object), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    // For git on another device nothing names this object.
+    fs::remove_file(copy.folder.join(&object))?;
+    ctx.cli().reconcile()?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        here.folder.join(&object).exists(),
+        "an object that a ref of this device names is gone here, because it left the cloud"
+    );
+    let fault = here.fault()?;
+    ensure!(fault.is_none(), "git finds a fault here: {fault:?}");
+    Ok(())
 }

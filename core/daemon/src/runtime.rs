@@ -1812,6 +1812,16 @@ pub struct DaemonRuntime {
     /// queued once the next root check finds the adopted root in
     /// place.
     reconcile_after_root_check: bool,
+    /// A scan of everything was asked for that can find changes which nobody reported, and
+    /// no walk began since. Each request is one of these, such as the one of a start or the
+    /// one after a gap in the feed of the cloud, but for the scan of each day and the one of
+    /// the user ([`Self::ask_for_a_scan_of_known_changes`]).
+    unknown_changes_wait: bool,
+    /// The walk of everything in memory began after such a request.
+    walk_looks_for_unknown_changes: bool,
+    /// A walk that looked for such changes left a folder out, whose rename waits, and asked for
+    /// the next walk of everything. Until that one begins, only the work in the folder waits.
+    next_walk_looks_too: bool,
     /// Whether the provider-side sync root has been ensured. While
     /// `false`, no work is leased and the remote feed is not polled;
     /// ingest keeps capturing intent state durably.
@@ -2625,6 +2635,7 @@ impl DaemonRuntime {
             .then(|| self.remote_poller.removals_settle_in(self.clock.now()))
             .flatten();
         let syncing_since = *self.syncing_since.get_or_insert(now);
+        let scanned_from_the_start = self.folder_scanned_from_the_start()?;
         let staged_report = {
             let mut env = ExecutionEnv {
                 local_root: self.sync_scope.local_root.as_deref(),
@@ -2645,6 +2656,11 @@ impl DaemonRuntime {
                 changes_not_queued: crate::executor::ChangesNotQueued {
                     recorder: self.recorder.as_deref(),
                     scheduler: Some(&self.scheduler),
+                    walk: self.reconcile_walker.as_ref(),
+                    root_with_no_unknown_change: (self.sync_scope.local_root.as_deref())
+                        .filter(|_| !self.walk_looks_for_unknown_changes),
+                    scanned_from_the_start: scanned_from_the_start.as_deref(),
+                    walk_began: self.whole_scan_began,
                 },
                 walk_running: self.reconcile_walker.is_some(),
                 spelling_waits: &self.spelling_waits,
@@ -2954,6 +2970,7 @@ impl DaemonRuntime {
                             }
                         }
                     }
+                    self.drop_the_requests_of_the_walk();
                     if let Some(stop) = stop {
                         self.hold_the_scan_that_stopped(reconcile_intent_id, stop, now)?;
                         report.requeued_intents += 1;
@@ -2981,6 +2998,7 @@ impl DaemonRuntime {
                                 .walk_once_more
                                 .take()
                                 .filter(|(folder, _)| *folder == completed_root);
+                            self.walk_looks_for_unknown_changes = false;
                             self.forget_the_walk();
                             // In one write: with the one half alone, the
                             // request would be lost with its row.
@@ -3077,6 +3095,7 @@ impl DaemonRuntime {
                                         constants::state::MERGE_WITHOUT_DELETIONS_KEY,
                                     )?;
                                 }
+                                self.drop_the_last_requests_for_scans();
                                 if self.startup_reconstruction_barrier {
                                     self.startup_reconstruction_barrier = false;
                                     self.startup_barrier_expires_inst = None;
@@ -3149,6 +3168,7 @@ impl DaemonRuntime {
         // front of what waits would take the read token in each tick.
         in_their_first_steps.sort_unstable();
         let mut admission_report = crate::executor::StagedExecutorReport::default();
+        let scanned_from_the_start = self.folder_scanned_from_the_start()?;
         {
             let mut env = ExecutionEnv {
                 local_root: self.sync_scope.local_root.as_deref(),
@@ -3169,6 +3189,11 @@ impl DaemonRuntime {
                 changes_not_queued: crate::executor::ChangesNotQueued {
                     recorder: self.recorder.as_deref(),
                     scheduler: Some(&self.scheduler),
+                    walk: self.reconcile_walker.as_ref(),
+                    root_with_no_unknown_change: (self.sync_scope.local_root.as_deref())
+                        .filter(|_| !self.walk_looks_for_unknown_changes),
+                    scanned_from_the_start: scanned_from_the_start.as_deref(),
+                    walk_began: self.whole_scan_began,
                 },
                 walk_running: self.reconcile_walker.is_some(),
                 spelling_waits: &self.spelling_waits,
@@ -5088,6 +5113,9 @@ impl DaemonRuntime {
             one_way_question_owed: None,
             last_root_check_inst: None,
             reconcile_after_root_check: false,
+            unknown_changes_wait: false,
+            walk_looks_for_unknown_changes: false,
+            next_walk_looks_too: false,
             profile_id: DEFAULT_PROFILE_ID.to_string(),
             cloud_root_ready,
             came_up_with_cloud_ancestry: !known_cloud_ancestry.is_empty(),
@@ -9052,7 +9080,9 @@ impl DaemonRuntime {
             {
                 self.forget_the_walk();
             }
-            self.enqueue_whole_scope_reconcile(now)?;
+            self.ask_for_a_scan_of_known_changes(|runtime| {
+                runtime.enqueue_whole_scope_reconcile(now)
+            })?;
             if let Some(filter) = &self.path_filter {
                 filter.look_at_unknown_rules_now(self.clock.now());
             }
@@ -9760,16 +9790,43 @@ impl DaemonRuntime {
         if !due || !self.app.reconcile_admissible() {
             return Ok(());
         }
-        self.state_db.enqueue_intents_coalesced(
-            &[(local_root.clone(), PendingIntentKind::ReconcileSubtree, now)],
-            crate::safeguards::IntentSource::ReconcileBacklog,
-        )?;
+        self.ask_for_a_scan_of_known_changes(|runtime| {
+            runtime.state_db.enqueue_intents_coalesced(
+                &[(local_root.clone(), PendingIntentKind::ReconcileSubtree, now)],
+                crate::safeguards::IntentSource::ReconcileBacklog,
+            )?;
+            Ok(())
+        })?;
         self.last_whole_scope_scan_at = Some(now);
         logging::info(
             "Queued the daily whole-scope reconcile",
             &[("root", local_root.display().to_string())],
         );
         Ok(())
+    }
+
+    /// `ask` queues a scan of the local root for changes that were all reported. A request
+    /// of another kind that waits still does.
+    fn ask_for_a_scan_of_known_changes(
+        &mut self,
+        ask: impl FnOnce(&mut Self) -> Result<(), DaemonRuntimeError>,
+    ) -> Result<(), DaemonRuntimeError> {
+        self.note_requests_for_the_walk();
+        let unknown_changes_wait = self.unknown_changes_wait;
+        ask(self)?;
+        self.note_requests_for_the_walk();
+        self.unknown_changes_wait = unknown_changes_wait;
+        Ok(())
+    }
+
+    /// Whether a scan of `root` is asked for, is queued, or runs.
+    fn a_scan_is_at(&self, root: &Path) -> Result<bool, DaemonRuntimeError> {
+        let is_walked =
+            (self.reconcile_walker.as_ref()).is_some_and(|walker| walker.subtree_root() == root);
+        let scan = PendingIntentKind::ReconcileSubtree;
+        Ok(is_walked
+            || self.scheduler.a_scan_waits_at(root)
+            || self.state_db.queued_kinds_at(root)?.contains(&scan))
     }
 
     fn evaluate_startup_barrier(&mut self, _now: SystemTime) {
@@ -9805,20 +9862,19 @@ impl DaemonRuntime {
         // release at once, whatever their not-before time. Execution
         // still answers to the throttle ladder; the boost only moves
         // work from "deferred" to "queued".
-        if self.reconcile_boost_active() {
-            let scheduler = &mut self.scheduler;
-            return recorder.with_mut_state(|maps| {
-                let released = maps.take_all_deferred_reconcile_intents(now);
-                for intent in &released {
-                    scheduler.upsert_pending_intent_record(intent.clone());
-                }
-                released.len()
-            });
-        }
-
+        let boost = self.reconcile_boost_active();
         let app = &mut self.app;
         let scheduler = &mut self.scheduler;
-        recorder.with_mut_state(|maps| app.release_ready_deferred_reconciles(maps, scheduler, now))
+        recorder.with_mut_state(|maps| {
+            if !boost {
+                return app.release_ready_deferred_reconciles(maps, scheduler, now);
+            }
+            let released = maps.take_all_deferred_reconcile_intents(now);
+            for intent in &released {
+                scheduler.upsert_pending_intent_record(intent.clone());
+            }
+            released.len()
+        })
     }
 
     fn reconcile_boost_active(&self) -> bool {
@@ -13737,6 +13793,7 @@ impl DaemonRuntime {
     /// scan passed already, so the folder is scanned once more after its end.
     fn keep_the_request_of(&mut self, root: &Path) {
         if self.scheduler.discard_pending(root) {
+            self.unknown_changes_wait |= self.sync_scope.local_root.as_deref() == Some(root);
             self.walk_the_folder_once_more(root);
         }
     }
@@ -13744,7 +13801,7 @@ impl DaemonRuntime {
     /// A request for the folder of the walk in memory that joined the queue
     /// row of that walk is about a change after the walk began.
     fn note_requests_for_the_walk(&mut self) {
-        let asked_again = self.state_db.take_scans_asked_again();
+        let asked_again = self.take_scans_asked_again();
         let folder = self
             .reconcile_walker
             .as_ref()
@@ -13752,6 +13809,52 @@ impl DaemonRuntime {
         if let Some(folder) = folder.filter(|folder| asked_again.contains(folder)) {
             self.walk_the_folder_once_more(&folder);
         }
+    }
+
+    /// The folders of the scans that another request joined. Nobody knows what a request is
+    /// for, but for the ones of [`Self::ask_for_a_scan_of_known_changes`].
+    fn take_scans_asked_again(&mut self) -> std::collections::BTreeSet<PathBuf> {
+        let asked_for = self.state_db.take_scans_asked_for();
+        let root = self.sync_scope.local_root.as_ref();
+        self.unknown_changes_wait |= root.is_some_and(|root| asked_for.contains(root));
+        self.state_db.take_scans_asked_again()
+    }
+
+    /// What the walk asked for in its last slice is no word of a change: a second look at
+    /// what it left out, at a time of its own.
+    fn drop_the_requests_of_the_walk(&mut self) {
+        let asked_for = self.state_db.take_scans_asked_for();
+        self.state_db.take_scans_asked_again();
+        let root = self.sync_scope.local_root.as_ref();
+        // A walk of one folder can find such changes each time.
+        let finds_unknown_changes = self.walk_looks_for_unknown_changes
+            || (self.reconcile_walker.as_ref()).is_some_and(|walker| !walker.is_whole_scope());
+        self.next_walk_looks_too |=
+            finds_unknown_changes && root.is_some_and(|root| asked_for.contains(root));
+    }
+
+    /// A walk that ended queued the scan that was asked for while it ran. That is no request
+    /// of its own.
+    fn drop_the_last_requests_for_scans(&mut self) {
+        self.state_db.take_scans_asked_for();
+        self.state_db.take_scans_asked_again();
+    }
+
+    /// The folder of which a scan follows that begins anew, and that can find changes that
+    /// nobody reported: the walk in memory can have passed them.
+    fn folder_scanned_from_the_start(&mut self) -> Result<Option<PathBuf>, DaemonRuntimeError> {
+        self.note_requests_for_the_walk();
+        let Some(root) = self.sync_scope.local_root.clone() else {
+            return Ok(None);
+        };
+        // The watcher lost events, and the look at the root comes before the scan.
+        let waits = self.reconcile_after_root_check
+            || self.unknown_changes_wait && self.a_scan_is_at(&root)?;
+        if waits {
+            return Ok(Some(root));
+        }
+        let once_more = self.walk_once_more.as_ref().map(|(folder, _)| folder);
+        Ok(once_more.filter(|folder| **folder != root).cloned())
     }
 
     fn walk_the_folder_once_more(&mut self, folder: &Path) {
@@ -14405,7 +14508,12 @@ impl DaemonRuntime {
             self.reconcile_walker = Some(walker);
             self.walk_intent_id = self.running_reconcile_intent_id;
             // This walk reads the folder after each request until now.
-            self.state_db.take_scans_asked_again();
+            self.take_scans_asked_again();
+            if running_root == scope_root {
+                let left_out = std::mem::take(&mut self.next_walk_looks_too);
+                self.walk_looks_for_unknown_changes =
+                    std::mem::take(&mut self.unknown_changes_wait) || left_out;
+            }
         }
         // Bound the chunk by a wall-clock slice so a slow provider's
         // enumerate cannot hold the tick thread for the whole directory
@@ -14437,6 +14545,7 @@ impl DaemonRuntime {
             .collect();
         with_twins
             .extend((self.equal_twins.folders()).map(|(folder, names)| (folder.clone(), names)));
+        self.note_requests_for_the_walk();
         let walker = self
             .reconcile_walker
             .as_mut()
@@ -14916,6 +15025,8 @@ impl DaemonRuntime {
     /// Drops the walk in memory, and the place of a scan that stopped
     /// with it.
     fn forget_the_walk(&mut self) {
+        // One that did not come to its end found not all of them.
+        self.unknown_changes_wait |= std::mem::take(&mut self.walk_looks_for_unknown_changes);
         self.reconcile_walker = None;
         self.walk_in_doubt = None;
         self.scan_that_stopped = None;
@@ -15543,6 +15654,8 @@ mod root_check_tests;
 
 #[cfg(test)]
 mod tests {
+    mod repository_orders;
+
     use super::*;
     use crate::fs_events::{FsEventKind, FsEventRecord, FsEventRecording};
 
@@ -18556,6 +18669,8 @@ mod tests {
         }
         fixture.write_local(&name(stays), b"stays");
         fixture.converge(60);
+        // The look that the first pack started ends too.
+        (0..5).for_each(|_| drop(fixture.tick(6_000)));
         assert_eq!(left(&fixture), old.len());
 
         for file in &old {
@@ -38410,6 +38525,361 @@ mod tests {
             fixture.cloud_root.join("missed.txt").exists(),
             "the whole-scope reconcile finds what the watcher dropped"
         );
+    }
+
+    /// Whether a scan of everything is asked for, waits, or runs that can find changes that
+    /// nobody reported.
+    fn looks_for_unknown_changes(fixture: &BidirectionalFixture) -> bool {
+        let runtime = &fixture.runtime;
+        let is_there = runtime.a_scan_is_at(&fixture.watch_root);
+        runtime.reconcile_after_root_check
+            || runtime.walk_looks_for_unknown_changes
+            || runtime.unknown_changes_wait && is_there.expect("the queue")
+    }
+
+    /// A fixture whose scan of the start ended.
+    fn after_the_scan_of_the_start() -> (
+        BidirectionalFixture,
+        Arc<crate::runtime_control::RuntimeControl>,
+    ) {
+        let mut fixture = BidirectionalFixture::new();
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        fixture.runtime.attach_control(control.clone());
+        let now = timestamp_ms(fixture.now_ms);
+        fixture
+            .runtime
+            .schedule_startup_reconcile(now)
+            .expect("a scan");
+        let scanned = fixture.runtime.folder_scanned_from_the_start();
+        assert!(scanned.expect("the queue").is_some(), "while Vapor was off");
+        assert!(looks_for_unknown_changes(&fixture));
+        assert!(fixture.tick_until(1_000, |fixture| !looks_for_unknown_changes(fixture)));
+        fixture.converge(30);
+        (fixture, control)
+    }
+
+    /// The daily scan of a large folder takes hours, and no branch waits for it. The scan
+    /// of a start, the one after lost events, and the one after a gap in the feed of the
+    /// cloud find commits that nobody reported.
+    #[test]
+    fn only_the_scans_of_the_user_and_of_each_day_find_nothing_unknown() {
+        let _slices = SmallSlices::from_now_on();
+        let (mut fixture, control) = after_the_scan_of_the_start();
+        many_folders(&fixture, 80);
+        let root = fixture.watch_root.clone();
+        let is_walked = |fixture: &BidirectionalFixture| fixture.runtime.reconcile_walker.is_some();
+        let day = Duration::from_secs(constants::engine::WHOLE_SCOPE_RECONCILE_INTERVAL_SECONDS);
+        for is_of_the_user in [true, false] {
+            if is_of_the_user {
+                control.request_reconcile();
+            } else {
+                let tomorrow = timestamp_ms(fixture.now_ms) + day;
+                let asked = fixture.runtime.queue_whole_scope_scan_when_due(tomorrow);
+                asked.expect("a scan");
+            }
+            // The user asks again while it waits, in the middle of a step, and between two.
+            for _ in 0..8 {
+                fixture.tick(250);
+                assert!(!looks_for_unknown_changes(&fixture), "{is_of_the_user}");
+                control.request_reconcile();
+            }
+            assert!(is_walked(&fixture));
+            for _ in 0..200 {
+                fixture.tick(250);
+                assert!(!looks_for_unknown_changes(&fixture), "{is_of_the_user}");
+            }
+            assert!(!is_walked(&fixture));
+        }
+
+        // The kind of a scan says nothing about the next one.
+        let scan = PendingIntentKind::ReconcileSubtree;
+        let next = [(root.clone(), scan, timestamp_ms(fixture.now_ms))];
+        (fixture.runtime.state_db)
+            .enqueue_intents_coalesced(&next, crate::safeguards::IntentSource::Fresh)
+            .expect("a scan");
+        fixture.tick(10);
+        assert!(looks_for_unknown_changes(&fixture));
+        assert!(fixture.tick_until(250, |fixture| !looks_for_unknown_changes(fixture)));
+
+        // The word of lost events.
+        fixture.record_local_event(&root, FsEventKind::Other, fixture.now_ms);
+        assert!(fixture.tick_until(1_000, looks_for_unknown_changes));
+        assert!(fixture.tick_until(1_000, |fixture| !looks_for_unknown_changes(fixture)));
+        fixture.converge(30);
+
+        // A gap in the feed of the cloud asks for a scan while the one of the user runs, at
+        // each moment of it. Nobody knows what the gap hid.
+        for ticks in 0..4 {
+            control.request_reconcile();
+            assert!(fixture.tick_until(250, is_walked));
+            (0..ticks).for_each(|_| drop(fixture.tick(250)));
+            assert!(is_walked(&fixture) && !looks_for_unknown_changes(&fixture));
+            let scan = PendingIntentKind::ReconcileSubtree;
+            let gap = [(root.clone(), scan, timestamp_ms(fixture.now_ms))];
+            (fixture.runtime.state_db)
+                .enqueue_intents_coalesced(&gap, crate::safeguards::IntentSource::Fresh)
+                .expect("the gap");
+            fixture.tick(250);
+            assert!(looks_for_unknown_changes(&fixture), "after {ticks}");
+            // The walk can have passed what the gap hid.
+            assert!(is_walked(&fixture));
+            let from_the_start = fixture.runtime.folder_scanned_from_the_start();
+            let from_the_start = from_the_start.expect("the queue");
+            assert_eq!(from_the_start.as_ref(), Some(&root), "after {ticks}");
+            // The user asks for one more, and that changes nothing about it.
+            control.request_reconcile();
+            fixture.tick(250);
+            assert!(looks_for_unknown_changes(&fixture), "after {ticks}");
+            assert!(fixture.tick_until(250, |fixture| !looks_for_unknown_changes(fixture)));
+            fixture.converge(30);
+        }
+    }
+
+    /// The kernel lost events, the one of an object too. The branch of that commit was
+    /// reported, and it waits from the first word of the loss on.
+    #[test]
+    fn a_branch_waits_for_the_scan_from_the_first_word_of_lost_events() {
+        let (mut fixture, _) = after_the_scan_of_the_start();
+        let root = fixture.watch_root.clone();
+        let git_folder = root.join("app/.git");
+        for folder in ["objects/ab", "refs/heads"] {
+            std::fs::create_dir_all(git_folder.join(folder)).expect("folder");
+        }
+        std::fs::write(git_folder.join("objects/ab/cdef"), "an object").expect("write");
+        let branch = git_folder.join("refs/heads/main");
+        std::fs::write(&branch, "a commit").expect("write");
+        fixture.record_local_event(&branch, FsEventKind::Created, fixture.now_ms);
+        let in_the_cloud = fixture.cloud_root.join("app/.git");
+        for _ in 0..400 {
+            // More losses, as in a storm: the word of them stays in its quiet window.
+            if fixture.now_ms < 20_000 {
+                fixture.record_local_event(&root, FsEventKind::Other, fixture.now_ms);
+            }
+            fixture.tick(250);
+            let has_the_branch = in_the_cloud.join("refs/heads/main").is_file();
+            let has_the_object = in_the_cloud.join("objects/ab/cdef").is_file();
+            assert!(
+                has_the_object || !has_the_branch,
+                "at {} ms",
+                fixture.now_ms
+            );
+        }
+        assert!(in_the_cloud.join("refs/heads/main").is_file());
+        // Between the word of it and the scan, a worker looks at the root.
+        fixture.runtime.reconcile_after_root_check = true;
+        let folder = fixture.runtime.folder_scanned_from_the_start();
+        assert_eq!(folder.expect("the queue"), Some(root));
+    }
+
+    /// The feed of the cloud had a gap, and a scan looks for what it hid. It comes to the
+    /// repository late, and the branch waits until then.
+    #[test]
+    fn a_branch_waits_until_the_scan_for_unknown_changes_passed_its_repository() {
+        let _slices = SmallSlices::from_now_on();
+        let (mut fixture, _) = after_the_scan_of_the_start();
+        many_folders(&fixture, 200);
+        // The scan lists this one after half of the others.
+        for folder in 0..200 {
+            let folder = fixture.watch_root.join(format!("z/app/src/{folder:03}"));
+            std::fs::create_dir_all(folder).expect("folder");
+        }
+        let git_folder = fixture.watch_root.join("z/app/.git");
+        for folder in ["objects/ab", "refs/heads"] {
+            std::fs::create_dir_all(git_folder.join(folder)).expect("folder");
+        }
+        std::fs::write(git_folder.join("objects/ab/cdef"), "an object").expect("write");
+        let scan = PendingIntentKind::ReconcileSubtree;
+        let gap = [(
+            fixture.watch_root.clone(),
+            scan,
+            timestamp_ms(fixture.now_ms),
+        )];
+        (fixture.runtime.state_db)
+            .enqueue_intents_coalesced(&gap, crate::safeguards::IntentSource::Fresh)
+            .expect("the gap");
+        let branch = git_folder.join("refs/heads/main");
+        std::fs::write(&branch, "a commit").expect("write");
+        fixture.record_local_event(&branch, FsEventKind::Created, fixture.now_ms);
+        let in_the_cloud = fixture.cloud_root.join("z/app/.git");
+        assert!(fixture.tick_until(250, |_| in_the_cloud.join("refs/heads/main").is_file()));
+        assert!(in_the_cloud.join("objects/ab/cdef").is_file());
+        assert!(
+            fixture.runtime.reconcile_walker.is_some(),
+            "and not until its end"
+        );
+    }
+
+    /// A rule hides a repository, and the user commits in it. When the rule goes, no
+    /// event says so.
+    #[test]
+    fn a_scan_after_a_change_of_the_rules_can_find_an_unknown_commit() {
+        let (mut fixture, _) = after_the_scan_of_the_start();
+        let rules = fixture.watch_root.join(".vaporignore");
+        std::fs::write(
+            &rules, "*.old
+",
+        )
+        .expect("rule");
+        fixture.record_local_event(&rules, FsEventKind::Created, fixture.now_ms);
+        assert!(fixture.tick_until(1_000, looks_for_unknown_changes));
+        assert!(fixture.tick_until(1_000, |fixture| !looks_for_unknown_changes(fixture)));
+    }
+
+    /// More changes at one time than the buffer holds. The scan for them comes a while
+    /// later, or it joins one that runs and that passed some folders already.
+    #[test]
+    fn a_scan_after_a_storm_can_find_an_unknown_commit() {
+        let _slices = SmallSlices::from_now_on();
+        for is_walked in [false, true] {
+            let (mut fixture, control) = after_the_scan_of_the_start();
+            many_folders(&fixture, 100);
+            if is_walked {
+                control.request_reconcile();
+                assert!(fixture.tick_until(250, |fixture| {
+                    fixture.runtime.reconcile_walker.is_some()
+                }));
+            }
+            let scanned_before = fixture.runtime.last_whole_scope_scan_at;
+            let recorder = fixture.runtime.recorder.clone().expect("recorder");
+            let now = timestamp_ms(fixture.now_ms);
+            recorder.with_mut_state(|changes| changes.record_ingest_overflow(3, now));
+            assert!(fixture.tick_until(250, looks_for_unknown_changes));
+            assert_eq!(fixture.runtime.last_whole_scope_scan_at, scanned_before);
+            let scan_ended = |fixture: &BidirectionalFixture| {
+                fixture.runtime.last_whole_scope_scan_at != scanned_before
+            };
+            assert!(fixture.tick_until(250, scan_ended));
+            assert_eq!(looks_for_unknown_changes(&fixture), is_walked);
+            assert!(fixture.tick_until(250, |fixture| !looks_for_unknown_changes(fixture)));
+        }
+    }
+
+    /// The buffer runs over while a scan runs that passed the repository already. The
+    /// report of an object is lost then, and the one of its branch is not.
+    #[test]
+    fn a_branch_waits_for_the_scan_that_follows_the_one_that_runs() {
+        let _slices = SmallSlices::from_now_on();
+        let (mut fixture, control) = after_the_scan_of_the_start();
+        many_folders(&fixture, 400);
+        let git_folder = fixture.watch_root.join("app/.git");
+        for folder in ["objects/ab", "refs/heads"] {
+            std::fs::create_dir_all(git_folder.join(folder)).expect("folder");
+        }
+        fixture.converge(30);
+        control.request_reconcile();
+        assert!(fixture.tick_until(250, |fixture| {
+            fixture
+                .runtime
+                .reconcile_walker
+                .as_ref()
+                .is_some_and(|walk| {
+                    walk.first_folder_to_list(&git_folder, true, &|_| Some(()))
+                        .is_none()
+                })
+        }));
+        let scanned_before = fixture.runtime.last_whole_scope_scan_at;
+        std::fs::write(git_folder.join("objects/ab/cdef"), "an object").expect("write");
+        let recorder = fixture.runtime.recorder.clone().expect("recorder");
+        let now = timestamp_ms(fixture.now_ms);
+        recorder.with_mut_state(|changes| changes.record_ingest_overflow(1, now));
+        let branch = git_folder.join("refs/heads/main");
+        std::fs::write(&branch, "a commit").expect("write");
+        fixture.record_local_event(&branch, FsEventKind::Created, fixture.now_ms);
+        let in_the_cloud = fixture.cloud_root.join("app/.git");
+        assert!(fixture.tick_until(250, |_| in_the_cloud.join("refs/heads/main").is_file()));
+        assert!(in_the_cloud.join("objects/ab/cdef").is_file());
+        assert_ne!(fixture.runtime.last_whole_scope_scan_at, scanned_before);
+    }
+
+    /// The user clicks Sync Now while the scan of a start runs, which passed the repository
+    /// already. The scan of the user follows, and holds nothing.
+    #[test]
+    fn a_scan_that_the_user_asks_for_holds_no_branch_behind_the_one_of_a_start() {
+        let _slices = SmallSlices::from_now_on();
+        let (mut fixture, control) = after_the_scan_of_the_start();
+        many_folders(&fixture, 400);
+        let git_folder = fixture.watch_root.join("app/.git");
+        for folder in ["objects/ab", "refs/heads"] {
+            std::fs::create_dir_all(git_folder.join(folder)).expect("folder");
+        }
+        let now = timestamp_ms(fixture.now_ms);
+        let asked = fixture.runtime.enqueue_whole_scope_reconcile(now);
+        asked.expect("a scan");
+        assert!(fixture.tick_until(250, |fixture| {
+            fixture
+                .runtime
+                .reconcile_walker
+                .as_ref()
+                .is_some_and(|walk| {
+                    walk.first_folder_to_list(&git_folder, true, &|_| Some(()))
+                        .is_none()
+                })
+        }));
+        assert!(looks_for_unknown_changes(&fixture));
+        let scanned_before = fixture.runtime.last_whole_scope_scan_at;
+        control.request_reconcile();
+        fixture.tick(250);
+        for name in ["objects/ab/cdef", "refs/heads/main"] {
+            let file = git_folder.join(name);
+            std::fs::write(&file, name).expect("write");
+            fixture.record_local_event(&file, FsEventKind::Created, fixture.now_ms);
+        }
+        let branch = fixture.cloud_root.join("app/.git/refs/heads/main");
+        assert!(fixture.tick_until(250, |_| branch.is_file()));
+        assert_eq!(fixture.runtime.last_whole_scope_scan_at, scanned_before);
+    }
+
+    /// A scan of a large folder takes hours. What the user commits meanwhile goes up next
+    /// to it, also when the scan looks for commits that nobody reported.
+    #[test]
+    fn a_commit_goes_up_next_to_a_long_scan() {
+        let _slices = SmallSlices::from_now_on();
+        for finds_unknown_changes in [false, true] {
+            let (mut fixture, control) = after_the_scan_of_the_start();
+            many_folders(&fixture, 400);
+            // Every second tick has a step of the scan. The commits come one tick apart, so
+            // one of them asks in such a tick and the other one between two.
+            let projects = ["app", "lib"];
+            for project in projects {
+                for folder in ["objects/ab", "refs/heads"] {
+                    let folder = fixture.watch_root.join(project).join(".git").join(folder);
+                    std::fs::create_dir_all(folder).expect("folder");
+                }
+            }
+            fixture.converge(30);
+            let scanned_before = fixture.runtime.last_whole_scope_scan_at;
+            match finds_unknown_changes {
+                false => control.request_reconcile(),
+                true => {
+                    let now = timestamp_ms(fixture.now_ms);
+                    let asked = fixture.runtime.enqueue_whole_scope_reconcile(now);
+                    asked.expect("a scan");
+                }
+            }
+            let is_walked =
+                |fixture: &BidirectionalFixture| fixture.runtime.reconcile_walker.is_some();
+            assert!(fixture.tick_until(250, is_walked));
+            assert_eq!(looks_for_unknown_changes(&fixture), finds_unknown_changes);
+            for project in projects {
+                for name in ["objects/ab/cdef", "refs/heads/main"] {
+                    let file = fixture.watch_root.join(project).join(".git").join(name);
+                    std::fs::write(&file, name).expect("write");
+                    fixture.record_local_event(&file, FsEventKind::Created, fixture.now_ms);
+                }
+                fixture.tick(250);
+            }
+            for project in projects {
+                let in_the_cloud = fixture.cloud_root.join(project).join(".git");
+                let branch = in_the_cloud.join("refs/heads/main");
+                assert!(fixture.tick_until(250, |_| branch.is_file()));
+                assert!(in_the_cloud.join("objects/ab/cdef").is_file());
+            }
+            let scanned = fixture.runtime.last_whole_scope_scan_at;
+            assert_eq!(
+                scanned, scanned_before,
+                "unknown changes: {finds_unknown_changes}"
+            );
+        }
     }
 
     #[test]

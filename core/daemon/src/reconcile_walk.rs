@@ -362,6 +362,17 @@ pub struct ReconcileWalker {
     holder_pass: Option<HolderPass>,
 }
 
+/// Puts `folder` on the list of a walk. One of a git repository goes first, so the
+/// walk finds what a repository has in one go: a branch waits until its commits are
+/// found, and not until all other folders are listed too.
+fn list_later(folders: &mut VecDeque<PathBuf>, folder: PathBuf) {
+    if crate::repository_order::is_of_a_repository(&folder) {
+        folders.push_front(folder);
+    } else {
+        folders.push_back(folder);
+    }
+}
+
 /// A folder that has another path in the cloud, found by its id, whose
 /// rename on this device waits for the work that runs under it.
 #[derive(Debug)]
@@ -796,6 +807,34 @@ impl ReconcileWalker {
         Some(oldest.requested_ticket)
     }
 
+    /// What `holds` says first about a folder that the walk has still to list, or
+    /// whose list is not compared yet, and that is in `git_folder`; with `above`, also
+    /// about one that `git_folder` is in.
+    pub(crate) fn first_folder_to_list<T>(
+        &self,
+        git_folder: &Path,
+        above: bool,
+        holds: &dyn Fn(&Path) -> Option<T>,
+    ) -> Option<T> {
+        // What is left of a repository is in front ([`list_later`]).
+        let of_repositories = (self.pending_dirs.iter())
+            .take_while(|folder| crate::repository_order::is_of_a_repository(folder));
+        let asked = self.pending_enumerations.iter();
+        let found = (asked.map(|list| &list.directory))
+            .chain(of_repositories)
+            .filter(|folder| folder.starts_with(git_folder))
+            .find_map(|folder| holds(folder));
+        found.or_else(|| {
+            let asked = self.pending_enumerations.iter();
+            let mut all = asked
+                .map(|list| &list.directory)
+                .chain(&self.pending_dirs)
+                .filter(|_| above);
+            all.find(|folder| git_folder.starts_with(folder))
+                .and_then(|folder| holds(folder))
+        })
+    }
+
     /// Whether the walk misses the folder that goes from `from` to `to`. It has still to
     /// compare something in it, or a folder that the entry leaves: it finds nothing
     /// there, and it can have been at the new place already.
@@ -921,7 +960,14 @@ impl ReconcileWalker {
             &original,
             vapor_shared::constants::trash::REASON_REPLACED,
         );
-        if verdict.still_same_as(&original) {
+        // A stop came right after a new version took the name of a file that git reads,
+        // and before its row was written. The row says that this is the version of before.
+        let is_the_version_of_before = crate::repository_order::is_read_by_git(&original)
+            && original.symlink_metadata().is_ok()
+            && state_db.synced_row(&original)?.is_some_and(|row| {
+                row.has_the_size_and_the_time(metadata.len(), LocalVersion::of(&metadata))
+            });
+        if verdict.still_same_as(&original) || is_the_version_of_before {
             self.old_files.extend(file.ok().flatten());
             return Ok(());
         }
@@ -2157,7 +2203,7 @@ impl ReconcileWalker {
             return false;
         }
         self.second_look = true;
-        self.pending_dirs.extend(self.held_entries.keys().cloned());
+        self.list_first(self.held_entries.keys().cloned().collect());
         true
     }
 
@@ -2234,12 +2280,8 @@ impl ReconcileWalker {
     /// is old by then, and a failure in it says nothing about that moment.
     pub fn ask_again_for_listings_on_their_way(&mut self) {
         self.transient_failure_before = false;
-        for pending in std::mem::take(&mut self.pending_enumerations)
-            .into_iter()
-            .rev()
-        {
-            self.pending_dirs.push_front(pending.directory);
-        }
+        let asked = std::mem::take(&mut self.pending_enumerations);
+        self.list_first(asked.into_iter().map(|asked| asked.directory).collect());
     }
 
     /// What a listing that failed does to the walk. A fault of the
@@ -2274,7 +2316,7 @@ impl ReconcileWalker {
         }
         if stops {
             self.ask_again_for_listings_on_their_way();
-            self.pending_dirs.push_front(directory);
+            self.list_first(vec![directory]);
             self.stop = Some(WalkStop {
                 error,
                 after_progress: std::mem::replace(&mut self.compared_since_stop, false),
@@ -2283,6 +2325,32 @@ impl ReconcileWalker {
         }
         self.unlisted_dirs.push((directory, error));
         Ok(false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_nothing_left(mut self) -> Self {
+        self.pending_dirs.clear();
+        self
+    }
+
+    /// Puts `folders` in front of the others in the list of the walk. Those of a git
+    /// repository stay before all ([`list_later`]).
+    fn list_first(&mut self, folders: Vec<PathBuf>) {
+        let is_of_a_repository =
+            |folder: &PathBuf| crate::repository_order::is_of_a_repository(folder);
+        let (of_repositories, others): (Vec<_>, Vec<_>) =
+            folders.into_iter().partition(is_of_a_repository);
+        let first = self
+            .pending_dirs
+            .iter()
+            .take_while(|folder| is_of_a_repository(folder));
+        let place = first.count();
+        for folder in others.into_iter().rev() {
+            self.pending_dirs.insert(place, folder);
+        }
+        for folder in of_repositories.into_iter().rev() {
+            self.pending_dirs.push_front(folder);
+        }
     }
 
     /// Asks for the listings of the next folders of the walk, up to the
@@ -3432,7 +3500,7 @@ impl ReconcileWalker {
             match (pair.local, pair.remote) {
                 (Some(local), Some(remote)) => match (local.is_dir, remote.kind) {
                     (true, RemoteEntryKind::Directory) => {
-                        self.pending_dirs.push_back(local.path);
+                        list_later(&mut self.pending_dirs, local.path);
                     }
                     (false, RemoteEntryKind::File) => {
                         let the_cloud_changed = local.size_bytes != remote.size_bytes
@@ -3493,7 +3561,7 @@ impl ReconcileWalker {
                             self.stats.mirror_deletes += 1;
                             match remote_kind {
                                 RemoteEntryKind::Directory => {
-                                    self.pending_dirs.push_back(local_path);
+                                    list_later(&mut self.pending_dirs, local_path);
                                 }
                                 RemoteEntryKind::File => {
                                     batch.push((
@@ -3529,7 +3597,7 @@ impl ReconcileWalker {
                                     ));
                                     self.stats.mirror_deletes += 1;
                                     if local_is_dir {
-                                        self.pending_dirs.push_back(local_path);
+                                        list_later(&mut self.pending_dirs, local_path);
                                     } else {
                                         batch.push((
                                             directory.join(&name),
@@ -3632,7 +3700,7 @@ impl ReconcileWalker {
                                         PendingIntentKind::Delete,
                                         now,
                                     ));
-                                    self.pending_dirs.push_back(local.path);
+                                    list_later(&mut self.pending_dirs, local.path);
                                 }
                                 Some(OneSidedSwap::FileHereOverSyncedFolder) => {
                                     // The upload follows the delete: the
@@ -3696,7 +3764,7 @@ impl ReconcileWalker {
                 (Some(local), None) => match sync_mode {
                     SyncMode::TwoWay | SyncMode::PushOnly => {
                         if local.is_dir {
-                            self.pending_dirs.push_back(local.path);
+                            list_later(&mut self.pending_dirs, local.path);
                         } else if sync_mode == SyncMode::TwoWay
                             && !self.merge_without_deletions
                             && deleted_in_cloud_while_away(state_db, &local_path, &local)?
@@ -3874,7 +3942,7 @@ impl ReconcileWalker {
                             RemoteEntryKind::Directory => {
                                 // Children materialize local parents on
                                 // apply; walk deeper to find them.
-                                self.pending_dirs.push_back(local_path);
+                                list_later(&mut self.pending_dirs, local_path);
                             }
                             RemoteEntryKind::File => {
                                 if sync_mode == SyncMode::TwoWay
@@ -3901,7 +3969,9 @@ impl ReconcileWalker {
                                 LeftOutUnder::Nothing
                             };
                             match left_out {
-                                LeftOutUnder::Something => self.pending_dirs.push_back(local_path),
+                                LeftOutUnder::Something => {
+                                    list_later(&mut self.pending_dirs, local_path)
+                                }
                                 LeftOutUnder::NotKnown => {
                                     judge_later(directory, &local_path, &mut batch, now);
                                 }
@@ -4697,6 +4767,134 @@ mod tests {
         );
         assert_eq!(walker.take_stale_temp_folders(), vec![staging]);
         assert!(fx.queued_kinds().is_empty(), "a staging temp never syncs");
+    }
+
+    /// A stop between the landing of a new version and its row. The old version of a file
+    /// that git reads is no conflict: a copy in `refs/` would break the repository.
+    #[test]
+    fn the_version_of_before_is_no_copy_next_to_a_ref() {
+        for (is_as_synced, copies) in [(true, 0), (false, 1)] {
+            let mut fx = Fixture::new();
+            let refs = "app/.git/refs/heads";
+            let folder = fx.local_root.join(refs);
+            std::fs::create_dir_all(&folder).expect("folder");
+            std::fs::create_dir_all(fx.cloud_root.join(refs)).expect("folder");
+            let main = folder.join("main");
+            std::fs::write(&main, "the old commit").expect("write");
+            let metadata = main.metadata().expect("the file");
+            let size = if is_as_synced { metadata.len() } else { 3 };
+            (fx.state_db)
+                .set_sync_index(
+                    &main,
+                    "old",
+                    size,
+                    metadata.modified().ok(),
+                    None,
+                    "op",
+                    ts(0),
+                )
+                .expect("row");
+            let aside = crate::conflict::aside_path(&main, "op7");
+            std::fs::rename(&main, &aside).expect("it goes aside");
+            std::fs::write(&main, "the new commit!").expect("the new one lands");
+            std::fs::copy(&main, fx.cloud_root.join(refs).join("main")).expect("the object");
+            fx.run_walk(SyncMode::TwoWay);
+            let names = std::fs::read_dir(&folder).expect("the folder").flatten();
+            let is_a_copy =
+                |name: &str| name.contains(vapor_shared::constants::conflict::COPY_MARKER);
+            let found = names.filter(|name| is_a_copy(&name.file_name().to_string_lossy()));
+            assert_eq!(found.count(), copies, "as synced: {is_as_synced}");
+            assert_eq!(std::fs::read(&main).expect("the ref"), b"the new commit!");
+        }
+    }
+
+    /// A branch waits for the commits that a scan has still to find. A scan of a
+    /// large folder takes hours, and a repository is one small part of it.
+    #[test]
+    fn a_walk_lists_the_whole_of_a_git_repository_before_it_goes_on() {
+        let mut fx = Fixture::new();
+        let git_folder = fx.local_root.join("app/.git");
+        for folder in ["objects/ab", "refs/heads/feature", "logs/refs/heads"] {
+            std::fs::create_dir_all(git_folder.join(folder)).expect("folder");
+        }
+        std::fs::write(git_folder.join("objects/ab/cdef"), "an object").expect("write");
+        for other in 0..20 {
+            for folder in ["app", "photos"] {
+                let folder = fx.local_root.join(folder).join(format!("{other}/deep"));
+                std::fs::create_dir_all(folder).expect("folder");
+            }
+        }
+        let mut walker =
+            ReconcileWalker::new(&fx.local_root, &fx.local_root, None).with_volumes(fx.volumes());
+        let mut has_seen_it = false;
+        let mut steps = 0;
+        loop {
+            let done = walker
+                .process(
+                    fx.provider.clone(),
+                    &ProviderCallMode::Inline,
+                    SyncMode::TwoWay,
+                    &mut fx.state_db,
+                    1,
+                    ts(0),
+                    &|| true,
+                )
+                .expect("walk step");
+            assert!(!done && steps < 64, "the repository is listed long before");
+            steps += 1;
+            let folder = |above| {
+                walker.first_folder_to_list(&git_folder, above, &|folder| {
+                    Some(
+                        folder
+                            .strip_prefix(&fx.local_root)
+                            .expect("inside")
+                            .to_owned(),
+                    )
+                })
+            };
+            let inside = folder(false);
+            assert!(inside.is_none() || folder(true) == inside);
+            match (has_seen_it, inside.is_some()) {
+                // The folder that holds the repository is not listed yet.
+                (false, false) => assert!(folder(true).is_some(), "step {steps}"),
+                (true, false) => break,
+                _ => has_seen_it = true,
+            }
+        }
+        assert!(walker.pending_dirs.len() >= 20, "the others come later");
+        let object = (
+            git_folder.join("objects/ab/cdef"),
+            PendingIntentKind::Upload,
+        );
+        assert!(fx.queued_kinds().contains(&object));
+    }
+
+    /// A walk that stopped asks again for the folders that it had asked for.
+    #[test]
+    fn a_walk_that_goes_on_has_the_rest_of_a_repository_in_front() {
+        let fx = Fixture::new();
+        let mut walker = ReconcileWalker::new(&fx.local_root, &fx.local_root, None);
+        let folders = |names: &[&str]| -> Vec<PathBuf> {
+            names.iter().map(|name| fx.local_root.join(name)).collect()
+        };
+        walker.pending_dirs = folders(&["app/.git/objects", "photos"]).into();
+        walker.list_first(folders(&["a", "app/.git/refs", "b", "c"]));
+        let in_order = ["app/.git/refs", "app/.git/objects", "a", "b", "c", "photos"];
+        assert_eq!(walker.pending_dirs, folders(&in_order));
+        let git_folder = fx.local_root.join("app/.git");
+        let is_of_objects = |folder: &Path| folder.ends_with("objects").then_some(());
+        let found = walker.first_folder_to_list(&git_folder, false, &is_of_objects);
+        assert!(found.is_some());
+
+        // The second look, at the names that it held, does the same.
+        walker.pending_dirs.clear();
+        for name in ["a", "app/.git/objects", "b"] {
+            let folder = fx.local_root.join(name);
+            walker.held_entries.insert(folder, BTreeSet::new());
+        }
+        assert!(walker.look_again_at_the_held_folders());
+        let in_order = ["app/.git/objects", "a", "b"];
+        assert_eq!(walker.pending_dirs, folders(&in_order));
     }
 
     #[test]

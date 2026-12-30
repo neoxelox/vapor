@@ -247,18 +247,21 @@ if [[ -z "$only" && "$provider" == "filesystem" ]]; then
     cargo test --manifest-path "$ROOT_DIR/Cargo.toml" \
     -p vapor-daemon --test properties --release
 
-  # Each case of this property runs a daemon, so it gets a quarter of them.
+  # Each case of these properties runs a daemon, so they get a quarter of them.
   RULE_ORDERS="a_file_that_leaves_this_device_under_a_rule_stays_in_the_cloud"
-  RULE_ORDER_CASES="$(((PROPERTY_CASES + 3) / 4))"
-  echo "[perf] random orders around an ignore rule: $RULE_ORDER_CASES cases"
+  REPOSITORY_ORDERS="no_branch_is_without_its_objects_and_all_work_ends_in_each_order"
+  ORDER_CASES="$(((PROPERTY_CASES + 3) / 4))"
+  echo "[perf] random orders around an ignore rule and in a git repository: $ORDER_CASES cases of each"
   # A filter that names no test passes with nothing run.
-  if ! grep -q "fn $RULE_ORDERS(" "$ROOT_DIR/core/daemon/src/runtime_rule_order_tests.rs"; then
-    echo "[perf] no test has the name $RULE_ORDERS any more" >&2
-    exit 1
-  fi
-  VAPOR_DIR="${VAPOR_DIR:-$ROOT_DIR/.vapor}" PROPTEST_CASES="$RULE_ORDER_CASES" \
+  for orders in "$RULE_ORDERS" "$REPOSITORY_ORDERS"; do
+    if ! grep -rqF "fn $orders(" "$ROOT_DIR/core/daemon/src"; then
+      echo "[perf] no test has the name $orders any more" >&2
+      exit 1
+    fi
+  done
+  VAPOR_DIR="${VAPOR_DIR:-$ROOT_DIR/.vapor}" PROPTEST_CASES="$ORDER_CASES" \
     cargo test --manifest-path "$ROOT_DIR/Cargo.toml" \
-    -p vapor-daemon --lib --release "$RULE_ORDERS"
+    -p vapor-daemon --lib --release -- "$RULE_ORDERS" "$REPOSITORY_ORDERS"
 
   # Tier 1 runs one case of each kind of these tables.
   FOLDER_TABLE="the_whole_table"

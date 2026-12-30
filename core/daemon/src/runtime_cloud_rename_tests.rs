@@ -6614,6 +6614,88 @@ fn work_under_a_folder_whose_capitals_wait_goes_to_the_folder_after_its_rename()
     }
 }
 
+/// A walk that waits for a rename asks for its next look itself, at a later moment. With a
+/// scan of everything at once in its place, the folders were listed in each tick, as long as
+/// the upload lasts.
+#[test]
+fn a_walk_that_waits_for_a_rename_looks_again_at_its_time() {
+    let (old, new) = RESPELLED[0];
+    enum Scan {
+        AfterAGap,
+        OfTheUser,
+        OfTheFolder,
+    }
+    for scan in [Scan::AfterAGap, Scan::OfTheUser, Scan::OfTheFolder] {
+        let files: [(&str, &[u8]); 1] = [("docs/a.txt", b"the notes")];
+        let mut device = Device::synced(SyncMode::TwoWay, &files);
+        if !device.local(new).exists() {
+            // Two spellings are two folders on this volume.
+            return;
+        }
+        device.start();
+        device.converge();
+        let waker = Arc::new(TickWaker::default());
+        device
+            .running()
+            .runtime
+            .enable_transfer_workers(Some(waker.clone()));
+        let landed = OpenAtTheEnd(device.cloud.book().landed.clone());
+        landed.hold();
+        let passes = landed.passes();
+        std::fs::write(device.local(&format!("{old}/big.bin")), b"a large file").expect("new file");
+        tick_until_it_holds_what_is_left(&mut device, &waker, &landed, passes);
+
+        device.cloud.rename_with_no_feed_entry(old, new);
+        let finds_unknown_changes = !matches!(scan, Scan::OfTheUser);
+        let (docs, now) = (device.local(old), timestamp_ms(device.now_ms));
+        let runtime = &mut device.running().runtime;
+        match scan {
+            Scan::AfterAGap => ask_for_a_scan(&mut device),
+            Scan::OfTheUser => runtime
+                .ask_for_a_scan_of_known_changes(|runtime| {
+                    runtime.enqueue_whole_scope_reconcile(now)
+                })
+                .expect("a scan"),
+            // It begins in the folder above.
+            Scan::OfTheFolder => {
+                runtime.give_a_holder_pass(&docs);
+                (runtime.state_db)
+                    .enqueue_intent(&docs, PendingIntentKind::ReconcileSubtree, now)
+                    .expect("a scan");
+            }
+        }
+        tick_with_workers_until(&mut device, &waker, |device| {
+            device
+                .runtime()
+                .spelling_waits
+                .due_of(&device.local(old))
+                .is_some()
+        });
+        device.cloud.take_listings();
+        let mut looks_for_unknown_changes = false;
+        for second in 0..90 {
+            device.tick(1_000);
+            waker.wait_for_the_workers();
+            // The walk that asked has ended by then, and the next ones run.
+            if second >= 9 {
+                let runtime = &mut device.running().runtime;
+                looks_for_unknown_changes |= runtime.walk_looks_for_unknown_changes;
+                let scanned = runtime.folder_scanned_from_the_start();
+                assert_eq!(
+                    scanned.expect("the queue"),
+                    None,
+                    "no branch waits for the next walk"
+                );
+            }
+        }
+        assert_eq!(looks_for_unknown_changes, finds_unknown_changes);
+        let listed = device.cloud.take_listings();
+        let walks = listed.get("").copied().unwrap_or_default();
+        assert!((1..=5).contains(&walks), "in 90 seconds: {listed:?}");
+        assert_eq!(names_in(&device.watch_root), vec![old]);
+    }
+}
+
 /// A state that a device can pass through: the looks at the files next
 /// to the new file are still queued when the rename starts to wait. They
 /// wait with the work of the user, and send nothing after the rename.

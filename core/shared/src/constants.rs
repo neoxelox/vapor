@@ -2400,6 +2400,31 @@ pub mod engine {
     /// How many synced objects of a git repository one tick looks for, after
     /// git wrote a pack: macOS does not report which old ones it removed.
     pub const UNREPORTED_REMOVALS_LOOKED_AT_PER_TICK: usize = 500;
+    /// The stored reason of work in a git repository that waits for other
+    /// work there: a branch goes after its commits, and an old object
+    /// leaves after what takes its place came. It counts no try. The wait
+    /// is over when that work ended.
+    pub const REPOSITORY_ORDER_WAIT_REASON: &str =
+        "waits for the other files of its git repository, so that the copy stays whole";
+    /// How the reason starts when that other work cannot go on by itself. The
+    /// rest names its file, and the row counts as blocked.
+    pub const REPOSITORY_BLOCKED_PREFIX: &str = "waits for a file that cannot sync: ";
+    /// How long a branch, or another file that names objects, has to be
+    /// the same before it goes: the watcher reported the objects that it
+    /// names by then.
+    pub const REPOSITORY_SETTLES_MILLIS: u64 = 2_000;
+    /// When to look again at a wait in a repository that nothing ended:
+    /// while its files are in the queue, and while they are not yet.
+    pub const REPOSITORY_LOOK_AGAIN_SECONDS: u64 = 30;
+    pub const REPOSITORY_NOT_QUEUED_SECONDS: u64 = 5;
+    /// After this long a branch waits for no object any more that was queued in
+    /// the last moments (`REPOSITORY_RECENT_SECONDS`): a program that commits
+    /// without a pause must not keep it back for ever.
+    pub const REPOSITORY_LONGEST_WAIT_SECONDS: u64 = 600;
+    pub const REPOSITORY_RECENT_SECONDS: u64 = 60;
+    /// How many rows of a repository one step puts off: there can be tens of
+    /// thousands, and the step runs between the other work.
+    pub const REPOSITORY_PUT_OFF_AT_ONCE: usize = 1_000;
     /// The longest time the deletion of a synced file waits while a
     /// file of the same size waits for its transfer: that file can be
     /// the same one under a new name, and the deletion would send it
@@ -2712,6 +2737,9 @@ pub mod engine {
     /// How long the removal of a cloud folder waits, at least, while
     /// removals of its entries are still in the queue.
     pub const FOLDER_DELETE_WAIT_SECONDS: u64 = 2;
+    /// Why the removal of a folder waits once each file in it has a removal of its own.
+    pub const FOLDER_DELETE_WAIT_REASON: &str =
+        "waiting for the entries under a deleted folder to leave";
     /// A deletion that the cloud made is carried out on this device
     /// only when the cloud stopped removing: this long passed since the
     /// deletion was queued and since the changes feed last reported a

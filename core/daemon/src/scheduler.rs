@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -54,6 +55,8 @@ pub struct SchedulerUpdate {
 pub struct KeyedSupersedingScheduler {
     intents: BTreeMap<PathBuf, ScheduledIntentRecord>,
     pending_index: BTreeSet<(u64, PathBuf)>,
+    /// The folders that a scan is asked for.
+    scans: BTreeSet<PathBuf>,
     next_sequence: u64,
 }
 
@@ -79,6 +82,28 @@ impl KeyedSupersedingScheduler {
 
     pub fn scheduled_intent(&self, path: &Path) -> Option<&ScheduledIntentRecord> {
         self.intents.get(path)
+    }
+
+    /// The first file under `folder` after `after` that has to go up.
+    pub(crate) fn next_written(&self, folder: &Path, after: &Path) -> Option<&Path> {
+        (self.intents)
+            .range::<Path, _>((Bound::Excluded(after), Bound::Unbounded))
+            .take_while(|(path, _)| path.starts_with(folder))
+            .find(|(_, record)| record.kind != PendingIntentKind::Delete)
+            .map(|(path, _)| path.as_path())
+    }
+
+    /// The folders that a scan is asked for, also while it runs.
+    pub(crate) fn folders_to_scan(&self) -> impl Iterator<Item = &Path> {
+        self.scans.iter().map(PathBuf::as_path)
+    }
+
+    /// Whether a scan of `folder` is asked for that did not begin.
+    pub(crate) fn a_scan_waits_at(&self, folder: &Path) -> bool {
+        self.intents.get(folder).is_some_and(|scan| {
+            let waits = scan.state == ScheduledIntentState::Pending || scan.dirty;
+            waits && scan.kind == PendingIntentKind::ReconcileSubtree
+        })
     }
 
     pub fn upsert_stabilized_event(&mut self, event: StabilizedEvent) -> SchedulerUpdate {
@@ -145,6 +170,7 @@ impl KeyedSupersedingScheduler {
         let queue_key = (record.queue_sequence, record.path.clone());
         self.pending_index.remove(&queue_key);
         self.intents.remove(path);
+        self.scans.remove(path);
         true
     }
 
@@ -209,6 +235,7 @@ impl KeyedSupersedingScheduler {
         }
 
         self.intents.remove(path);
+        self.scans.remove(path);
         Some(CompletionDisposition::Removed)
     }
 
@@ -220,6 +247,9 @@ impl KeyedSupersedingScheduler {
         last_observed_at: SystemTime,
         burst_count: usize,
     ) -> SchedulerUpdate {
+        if kind == PendingIntentKind::ReconcileSubtree {
+            self.scans.insert(path.clone());
+        }
         if self.intents.contains_key(&path) {
             let (was_pending, old_queue_key) = {
                 let record = self

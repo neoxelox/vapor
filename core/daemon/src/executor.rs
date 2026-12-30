@@ -402,6 +402,17 @@ impl MoveHints {
 pub struct ChangesNotQueued<'a> {
     pub(crate) recorder: Option<&'a crate::event_intents::BoundedFsEventRecorder>,
     pub(crate) scheduler: Option<&'a crate::scheduler::KeyedSupersedingScheduler>,
+    /// The scan that runs: it has not queued yet what it finds in the folders
+    /// that it has still to list.
+    pub(crate) walk: Option<&'a crate::reconcile_walk::ReconcileWalker>,
+    /// The local root, but for a walk of all of it that looks for changes that nobody
+    /// reported. The scan of each day and the one of the user find none.
+    pub(crate) root_with_no_unknown_change: Option<&'a Path>,
+    /// A folder of which a scan follows that begins anew, and that can find changes
+    /// that nobody reported.
+    pub(crate) scanned_from_the_start: Option<&'a Path>,
+    /// When the walk of the local root began.
+    pub(crate) walk_began: Option<SystemTime>,
 }
 
 impl ChangesNotQueued<'_> {
@@ -413,6 +424,74 @@ impl ChangesNotQueued<'_> {
             path.ancestors()
                 .any(|path| scheduler.scheduled_intent(path).is_some())
         })
+    }
+
+    /// The first file under `folder` after `after` that was reported as written.
+    pub(crate) fn next_written(&self, folder: &Path, after: &Path) -> Option<PathBuf> {
+        let recorded = self.recorder.and_then(|recorder| {
+            recorder.with_state(|changes| Some(changes.next_written(folder, after)?.to_path_buf()))
+        });
+        let scheduled = (self.scheduler)
+            .and_then(|scheduler| Some(scheduler.next_written(folder, after)?.to_path_buf()));
+        recorded.into_iter().chain(scheduled).min()
+    }
+
+    /// Whether the scan of `folder` in the queue has still to find changes in all of
+    /// it that nobody reported. The one that runs is in the queue too between two
+    /// steps, and its walk knows what is left.
+    pub(crate) fn a_scan_begins_at(&self, folder: &Path) -> bool {
+        self.a_scan_finds_changes(folder) && !self.is_walked(folder)
+    }
+
+    fn a_scan_finds_changes(&self, folder: &Path) -> bool {
+        self.root_with_no_unknown_change != Some(folder)
+    }
+
+    fn is_walked(&self, folder: &Path) -> bool {
+        self.walk.is_some_and(|walk| walk.subtree_root() == folder)
+    }
+
+    /// What `holds` says first about a folder around `git_folder` or in it, in which
+    /// a scan has still to find what changed.
+    pub(crate) fn first_folder_to_list<T>(
+        &self,
+        git_folder: &Path,
+        holds: &dyn Fn(&Path) -> Option<T>,
+    ) -> Option<T> {
+        let is_near =
+            |folder: &&Path| folder.starts_with(git_folder) || git_folder.starts_with(folder);
+        let reported = self.recorder.and_then(|recorder| {
+            recorder.with_state(|changes| {
+                let mut near = changes.folders_to_list().filter(is_near);
+                near.find_map(holds)
+            })
+        });
+        let scheduled = || {
+            let scheduler = self.scheduler?;
+            let mut near = scheduler.folders_to_scan().filter(is_near);
+            near.find(|folder| scheduler.a_scan_waits_at(folder) || self.a_scan_begins_at(folder))
+                .and_then(holds)
+        };
+        let from_the_start = || holds(self.scanned_from_the_start.filter(is_near)?);
+        reported
+            .or_else(scheduled)
+            .or_else(from_the_start)
+            .or_else(|| {
+                let walk = self.walk?;
+                let above = self.a_scan_finds_changes(walk.subtree_root());
+                walk.first_folder_to_list(git_folder, above, holds)
+            })
+    }
+
+    /// The walk of everything, when it began after `moment`: it finds each change that was
+    /// made until then.
+    pub(crate) fn walk_since(
+        &self,
+        moment: SystemTime,
+    ) -> Option<&crate::reconcile_walk::ReconcileWalker> {
+        let began_after = self.walk_began.is_some_and(|began| began > moment);
+        self.walk
+            .filter(|walk| began_after && walk.is_whole_scope())
     }
 
     /// What one of them in its quiet window says about the content at `path`.
@@ -585,6 +664,8 @@ pub struct StagedExecutor {
     /// Memory only: a daemon that starts again tries the move again, and gives the
     /// feed the same waits.
     folder_moves_waiting: BTreeMap<PathBuf, FolderMoveWait>,
+    /// The git repositories in which work waits for other work.
+    repository_waits: crate::repository_order::Waits,
     /// The reads of the cloud root's identity, shared by the workers.
     root_identity: Arc<crate::provider_jobs::RootIdentityReads>,
     /// The transfer that the provider owes after a write and that runs
@@ -1224,6 +1305,7 @@ impl StagedExecutor {
             refused_spellings: BTreeSet::new(),
             folder_pairs: crate::remote_move::FolderPairs::default(),
             folder_moves_waiting: BTreeMap::new(),
+            repository_waits: crate::repository_order::Waits::default(),
             root_identity: Arc::default(),
             owed_transfer: None,
             owed_transfers_may_start: true,
@@ -1603,6 +1685,8 @@ impl StagedExecutor {
 
         self.harvest_jobs(app, state_db, env, now, report)?;
         self.end_waits_for_work(state_db, now)?;
+        self.repository_waits
+            .end(state_db, &env.changes_not_queued, now)?;
         // One time for all that landed in this tick: a landing waits while
         // the ignore files are read, so a request after each ignore file
         // would let them land one by one.
@@ -2364,6 +2448,10 @@ impl StagedExecutor {
                         "waiting for the move of its folder in the cloud",
                     )?;
                     report.retried += 1;
+                    return Ok(None);
+                }
+                if self.waits_for_its_repository(state_db, env, &intent, now, report)? {
+                    app.release_work(permit);
                     return Ok(None);
                 }
                 let outcome = plan_intent(env, state_db, &intent, &path_here, now);
@@ -5397,6 +5485,12 @@ impl StagedExecutor {
         self.jobs.finish_the_hashes();
     }
 
+    /// [`crate::provider_jobs::ProviderJobPool::transfers_last`].
+    #[cfg(test)]
+    pub fn transfers_last(&mut self, they_do: bool) {
+        self.jobs.transfers_last(they_do);
+    }
+
     /// The executions that wait for a place to hash their file.
     pub fn waiting_for_a_hash(&self) -> Vec<i64> {
         self.active
@@ -6126,6 +6220,34 @@ impl StagedExecutor {
         }))
     }
 
+    /// Whether `intent` waits for other work in its git repository. It goes back to the
+    /// queue then. The plan of a transfer asks, and the last step of an upload asks again: a
+    /// commit made in between has new objects, and the file names them by then.
+    fn waits_for_its_repository(
+        &mut self,
+        state_db: &mut DurableStateDb,
+        env: &ExecutionEnv<'_>,
+        intent: &DurableIntentRecord,
+        now: SystemTime,
+        report: &mut StagedExecutorReport,
+    ) -> Result<bool, StateDbError> {
+        let written = || intent.path.symlink_metadata().ok()?.modified().ok();
+        let held = self.repository_waits.hold(
+            state_db,
+            &env.changes_not_queued,
+            intent,
+            written,
+            |path| shown_in_root(env, path),
+            now,
+        )?;
+        let Some((until, reason)) = held else {
+            return Ok(false);
+        };
+        state_db.requeue_leased(intent.id, until, Some(&reason))?;
+        report.retried += 1;
+        Ok(true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dispatch_upload(
         &mut self,
@@ -6158,7 +6280,9 @@ impl StagedExecutor {
             return Ok(None);
         }
         // The last look before the request. The next plan reads the row of now.
-        if self.is_planned_again(state_db, &intent, &plan, now, report)? {
+        if self.waits_for_its_repository(state_db, env, &intent, now, report)?
+            || self.is_planned_again(state_db, &intent, &plan, now, report)?
+        {
             app.release_work(permit);
             return Ok(None);
         }
@@ -6435,6 +6559,7 @@ impl StagedExecutor {
             return Ok(());
         }
         note_download_ended(intent, report);
+        self.repository_waits.work_ended(intent);
         self.the_older_version_is_settled(state_db, intent)?;
         report
             .ended
@@ -10272,7 +10397,7 @@ fn folder_delete_wait(queued_below: usize) -> PlanOutcome {
     };
     PlanOutcome::Defer {
         delay: Duration::from_secs(delay),
-        reason: "waiting for the entries under a deleted folder to leave",
+        reason: constants::engine::FOLDER_DELETE_WAIT_REASON,
     }
 }
 
@@ -11554,6 +11679,10 @@ fn put_back_for_its_folder(
 /// owed (the download then carries it), or at the longest wait after
 /// its first wait in this run. Then the download goes, and makes the
 /// folder again where it has to. `None` when it goes now.
+///
+/// git removes folders in a `.git`, such as one of objects, and gives none
+/// another name. So nothing waits for one of these: the removal of an old
+/// object in it waits for the commit that comes down.
 fn wait_for_the_folder_of_a_download(
     env: &mut ExecutionEnv<'_>,
     state_db: &DurableStateDb,
@@ -11561,6 +11690,12 @@ fn wait_for_the_folder_of_a_download(
     top: &Path,
     now: SystemTime,
 ) -> Option<PlanOutcome> {
+    if top
+        .parent()
+        .is_some_and(crate::repository_order::is_of_a_repository)
+    {
+        return None;
+    }
     let others = match state_db.sync_index_has_unhidden_rows_beside(top, &intent.path) {
         Ok(others) => others,
         Err(error) => {
@@ -17487,6 +17622,13 @@ fn apply_downloaded_payload_keep_both(
     let mut tries = 0;
     let landed = loop {
         tries += 1;
+        if tries == 1
+            && crate::repository_order::is_read_by_git(&plan.local_path)
+            && let Some((file, version)) = exchange_with_the_payload(env, plan, index.as_ref())?
+        {
+            set_aside.push(file);
+            break Ok(version);
+        }
         if let Some(file) = set_the_local_file_aside(plan, tries)? {
             set_aside.push(file);
         }
@@ -17544,6 +17686,51 @@ fn apply_downloaded_payload_keep_both(
         Err(_) if name_is_taken => Ok(DownloadApply::NameTaken { kept_both }),
         Err(error) => Err(format!("local apply of downloaded payload failed: {error}")),
     }
+}
+
+/// Puts the payload at the name of a file that git reads, and takes the old file
+/// aside in the same moment. git can come at any time: with no index there it
+/// begins a new one, and with no branch a first commit. `None` when nothing
+/// changed: no file is there, or the volume has no such exchange.
+///
+/// A daemon can end between the two steps. A version that synced is under the staging
+/// name then, and a cleanup takes it. One that is an edit has a name of its own before the
+/// exchange, so the next walk finds two versions and keeps both.
+fn exchange_with_the_payload(
+    env: &mut ExecutionEnv<'_>,
+    plan: &TransferPlan,
+    row: Option<&crate::state_db::SyncIndexEntry>,
+) -> Result<Option<(SetAside, Option<LocalVersion>)>, String> {
+    let found = fs::symlink_metadata(&plan.local_path).ok();
+    let Some(metadata) = found.filter(fs::Metadata::is_file) else {
+        return Ok(None);
+    };
+    let aside = crate::conflict::aside_path(&plan.local_path, &plan.op_id);
+    let rename = fs_ops::noclobber_rename_on_this_device;
+    let has_synced = row.is_some_and(|row| row.is_the_file(&metadata));
+    let is_undone = std::cell::Cell::new(true);
+    let exchange = |staging: &Path, name: &Path| {
+        if has_synced {
+            fs_ops::atomic_swap(staging, name)?;
+            return rename(staging, &aside)
+                .inspect_err(|_| is_undone.set(fs_ops::atomic_swap(staging, name).is_ok()));
+        }
+        rename(staging, &aside)?;
+        fs_ops::atomic_swap(&aside, name)
+            .inspect_err(|_| is_undone.set(rename(&aside, staging).is_ok()))
+    };
+    let version = match apply_downloaded_payload(env, plan, exchange) {
+        Ok(version) => version,
+        Err(_) if is_undone.get() => return Ok(None),
+        Err(error) => return Err(format!("cannot give a new version its name: {error}")),
+    };
+    let seen = FileAside::at(&aside, &plan.local_path, constants::trash::REASON_REPLACED);
+    let file = SetAside {
+        was: LocalVersion::of(&metadata),
+        seen: seen.ok().flatten(),
+        path: aside,
+    };
+    Ok(Some((file, version)))
 }
 
 /// Moves the file at the path of a download aside, for the `tries`-th
@@ -19739,6 +19926,85 @@ mod tests {
             std::fs::read(fixture.local_root.join("docs/new.bin")).expect("downloaded"),
             b"new"
         );
+    }
+
+    /// The project goes to the trash as one folder, and a branch of another device waits here for
+    /// an object that comes down, or for one that never does. The removal waits for none of them.
+    #[test]
+    fn a_project_in_the_trash_leaves_also_while_a_branch_waits_for_its_objects() {
+        use constants::engine::{REPOSITORY_BLOCKED_PREFIX, REPOSITORY_ORDER_WAIT_REASON};
+        for reason in [
+            REPOSITORY_ORDER_WAIT_REASON.to_string(),
+            format!("{REPOSITORY_BLOCKED_PREFIX}app/.git/objects/ab/new"),
+        ] {
+            let mut fixture = Fixture::new();
+            let app = fixture.local_root.join("app");
+            let [head, main] = [".git/HEAD", ".git/refs/heads/main"].map(|name| app.join(name));
+            for file in [&head, &main] {
+                seed_a_file_and_its_object(&mut fixture, file, b"before", 60);
+            }
+            let object = fixture.cloud_root.join("app/.git/refs/heads/main");
+            std::fs::write(object, b"of the other device").expect("cloud");
+            let branch = fixture.enqueue_and_lease(&main, PendingIntentKind::Download);
+            let later = fixture.now + Duration::from_secs(3_600);
+            (fixture.state_db)
+                .requeue_leased(branch.id, later, Some(&reason))
+                .expect("it waits");
+            std::fs::remove_dir_all(&app).expect("the trash");
+            (fixture.state_db)
+                .enqueue_intent(&app, PendingIntentKind::Delete, fixture.now)
+                .expect("enqueue");
+
+            plan_at(&mut fixture, &app, timestamp_ms(4_000));
+
+            for minute in 1..30 {
+                let at = timestamp_ms(minute * 60_000);
+                while let Some(leased) = fixture.state_db.lease_next_ready(at).expect("lease") {
+                    fixture.executor.try_start(&mut fixture.app, leased, at);
+                    fixture.run_to_quiescence_at(at, 8);
+                }
+            }
+            let there = |name: &str| fixture.cloud_root.join("app/.git").join(name);
+            assert!(!there("HEAD").exists(), "{reason}: the project went");
+            let branch = std::fs::read(there("refs/heads/main")).expect("the branch stays");
+            assert_eq!(branch, b"of the other device", "{reason}");
+        }
+    }
+
+    /// The user can give a project another name, and git gives none to a folder in a `.git`.
+    #[test]
+    fn a_download_makes_a_folder_again_that_git_removed() {
+        for (objects, left, waits) in [
+            ("app/.git/objects/ab", "app/.git/objects/ab", false),
+            (
+                "app/.git/modules/lib/objects/ab",
+                "app/.git/modules/lib",
+                false,
+            ),
+            ("app/.git/objects/ab", "app/.git", true),
+            ("app/.git/objects/ab", "app", true),
+        ] {
+            let mut fixture = Fixture::new();
+            for (root, name) in [
+                (&fixture.cloud_root, "new"),
+                (&fixture.cloud_root, "old"),
+                (&fixture.local_root, "old"),
+            ] {
+                let object = root.join(objects).join(name);
+                std::fs::create_dir_all(object.parent().expect("a folder")).expect("folder");
+                std::fs::write(object, name).expect("an object");
+            }
+            let [new, old] = ["new", "old"].map(|name| fixture.local_root.join(objects).join(name));
+            seed_synced_index(&mut fixture, &old, b"old");
+            std::fs::remove_dir_all(fixture.local_root.join(left)).expect("it goes");
+            let down = PendingIntentKind::Download;
+            (fixture.state_db)
+                .enqueue_intent(&new, down, timestamp_ms(0))
+                .expect("enqueue");
+            let left_in_the_queue = plan_at(&mut fixture, &new, timestamp_ms(4_000));
+            assert_eq!(left_in_the_queue.is_some(), waits, "{left}");
+            assert_eq!(new.is_file(), !waits, "{left}");
+        }
     }
 
     #[test]
@@ -43587,6 +43853,59 @@ mod tests {
                 queued_kinds(&fixture).contains(&(PendingIntentKind::Upload, copies[0].clone())),
                 "{case}: the copy goes up"
             );
+        }
+    }
+
+    /// git can read its files at each moment, also at the one of the landing. With no
+    /// index it begins a new one, and the staged work of the user is gone.
+    #[test]
+    fn a_file_that_git_reads_is_there_at_each_moment_of_a_landing() {
+        for name in ["index", "HEAD", "refs/heads/main", "packed-refs"] {
+            for edited_here in [false, true] {
+                let case = format!("{name}, edited: {edited_here}");
+                let mut fixture = Fixture::new();
+                let git_folder = fixture.local_root.join("app/.git");
+                let local = git_folder.join(name);
+                seed_a_file_and_its_object(&mut fixture, &local, b"synced", 60);
+                let object = fixture.cloud_root.join("app/.git").join(name);
+                std::fs::write(object, b"from the cloud").expect("cloud");
+                if edited_here {
+                    save(&local, b"of this device");
+                }
+                // Where the system has no such exchange, the name is empty for a moment.
+                let [one, two] = ["one", "two"].map(|name| fixture.cloud_root.join(name));
+                for path in [&one, &two] {
+                    std::fs::write(path, "x").expect("write");
+                }
+                let can_exchange = fs_ops::atomic_swap(&one, &two).is_ok();
+                for path in [&one, &two] {
+                    std::fs::remove_file(path).expect("remove");
+                }
+                let looks = std::rc::Rc::new(std::cell::Cell::new(0));
+                for moment in [&hooks::BEFORE_THE_LANDING, &hooks::AFTER_THE_LANDING] {
+                    let (local, looks, case) = (local.clone(), looks.clone(), case.clone());
+                    hooks::set(moment, move || {
+                        assert!(
+                            local.is_file() || !can_exchange,
+                            "{case}: git finds no file"
+                        );
+                        looks.set(looks.get() + 1);
+                    });
+                }
+
+                let intent = fixture.enqueue_and_lease(&local, PendingIntentKind::Download);
+                start(&mut fixture, intent);
+                let report = fixture.run_to_quiescence(12);
+
+                assert_eq!((report.completed, report.failed), (1, 0), "{case}");
+                assert!(looks.get() >= 2, "{case}");
+                let landed = std::fs::read(&local).expect("landed");
+                assert_eq!(landed, b"from the cloud", "{case}");
+                let folder = local.parent().expect("a folder");
+                assert!(nothing_waits_aside(folder), "{case}");
+                let kept = bodies_in(folder).contains(&"of this device".to_string());
+                assert_eq!(kept, edited_here, "{case}");
+            }
         }
     }
 

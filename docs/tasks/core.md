@@ -3311,6 +3311,13 @@ is not counted as open work (`README.md`).
       is itself reached over TLS. Today a request goes directly when its
       proxy is of such a kind, and a proxy that asks for such a sign-in
       refuses it (`docs/product/configuration.md`, Network).
+- [ ] P-365 Let a scan of one folder go on next to a long scan of everything.
+      The queue runs one scan at a time. A commit of more than 200 objects is a
+      burst, which a scan of its folder finds. During the scan of each day in a
+      large folder on a cloud API these objects, and their branch with them, sync
+      only after it. The scan that runs could take such a folder in at the front
+      of its list (`docs/architecture/data-flow.md` §The order in a git
+      repository). 2026-12-29.
 - [ ] CT-3 Audit the current `core/*` test corpus for trivial-test
       smell per `AGENTS.md §9.3` (defaults that mirror constants,
       Debug/Display string equality, serde round-trips of trivial

@@ -1194,6 +1194,9 @@ pub(crate) struct ProviderJobPool {
     /// are under way, and the ones that ended and that no harvest took yet.
     #[cfg(test)]
     slow_hashes: Option<(Vec<CompletedJob>, Vec<CompletedJob>)>,
+    /// Where a test wants transfers that last longer than a tick: the ones under way.
+    #[cfg(test)]
+    slow_transfers: Option<Vec<CompletedJob>>,
 }
 
 impl ProviderJobPool {
@@ -1259,6 +1262,8 @@ impl ProviderJobPool {
             changes_sent: 0,
             #[cfg(test)]
             slow_hashes: None,
+            #[cfg(test)]
+            slow_transfers: None,
         }
     }
 
@@ -1289,6 +1294,8 @@ impl ProviderJobPool {
             changes_sent: 0,
             #[cfg(test)]
             slow_hashes: None,
+            #[cfg(test)]
+            slow_transfers: None,
         }
     }
 
@@ -1338,6 +1345,18 @@ impl ProviderJobPool {
     pub fn finish_the_hashes(&mut self) {
         let (under_way, finished) = self.slow_hashes.get_or_insert_default();
         finished.append(under_way);
+    }
+
+    /// Whether each transfer lasts from now on. With `false` the ones under way end at the
+    /// next harvest. What a transfer reads is what it found at its begin.
+    #[cfg(test)]
+    pub fn transfers_last(&mut self, they_do: bool) {
+        let under_way = self.slow_transfers.take().unwrap_or_default();
+        if they_do {
+            self.slow_transfers = Some(under_way);
+        } else if let PoolMode::Inline { pending } = &mut self.mode {
+            pending.extend(under_way);
+        }
     }
 
     /// Jobs dispatched and not yet harvested.
@@ -1507,6 +1526,21 @@ impl ProviderJobPool {
                     .partition(|job| matches!(job.outcome, ProviderJobOutcome::Hashed(_)));
                 under_way.extend(hashes);
                 others.append(finished);
+                others
+            }
+        };
+        #[cfg(test)]
+        let drained = match &mut self.slow_transfers {
+            None => drained,
+            Some(under_way) => {
+                let (transfers, others): (Vec<_>, Vec<_>) = drained.into_iter().partition(|job| {
+                    matches!(
+                        job.outcome,
+                        ProviderJobOutcome::TransferCompleted { .. }
+                            | ProviderJobOutcome::TransferFailed { .. }
+                    )
+                });
+                under_way.extend(transfers);
                 others
             }
         };
