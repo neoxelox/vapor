@@ -1423,9 +1423,12 @@ enum PreferLocal {
     /// index cannot vouch for, by its path here, as the look read it.
     /// With a folder here, the rows at the name and under it go first:
     /// they are of a folder that the cloud no longer has.
+    /// `objects` has every file that goes, also one that the index
+    /// vouches for: its path here and its id in the cloud.
     Removes {
         forget_the_folder: bool,
         rows: Vec<(PathBuf, vapor_providers::RemoteEntry)>,
+        objects: Vec<(PathBuf, String)>,
     },
     /// The cloud side is not what the question showed: nothing moves,
     /// and a new question asks again. The answer is recorded as applied.
@@ -12605,7 +12608,8 @@ impl DaemonRuntime {
                             PreferLocal::Removes {
                                 forget_the_folder,
                                 rows,
-                            } => removes = Some((forget_the_folder, rows)),
+                                objects,
+                            } => removes = Some((forget_the_folder, rows, objects)),
                             PreferLocal::AskedAgain(summary) => return Ok(Some(summary)),
                         }
                     }
@@ -12733,7 +12737,7 @@ impl DaemonRuntime {
                 // and a local folder through the subtree reconcile that
                 // the completed Delete queues. The rows, the Delete, and
                 // the record that the answer acted go in one write.
-                let (forget_the_folder, rows) = removes
+                let (forget_the_folder, rows, objects) = removes
                     .take()
                     .ok_or_else(|| "internal error: no look before the removal".to_string())?;
                 let local_root = self.sync_scope.local_root.clone();
@@ -12741,6 +12745,24 @@ impl DaemonRuntime {
                     .in_one_write(|db| {
                         if forget_the_folder {
                             db.remove_sync_index_tree(&path)?;
+                        }
+                        // Another device can have moved a file to the name, and
+                        // this device still has it at the old place, which the
+                        // question did not name. That one goes up again, so the
+                        // removal takes nothing there. An edit of it waited for
+                        // its name in the cloud, and has none to wait for now.
+                        for (here, id) in &objects {
+                            if let Some((file, false)) = db.path_of_remote_id(id)?
+                                && !file.starts_with(&path)
+                            {
+                                crate::executor::send_again_what_lost_its_object(
+                                    db,
+                                    Some(id),
+                                    here,
+                                    now,
+                                )?;
+                                db.wake_what_waits_for_a_name_under(&file, now)?;
+                            }
                         }
                         for (here, entry) in &rows {
                             db.set_sync_index_from_a_look(
@@ -12925,6 +12947,7 @@ impl DaemonRuntime {
             .entry
             .as_ref()
             .ok_or_else(|| format!("{} has no cloud side", path.display()))?;
+        let mut objects = Vec::new();
         let (now_unvouched, rows) = if local_is_dir {
             // The cloud file at the name: its row comes from the look,
             // whether or not the index vouched for it.
@@ -12932,6 +12955,7 @@ impl DaemonRuntime {
             let unvouched = crate::type_mismatch::cloud_file_at_the_name(row.as_ref(), path, entry)
                 .into_iter()
                 .collect::<Vec<_>>();
+            objects.extend(entry.id.clone().map(|id| (path.to_path_buf(), id)));
             (unvouched, vec![(path.to_path_buf(), entry.clone())])
         } else {
             let subtree = match &cloud.subtree {
@@ -12959,6 +12983,7 @@ impl DaemonRuntime {
                 .filter(|listed| listed.kind == vapor_providers::RemoteEntryKind::File)
                 .filter_map(|listed| {
                     let here = crate::executor::path_here_under(path, &entry.path, &listed.path)?;
+                    objects.extend(listed.id.clone().map(|id| (here.clone(), id)));
                     named
                         .contains(here.as_path())
                         .then(|| (here, listed.clone()))
@@ -12976,6 +13001,7 @@ impl DaemonRuntime {
             return Ok(PreferLocal::Removes {
                 forget_the_folder: local_is_dir,
                 rows,
+                objects,
             });
         };
         let asking = crate::type_mismatch::Asking::about_a_clash(path, local_is_dir, &files);

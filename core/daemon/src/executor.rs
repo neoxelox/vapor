@@ -15335,7 +15335,7 @@ fn has_an_own_tag_that_no_row_knows(
 /// path, the object was there by then, and the file at that path has none any
 /// more. Its row would read as a removal in the cloud, so the row goes, and the
 /// file goes up again.
-fn send_again_what_lost_its_object(
+pub(crate) fn send_again_what_lost_its_object(
     state_db: &mut DurableStateDb,
     id: Option<&str>,
     moved_to: &Path,
@@ -15351,7 +15351,7 @@ fn send_again_what_lost_its_object(
         return Ok(());
     }
     crate::logging::info(
-        "A move took the cloud object of another file; that file goes up again",
+        "The cloud object of a file went to another place; the file goes up again",
         &[
             ("path", lost.display().to_string()),
             ("moved_to", moved_to.display().to_string()),

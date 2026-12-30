@@ -2321,10 +2321,11 @@ impl DurableStateDb {
         now: SystemTime,
     ) -> Result<usize, StateDbError> {
         let (lower, upper) = rows_under_bounds(path)?;
+        // The `+` keeps SQLite off the index by state, which has every row that waits.
         Ok(self.connection.execute(
             "UPDATE queue_intents SET available_at_ms = ?1
              WHERE (path_text = ?2 OR (path_text >= ?3 AND path_text < ?4))
-               AND state = ?5 AND available_at_ms > ?1 AND last_error = ?6",
+               AND +state = ?5 AND available_at_ms > ?1 AND last_error = ?6",
             params![
                 system_time_to_millis(now)?,
                 path_to_text(path)?,

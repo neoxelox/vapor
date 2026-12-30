@@ -508,6 +508,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(folder_removed_during_a_download(ctx)),
         },
+        Scenario {
+            id: "S374",
+            name: "drive-answer-keeps-the-file-that-took-a-folders-name",
+            proves: "with Google Drive, somebody puts a synced folder in the trash and gives a synced file its name, while this device has a new file in the folder: the file stays here under its old name, one type-mismatch question asks about the new one, and keep this device's removes the file at that name and sends the folder; the file is on both sides under its old name after it, also after a scan of everything",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(answer_keeps_the_file_that_took_a_folders_name(ctx)),
+        },
     ]
 }
 
@@ -1444,6 +1452,71 @@ fn folder_removed_during_a_download(ctx: &mut Ctx) -> Result<(), Failure> {
     ensure!(
         !film.exists() && file_holds(&stays, &document("stays")),
         "the large file is back, or a file outside of the folder is gone"
+    );
+    Ok(())
+}
+
+fn answer_keeps_the_file_that_took_a_folders_name(ctx: &mut Ctx) -> Result<(), Failure> {
+    use crate::scenarios::modes::open_decisions;
+
+    ctx.allow_warning("type mismatch");
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let cli = ctx.cli_for(&home);
+    let [notes, old, new] =
+        ["notes.txt", "plans/old.txt", "plans/new.txt"].map(|name| home.local.join(name));
+    let [my_notes, new_plan] = ["my notes", "a new plan"].map(document);
+    cloud.write("notes.txt", &my_notes)?;
+    cloud.write("plans/old.txt", &document("an old plan"))?;
+    ctx.wait_until(FROM_THE_CLOUD, "both files on this device", || {
+        file_holds(&notes, &my_notes) && old.is_file()
+    })?;
+    ctx.settle(FROM_THE_CLOUD)?;
+    let id_of = |name: &str| {
+        (cloud.id_of(name)?).ok_or_else(|| Failure::new(format!("the cloud has no id of {name}")))
+    };
+    let (file, folder) = (id_of("notes.txt")?, id_of("plans")?);
+
+    // Vapor is paused, so the changes of both sides are there before it syncs either.
+    cli.pause()?;
+    let drive = ctx.drive()?;
+    drive.trash(&folder)?;
+    drive.give_name(&file, "plans")?;
+    write_file(&new, &new_plan)?;
+    cli.resume()?;
+    ctx.wait_until(FROM_THE_CLOUD, "the question about the name", || {
+        open_decisions(&cli).is_ok_and(|open| open.len() == 1 && open[0]["kind"] == "type-mismatch")
+    })?;
+    ctx.settle(FROM_THE_CLOUD)?;
+    ensure!(
+        file_holds(&notes, &my_notes),
+        "the file left its old name before the answer"
+    );
+
+    let question = open_decisions(&cli)?[0]["id"].to_string();
+    cli.ok(&[
+        "decisions",
+        "resolve",
+        &question,
+        "--choose",
+        "prefer-local",
+    ])?;
+    let is_right = || -> Result<bool, Failure> {
+        Ok(
+            cloud.read("plans/new.txt")?.as_deref() == Some(new_plan.as_slice())
+                && cloud.read("notes.txt")?.as_deref() == Some(my_notes.as_slice()),
+        )
+    };
+    wait_for_the_cloud(
+        TO_THE_CLOUD,
+        "the folder and the file in the cloud",
+        is_right,
+    )?;
+    ctx.settle(TO_THE_CLOUD)?;
+    cli.reconcile()?;
+    ctx.settle(TO_THE_CLOUD)?;
+    ensure!(
+        file_holds(&notes, &my_notes) && file_holds(&new, &new_plan) && is_right()?,
+        "after a scan of everything one of the two files is gone"
     );
     Ok(())
 }
