@@ -92,6 +92,7 @@ fn hash_small_file(path: &Path, algorithm: HashAlgorithm) -> Option<LocalFileHas
         return None;
     }
     note_content_read();
+    vapor_platform::fs_ops::wait_for_the_next_change_time(&fs::File::open(path).ok()?);
     let content_hash = vapor_providers::filesystem::hash_hex_of_file_with(path, algorithm).ok()?;
     (file_state(path)? == (size_bytes, version.modified_at)).then_some(LocalFileHash {
         size_bytes,
@@ -364,6 +365,32 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use vapor_providers::filesystem::hash_hex_of_bytes;
+
+    /// A program saves the file again in the step of the clock in which the reader noted
+    /// its times. No time tells the two versions apart, so the read has to come after.
+    #[test]
+    fn a_hash_is_the_one_of_the_last_save_in_a_step_of_the_change_time() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let path = temp.path().join("a.txt");
+        for is_small in [false, true] {
+            fs::write(&path, b"the first").expect("a save");
+            let date = fs::metadata(&path).and_then(|file| file.modified());
+            let (date, again) = (date.expect("its date"), path.clone());
+            vapor_platform::fs_ops::step_of_the_change_time::at_the_next_wait(move || {
+                fs::write(&again, b"the other").expect("the next save");
+                let file = fs::File::options().write(true).open(&again);
+                (file.and_then(|file| file.set_modified(date))).expect("the same date");
+            });
+            let sha256 = HashAlgorithm::Sha256;
+            let hash = match is_small {
+                true => hash_small_file(&path, sha256).map(|hash| hash.content_hash),
+                false => crate::executor::StreamingFileHash::open(&path, sha256)
+                    .and_then(|mut hash| hash.step(u64::MAX))
+                    .expect("the read"),
+            };
+            assert_eq!(hash, Some(hash_hex_of_bytes(b"the other")), "{is_small}");
+        }
+    }
 
     fn index_row(
         path: &Path,

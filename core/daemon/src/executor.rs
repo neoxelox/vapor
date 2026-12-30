@@ -17972,6 +17972,7 @@ fn max_in_flight_items(workgate: WorkgateSnapshot, small_lanes: bool) -> usize {
 /// file checks the throttle between two steps.
 pub(crate) struct StreamingFileHash {
     file: fs::File,
+    began: bool,
     hasher: HashState,
     /// Reused across steps; hashing a large file takes many and must
     /// not allocate 64 KiB on each.
@@ -18011,6 +18012,7 @@ impl StreamingFileHash {
     ) -> std::io::Result<Self> {
         Ok(Self {
             file: fs::File::open(path)?,
+            began: false,
             hasher: match algorithm {
                 vapor_providers::HashAlgorithm::Sha256 => HashState::Sha256(Sha256::new()),
                 vapor_providers::HashAlgorithm::Md5 => HashState::Md5(md5::Md5::new()),
@@ -18019,9 +18021,14 @@ impl StreamingFileHash {
         })
     }
 
-    /// Returns `Some(hex)` once the file is fully hashed.
+    /// Returns `Some(hex)` once the file is fully hashed. A caller that puts the times of
+    /// the file next to the hash noted them before, and a save that begins after the
+    /// first read has to show in them.
     pub(crate) fn step(&mut self, max_bytes: u64) -> std::io::Result<Option<String>> {
         crate::local_hash::note_content_read();
+        if !std::mem::replace(&mut self.began, true) {
+            fs_ops::wait_for_the_next_change_time(&self.file);
+        }
         let mut remaining = max_bytes;
         while remaining > 0 {
             let chunk = self.buffer.len().min(remaining as usize);
