@@ -2270,6 +2270,43 @@ Vapor's trash off, such a file is gone at once.
 
 ### A change comes late, waits, or goes file by file
 
+- [ ] P-394 (fault) Send a new `HEAD` of git before the list of branches that lost its old
+      one. After `git gc` a branch can be only a line in `packed-refs`. The user goes to
+      another branch and deletes that one. The new list goes up first, and `HEAD` in the
+      cloud names a branch that is gone until the new `HEAD` is there. In a cloud folder on a
+      disk that took 0.01 to 0.03 seconds in 15 of 15 cases (watched each 10 ms, S373). It
+      takes longer when the daemon ends in between, when the network goes, or with Google
+      Drive, where it is one small upload (not measured). git says then that the copy has no
+      commit. No object and no commit is lost.
+      One fixed order is not enough, because the right one depends on where the branch of the
+      new `HEAD` is:
+      1. It has a file of its own, or the list in the cloud has it already: `HEAD` goes first.
+      2. It is only in the new list (a new branch, a commit, and `git pack-refs` before
+         Vapor sent it): the list goes first.
+      3. A new branch needs the place of the old one (`git branch -m a a/x`): the list, then
+         the removal of `a`, then `a/x`, then `HEAD`. Any other order is a ring.
+      4. The first `HEAD` of all, also of a new submodule, goes last.
+
+      Two forms of a repair were built (#478; the second one is commit bb025cf95), each with
+      `a_head_comes_first` for the list too:
+      1. The list waited for each new `HEAD`, and only the removal of case 3 waited for
+         nothing. With one thing at a time, the removal of a tag asked first and put that
+         removal off again and again. The repository never synced again.
+      2. The list waited only while no removal of a ref was queued, and only for a `HEAD` that
+         synced before. That had a ring too: the first `HEAD` of a new submodule waits for
+         the list and puts off each other `HEAD` of the `.git` with it, and the list waits
+         for one of those. The removal of a branch file that never synced switched the rule
+         off for 30 seconds. A `HEAD` that an open rebase in a submodule or in a linked
+         worktree holds back held the list of the project for days. A second device that
+         was off during `git switch -c`, a commit, and `git gc` got the new `HEAD` before
+         the list that has its branch.
+
+      What the next form needs: it reads both lists or knows the branches of the one in the
+      cloud, so that case 1 and case 2 are told apart by what is there. Its tests are a
+      model of all parts with one thing at a time, `git branch -m a a/x` with a tag that
+      goes, a new submodule next to a `HEAD` that synced, and an open rebase. Done when a
+      scenario packs the branches, goes to another one, and deletes the old one, and the
+      copy is a whole repository at each moment. 2026-12-30.
 - [ ] P-112 (fault) Keep a clash of two folders of one name when a tick is
       not saved. The daemon holds the clash in memory. When it ends, a
       walk of the other folder goes into the queue in the same tick. If

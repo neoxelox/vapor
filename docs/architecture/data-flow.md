@@ -60,10 +60,11 @@ here.
 - The wait is stored as the reason of each row
   (`REPOSITORY_ORDER_WAIT_REASON`) and costs no attempt. One answer puts off all
   that waits for the same, and it ends in the tick in which the last of what it
-  waited for lands. A look each 30 seconds is the fallback, and each 5 seconds
-  while something is not in the queue yet. The removal of an object has only that
-  look: a repository in use rests for a moment again and again, and there can be
-  tens of thousands of these rows.
+  waited for lands. While a branch, an index, or `HEAD` waits for something that has
+  no row, such as a scan or a report that is not in the queue yet, a look comes each
+  second. A look each 30 seconds is the fallback. The removal of an object has only
+  that one, and one each 5 seconds while something has no row: a repository in use
+  rests for a moment again and again, and there can be tens of thousands of these rows.
 - A look costs the same in a small repository and in one with 30,000 rows: it is a
   few steps in an index of the queue, and passes a folder in which nothing counts
   in one of them. A long list of waiting rows is put off, and made due again, in

@@ -495,8 +495,9 @@ struct Wait {
     holds_since: SystemTime,
     /// Where to go on with the rows that wait for the same, when they are many.
     rest: Rest,
-    /// A transfer there ended, so the wait can be over.
-    look: bool,
+    /// From when on the wait can be over: a transfer there ended, or what it waits for has
+    /// no row, and nothing tells of its end.
+    look_from: Option<SystemTime>,
     is_over: bool,
 }
 
@@ -667,13 +668,13 @@ impl Waits {
             None => engine::REPOSITORY_ORDER_WAIT_REASON.to_string(),
         };
         let mut wait = Wait {
+            look_from: look_soon(&found, now).filter(|_| who != Who::OldObject),
             for_part: found.part,
             file: found.file,
             until: found.until,
             reason,
             holds_since,
             rest: Some((0, key.0.clone())),
-            look: false,
             is_over: false,
         };
         wait.put_off_the_next(state_db, &key, &is_apart)?;
@@ -696,7 +697,7 @@ impl Waits {
             for who in [Who::Name, Who::OldRef] {
                 let key = (git_folder.clone(), work.comes_down, who);
                 if let Some(wait) = self.by_repository.get_mut(&key) {
-                    wait.look = true;
+                    wait.look_from = Some(SystemTime::UNIX_EPOCH);
                 }
             }
         }
@@ -715,7 +716,9 @@ impl Waits {
         now: SystemTime,
     ) -> Result<(), StateDbError> {
         for (key, wait) in &mut self.by_repository {
-            if !std::mem::take(&mut wait.look) {
+            // The clock can go back.
+            let is_early = |from: SystemTime| now < from && from <= now + LOOK_SOON;
+            if wait.look_from.is_none_or(is_early) {
                 continue;
             }
             let (git_folder, comes_down, who) = key;
@@ -731,9 +734,12 @@ impl Waits {
                 written_at: None,
                 now,
             };
-            if look.finds(state_db, not_queued)?.is_none() {
-                wait.is_over = true;
-                self.over.insert(key.clone(), Some((0, key.0.clone())));
+            match look.finds(state_db, not_queued)? {
+                Some(found) => wait.look_from = look_soon(&found, now),
+                None => {
+                    wait.is_over = true;
+                    self.over.insert(key.clone(), Some((0, key.0.clone())));
+                }
             }
         }
         self.by_repository.retain(|_, wait| !wait.is_over);
@@ -807,9 +813,17 @@ impl Wait {
 
 const SETTLES: Duration = Duration::from_millis(engine::REPOSITORY_SETTLES_MILLIS);
 const LOOK_AGAIN: Duration = Duration::from_secs(engine::REPOSITORY_LOOK_AGAIN_SECONDS);
+const LOOK_SOON: Duration = Duration::from_secs(engine::REPOSITORY_LOOK_SOON_SECONDS);
 const NOT_QUEUED: Duration = Duration::from_secs(engine::REPOSITORY_NOT_QUEUED_SECONDS);
 const LONGEST: Duration = Duration::from_secs(engine::REPOSITORY_LONGEST_WAIT_SECONDS);
 const RECENT: Duration = Duration::from_secs(engine::REPOSITORY_RECENT_SECONDS);
+
+/// When a wait for what a look found is worth another look. No transfer tells of the end of a
+/// scan, or of a report with no row yet. A first sync can have hundreds of repositories that
+/// wait for one scan, so none looks in each step.
+fn look_soon(found: &Found, now: SystemTime) -> Option<SystemTime> {
+    found.file.is_none().then_some(now + LOOK_SOON)
+}
 
 /// Whether the removal `intent` of a branch waits for a new `HEAD`: after a `git branch -m` the
 /// old `HEAD` names the old branch, and without it git says that the branch has no commit. A
@@ -1468,6 +1482,10 @@ mod tests {
         }
 
         fn end_waits(&mut self) {
+            self.end_waits_next_to(&ChangesNotQueued::default());
+        }
+
+        fn end_waits_next_to(&mut self, not_queued: &ChangesNotQueued<'_>) {
             let apart = self
                 .apart
                 .iter()
@@ -1476,7 +1494,7 @@ mod tests {
             (self.waits)
                 .end(
                     &mut self.state_db,
-                    &ChangesNotQueued::default(),
+                    not_queued,
                     &|path| {
                         apart
                             .iter()
@@ -1826,6 +1844,54 @@ mod tests {
             let held = queue.hold_next_to(&not_queued, &branch.expect("the branch"));
             assert_eq!(held.is_some(), finds_unknown_changes);
         }
+    }
+
+    /// The last object is up while a scan is still on its way to the repository. No transfer
+    /// tells of the end of that scan, and the branch goes in the next second all the same.
+    #[test]
+    fn a_branch_goes_as_soon_as_a_scan_passed_its_repository() {
+        let mut queue = Queue::new();
+        let root = queue.folder.path().to_path_buf();
+        queue.add(
+            PendingIntentKind::Upload,
+            &["objects/ab/1", "refs/heads/one"],
+        );
+        queue.later(3);
+        let object = queue.start();
+        assert_eq!(queue.names(&object), ["objects/ab/1"]);
+        queue.add_a_scan_that_waits(&root);
+        queue.end(&object[0]);
+        let mut walk = crate::reconcile_walk::ReconcileWalker::new(&root, &root, None);
+        let mut due_in_the_next_second = |walk: &crate::reconcile_walk::ReconcileWalker| {
+            queue.later(engine::REPOSITORY_LOOK_SOON_SECONDS);
+            queue.end_waits_next_to(&ChangesNotQueued {
+                walk: Some(walk),
+                ..Default::default()
+            });
+            queue.state_db.lease_next_ready(queue.now).expect("lease")
+        };
+        assert_eq!(due_in_the_next_second(&walk), None, "it can find an object");
+        walk = walk.with_nothing_left();
+        let branch = due_in_the_next_second(&walk).expect("the branch is due");
+        assert!(branch.path.ends_with("refs/heads/one"));
+    }
+
+    /// `git gc` can leave tens of thousands of old objects. The end of a scan makes none of them
+    /// due, because the next one that asks would put them all off again.
+    #[test]
+    fn the_end_of_a_scan_wakes_no_removal_of_an_object() {
+        let mut queue = Queue::new();
+        let root = queue.folder.path().to_path_buf();
+        queue.add(PendingIntentKind::Delete, &["objects/ab/1", "objects/ab/2"]);
+        queue.add_a_scan_that_waits(&root);
+        assert_eq!(queue.start(), []);
+        queue.later(engine::REPOSITORY_LOOK_SOON_SECONDS);
+        queue.end_waits_next_to(&ChangesNotQueued {
+            root_with_no_unknown_change: Some(&root),
+            ..Default::default()
+        });
+        let due = queue.state_db.lease_next_ready(queue.now).expect("lease");
+        assert_eq!(due, None);
     }
 
     /// Storms without an end: behind each scan another one waits. A branch waits for the
