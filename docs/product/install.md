@@ -82,7 +82,12 @@ with `vapor profiles disable <id>`. It stays off after the update, the app
 shows it as paused, and Resume starts it. From now on a pause lasts until
 you resume.
 
-Without a pause you need no preparation. The update can be in the middle
+**Is one git project on two devices with Vapor? Copy it on the second one
+before you update either of them.** The update can take stashes and
+commits of the second device out of its `.git`. The steps are
+[below](#one-git-project-on-two-devices).
+
+Without these two you need no preparation. The update can be in the middle
 of a sync. Your files, your settings, the trash, the open questions, and
 what waited to sync stay. No file that was in sync is sent again.
 
@@ -122,14 +127,10 @@ Vapor writes nothing into a `.git` while git works there. A repository
 with an old copy in the cloud can wait 2 to 3 minutes before it goes up,
 so let Vapor run for some minutes after the update.
 
-- The branches, the history, the staged files, and the stash on this
-  device stay as they are, also when the cloud has an older copy of the
-  repository.
-- With Vapor on two devices, install the new version on both before you
-  work in one repository on both. Also after that, let one device sync
-  before you go on on the other one. When both changed the repository
-  before they synced, the `.git` can get a conflict copy, and git does not
-  understand that ([what syncs](what-syncs.md)).
+- With Vapor on one device, the branches, the history, the staged files,
+  and the stash stay as they are, also when the cloud has an older copy of
+  the repository. For two devices, see
+  [below](#one-git-project-on-two-devices).
 - A commit that only a branch, a tag, or the stash of an old copy names
   gets a name of its own, such as `cloud/main` or `cloud/stash-0`.
   `git branch -r` shows these names. One of them can be of a commit that
@@ -163,6 +164,94 @@ so let Vapor run for some minutes after the update.
   number in that file, and with another name for each copy, such as
   `rescued-2`. Move the file out of `.git` only when git made the branch.
   When git refuses, leave the file where it is.
+
+#### One git project on two devices
+
+`1.0.0-alpha.2` used the ignore rules for a `.git` too, and what they hid
+stayed on each device: what the `.gitignore` of the project names, such as
+`logs/` or `*`, and in every project a branch or a tag with a folder such
+as `build/`, `deps/`, `dist/`, `out/`, `target/`, or `vendor/` in its name.
+After the update these parts sync. The version of the device that you
+update first keeps the name, and the other one becomes a conflict copy.
+The second device can then lack its own stashes, and a branch can be at
+the commit of the first device. A later `git gc` can remove what has no
+name any more. A copy of the project keeps it all:
+
+1. On the second device, run `vapor status` until it says "0 queued" and
+   shows no line "Scan:". Then copy each such project to a new folder that
+   does not sync: `cp -R ~/Vapor/app ~/app-before-update`. When the `.git`
+   in it is a file and no folder, as in a linked worktree or a submodule,
+   copy the project that it belongs to.
+2. Update the first device, wait in the same way, and then five minutes
+   more. After that, do the same on the second device. Make no commit and
+   no stash in the project on either device before the last step.
+3. On the second device, give each stash in the copy a branch:
+
+   ```sh
+   cd ~/app-before-update && i=0 && for id in $(git stash list --format=%H); do git branch "saved-stash-$i" "$id"; i=$((i+1)); done
+   ```
+
+4. Bring the branches of the copy into the project, and list what no
+   branch and no tag there has:
+
+   ```sh
+   cd ~/Vapor/app
+   git fetch ~/app-before-update 'refs/heads/*:refs/remotes/before-update/*'
+   git log --oneline --decorate --first-parent --remotes=before-update --not --exclude='from-the-copy-*' --branches --tags
+   ```
+
+5. Take back what you miss. `git stash apply before-update/saved-stash-0`
+   gives back a stash, with 0 for the newest one, and
+   `git branch topic-back before-update/topic` a branch.
+
+Do not run `git stash pop` or `git stash drop` in the project when a stash
+is missing: git can drop a stash of the other device then. A stash that
+has a branch needs no place in the list.
+
+Vapor asks a question for each conflict copy. Leave the ones about files
+in a `.git` open: an answer removes the other version on both devices.
+
+With a rule such as `*`, the second device can be on the branch of the
+first one, with nothing staged, and `git status` can show the files of
+your own commit as untracked. Look at it before you commit.
+`before-update/main` has your commit.
+
+Keep the copy for some weeks. It also has your tags and your reflog, with
+the commits that are on no branch. In a submodule with work of its own, do
+steps 3 to 5 too. With a third device, copy the project there too before
+the first update, and take another name than `before-update` for it.
+
+**When git says "bad object",** a conflict copy is in `.git/refs`. This
+gives the commit of each one a branch, and removes the file only when git
+made the branch:
+
+```sh
+cd ~/Vapor/app
+find "$(git rev-parse --git-common-dir)/refs" -name '*~conflict-*' | while read -r file; do id=$(cat "$file"); git branch "from-the-copy-$id" "$id" && rm "$file"; done
+```
+
+When git says that a branch exists already, the commit has its name. Move
+each file that is left out of `.git`, and keep it. Then do step 4 again.
+
+**When you have no copy of the project,** the stashes are still in its
+`.git` until a `git gc`, which git also starts by itself. So do this soon.
+It gives each stash a branch, and lists them:
+
+```sh
+cd ~/Vapor/app
+for id in $(cut -d' ' -f2 "$(git rev-parse --git-common-dir)"/logs/refs/stash* | sort -u); do git branch "saved-stash-$id" "$id"; done
+git log --oneline --decorate --no-walk --branches='saved-stash-*'
+```
+
+`git stash apply saved-stash-…`, with the name from the list, gives the
+work back. For a branch, look for `.git/packed-refs~conflict-…` first,
+which a rule such as `*` can leave. Each line in it is a commit and a name,
+and `git branch topic-back <commit>` keeps one. Then run the commands for
+"bad object".
+
+Also after the update, let one device sync before you go on on the other
+one. When both changed the repository before they synced, the `.git` gets
+such a copy too ([what syncs](what-syncs.md)).
 
 ## Go back to an earlier version
 
