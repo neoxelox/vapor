@@ -1,11 +1,12 @@
 //! Copies of files of the trash, for a person who opens one. The file in the
 //! trash is what a restore brings back, so no other program gets that file.
 //!
-//! A copy can only be read ([`vapor_platform::read_only_copy`]). Nothing in
-//! Vapor reads one again, so each copy can go at any moment. It goes when its
-//! item leaves the trash, with the oldest of them after a day, and at each
-//! start and end of the daemon: a copy never outlives a file that a person
-//! deleted for good.
+//! A copy can only be read ([`vapor_platform::read_only_copy`]), and nothing in
+//! Vapor needs one again. It goes when its item leaves the trash, after a day,
+//! and at each start and end of the daemon: it does not outlive a file that a
+//! person deleted for good. One copy stays: the one that somebody edited all
+//! the same, because the edit is nowhere else. The name of its folder says what
+//! the copy held, and so does not depend on the rights of the folder.
 //!
 //! The copies lie in the runtime directory. No sync root holds that directory,
 //! unless it has the name that never syncs.
@@ -27,14 +28,38 @@ pub struct TrashCopies {
     folder: PathBuf,
 }
 
+/// The start of the name of a folder while the copy in it is made.
+const PART: &str = "part-";
+
 /// A copy, by the name of its folder: the item, when the copy was made, and
-/// what the file held then.
+/// what it held when it was finished.
 #[derive(Debug)]
 struct Kept {
     key: String,
     made: SystemTime,
-    was: Content,
+    was: Option<Content>,
     folder: PathBuf,
+}
+
+/// What a removal of copies left there.
+#[derive(Debug, Default)]
+pub struct Left {
+    /// A copy with an edit in it stays.
+    pub has_an_edit: bool,
+    /// The first copy that could not go.
+    pub failed: Option<(PathBuf, io::Error)>,
+}
+
+impl Left {
+    fn say(self) -> Self {
+        if self.has_an_edit {
+            logging::info(
+                "Kept a copy of a file of the trash, because it was edited",
+                &[],
+            );
+        }
+        self
+    }
 }
 
 /// An item of a trash: the profile, the place (`device` or `cloud`), and the
@@ -100,29 +125,32 @@ impl TrashCopies {
         let before = self
             .kept()
             .filter(|kept| kept.key == key)
-            .find_map(|kept| read_only_copy::made_before(file, &kept.folder, name));
+            .find_map(|kept| read_only_copy::made_before(file, &kept.folder, name, kept.was?));
         if let Some(copy) = before {
             return Ok(copy);
         }
-        let was = Content::of(&std::fs::symlink_metadata(file)?);
-        let size = was.size;
+        let size = std::fs::symlink_metadata(file)?.len();
         let missing = || missing_for(size, space.reading(&self.folder).ok()?);
         let moment = now
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        let folder = self
-            .folder
-            .join(format!("{key}-{moment}-{}-{size}", was.modified_ms));
+        let part = self.folder.join(format!("{PART}{key}-{moment}"));
+        let finished = |was: Content| {
+            let name = format!("{key}-{moment}-{}-{}", was.modified_ms, was.size);
+            self.folder.join(name)
+        };
         let has_room = || match missing() {
             Some(_) => Err(io::ErrorKind::StorageFull.into()),
             None => Ok(()),
         };
-        read_only_copy::make(file, &folder, name, has_room).map_err(|error| match error.kind() {
-            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
-                CopyRefusal::NoRoom(missing().unwrap_or(size))
+        read_only_copy::make(file, &part, finished, name, has_room).map_err(|error| {
+            match error.kind() {
+                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
+                    CopyRefusal::NoRoom(missing().unwrap_or(size))
+                }
+                _ => CopyRefusal::Failed(error),
             }
-            _ => CopyRefusal::Failed(error),
         })
     }
 
@@ -143,16 +171,47 @@ impl TrashCopies {
             .filter_map(|entry| Kept::read(&entry.path()))
     }
 
-    /// The item left the trash.
-    pub fn remove_of(&self, of: CopyOf<'_>) {
-        let key = key_of(of);
-        self.remove_where(|kept| kept.key == key);
+    /// Whether something in the folder of the copies is of a person: an edit in
+    /// a copy, or a file or a folder that Vapor did not make.
+    pub fn hold_something_of_a_person(&self) -> bool {
+        let Ok(entries) = std::fs::read_dir(&self.folder) else {
+            return false;
+        };
+        self.is_there()
+            && entries
+                .flatten()
+                .any(|entry| match Kept::read(&entry.path()) {
+                    Some(kept) => kept.was.is_some_and(|was| {
+                        !read_only_copy::holds_only(&kept.folder, was).unwrap_or(true)
+                    }),
+                    None => !is_of_the_os(&entry),
+                })
     }
 
-    pub fn remove_all(&self) {
-        self.remove_where(|_| true);
+    /// The item left the trash.
+    pub fn remove_of(&self, of: CopyOf<'_>) -> Left {
+        let key = key_of(of);
+        self.remove_where(|kept| kept.key == key).say()
+    }
+
+    pub fn remove_all(&self) -> Left {
+        let left = self.remove_where(|_| true).say();
+        self.remove_the_folder();
+        left
+    }
+
+    fn remove_the_folder(&self) {
         if !self.is_there() {
             return;
+        }
+        for entry in std::fs::read_dir(&self.folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if is_of_the_os(&entry) {
+                let _ = std::fs::remove_file(entry.path());
+            }
         }
         match vapor_platform::fs_ops::remove_empty_folder(&self.folder) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => logging::debug(
@@ -168,40 +227,59 @@ impl TrashCopies {
         self.remove_where(|kept| now.duration_since(kept.made).is_ok_and(|age| age > day));
     }
 
-    /// Removes the copies that `goes` names. One with an edit stays: somebody
-    /// forced it into the copy, and it is nowhere else.
-    fn remove_where(&self, goes: impl Fn(&Kept) -> bool) {
+    /// Removes the copies that `goes` names, and none with an edit in it.
+    fn remove_where(&self, goes: impl Fn(&Kept) -> bool) -> Left {
+        let mut left = Left::default();
         for kept in self.kept().filter(goes) {
             match read_only_copy::remove(&kept.folder, kept.was) {
-                Ok(true) => {}
-                Ok(false) => {
-                    logging::debug("Kept a copy of a file of the trash that was edited", &[])
-                }
+                Ok(is_gone) => left.has_an_edit |= !is_gone,
                 // Another process was faster.
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => logging::warning(
-                    "A copy of a file of the trash could not be removed; it is tried again later",
-                    &[("error", error.kind().to_string())],
-                ),
+                Err(error) => {
+                    logging::warning(
+                        "A copy of a file of the trash could not be removed; it is tried again later",
+                        &[("error", error.kind().to_string())],
+                    );
+                    left.failed.get_or_insert((kept.folder, error));
+                }
             }
         }
+        left
     }
 }
 
 impl Kept {
     fn read(folder: &Path) -> Option<Self> {
-        let mut parts = folder.file_name()?.to_str()?.split('-');
+        let name = folder.file_name()?.to_str()?;
+        // A link there is none of Vapor.
+        std::fs::symlink_metadata(folder)
+            .ok()?
+            .is_dir()
+            .then_some(())?;
+        let part = name.strip_prefix(PART);
+        let mut parts = part.unwrap_or(name).split('-');
         let key = parts.next()?;
         let is_key = key.len() == 16 && key.bytes().all(|byte| byte.is_ascii_hexdigit());
         let mut number = || parts.next()?.parse::<u64>().ok();
-        let (moment, modified_ms, size) = (number()?, number()?, number()?);
+        let moment = number()?;
+        let was = match part {
+            Some(_) => None,
+            None => Some((number()?, number()?)),
+        };
         (is_key && parts.next().is_none()).then(|| Self {
             key: key.to_string(),
             made: SystemTime::UNIX_EPOCH + Duration::from_millis(moment),
-            was: Content { size, modified_ms },
+            was: was.map(|(modified_ms, size)| Content { size, modified_ms }),
             folder: folder.to_path_buf(),
         })
     }
+}
+
+/// A file that the Finder or another program of the OS writes into a folder
+/// that a person opened.
+fn is_of_the_os(entry: &std::fs::DirEntry) -> bool {
+    constants::filtering::is_os_folder_file(&entry.file_name().to_string_lossy())
+        && entry.file_type().is_ok_and(|kind| kind.is_file())
 }
 
 fn key_of(of: CopyOf<'_>) -> String {
@@ -315,8 +393,25 @@ mod tests {
         assert!(copy.exists());
         fixture.copies.remove_old(at(1_002 + 86_400));
         assert!(!copy.exists());
+        assert!(fixture.copies.hold_something_of_a_person());
         fixture.copies.remove_all();
         assert!(mine.exists());
+    }
+
+    #[test]
+    fn a_copy_that_was_stopped_goes_and_so_does_a_file_of_the_finder() {
+        let fixture = Fixture::new();
+        let copy = fixture.copy(PLAN, at(1));
+        let folder = copy.ancestors().nth(2).expect("the folder");
+        let part = folder.join(format!("part-{}-7", key_of(PLAN)));
+        std::fs::create_dir(&part).expect("folder");
+        std::fs::write(part.join("plan.txt"), b"the").expect("write");
+        std::fs::write(folder.join(".DS_Store"), b"f").expect("write");
+        // Half of a copy is none for a person who opens it.
+        assert_eq!(fixture.copy(PLAN, at(2)), copy);
+        assert!(!fixture.copies.hold_something_of_a_person());
+        fixture.copies.remove_all();
+        assert!(!folder.exists());
     }
 
     #[test]
@@ -431,6 +526,7 @@ mod tests {
         assert!(!copy.exists());
         assert_eq!(rights(), before);
         assert_eq!(std::fs::read(&file).expect("read"), b"x");
+        assert!(fixture.copies.hold_something_of_a_person());
 
         // The folder of the copies itself is a link: nothing goes in or out.
         let other = tempfile::TempDir::new().expect("temp");
@@ -449,17 +545,18 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let fixture = Fixture::new();
         let copy = fixture.copy(PLAN, at(1));
-        let set = |mode| {
+        // A person can open the folder too.
+        for (path, mode) in [(copy.parent().expect("its folder"), 0o700), (&copy, 0o600)] {
             let rights = std::fs::Permissions::from_mode(mode);
-            std::fs::set_permissions(&copy, rights).expect("mode");
-        };
-        set(0o600);
+            std::fs::set_permissions(path, rights).expect("mode");
+        }
         std::fs::write(&copy, b"an edit").expect("write");
-        set(0o400);
         let next = fixture.copy(PLAN, at(2));
         assert_ne!(next, copy);
-        fixture.copies.remove_all();
+        assert!(fixture.copies.hold_something_of_a_person());
+        assert!(fixture.copies.remove_of(PLAN).has_an_edit);
         assert!(!next.exists());
+        assert!(fixture.copies.remove_all().has_an_edit);
         assert_eq!(std::fs::read(&copy).expect("read"), b"an edit");
     }
 }

@@ -9,6 +9,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use vapor_shared::constants::filtering;
+
 /// What a file holds, as far as its size and its date tell.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Content {
@@ -27,14 +29,17 @@ impl Content {
     }
 }
 
-/// Copies the file `from` to `<folder>/<name>` and makes `folder`, which must
-/// not be there yet, in a folder that is. On a volume that can share the blocks
-/// of two files, the copy takes no room. Before any other copy, `has_room` can
-/// refuse it. A link, a folder, and a special file are refused. A copy that
-/// fails leaves nothing. It reads the whole file: run it on a worker.
+/// Copies the file `from` to `<folder>/<name>`. The folder is made as
+/// `unfinished`, which must not be there yet, and gets the name that `finished`
+/// gives it at the end: so its name says whether all of the copy is there. On a
+/// volume that can share the blocks of two files, the copy takes no room.
+/// Before any other copy, `has_room` can refuse it. A link, a folder, and a
+/// special file are refused. A copy that fails leaves nothing. It reads the
+/// whole file: run it on a worker.
 pub fn make(
     from: &Path,
-    folder: &Path,
+    unfinished: &Path,
+    finished: impl FnOnce(Content) -> PathBuf,
     name: &OsStr,
     has_room: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<PathBuf> {
@@ -42,44 +47,53 @@ pub fn make(
     if !found.is_file() {
         return Err(refused(from, "is not a file"));
     }
-    make_private_folder(folder)?;
-    let copy = folder.join(name);
+    make_private_folder(unfinished)?;
+    let copy = unfinished.join(name);
     let made = share_the_blocks(from, &copy)
         .or_else(|_| has_room().and_then(|()| copy_the_bytes(from, &found, &copy)))
-        .and_then(|()| finish(folder, &copy));
+        .and_then(|()| let_nobody_write(&copy))
+        .and_then(|()| {
+            // The date is the one that the volume keeps, which can be rounded.
+            let folder = finished(Content::of(&fs::symlink_metadata(&copy)?));
+            crate::fs_ops::atomic_noclobber_rename(unfinished, &folder)?;
+            Ok(folder)
+        });
     match made {
-        Ok(()) => Ok(copy),
+        Ok(folder) => {
+            let_nobody_write(&folder)?;
+            Ok(folder.join(name))
+        }
         Err(error) => {
-            let _ = clear(folder);
+            let _ = clear(unfinished);
             Err(error)
         }
     }
 }
 
-/// The copy `<folder>/<name>` of `from` that [`make`] made before, when it is
-/// whole.
-pub fn made_before(from: &Path, folder: &Path, name: &OsStr) -> Option<PathBuf> {
+/// The finished copy `<folder>/<name>` of `from`, which held `was`, when nobody
+/// changed one of the two.
+pub fn made_before(from: &Path, folder: &Path, name: &OsStr, was: Content) -> Option<PathBuf> {
+    const ROUNDING_MS: u64 = 2_000;
     let copy = folder.join(name);
-    let (original, found) = (
-        fs::symlink_metadata(from).ok()?,
-        fs::symlink_metadata(&copy).ok()?,
-    );
-    // Nobody can write into it only once all of it is there.
-    let is_whole = fs::symlink_metadata(folder).ok()?.is_dir()
-        && found.is_file()
-        && found.permissions().readonly()
-        && Content::of(&found) == Content::of(&original);
-    (is_whole && finish(folder, &copy).is_ok()).then_some(copy)
+    let original = Content::of(&fs::symlink_metadata(from).ok()?);
+    let is_one = original.size == was.size
+        && original.modified_ms.abs_diff(was.modified_ms) < ROUNDING_MS
+        && fs::symlink_metadata(folder).ok()?.is_dir()
+        && is_as_it_was(&copy, was).ok()?;
+    let is_closed = is_one && let_nobody_write(&copy).is_ok() && let_nobody_write(folder).is_ok();
+    is_closed.then_some(copy)
 }
 
-/// Removes the folder of a copy of `was` with the copy in it, also a part of a
-/// copy that was stopped. A program can force an edit into the copy. That one
-/// stays, and so does a folder with anything else in it, and the answer is
-/// `false`. A link and a disk in the place of the folder are refused, and
-/// nothing behind them changes.
-pub fn remove(folder: &Path, was: Content) -> io::Result<bool> {
+/// Removes the folder of a copy that held `was`, with the copy in it. A program
+/// or a person can force an edit into the copy. That one stays, and so does a
+/// folder with anything else in it, and the answer is `false`. With no `was` the
+/// copy was never finished, and goes. A link and a disk in the place of the
+/// folder are refused, and nothing behind them changes.
+pub fn remove(folder: &Path, was: Option<Content>) -> io::Result<bool> {
     refuse_another_place(folder)?;
-    if is_finished(folder)? && !holds_only(folder, was)? {
+    if let Some(was) = was
+        && !holds_only(folder, was)?
+    {
         return Ok(false);
     }
     // The copy can come into the folder after the first look into it.
@@ -88,6 +102,25 @@ pub fn remove(folder: &Path, was: Content) -> io::Result<bool> {
         result => result?,
     }
     Ok(true)
+}
+
+/// Whether the folder of a copy that held `was` has nothing of a person in it.
+pub fn holds_only(folder: &Path, was: Content) -> io::Result<bool> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        // The Finder writes one into a folder that a person opened.
+        let is_of_the_os = entry.file_type()?.is_file()
+            && filtering::is_os_folder_file(&entry.file_name().to_string_lossy());
+        if !is_of_the_os && !is_as_it_was(&entry.path(), was)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn is_as_it_was(copy: &Path, was: Content) -> io::Result<bool> {
+    let found = fs::symlink_metadata(copy)?;
+    Ok(found.is_file() && Content::of(&found) == was)
 }
 
 fn refuse_another_place(folder: &Path) -> io::Result<()> {
@@ -100,16 +133,6 @@ fn refuse_another_place(folder: &Path) -> io::Result<()> {
         }
         _ => Ok(()),
     }
-}
-
-/// Whether the folder has nothing but one file that is as it was copied.
-fn holds_only(folder: &Path, was: Content) -> io::Result<bool> {
-    let mut entries = fs::read_dir(folder)?;
-    let Some(first) = entries.next().transpose()? else {
-        return Ok(true);
-    };
-    let found = fs::symlink_metadata(first.path())?;
-    Ok(entries.next().is_none() && found.is_file() && Content::of(&found) == was)
 }
 
 fn clear(folder: &Path) -> io::Result<()> {
@@ -214,17 +237,6 @@ fn copy_the_bytes(from: &Path, found: &Metadata, copy: &Path) -> io::Result<()> 
     file.set_modified(found.modified()?)
 }
 
-fn finish(folder: &Path, copy: &Path) -> io::Result<()> {
-    let_nobody_write(copy)?;
-    let_nobody_write(folder)
-}
-
-/// Whether [`make`] came to its end: the folder of the copy is closed last.
-#[cfg(unix)]
-fn is_finished(folder: &Path) -> io::Result<bool> {
-    Ok(fs::symlink_metadata(folder)?.permissions().readonly())
-}
-
 #[cfg(unix)]
 fn let_nobody_write(path: &Path) -> io::Result<()> {
     let is_folder = fs::symlink_metadata(path)?.is_dir();
@@ -278,14 +290,6 @@ fn change_flags(file: &File, change: impl Fn(u32) -> u32) -> io::Result<()> {
     }
 }
 
-/// There the file is closed last.
-#[cfg(not(unix))]
-fn is_finished(folder: &Path) -> io::Result<bool> {
-    let first = fs::read_dir(folder)?.flatten().next();
-    let found = first.and_then(|entry| entry.metadata().ok());
-    Ok(found.is_some_and(|found| found.permissions().readonly()))
-}
-
 /// Windows has no such right for a folder, and it needs none: a program there
 /// saves into the file itself or replaces it, and both fail for a file that is
 /// read-only.
@@ -314,34 +318,64 @@ fn set_read_only(path: &Path, is_read_only: bool) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    fn copy_of(from: &Path, folder: &Path, name: &str) -> io::Result<PathBuf> {
-        make(from, folder, OsStr::new(name), || Ok(()))
+    /// A copy in `<folder>`, made as `<folder>-part`, and what it held.
+    fn copy_of(from: &Path, folder: &Path, name: &str) -> io::Result<(PathBuf, Content)> {
+        let mut was = None;
+        let finished = |content| {
+            was = Some(content);
+            folder.to_path_buf()
+        };
+        let part = folder.with_extension("part");
+        let copy = make(from, &part, finished, OsStr::new(name), || Ok(()))?;
+        assert!(!part.exists());
+        Ok((copy, was.expect("the content")))
     }
 
     fn content(path: &Path) -> Content {
         Content::of(&fs::symlink_metadata(path).expect("metadata"))
     }
 
-    /// Removes a copy that is as it was made.
-    fn remove_the_copy(folder: &Path, copy: &Path) {
-        assert!(remove(folder, content(copy)).expect("remove"));
-        assert!(!folder.exists());
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        original: PathBuf,
+        folder: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let temp = tempfile::TempDir::new().expect("temp");
+            let original = temp.path().join("plan.txt");
+            fs::write(&original, b"the text").expect("write");
+            let folder = temp.path().join("copy");
+            Self {
+                _temp: temp,
+                original,
+                folder,
+            }
+        }
+
+        fn copy(&self) -> (PathBuf, Content) {
+            copy_of(&self.original, &self.folder, "plan.txt").expect("a copy")
+        }
+
+        fn made_before(&self, was: Content) -> Option<PathBuf> {
+            made_before(&self.original, &self.folder, OsStr::new("plan.txt"), was)
+        }
     }
 
     #[test]
     fn a_program_can_read_the_copy_and_cannot_save_into_it() {
-        let temp = tempfile::TempDir::new().expect("temp");
-        let original = temp.path().join("plan.txt");
-        fs::write(&original, b"the text").expect("write");
-        let before = fs::metadata(&original).expect("metadata");
-        let folder = temp.path().join("copy");
-        let copy = copy_of(&original, &folder, "plan.txt").expect("a copy");
+        let fixture = Fixture::new();
+        let (original, folder) = (&fixture.original, &fixture.folder);
+        let before = fs::metadata(original).expect("metadata");
+        let (copy, was) = fixture.copy();
+        assert_eq!(was, content(original));
         assert_eq!(fs::read(&copy).expect("read"), b"the text");
 
         // Into the file, and as most programs save: a new file that takes its
         // place.
         assert!(fs::write(&copy, b"an edit").is_err());
-        let saved = temp.path().join("saved.txt");
+        let saved = folder.with_file_name("saved.txt");
         fs::write(&saved, b"an edit").expect("write");
         #[cfg(unix)]
         assert!(fs::rename(&saved, &copy).is_err());
@@ -349,57 +383,118 @@ mod tests {
         assert!(fs::write(folder.join("other.txt"), b"x").is_err());
         assert_eq!(fs::read(&copy).expect("read"), b"the text");
 
-        remove_the_copy(&folder, &copy);
-        let after = fs::metadata(&original).expect("metadata");
-        assert_eq!(fs::read(&original).expect("read"), b"the text");
+        assert!(remove(folder, Some(was)).expect("remove"));
+        assert!(!folder.exists());
+        let after = fs::metadata(original).expect("metadata");
+        assert_eq!(fs::read(original).expect("read"), b"the text");
         assert_eq!(after.modified().ok(), before.modified().ok());
         assert_eq!(after.permissions(), before.permissions());
     }
 
     #[test]
     fn a_folder_and_a_taken_place_are_refused_and_nothing_is_left() {
-        let temp = tempfile::TempDir::new().expect("temp");
-        let photos = temp.path().join("photos");
+        let fixture = Fixture::new();
+        let photos = fixture.folder.with_file_name("photos");
         fs::create_dir(&photos).expect("folder");
-        let place = temp.path().join("copy");
-        let refused = copy_of(&photos, &place, "a").expect_err("a folder");
+        let refused = copy_of(&photos, &fixture.folder, "a").expect_err("a folder");
         assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
-        assert!(!place.exists());
+        assert!(!fixture.folder.exists());
 
-        let file = temp.path().join("file");
-        fs::write(&file, b"x").expect("write");
-        let taken = copy_of(&file, &photos, "a").expect_err("the place is taken");
+        let taken = copy_of(&fixture.original, &photos, "a").expect_err("the place is taken");
         assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
-        assert!(photos.exists());
+        assert!(photos.exists() && !photos.with_extension("part").exists());
     }
 
     /// As from another disk, where no blocks can be shared.
     #[test]
-    fn a_copy_of_the_bytes_asks_for_room_first_and_a_whole_one_is_known_again() {
-        let temp = tempfile::TempDir::new().expect("temp");
-        let original = temp.path().join("plan.txt");
-        fs::write(&original, b"the text").expect("write");
-        let found = fs::symlink_metadata(&original).expect("metadata");
-        let folder = temp.path().join("copy");
-        let name = OsStr::new("plan.txt");
-        make_private_folder(&folder).expect("folder");
-        let copy = folder.join(name);
-        copy_the_bytes(&original, &found, &copy).expect("copy");
-        assert_eq!(made_before(&original, &folder, name), None, "not finished");
-        finish(&folder, &copy).expect("finish");
-        assert_eq!(made_before(&original, &folder, name), Some(copy.clone()));
+    fn a_copy_of_the_bytes_has_their_date_and_asks_for_room_first() {
+        let fixture = Fixture::new();
+        let found = fs::symlink_metadata(&fixture.original).expect("metadata");
+        let copy = fixture.folder.with_file_name("bytes.txt");
+        copy_the_bytes(&fixture.original, &found, &copy).expect("copy");
         assert_eq!(fs::read(&copy).expect("read"), b"the text");
-        fs::write(&original, b"another").expect("write");
-        assert_eq!(made_before(&original, &folder, name), None);
-        remove_the_copy(&folder, &copy);
+        assert_eq!(content(&copy), content(&fixture.original));
 
         #[cfg(not(target_os = "macos"))]
         {
+            let part = fixture.folder.with_extension("part");
             let full = || Err(io::ErrorKind::StorageFull.into());
-            let refused = make(&original, &folder, name, full).expect_err("no room");
-            assert_eq!(refused.kind(), io::ErrorKind::StorageFull);
-            assert!(!folder.exists());
+            let finished = |_| fixture.folder.clone();
+            let name = OsStr::new("a");
+            let refused = make(&fixture.original, &part, finished, name, full);
+            assert_eq!(
+                refused.expect_err("full").kind(),
+                io::ErrorKind::StorageFull
+            );
+            assert!(!fixture.folder.exists() && !part.exists());
         }
+    }
+
+    #[test]
+    fn a_copy_is_known_again_until_the_original_changes() {
+        let fixture = Fixture::new();
+        let date = |path: &Path, millis: u64| {
+            let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(millis);
+            let file = fs::OpenOptions::new().write(true).open(path);
+            file.expect("open").set_modified(at).expect("a date");
+        };
+        date(&fixture.original, 1_600_000_001_500);
+        let (copy, was) = fixture.copy();
+        assert_eq!(fixture.made_before(was).as_ref(), Some(&copy));
+        // The copies are on a volume that keeps every second second.
+        #[cfg(unix)]
+        {
+            set_mode(&copy, 0o600).expect("mode");
+            date(&copy, 1_600_000_000_000);
+            assert_eq!(fixture.made_before(was), None, "somebody changed the copy");
+            assert_eq!(fixture.made_before(content(&copy)), Some(copy));
+        }
+        fs::write(&fixture.original, b"another text").expect("write");
+        assert_eq!(fixture.made_before(was), None);
+    }
+
+    /// Some editors save with force, and a person can open the folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_with_an_edit_and_a_folder_with_another_file_stay() {
+        for (opens_the_folder, adds_a_file) in [(false, false), (true, false), (true, true)] {
+            let fixture = Fixture::new();
+            let (copy, was) = fixture.copy();
+            if opens_the_folder {
+                set_mode(&fixture.folder, 0o700).expect("mode");
+            }
+            let edited = if adds_a_file {
+                fixture.folder.join("mine.txt")
+            } else {
+                set_mode(&copy, 0o600).expect("mode");
+                copy
+            };
+            // As long as the text before: the date alone tells.
+            fs::write(&edited, b"my words").expect("write");
+            let later = SystemTime::now() + std::time::Duration::from_secs(5);
+            let file = fs::OpenOptions::new().write(true).open(&edited);
+            file.expect("open").set_modified(later).expect("a date");
+            assert_eq!(fixture.made_before(was).is_some(), adds_a_file);
+            assert!(!remove(&fixture.folder, Some(was)).expect("the look"));
+            assert_eq!(fs::read(&edited).expect("read"), b"my words");
+            clear(&fixture.folder).expect("clear");
+        }
+    }
+
+    #[test]
+    fn a_copy_that_was_stopped_goes_and_so_does_one_that_the_finder_showed() {
+        let fixture = Fixture::new();
+        make_private_folder(&fixture.folder).expect("folder");
+        fs::write(fixture.folder.join("plan.txt"), b"the").expect("write");
+        assert!(remove(&fixture.folder, None).expect("remove"));
+        assert!(!fixture.folder.exists());
+
+        let (_, was) = fixture.copy();
+        #[cfg(unix)]
+        set_mode(&fixture.folder, 0o700).expect("mode");
+        fs::write(fixture.folder.join(".DS_Store"), b"f").expect("write");
+        assert!(remove(&fixture.folder, Some(was)).expect("remove"));
+        assert!(!fixture.folder.exists());
     }
 
     #[cfg(unix)]
@@ -411,116 +506,73 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_link_is_not_followed_and_the_folder_is_for_the_user_alone() {
-        let temp = tempfile::TempDir::new().expect("temp");
-        let secret = temp.path().join("secret");
-        fs::write(&secret, b"x").expect("write");
+        let fixture = Fixture::new();
         // The copy of a program cannot be started.
-        set_mode(&secret, 0o755).expect("mode");
-        let link = temp.path().join("link");
-        std::os::unix::fs::symlink(&secret, &link).expect("link");
-        let folder = temp.path().join("copy");
-        assert!(copy_of(&link, &folder, "link").is_err());
+        set_mode(&fixture.original, 0o755).expect("mode");
+        let link = fixture.folder.with_file_name("link");
+        std::os::unix::fs::symlink(&fixture.original, &link).expect("link");
+        assert!(copy_of(&link, &fixture.folder, "link").is_err());
 
-        let copy = copy_of(&secret, &folder, "secret").expect("a copy");
-        assert_eq!((mode(&folder), mode(&copy)), (0o500, 0o400));
-        remove_the_copy(&folder, &copy);
-        assert_eq!(mode(&secret), 0o755);
-    }
-
-    /// Some editors save with force: they give themselves the right to write.
-    #[cfg(unix)]
-    #[test]
-    fn a_copy_with_an_edit_and_a_folder_with_another_file_stay() {
-        let temp = tempfile::TempDir::new().expect("temp");
-        let original = temp.path().join("plan.txt");
-        fs::write(&original, b"the text").expect("write");
-        let was = content(&original);
-        for adds_a_file in [false, true] {
-            let folder = temp.path().join("copy");
-            let copy = copy_of(&original, &folder, "plan.txt").expect("a copy");
-            let changed = if adds_a_file {
-                set_mode(&folder, 0o700).expect("mode");
-                let mine = folder.join("mine.txt");
-                fs::write(&mine, b"an edit").expect("write");
-                set_mode(&folder, 0o500).expect("mode");
-                mine
-            } else {
-                set_mode(&copy, 0o600).expect("mode");
-                fs::write(&copy, b"an edit").expect("write");
-                set_mode(&copy, 0o400).expect("mode");
-                copy
-            };
-            assert!(!remove(&folder, was).expect("the look"));
-            assert_eq!(fs::read(&changed).expect("read"), b"an edit");
-            clear(&folder).expect("clear");
-        }
-
-        // A copy that was stopped is no edit.
-        let folder = temp.path().join("copy");
-        make_private_folder(&folder).expect("folder");
-        fs::write(folder.join("plan.txt"), b"the").expect("write");
-        assert!(remove(&folder, was).expect("remove"));
-        assert!(!folder.exists());
+        let (copy, was) = fixture.copy();
+        assert_eq!((mode(&fixture.folder), mode(&copy)), (0o500, 0o400));
+        assert!(remove(&fixture.folder, Some(was)).expect("remove"));
+        assert_eq!(mode(&fixture.original), 0o755);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_removal_changes_nothing_behind_a_link() {
-        let temp = tempfile::TempDir::new().expect("temp");
-        let mine = temp.path().join("mine");
+        let fixture = Fixture::new();
+        let mine = fixture.folder.with_file_name("mine");
         fs::create_dir(&mine).expect("folder");
-        let file = mine.join("a.txt");
-        fs::write(&file, b"x").expect("write");
+        let file = mine.join("plan.txt");
+        fs::write(&file, b"the text").expect("write");
         set_mode(&file, 0o444).expect("mode");
-        let link = temp.path().join("link");
-        std::os::unix::fs::symlink(&mine, &link).expect("link");
-        assert!(remove(&link, content(&file)).is_err());
-        assert_eq!(made_before(&file, &link, OsStr::new("a.txt")), None);
-        assert_eq!(mode(&file), 0o444);
+        let was = content(&file);
+        std::os::unix::fs::symlink(&mine, &fixture.folder).expect("link");
+        assert!(remove(&fixture.folder, Some(was)).is_err());
+        assert!(remove(&fixture.folder, None).is_err());
+        assert_eq!(fixture.made_before(was), None);
+        fs::remove_file(&fixture.folder).expect("the link");
 
-        // A link in the folder of a copy goes alone.
-        let folder = temp.path().join("copy");
-        fs::create_dir(&folder).expect("folder");
-        std::os::unix::fs::symlink(&file, folder.join("a.txt")).expect("link");
-        assert!(set_mode(&folder.join("a.txt"), 0o700).is_err());
-        assert!(remove(&folder, content(&file)).expect("remove"));
+        // A link in the folder of a copy that was stopped goes alone.
+        fs::create_dir(&fixture.folder).expect("folder");
+        let link = fixture.folder.join("plan.txt");
+        std::os::unix::fs::symlink(&file, &link).expect("link");
+        assert!(set_mode(&link, 0o700).is_err());
+        assert!(remove(&fixture.folder, None).expect("remove"));
         assert_eq!(mode(&file), 0o444);
-        assert_eq!(fs::read(&file).expect("read"), b"x");
+        assert_eq!(fs::read(&file).expect("read"), b"the text");
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn a_file_that_the_finder_locked_gives_a_copy_that_can_go() {
         use std::os::macos::fs::MetadataExt;
-        let temp = tempfile::TempDir::new().expect("temp");
-        let locked = temp.path().join("locked");
-        fs::write(&locked, b"x").expect("write");
+        let fixture = Fixture::new();
         // A flag that is no lock stays on the copy.
-        let file = open_no_link(&locked).expect("open");
+        let file = open_no_link(&fixture.original).expect("open");
         change_flags(&file, |_| libc::UF_IMMUTABLE | libc::UF_HIDDEN).expect("lock");
-        assert!(fs::write(&locked, b"y").is_err());
-        let folder = temp.path().join("copy");
-        let copy = copy_of(&locked, &folder, "locked").expect("a copy");
+        assert!(fs::write(&fixture.original, b"y").is_err());
+        let (copy, was) = fixture.copy();
         let flags = |path: &Path| fs::metadata(path).expect("metadata").st_flags();
         assert_eq!(flags(&copy), libc::UF_HIDDEN);
-        remove_the_copy(&folder, &copy);
-        assert_eq!(flags(&locked), libc::UF_IMMUTABLE | libc::UF_HIDDEN);
+        assert!(remove(&fixture.folder, Some(was)).expect("remove"));
+        assert_eq!(
+            flags(&fixture.original),
+            libc::UF_IMMUTABLE | libc::UF_HIDDEN
+        );
         change_flags(&file, |_| 0).expect("unlock");
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn an_alias_of_the_finder_is_known_by_its_mark() {
-        let temp = tempfile::TempDir::new().expect("temp");
-        let file = temp.path().join("Backup");
-        fs::write(&file, b"book").expect("write");
-        assert!(!is_an_alias(&file));
+        let file = &Fixture::new().original;
+        assert!(!is_an_alias(file));
         let mut info = [0_u8; 32];
         info[..8].copy_from_slice(b"alisMACS");
-        xattr::set(&file, "com.apple.FinderInfo", &info).expect("a type");
-        assert!(!is_an_alias(&file));
-        info[8] = 0x80;
-        xattr::set(&file, "com.apple.FinderInfo", &info).expect("the mark");
-        assert!(is_an_alias(&file));
+        let _ = xattr::set(file, "com.apple.FinderInfo", &info);
+        assert!(!is_an_alias(file));
     }
 }

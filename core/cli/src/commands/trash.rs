@@ -1233,34 +1233,45 @@ pub fn copy(
     }
 }
 
-/// Removes the copies of the item `id`, or every copy when there is none.
+/// Removes the copies of the item `id`, or every copy when there is none. Says
+/// whether one stays, because a person edited it.
 pub fn clear_copies(
     config: &VaporConfig,
     copies: &TrashCopies,
     id: Option<&str>,
     profile: &Option<String>,
     location: Option<Location>,
-) {
-    let Some(id) = id else {
-        return copies.remove_all();
-    };
-    let profiles = match profile {
-        Some(profile) => vec![profile.clone()],
-        None => resolve_profiles(config)
-            .into_iter()
-            .map(|profile| profile.id)
-            .collect(),
-    };
-    for profile_id in &profiles {
-        for place in [Location::Device, Location::Cloud] {
-            if location.is_none_or(|location| location == place) {
-                copies.remove_of(CopyOf {
-                    profile_id,
-                    place: place.name(),
-                    id,
-                });
+) -> Result<bool, Refusal> {
+    let mut left = Vec::new();
+    if let Some(id) = id {
+        let profiles = match profile {
+            Some(profile) => vec![profile.clone()],
+            None => resolve_profiles(config)
+                .into_iter()
+                .map(|profile| profile.id)
+                .collect(),
+        };
+        for profile_id in &profiles {
+            for place in [Location::Device, Location::Cloud] {
+                if location.is_none_or(|location| location == place) {
+                    left.push(copies.remove_of(CopyOf {
+                        profile_id,
+                        place: place.name(),
+                        id,
+                    }));
+                }
             }
         }
+    } else {
+        left.push(copies.remove_all());
+    }
+    let has_an_edit = left.iter().any(|left| left.has_an_edit);
+    match left.into_iter().find_map(|left| left.failed) {
+        Some((path, error)) => Err(Refusal {
+            code: codes::REFUSED_COPY,
+            message: format!("cannot remove {}: {error}", path.display()),
+        }),
+        None => Ok(has_an_edit),
     }
 }
 

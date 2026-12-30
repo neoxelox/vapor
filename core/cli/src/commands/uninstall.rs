@@ -27,6 +27,7 @@ use serde::Serialize;
 use vapor_daemon::files_aside::end_what_a_stop_left;
 use vapor_daemon::profiles::{cloud_folders_on_a_disk, resolve_profiles};
 use vapor_daemon::singleton::{SingletonLock, SingletonLockError};
+use vapor_daemon::trash_copies::TrashCopies;
 use vapor_lifecycle::JobOwner;
 use vapor_platform::app_install::{
     AppProcess, AskAt, AuthorizedRemoval, Command as CommandAt, Look as AppLook,
@@ -577,9 +578,11 @@ fn remove_what(
     let left = found
         .remove_directory(target, lock)
         .map_err(|reason| report.fail(words::STEP_DIRECTORY, reason))?;
-    others.extend(left);
-    report.kept.retain(|kept| kept.kind != words::KEPT_OTHER);
+    report
+        .kept
+        .retain(|kept| ![words::KEPT_COPIES, words::KEPT_OTHER].contains(&kept.kind));
     report.kept.extend(others.into_iter().map(other));
+    report.kept.extend(left.kept());
     if report.waits(words::STEP_DIRECTORY) {
         let stays = is_there(&target.directory);
         let state = if stays && found.entries.own.is_empty() {
@@ -940,7 +943,7 @@ impl Found {
             if !is_there(&target.directory) || (!self.of_vapor && trash == words::STATE_ABSENT) {
                 words::STATE_ABSENT
             } else if self.entries.own.is_empty()
-                && (!self.entries.others.is_empty() || trash == words::STATE_KEPT)
+                && (self.entries.kept().next().is_some() || trash == words::STATE_KEPT)
             {
                 words::STATE_KEPT
             } else {
@@ -1009,7 +1012,7 @@ impl Found {
     fn kept(&self, options: &Options) -> Vec<Kept> {
         let mut kept = self.folders.clone();
         kept.extend(self.trash.kept(options.empty_trash));
-        kept.extend(self.entries.others.iter().cloned().map(other));
+        kept.extend(self.entries.kept());
         kept
     }
 
@@ -1160,7 +1163,7 @@ impl Found {
         &self,
         target: &Target,
         lock: Option<SingletonLock>,
-    ) -> Result<Vec<PathBuf>, String> {
+    ) -> Result<Entries, String> {
         let directory = &target.directory;
         let socket = runtime_paths::ipc_socket_location_of(directory);
         if socket.relocated_from.is_some() {
@@ -1170,20 +1173,21 @@ impl Found {
             }
         }
         if !is_there(directory) {
-            return Ok(Vec::new());
+            return Ok(Entries::default());
         }
         let read = |folder: &Path| {
             Entries::of(folder, self.of_vapor, &self.folders)
                 .map_err(|error| format!("cannot read {}: {error}", folder.display()))
         };
         let lock_file = target.lock_file();
-        // They can only be read, so the walk below could not remove them. What
-        // is left has an edit of the user in it.
-        vapor_daemon::trash_copies::TrashCopies::in_directory(directory).remove_all();
-        let edited = directory.join(constants::runtime::TRASH_COPIES_DIRECTORY_NAME);
+        // They can only be read, so the walk below could not remove them.
+        let copies = TrashCopies::in_directory(directory);
+        if let Some((path, error)) = self.of_vapor.then(|| copies.remove_all().failed).flatten() {
+            return Err(cannot_remove(&path, &error));
+        }
         for name in read(directory)?.own {
             let path = directory.join(name);
-            if path != lock_file && path != edited {
+            if path != lock_file {
                 fs_ops::remove_on_one_volume(&path)
                     .map_err(|error| cannot_remove(&path, &error))?;
             }
@@ -1193,14 +1197,9 @@ impl Found {
         if is_there(&lock_file) {
             std::fs::remove_file(&lock_file).map_err(|error| cannot_remove(&lock_file, &error))?;
         }
-        let mut left = read(directory)?;
-        if is_there(&edited) {
-            left.others.push(edited);
-        }
-        if !left.others.is_empty()
-            || std::fs::read_dir(directory).is_ok_and(|mut e| e.next().is_some())
-        {
-            return Ok(left.others);
+        let left = read(directory)?;
+        if std::fs::read_dir(directory).is_ok_and(|mut e| e.next().is_some()) {
+            return Ok(left);
         }
         let folder = behind_links(directory);
         fs_ops::remove_empty_folder(&folder).map_err(|error| cannot_remove(&folder, &error))?;
@@ -1208,7 +1207,7 @@ impl Found {
             // The directory was a link to the folder that is gone.
             std::fs::remove_file(directory).map_err(|error| cannot_remove(directory, &error))?;
         }
-        Ok(Vec::new())
+        Ok(left)
     }
 }
 
@@ -1326,9 +1325,21 @@ struct Entries {
     /// The paths of what it did not make, and of each synced folder that
     /// `vapor.json` does not name.
     others: Vec<PathBuf>,
+    /// The folder with the copies of files of the trash, when something of a
+    /// person is in it.
+    edited_copies: Option<PathBuf>,
 }
 
 impl Entries {
+    /// What stays.
+    fn kept(&self) -> impl Iterator<Item = Kept> {
+        let copies = self.edited_copies.iter().map(|path| Kept {
+            kind: words::KEPT_COPIES,
+            ..other(path.clone())
+        });
+        copies.chain(self.others.iter().cloned().map(other))
+    }
+
     /// The entries of `directory`, with no trash folder, which is a step
     /// of its own. None of a folder that is not `of_vapor`.
     fn of(directory: &Path, of_vapor: bool, folders: &[Kept]) -> io::Result<Self> {
@@ -1352,6 +1363,12 @@ impl Entries {
             }
             if !name.to_str().is_some_and(is_made_by_vapor) {
                 entries.others.push(entry.path());
+                continue;
+            }
+            if name == constants::runtime::TRASH_COPIES_DIRECTORY_NAME
+                && TrashCopies::in_directory(directory).hold_something_of_a_person()
+            {
+                entries.edited_copies = Some(entry.path());
                 continue;
             }
             let roots = marked_roots(&entry.path());
@@ -1485,6 +1502,9 @@ fn kept_lines(kept: &[Kept]) -> Vec<String> {
                     vapor_shared::count_text(kept.items.unwrap_or_default() as u64),
                     vapor_shared::size_text(kept.size_bytes.unwrap_or_default())
                 ),
+                (words::KEPT_COPIES, _) => {
+                    format!("what you saved in the copies of deleted files, in {path}")
+                }
                 _ => format!("{path}, which is not a part of Vapor"),
             }
         })
@@ -2671,8 +2691,8 @@ mod tests {
     #[test]
     fn a_copy_of_the_trash_goes_and_one_with_an_edit_stays() {
         use std::os::unix::fs::PermissionsExt;
-        use vapor_daemon::trash_copies::{CopyOf, TrashCopies};
-        for is_edited in [false, true] {
+        use vapor_daemon::trash_copies::CopyOf;
+        for (is_edited, the_folder_is_a_link) in [(false, false), (true, false), (false, true)] {
             let device = Device::new(Scope::Install);
             let directory = device.directory();
             let file = directory.join("logs/plan.txt");
@@ -2683,26 +2703,45 @@ mod tests {
                 place: "device",
                 id: "1-0000",
             };
-            let name = std::ffi::OsStr::new("plan.txt");
-            let now = std::time::SystemTime::now();
-            let copy = TrashCopies::in_directory(&directory)
-                .make(of, &file, name, &vapor_platform::NativeVolumeSpace, now)
-                .expect("a copy");
-            if is_edited {
-                let set = |mode| {
-                    let rights = std::fs::Permissions::from_mode(mode);
-                    std::fs::set_permissions(&copy, rights).expect("mode");
-                };
-                set(0o600);
-                std::fs::write(&copy, b"an edit").expect("write");
-                set(0o400);
-            }
-            let report = device.run(YES);
-            assert!(report.uninstalled, "{:?}", report.message);
-            assert_eq!(copy.exists(), is_edited);
             let copies = directory.join("trash-copies");
-            let stays = kept(&report).contains(&(words::KEPT_OTHER, copies));
-            assert_eq!(stays, is_edited);
+            let elsewhere = device.temp.path().join("elsewhere");
+            if the_folder_is_a_link {
+                std::fs::create_dir(&elsewhere).expect("folder");
+                std::fs::write(elsewhere.join("mine.txt"), b"mine").expect("file");
+                std::os::unix::fs::symlink(&elsewhere, &copies).expect("link");
+            } else {
+                let name = std::ffi::OsStr::new("plan.txt");
+                let now = std::time::SystemTime::now();
+                let copy = TrashCopies::in_directory(&directory)
+                    .make(of, &file, name, &vapor_platform::NativeVolumeSpace, now)
+                    .expect("a copy");
+                std::fs::write(copies.join(".DS_Store"), b"f").expect("file");
+                if is_edited {
+                    let rights = std::fs::Permissions::from_mode(0o600);
+                    std::fs::set_permissions(&copy, rights).expect("mode");
+                    std::fs::write(&copy, b"an edit").expect("write");
+                }
+            }
+            let has_line = |report: &Report| {
+                kept(report).contains(&(words::KEPT_COPIES, copies.clone()))
+                    && kept_lines(&report.kept).concat().contains("what you saved")
+            };
+            // With no trash, nothing else keeps the folder.
+            let options = |dry_run| Options {
+                empty_trash: true,
+                dry_run,
+                ..YES
+            };
+            assert_eq!(has_line(&device.run(options(true))), is_edited);
+            // A second run has nothing left to remove.
+            for _ in 0..2 {
+                let report = device.run(options(false));
+                assert!(report.uninstalled, "{:?}", report.message);
+                assert_eq!(has_line(&report), is_edited);
+            }
+            assert_eq!(directory.exists(), is_edited);
+            assert_eq!(is_there(&copies), is_edited);
+            assert_eq!(elsewhere.join("mine.txt").exists(), the_folder_is_a_link);
         }
     }
 

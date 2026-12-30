@@ -258,11 +258,13 @@ func theQuestionBringsTheWindowToTheFrontAndNamesOnlyWhatIsUnusual() async throw
   unusual.kept += [
     .init(kind: "local-folder", path: "/Users/ana/Work", profileId: "work"),
     .init(kind: VaporConstants.Uninstall.keptTrash, path: "/Volumes/Disk/t", reason: "no access"),
+    .init(kind: VaporConstants.Uninstall.keptCopies, path: "/Users/ana/.vapor/trash-copies"),
     .init(kind: VaporConstants.Uninstall.keptOther, path: "/Users/ana/.vapor/mine.txt"),
   ]
   #expect(
     app.viewModel.whatStays(of: unusual) == [
       "The deleted files in /Volumes/Disk/t stay, because Vapor can’t read them",
+      "/Users/ana/.vapor/trash-copies stays, because you saved something in it",
       "/Users/ana/.vapor/mine.txt stays, because it is not a part of Vapor",
     ])
 }

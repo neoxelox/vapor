@@ -1748,10 +1748,13 @@ impl LocalTrash {
 /// After a purge of `purged` items: no copy of an item that is gone for good
 /// stays, and none of the day before.
 pub(crate) fn forget_copies(copies: Option<&TrashCopies>, purged: usize, now: SystemTime) {
-    match copies {
-        Some(copies) if purged > 0 => copies.remove_all(),
-        Some(copies) => copies.remove_old(now),
-        None => {}
+    let Some(copies) = copies else {
+        return;
+    };
+    if purged > 0 {
+        copies.remove_all();
+    } else {
+        copies.remove_old(now);
     }
 }
 

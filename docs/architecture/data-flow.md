@@ -361,7 +361,9 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    the file where macOS can do that; any other copy leaves the room free
    that a download leaves. A link among the copies is never followed. An
    edit that somebody forced into a copy stays, with the folder of that
-   copy.
+   copy, also at an uninstall. The name of the folder holds the size and
+   the date of the copy, so an edit shows without the item. A save in the
+   moment between that look and the removal is lost.
    What starts when a person opens it gets no copy: a program, a script,
    an alias. The
    daemon purges entries older than `trash.retentionDays` (7 by

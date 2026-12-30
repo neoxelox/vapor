@@ -2087,11 +2087,20 @@ fn dispatch_trash(action: TrashAction) -> Result<ExitCode, String> {
         } => {
             let copies = TrashCopies::in_the_runtime_directory();
             let Some(id) = id.as_deref().filter(|_| !clear) else {
-                trash_cmd::clear_copies(&loaded.config, &copies, id.as_deref(), &profile, location);
-                if json {
-                    println!("{{}}");
-                } else {
-                    println!("Removed the copies.");
+                let cleared = trash_cmd::clear_copies(
+                    &loaded.config,
+                    &copies,
+                    id.as_deref(),
+                    &profile,
+                    location,
+                );
+                match cleared {
+                    Err(refusal) => return refuse(refusal, json),
+                    Ok(has_an_edit) if json => {
+                        println!("{}", serde_json::json!({ "keptEdit": has_an_edit }));
+                    }
+                    Ok(true) => println!("Removed the copies, and kept the one that you edited."),
+                    Ok(false) => println!("Removed the copies."),
                 }
                 return Ok(ExitCode::SUCCESS);
             };

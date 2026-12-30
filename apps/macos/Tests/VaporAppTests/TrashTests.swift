@@ -688,6 +688,28 @@ func aLongCopySaysThatItRunsAndCancelEndsItWithNoFailure() async throws {
   #expect(opened == 0)
 }
 
+/// The copy can be there at the moment of the click on Cancel.
+@MainActor
+@Test
+func aCancelNextToTheEndOfACopyOpensNothing() async throws {
+  let app = try await TrashApp([item("1")])
+  // The click comes while the copy ends, so it is on this actor before the
+  // answer of the copy is.
+  app.controller.onOperation = { [viewModel = app.viewModel] operation in
+    guard operation.hasPrefix("copy") else {
+      return
+    }
+    DispatchQueue.main.async { viewModel.cancelOpen(item("1").id) }
+  }
+  app.viewModel.openCopy(of: item("1")) { _ in
+    Issue.record("nothing opens")
+    return true
+  }
+  await app.settleCopies()
+  #expect(app.controller.operations.filter { $0.hasPrefix("copy") } == ["copy(home device 1)"])
+  #expect(app.refused.isEmpty)
+}
+
 @MainActor
 @Test
 func aCopyThatDoesNotWorkSaysWhyAtItsRow() async throws {

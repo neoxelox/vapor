@@ -563,7 +563,8 @@ variable turns the rule off, and none is to be added.
 - Logs are written under `vapor_dir/logs/`.
 - Copies of files of the trash that a person opened live under
   `vapor_dir/trash-copies/`. They can only be read, and go with their
-  item, at each start and end of the daemon, or after a day.
+  item, at each start and end of the daemon, or after a day. One that
+  the person edited all the same stays, also at an uninstall.
 - Durable queue/state DB paths live under `vapor_dir/state/` (`vapor.sqlite` for the implicit profile, `profiles/<id>/vapor.sqlite` per configured profile, `removals/<id>.json` for a removal of a profile that is not over, `lifecycle.json` for crash-loop state, `service.lock` for one change of the login jobs at a time, `statistics.sqlite` for what Vapor counted about its own work, `app.json` for the profile that the user selected last in the Mac app and for how that app looks).
 - Runtime directory selection is code-defined and env-overridable only; it is not a user-configurable `vapor.json` field.
 - Runtime directory resolution order is:

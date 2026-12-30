@@ -1811,6 +1811,9 @@ pub mod uninstall {
     pub const KEPT_LOCAL_FOLDER: &str = "local-folder";
     pub const KEPT_CLOUD_FOLDER: &str = "cloud-folder";
     pub const KEPT_TRASH: &str = "trash";
+    /// The folder with the copies of files of the trash, when a person edited
+    /// one of them or put something there.
+    pub const KEPT_COPIES: &str = "edited-copies";
     /// An entry of the runtime directory that is not a part of Vapor: a
     /// file that it did not make, or a synced folder that `vapor.json`
     /// does not name.

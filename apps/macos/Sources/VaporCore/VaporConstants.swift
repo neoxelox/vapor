@@ -537,6 +537,7 @@ public enum VaporConstants {
     public static let administratorCancelled = "administrator-cancelled"
 
     public static let keptTrash = "trash"
+    public static let keptCopies = "edited-copies"
     public static let keptOther = "other"
 
     /// The argument that starts the app binary as the mode that removes

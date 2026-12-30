@@ -605,6 +605,7 @@
   "uninstall_confirm_empty_trash": "Also empty Vapor’s trash",
   "uninstall_confirm_trash_facts_format": "%@, %@",
   "uninstall_confirm_other_format": "%@ stays, because it is not a part of Vapor",
+  "uninstall_confirm_copies_format": "%@ stays, because you saved something in it",
   "uninstall_confirm_unread_format": "The deleted files in %@ stay, because Vapor can’t read them",
   "uninstall_confirm_uninstall": "Uninstall",
   "uninstall_refused_title": "Vapor was not uninstalled",
