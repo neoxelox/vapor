@@ -31,7 +31,10 @@ use crate::path_filter::{
 use crate::remote_sync::{RemotePollReport, RemotePoller};
 use crate::scheduler::KeyedSupersedingScheduler;
 use crate::self_write_cache::SelfWriteCache;
-use crate::state_db::{DurableIntentRecord, DurableStateDb, StateDbError};
+use crate::state_db::{
+    ADMISSION_WAITS, DurableIntentRecord, DurableStateDb, StateDbError, WAITS_AFTER_ITS_BATCH,
+    WAITS_FOR_A_PLACE, WAITS_FOR_ITS_PATH,
+};
 use crate::statistics::{Conditions, Moment, ProfileStatistics, Statistics, TickEnd};
 use crate::sync_directories::SyncScope;
 use crate::throttle::{ThrottleCause, ThrottleInputs};
@@ -14733,19 +14736,6 @@ fn root_of_answer(
         RootSide::Local
     })
 }
-
-/// An earlier version put this one on rows, which an update keeps.
-const WAITS_FOR_THE_FIRST_SCAN: &str = "waiting for startup reconstruction reconcile";
-const WAITS_FOR_ITS_PATH: &str = "waiting for in-flight work on the same path";
-const WAITS_FOR_A_PLACE: &str = "waiting for planner permit";
-const WAITS_AFTER_ITS_BATCH: &str = "requeued unprocessed remainder of an interrupted lease batch";
-/// What a row can wait for before it starts.
-const ADMISSION_WAITS: [&str; 4] = [
-    WAITS_FOR_THE_FIRST_SCAN,
-    WAITS_FOR_ITS_PATH,
-    WAITS_FOR_A_PLACE,
-    WAITS_AFTER_ITS_BATCH,
-];
 
 /// The reason of a requeue at admission, which is no try. A row with a try
 /// keeps the reason of the last one, which says why the file does not sync: this
