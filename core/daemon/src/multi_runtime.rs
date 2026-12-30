@@ -539,7 +539,7 @@ impl MultiProfileRuntime {
         }
         for slot in self.slots.drain(..) {
             let _waits = waits::begin("the end of a profile");
-            drop(slot);
+            slot.runtime.end();
         }
         let _waits = waits::begin("the end of what the profiles share");
         drop(self);
@@ -5050,12 +5050,15 @@ mod tests {
         assert!(sum.up.times.slowest_ms > 0);
         assert!(sum.ran_ms > 0);
 
-        let file = state.join(constants::runtime::STATISTICS_DATABASE_FILE_NAME);
-        let bytes = std::fs::read(file).expect("the file");
-        assert!(
-            !bytes.windows(WORD.len()).any(|at| at == WORD.as_bytes()),
-            "a name is in the file of the statistics"
-        );
+        // The rows are in the log until it moves into the file.
+        let mut bytes = Vec::new();
+        for end in ["", "-wal"] {
+            let name = format!("{}{end}", constants::runtime::STATISTICS_DATABASE_FILE_NAME);
+            bytes.extend(std::fs::read(state.join(name)).expect("the file"));
+        }
+        let holds = |word: &str| bytes.windows(word.len()).any(|at| at == word.as_bytes());
+        assert!(holds("work"), "the rows are not in these files");
+        assert!(!holds(WORD), "a name is in the file of the statistics");
     }
 
     /// The trash of a profile has a folder of this install on another

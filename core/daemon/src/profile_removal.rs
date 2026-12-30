@@ -648,15 +648,13 @@ mod tests {
             })
             .collect();
         left.sort();
-        assert_eq!(
-            left,
-            [
-                "lifecycle.json",
-                "profiles",
-                "removals",
-                constants::runtime::STATISTICS_DATABASE_FILE_NAME
-            ]
-        );
+        // The files of its log. The removal moved the log into the file.
+        let history = constants::runtime::STATISTICS_DATABASE_FILE_NAME;
+        left.retain(|name| *name != format!("{history}-shm"));
+        let log = format!("{history}-wal");
+        assert_eq!(std::fs::metadata(state.join(&log)).expect("log").len(), 0);
+        left.retain(|name| *name != log);
+        assert_eq!(left, ["lifecycle.json", "profiles", "removals", history]);
 
         // Again, with nothing left to delete.
         carry_out(state, &order("work", None), &open).expect("removed");

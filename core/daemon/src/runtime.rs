@@ -10,7 +10,7 @@ use vapor_providers::Provider;
 use vapor_providers::root_marker::DiskNames;
 use vapor_providers::tags::OpIdTagStore;
 use vapor_shared::statistics::SlowCause;
-use vapor_shared::{RunState, constants};
+use vapor_shared::{RunState, constants, waits};
 
 use crate::clock::{SharedClock, system_clock};
 use crate::debounce::{DebounceLoop, DebounceWindows};
@@ -10320,6 +10320,7 @@ impl DaemonRuntime {
         &mut self,
         now: SystemTime,
     ) -> Result<usize, DaemonRuntimeError> {
+        self.state_db.stop_moving_the_log();
         // Before the flush, whose failure ends the stop here.
         self.staged_executor.stop_compared_deletions();
         self.stop_cloud_only_removals(|_| false);
@@ -10394,6 +10395,20 @@ impl DaemonRuntime {
         let mut changes = std::mem::take(&mut self.unsaved_follow_ups);
         changes.extend(self.app.provider().take_follow_up_changes());
         changes
+    }
+
+    /// Ends the parts of the runtime of a process that ends, each under its
+    /// name, so that the log can say which one takes too long. What it had to
+    /// store is stored by now ([`Self::end_compared_deletions`]).
+    pub(crate) fn end(self) {
+        let Self {
+            staged_executor,
+            state_db,
+            ..
+        } = self;
+        drop(staged_executor);
+        let _waits = waits::begin("the end of a state database");
+        state_db.leave();
     }
 
     /// The end of the wait of a stop that starts now
@@ -35503,12 +35518,15 @@ mod tests {
             "the event must still be debouncing"
         );
         assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
+        assert!(fixture.runtime.state_db().pages_that_move_the_log() > 0);
 
         let flushed = fixture
             .runtime
             .flush_for_shutdown(timestamp_ms(fixture.now_ms + 20))
             .expect("flush");
         assert_eq!(flushed, 1);
+        // The last writes do not wait for the disk.
+        assert_eq!(fixture.runtime.state_db().pages_that_move_the_log(), 0);
         assert_eq!(
             fixture.runtime.state_db().pending_depth().expect("pending"),
             1,

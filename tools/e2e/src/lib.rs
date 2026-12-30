@@ -33,6 +33,7 @@ pub mod scenarios;
 pub mod secret_agent;
 pub mod secrets;
 pub mod share;
+pub mod slow_disk;
 pub mod wait;
 
 pub use failure::Failure;

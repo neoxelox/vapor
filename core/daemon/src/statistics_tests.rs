@@ -858,6 +858,182 @@ fn a_file_that_can_never_serve_goes_aside_and_the_count_begins_again() {
     }
 }
 
+/// The daemon runs for weeks and writes each minute.
+#[test]
+fn the_log_of_the_file_stays_small_after_many_writes() {
+    let temp = TempDir::new().expect("temp dir");
+    let file = file_in(temp.path());
+    let log = log_of(&file);
+    let write = |turn: u64, ends: bool| {
+        let rows = (0..8)
+            .map(|profile| Row {
+                profile: format!("{profile}-{}", "x".repeat(3_000)),
+                span_seconds: words::HOUR_SPAN_SECONDS,
+                began_ms: BASE_MS + turn % 24 * 3_600_000,
+                counts: Counts {
+                    starts: 1,
+                    ..Counts::default()
+                },
+            })
+            .collect();
+        let write = Write {
+            rows,
+            now_ms: BASE_MS + turn * 60_000,
+            begins: false,
+            ends,
+        };
+        add_to_the_file(&file, &write).expect("written");
+    };
+    let size = || std::fs::metadata(&log).expect("the log").len();
+    let mut most = 0;
+    for turn in 0..130 {
+        write(turn, false);
+        most = most.max(size());
+    }
+    // The log of one write with these long names is far below the rest.
+    assert!(most < 2 * words::FILE_LOG_MOST_BYTES, "{most} bytes");
+
+    // The write at the end of a daemon moves nothing, however long the log is.
+    let before = std::fs::read(&file).expect("the file");
+    for turn in 130..260 {
+        write(turn, true);
+    }
+    assert!(size() > 3_000_000, "{} bytes after 130 ends", size());
+    assert!(
+        before == std::fs::read(&file).expect("the file"),
+        "it moved"
+    );
+    write(260, false);
+    // The next run moves it, and its first write is in the new log. So the
+    // last write of that run is not the one that waits for the disk.
+    assert!(size() > 0 && size() < words::FILE_LOG_MOST_BYTES);
+}
+
+/// Without its log a file that went aside misses its last rows.
+#[test]
+fn a_file_that_goes_aside_takes_its_log_along() {
+    let temp = TempDir::new().expect("temp dir");
+    let file = file_in(temp.path());
+    let connection = Connection::open(&file).expect("a database");
+    connection
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE history (x); PRAGMA user_version = 99;",
+        )
+        .expect("another version");
+    connection
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .expect("the log stays");
+    drop(connection);
+    let log = std::fs::read(log_of(&file)).expect("the log");
+    assert!(!log.is_empty());
+
+    Daemon::start(temp.path(), an_hour())
+        .shared()
+        .end(an_hour());
+    let rows = rows_of(temp.path(), words::HOUR_SPAN_SECONDS);
+    assert_eq!(rows.iter().map(|row| row.counts.starts).sum::<u64>(), 1);
+    let aside = temp.path().join(format!(
+        "{}{}",
+        constants::runtime::STATISTICS_DATABASE_FILE_NAME,
+        words::SET_ASIDE_SUFFIX
+    ));
+    let aside_log = log_of(&aside);
+    assert_eq!(std::fs::read(&aside_log).expect("its log"), log);
+    let version: i64 = Connection::open(&aside)
+        .expect("open")
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("it reads with its log");
+    assert_eq!(version, 99);
+
+    // The next one has no log, and does not get the one of the file before.
+    for end in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(file.with_extension(format!("sqlite{end}")));
+    }
+    std::fs::write(&aside_log, &log).expect("the log of the file before");
+    std::fs::write(&file, "no database".repeat(20)).expect("damage");
+    Daemon::start(temp.path(), an_hour())
+        .shared()
+        .end(an_hour());
+    assert!(!aside_log.exists());
+}
+
+/// The process of the daemon ends, and no write of it waited for the disk.
+#[test]
+fn a_write_leaves_the_log_where_it_is() {
+    let temp = TempDir::new().expect("temp dir");
+    let file = file_in(temp.path());
+    Daemon::start(temp.path(), an_hour())
+        .shared()
+        .end(an_hour());
+    let alone = temp.path().join("alone.sqlite");
+    std::fs::copy(&file, &alone).expect("a copy of the file with no log");
+    Connection::open(&alone)
+        .expect("open")
+        .query_row("SELECT count(*) FROM history", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .expect_err("the log went into the file");
+}
+
+/// `1.0.0-alpha.2` wrote the file with a rollback journal. This version keeps
+/// its numbers, and a user can go back.
+#[test]
+fn a_file_of_the_first_published_version_keeps_its_numbers_both_ways() {
+    let temp = TempDir::new().expect("temp dir");
+    let file = file_in(temp.path());
+    std::fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/published/1.0.0-alpha.2/vapor-dir/state/statistics.sqlite"
+        ),
+        &file,
+    )
+    .expect("the published file");
+    let written = |path: &std::path::Path| -> Vec<(String, i64, i64, String)> {
+        let connection = Connection::open(path).expect("open");
+        let mut statement = connection
+            .prepare("SELECT profile, span, began, counts FROM history ORDER BY 1, 2, 3")
+            .expect("read");
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .expect("rows");
+        rows.map(|row| row.expect("a row")).collect()
+    };
+    let before = written(&file);
+    assert!(before.len() > 4, "{before:?}");
+    // The day after the file was written, so no row is too old.
+    let newest = before.iter().map(|row| row.2).max().expect("a row");
+    let next_day = SystemTime::UNIX_EPOCH
+        + Duration::from_millis(u64::try_from(newest).expect("a time") + 86_400_000);
+    Daemon::start(temp.path(), next_day).shared().end(next_day);
+    let after = written(&file);
+    for row in &before {
+        assert!(after.contains(row), "{row:?} is gone: {after:?}");
+    }
+    assert!(after.len() > before.len(), "nothing was added");
+
+    // As that version opens it, with no setting of its own, while the rows are
+    // still in the log.
+    Daemon::start(temp.path(), next_day).shared().end(next_day);
+    assert!(std::fs::metadata(log_of(&file)).expect("the log").len() > 0);
+    let mut older = Connection::open(&file).expect("open");
+    let transaction = older
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .expect("begin");
+    transaction
+        .execute(
+            "INSERT INTO history (profile, span, began, counts) VALUES ('older', 300, 0, '{}')",
+            [],
+        )
+        .expect("add");
+    transaction.commit().expect("commit");
+    drop(older);
+    assert_eq!(written(&file).len(), after.len() + 1);
+}
+
 #[test]
 fn a_file_that_cannot_be_written_now_gets_everything_later() {
     let temp = TempDir::new().expect("temp dir");

@@ -621,7 +621,7 @@ impl DurableStateDb {
     /// leaves no file that a plain connection would not leave, and that end
     /// has nothing to write into the database. A log with content stays as it
     /// is, and the read can leave a `-shm` next to it, after a daemon that
-    /// was killed; the daemon takes them over at its next start. The one
+    /// ended or was killed; the daemon takes them over at its next start. The one
     /// window: a writer that starts, writes, and dies between the look at the
     /// log and the end of the read. The end then checkpoints the frames that
     /// the writer committed, which is safe.
@@ -9311,6 +9311,41 @@ fn is_corruption_error(error: &rusqlite::Error) -> bool {
     )
 }
 
+impl DurableStateDb {
+    /// For the last writes before an end. SQLite moves the log into the
+    /// database at the commit that finds 1,000 pages in it, which bounds the
+    /// log while the daemon runs. That waits for the disk too, and the next
+    /// start does it at one of its first commits.
+    pub fn stop_moving_the_log(&self) {
+        // It only saves time, so an error stops nothing.
+        let _ = self
+            .connection
+            .execute_batch("PRAGMA wal_autocheckpoint = 0;");
+    }
+
+    /// The number of pages at which a commit moves the log. 0 is never.
+    #[cfg(test)]
+    pub(crate) fn pages_that_move_the_log(&self) -> i64 {
+        self.connection
+            .query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
+            .expect("the setting reads")
+    }
+
+    /// Ends the connection of a process that ends. At the close of its last
+    /// connection SQLite moves the log into the database and waits until the
+    /// disk has both, which takes seconds on a busy device. Here the log stays
+    /// as it is: what is committed outlives the process, and the next start
+    /// reads it, as after a kill.
+    pub fn leave(self) {
+        // SQLite refuses only an option that it does not know, and then it
+        // closes as always.
+        let _ = self.connection.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        );
+    }
+}
+
 impl Drop for DurableStateDb {
     fn drop(&mut self) {
         // A connection that only reads ends with no checkpoint, so that it
@@ -15133,6 +15168,58 @@ mod tests {
         assert_eq!(stored_value(&reader, "key"), None);
     }
 
+    /// A log with no end would fill the disk of a daemon that runs for weeks,
+    /// and the next start has to read all of it.
+    #[test]
+    fn the_log_stays_small_after_many_writes() {
+        let temp = TempDir::new().expect("temp dir");
+        let path = temp.path().join("vapor.sqlite");
+        let mut daemon = DurableStateDb::open(&path).expect("open");
+        let value = "x".repeat(4_000);
+        for turn in 0..900 {
+            daemon
+                .set_state(
+                    &format!("key-{}", turn % 50),
+                    &value,
+                    SystemTime::UNIX_EPOCH,
+                )
+                .expect("stored");
+        }
+        let log = fs::metadata(temp.path().join("vapor.sqlite-wal")).expect("the log");
+        // 900 writes of two pages and more: the log starts again at 1,000.
+        assert!(log.len() < 5_000_000, "{} bytes", log.len());
+
+        // At a stop no commit moves it, however long it is.
+        daemon.stop_moving_the_log();
+        for turn in 0..900 {
+            daemon
+                .set_state(&format!("last-{turn}"), &value, SystemTime::UNIX_EPOCH)
+                .expect("stored");
+        }
+        let log = fs::metadata(temp.path().join("vapor.sqlite-wal")).expect("the log");
+        assert!(log.len() > 6_000_000, "{} bytes", log.len());
+    }
+
+    /// Nothing moves into the database, so nothing waits for the disk, and the
+    /// next start has every row.
+    #[test]
+    fn a_process_that_ends_leaves_the_log_and_the_next_start_reads_it() {
+        let temp = TempDir::new().expect("temp dir");
+        let path = temp.path().join("vapor.sqlite");
+        let mut daemon = DurableStateDb::open(&path).expect("open");
+        daemon
+            .set_state("key", "in the log", SystemTime::UNIX_EPOCH)
+            .expect("stored");
+        let before = fs::read(&path).expect("the database");
+        daemon.leave();
+        assert!(
+            fs::read(&path).expect("the database") == before,
+            "the end moved the log into the database"
+        );
+        let next = DurableStateDb::open(&path).expect("the next start");
+        assert_eq!(stored_value(&next, "key").as_deref(), Some("in the log"));
+    }
+
     #[test]
     fn a_read_only_open_of_a_log_with_no_content_leaves_what_a_plain_close_leaves() {
         fn current(path: &Path) {
@@ -15151,7 +15238,7 @@ mod tests {
             fs::create_dir(&folder).expect("folder");
             let path = folder.join("vapor.sqlite");
             make(&path);
-            // No log on disk, as a stopped daemon leaves it on some builds.
+            // No log on disk, as a plain close leaves it on some builds.
             for log in ["vapor.sqlite-wal", "vapor.sqlite-shm"] {
                 let log = folder.join(log);
                 if log.exists() {
@@ -16012,6 +16099,38 @@ mod tests {
                 .exists(),
             "the old database stays next to the new one"
         );
+    }
+
+    /// The look at the database moves the log into it before the log goes.
+    #[test]
+    fn a_database_that_goes_aside_has_the_last_rows_of_its_log() {
+        let temp = TempDir::new().expect("temp dir");
+        let path = temp.path().join("vapor.sqlite");
+        let mut newer = DurableStateDb::open(&path).expect("open");
+        newer
+            .connection
+            .execute_batch(
+                "PRAGMA wal_checkpoint(TRUNCATE); UPDATE schema_meta SET schema_version = 99;",
+            )
+            .expect("a newer version");
+        newer
+            .set_state("last", "in the log", timestamp_ms(1))
+            .expect("stored");
+        newer.leave();
+        assert!(!log_is_empty(&path));
+
+        let fresh = DurableStateDb::open_with_corruption_recovery(&path, timestamp_ms(1_000))
+            .expect("a new database");
+        assert_eq!(fresh.state("last").expect("read"), None);
+        let value: String = Connection::open(path.with_extension("sqlite.schema-v99-1000"))
+            .expect("the database that went aside")
+            .query_row(
+                "SELECT value FROM state_entries WHERE key = 'last'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("its last row");
+        assert_eq!(value, "in the log");
     }
 
     #[test]

@@ -71,6 +71,7 @@ wrong. These decisions repair them.
 | D35 | The part `solved` of the troubles is `failed-tries`, and it counts tries. Nobody can say from it how many files are right now. The files that fail now are in `open`. | coordinator, 2026-12-25 |
 | D36 | The wait after a try that failed is a part of its own, `retrying`. It is no slowness on purpose, so it never gives `held-back` a cause. | coordinator, 2026-12-25 |
 | D37 | When most of the time of the files is `retrying`, and there are as many failed tries as files, the verdict is `many-retries` with the state `look`. With D36 alone, a day on which each file needed four tries was "doing well". One locked file with many tries is no such day. The sentence names the cause of most tries when Vapor knows it: the cloud refused them, or gave no answer. The time in which the cloud is known to be away is `slowed` and never `retrying`, so a day with no connection does not give this verdict. | coordinator, 2026-12-26 |
+| D38 | The file uses a write-ahead log and no rollback journal. With the journal the last write of a daemon waited four times for the disk, and on a busy one a stop ran into its limit of 5 seconds. A loss of power can cost the last counts and never the file. A file of `1.0.0-alpha.2` keeps its numbers, and that version opens the new one. | coordinator, 2026-12-30 |
 
 ## Design
 
@@ -100,8 +101,8 @@ file takes both at the begin of its wait and at the end. The difference is its s
 ### Keep
 
 One table: `history(profile, span, began, counts)`, the key is the first three. `counts` is a
-JSON text with short keys, and only what is not zero. SQLite with a rollback journal: one write
-a minute at most gains nothing from a log, and no other file stays next to it. A minute in which
+JSON text with short keys, and only what is not zero. SQLite with a rollback journal (changed
+by D38): one write a minute at most gains nothing from a log, and no other file stays next to it. A minute in which
 something happened is written when it is over, so a crash loses little of what led to it. Each
 write adds to the row of its 5 minutes and to the row of its hour, so no later step joins rows.
 The same write removes what is too old.
