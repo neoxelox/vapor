@@ -11,6 +11,8 @@ explain_failures
 # Git tells a hook that runs this test which repository it is in.
 # shellcheck disable=SC2046
 unset $(git rev-parse --local-env-vars 2>/dev/null || true)
+# The job of try.yml runs this test with its own inputs in the environment.
+unset "${!TRY_@}"
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
