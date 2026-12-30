@@ -111,6 +111,15 @@ pub fn hash_hex_of_bytes(bytes: &[u8]) -> String {
     hex_encode(&hasher.finalize())
 }
 
+/// The hash of a byte slice in the given algorithm, as [`hash_hex_of_file_with`]
+/// gives it for a file with these bytes.
+pub fn hash_hex_of_bytes_with(bytes: &[u8], algorithm: HashAlgorithm) -> String {
+    match algorithm {
+        HashAlgorithm::Sha256 => hash_hex_of_bytes(bytes),
+        HashAlgorithm::Md5 => hex_encode(&md5::Md5::digest(bytes)),
+    }
+}
+
 /// Streaming SHA-256 of a file's current content.
 pub fn hash_hex_of_file(path: &Path) -> io::Result<String> {
     hash_hex_of_file_with(path, HashAlgorithm::Sha256)

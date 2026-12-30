@@ -82,6 +82,12 @@ impl Objects {
                 || self.in_a_pack(id, |_, _| Some(())).is_some())
     }
 
+    /// Whether git reads objects of another repository too, which nobody looks for here.
+    pub fn are_at_another_place_too(&self) -> bool {
+        let list = self.folder.join("info/alternates");
+        list.metadata().is_ok_and(|found| found.len() > 0)
+    }
+
     /// The commits at which git ends the history now, and what `git gc` keeps with it: the
     /// ones of a shallow clone, and those with other parents by hand (`info/grafts`). `None`
     /// when a list is there and cannot be read: each commit can be an end then.

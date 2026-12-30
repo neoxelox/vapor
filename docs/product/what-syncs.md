@@ -57,6 +57,22 @@ reasons in engine terms, are in
   files this way too, and Vapor looks in each `.git` for the ones that
   git removed when the new pack is in the cloud. A bare repository, with
   no `.git`, waits for the scan.
+- When the cloud holds an old copy of a git repository, from before Vapor
+  synced it, the branches on this device stay as they are and go to the
+  cloud. This can happen after the update from `1.0.0-alpha.2`, for the
+  parts of a `.git` that an ignore rule covered. A commit that only the
+  old copy had gets a name that begins with `cloud/`, such as
+  `cloud/main` or `cloud/stash-0`. So does one that you amended or
+  dropped in the same minutes. These names stay until you remove
+  them: `git branch -r` lists them, and `git branch -dr cloud/stash-0`
+  removes one. When you add a git remote with the name `cloud` later,
+  `git fetch --prune cloud` removes them too. A branch that you deleted,
+  and that the old copy still has, comes back one time.
+- Two devices with Vapor that work in one git repository at the same time
+  can still disturb it. When both changed a file of the `.git` before they
+  synced, Vapor keeps both versions of that file, and git does not
+  understand the second one. Let one device sync before you go on on the
+  other one.
 - After you take away a disk that was mounted inside a synced folder
   or inside a cloud folder, run `vapor reconcile` (Sync Now in the
   app). Nothing tells Vapor that a disk left, so the files under that

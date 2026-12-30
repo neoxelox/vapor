@@ -224,8 +224,9 @@ Two rules of git do not fit a sync of files (`core/daemon/src/repository_removal
 
 - **Empty folders.** git takes a `.git` for no repository when `objects/` or
   `refs/` is missing next to `HEAD`. After `git gc` packed every branch, `refs/`
-  has no file. So Vapor makes these two folders in the cloud after the first upload
-  of `HEAD` (`Provider::make_folder`), and here when `HEAD` comes down. A scan finds a copy
+  has no file. So Vapor makes these two folders before the first `HEAD` goes up
+  (`Provider::make_folder`), and here before `HEAD` comes down. When the cloud makes
+  none, `HEAD` goes after 3 tries. A scan finds a copy
   that lacks one, when the `HEAD` is in the cloud. Neither folder goes because its
   last file left, but with the `HEAD` both do, and each other empty folder in the
   `.git` too.
@@ -249,6 +250,89 @@ Two rules of git do not fit a sync of files (`core/daemon/src/repository_removal
 - **Limit.** After a `git gc` on one device, the other ones keep the old packs until
   their own `git gc`. A new branch here that names an old commit whose objects only
   this device has does not send them again: git renews no date then.
+
+### When the cloud has an old copy of a repository
+
+An ignore rule of an older version hid parts of a `.git`, and another program can have put
+an old copy of these parts into the cloud. No clock says that they are old, and a conflict
+copy in `refs/` makes `git fetch`, `git gc`, and `git log --all` fail. So for such a copy
+the state of a repository is one thing, and one place decides about it
+(`core/daemon/src/repositories.rs`). The state is `HEAD`, the index, `packed-refs`, `refs/`
+without the remotes, `logs/`, `worktrees/`, and the files with a name in capitals.
+
+**When it starts.** A file of the state in the cloud never synced, no device of Vapor sent it
+(its op-id says who did), and this device has another version of it. For a name it does not
+matter whether it has a file of its own or is in `packed-refs`, on both sides. Then the whole
+state of that repository waits for a worker. A file that this device lacks starts nothing.
+
+**What it is not for.** What another device of Vapor changed goes file by file, with a
+conflict copy for each file that both changed (`docs/tasks/core.md`). When something of the
+state came from another device since the last sync, or left the cloud, the worker takes its
+hands off for 10 minutes, after a minute in which a file on its way could have looked like
+that. So it does when the two states do not say what both get.
+
+A worker reads both sides (`repository_work.rs`) and says what both get
+(`repository_merge.rs`), by the content that the rows of the index say. No clock and no
+order of arrival decides.
+
+- **In doubt this device keeps its state**: its names, its `HEAD`, its index, and an open
+  operation. After an amend or a rebase nothing says that the commit in the cloud is the
+  older one, because git drops the lines of a reflog after some months. The commit of the
+  cloud gets a ref. The cloud wins with evidence only: its commit has the one of this
+  device in its history. For a branch that is checked out here, nothing may be staged or
+  open, and the cloud has to have the whole work tree at that commit. A name that this
+  device lacks comes.
+- **Each name for itself.** A name is a branch, a tag, a ref of a tool, or the stash with its
+  log. One that changed here since the last sync goes up. Where git keeps the name in
+  `packed-refs` here, the file in the cloud leaves the cloud: it would hide the commit.
+- **A ref to a commit that is nowhere never takes a name.** git fails over it. The worker
+  waits until no object is on its way, for 2 minutes at least. When git here reads the
+  objects of another repository too (`git clone --shared`), the commit counts as there
+  after that. A name that only the cloud has stays there. A ref of an old copy that comes
+  down alone waits the same way and does not land. It is asked again when its commit comes,
+  or a pack, and at the next scan.
+- **A reflog follows its ref**, and one that begins with all lines of the other one is the
+  newer one. An old one replaces none.
+- **A cloud without `HEAD` has a part of a repository**: a first sync is on its way there. This
+  device goes on with its state, and nothing that the cloud lacks counts as removed. Else
+  the wait would hold the `HEAD` that ends it.
+- **A new device has no state yet.** `HEAD` comes down last, so a repository without one is
+  still on its way, and it waits for no decision.
+
+Staged work is told from a `git status`, which writes the index too, by the entries of the
+index against the tree of the last commit (`git_index.rs`). An index that has not each entry
+(`core.splitIndex`, `index.sparse`) says it with the note of git about its whole tree. What
+Vapor cannot read (a missing commit, a damaged index, more than 10,000 commits) is no
+evidence. It reads loose objects and packs itself (`git_objects.rs`), and starts no git.
+
+**First a name, then anything else.** Before a file of the state is replaced or removed, on
+either side, each commit that nothing in the new state names or leads to gets a ref:
+`refs/remotes/cloud/<name>` for one of the old copy. The refs with a file of their own come
+before the new `packed-refs`, and the old files go after it.
+
+**How it is carried out.** The decision is stored before the first step, and each step can run
+again after a kill:
+
+1. The state in the cloud comes into a folder in the `.git` whose name syncs nowhere,
+   `packed-refs` last.
+2. Vapor takes `index.lock`, `HEAD.lock`, and `packed-refs.lock`, of the linked worktrees
+   too. A git command that holds one goes first. When this device keeps each of its files,
+   nothing has to be written here, and Vapor takes no lock: it would fail a command of
+   somebody who works. Then it looks a second time that nothing changed.
+3. It looks at both sides one more time. When they changed, it begins again.
+4. The commits that lose their name get their refs, and these go to the cloud.
+5. The files of a work tree that gives way go to the trash as one folder. A side that did
+   nothing has nothing to put there.
+6. The refs come, then the rest, the index and then `HEAD` last.
+7. The index gets a row for each file. The files of this device go up over those in the
+   cloud with the usual guard.
+
+A stop of the daemon waits for the locks, and a start removes those of a killed run.
+
+**Limits.** A commit that only a reflog names gets no ref. A branch that a user deleted while a
+rule hid it comes back one time, when an old copy of it is in the cloud
+(`docs/product/what-syncs.md`). A repository that keeps its refs in another form
+(`reftable`) syncs file by file.
 
 ## Remote to local (bidirectional MVP)
 

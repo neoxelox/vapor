@@ -26,12 +26,14 @@ pub struct Index {
     pub is_unfinished: bool,
     /// The tree that git noted for all entries. `git add` takes the note away.
     pub tree: Option<String>,
+    /// Whether each file has its entry here. Else another file has some of them
+    /// (`core.splitIndex`), or one entry stands for a folder (`index.sparse`), and only the note
+    /// of git says something.
+    pub is_whole: bool,
 }
 
 /// Reads the index of a repository whose ids have `id_bytes` bytes, in version 2, 3, or
-/// 4. `None` for one that it cannot read whole: a damaged one, one that names another file
-/// with a part of the entries (`core.splitIndex`), one with a folder as an entry
-/// (`index.sparse`), or an unknown form.
+/// 4. `None` for one that it cannot read: a damaged one, or an unknown form.
 pub fn index_in(content: &[u8], id_bytes: usize) -> Option<Index> {
     index_with_paths_of(repository::INDEX_BYTES_AT_MOST, content, id_bytes)
 }
@@ -58,6 +60,7 @@ fn index_with_paths_of(most: u64, content: &[u8], id_bytes: usize) -> Option<Ind
         entries: Vec::with_capacity(count),
         is_unfinished: false,
         tree: None,
+        is_whole: true,
     };
     let mut at = 12;
     let mut bytes_of_paths = 0;
@@ -111,6 +114,7 @@ fn index_with_paths_of(most: u64, content: &[u8], id_bytes: usize) -> Option<Ind
         let part = content.get(at + 8..(at + 8).checked_add(size)?)?;
         match name {
             b"TREE" => index.tree = tree_of_all(part, id_bytes),
+            b"link" | b"sdir" => index.is_whole = false,
             // git says so too: a name that begins with another letter is no note that a
             // reader can pass over.
             [b'A'..=b'Z', ..] => {}
@@ -164,12 +168,15 @@ impl Index {
         if self.is_unfinished {
             return Some(false);
         }
+        if head.is_some() && self.tree.as_deref() == head {
+            return Some(true);
+        }
+        if !self.is_whole {
+            return None;
+        }
         let Some(head) = head else {
             return Some(self.entries.is_empty());
         };
-        if self.tree.as_deref() == Some(head) {
-            return Some(true);
-        }
         let mut entries = self.entries.iter();
         // Each file of a tree has an entry of its own, and each folder has one in it at least.
         // So no more names than these can be in the trees.
@@ -368,18 +375,23 @@ mod tests {
                 "cut at {cut}"
             );
         }
-        // A part of the entries in another file, folders as entries, and a form to come. git
-        // passes over a note alone whose name begins with a capital letter.
-        for (note, is_read) in [
-            ("link", false),
-            ("sdir", false),
-            ("new!", false),
-            ("NEW!", true),
+        // A form to come, and a note alone: git passes over one whose name begins with a capital
+        // letter. Then a part of the entries in another file, and folders as entries. Of these
+        // only the note of git about all entries says something.
+        for (note, answers) in [
+            ("new!", None),
+            ("NEW!", Some([Some(true), Some(false)])),
+            ("link", Some([Some(true), None])),
+            ("sdir", Some([Some(true), None])),
         ] {
             let mut noted = whole[..whole.len() - 20].to_vec();
             noted.extend([note.as_bytes(), b"\0\0\0\x01x"].concat());
             noted.extend([0; 20]);
-            assert_eq!(index_in(&noted, 20).is_some(), is_read, "{note}");
+            let index = index_in(&noted, 20);
+            let found = index.map(|index| {
+                [Some('e'), None].map(|head| index.is_of(head.map(id).as_deref(), &trees))
+            });
+            assert_eq!(found, answers, "{note}");
         }
         let mut another = whole.clone();
         another[7] = 5;

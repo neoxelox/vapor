@@ -6336,6 +6336,42 @@ impl DurableStateDb {
         Ok(paths.collect::<Result<_, _>>()?)
     }
 
+    /// The path and the content of the file at `path`, as both sides had it last.
+    pub(crate) fn synced_content(
+        &self,
+        path: &Path,
+    ) -> Result<Option<(PathBuf, String)>, StateDbError> {
+        self.synced_contents("path_text = ?1 AND ?2 = ?2", &path_to_text(path)?, "")
+            .map(|found| found.into_iter().next())
+    }
+
+    /// The same for each synced file under `folder`.
+    pub(crate) fn synced_contents_under(
+        &self,
+        folder: &Path,
+    ) -> Result<Vec<(PathBuf, String)>, StateDbError> {
+        let (lower, upper) = rows_under_bounds(folder)?;
+        self.synced_contents("path_text >= ?1 AND path_text < ?2", &lower, &upper)
+    }
+
+    /// A row that a rule hid, or whose object has no path any more, says nothing.
+    fn synced_contents(
+        &self,
+        at: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<Vec<(PathBuf, String)>, StateDbError> {
+        let mut rows = self.connection.prepare_cached(&format!(
+            "SELECT path_text, content_hash FROM sync_index
+             WHERE {at} AND content_hash <> ''
+               AND hidden_since_ms IS NULL AND displaced_id IS NULL"
+        ))?;
+        let found = rows.query_map(params![from, to], |row| {
+            Ok((path_from_text(row.get(0)?), row.get(1)?))
+        })?;
+        Ok(found.collect::<Result<_, _>>()?)
+    }
+
     /// Whether any synced file lies under the folder `directory`.
     pub fn sync_index_has_rows_under(&self, directory: &Path) -> Result<bool, StateDbError> {
         let (lower, upper) = rows_under_bounds(directory)?;

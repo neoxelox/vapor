@@ -539,8 +539,8 @@ pub(crate) struct ProbeRequest {
     /// For an upload of a file with a row: whether the object of the row is still there,
     /// asked only when another one is at the path and looks like it.
     pub own_object: Option<OwnObject>,
-    /// Makes the folder at the path before the stat.
-    pub makes_the_folder: bool,
+    /// Makes these folders before the stat.
+    pub makes_folders: Vec<RemotePath>,
 }
 
 /// The object that the row of a file names. Another one at the path of the file looks like
@@ -2013,8 +2013,12 @@ fn with_displaced_hash(
         (ProviderJobOutcome::TransferCompleted { outcome, .. }, Some(check)) => {
             let read = check.run(outcome.bytes_total, may_hash);
             let read = read.and_then(|hash| {
-                let copy = check.copy_of(&outcome, may_hash)?;
-                Ok(crate::local_hash::DisplacedRead { hash, copy })
+                Ok(crate::local_hash::DisplacedRead {
+                    hash,
+                    copy: check.copy_of(&outcome, may_hash)?,
+                    is_packed_here: check.is_packed_here(),
+                    lacks_its_commit: check.lacks_its_commit(),
+                })
             });
             match read {
                 Ok(displaced) => ProviderJobOutcome::TransferCompleted { outcome, displaced },
@@ -2218,8 +2222,8 @@ fn run_probe(
     let mut is_shadowed = false;
     let mut moved_to = None;
     let mut stat = request.want_stat.then(|| {
-        if request.makes_the_folder {
-            context.provider.make_folder(&request.remote_path)?;
+        for folder in &request.makes_folders {
+            context.provider.make_folder(folder)?;
         }
         if request.hidden == HiddenObject::Unasked {
             return context.provider.stat(&request.remote_path);
@@ -3518,6 +3522,7 @@ mod tests {
             local_path: local,
             index: None,
             algorithm: vapor_providers::HashAlgorithm::Sha256,
+            git_ref: None,
         };
 
         // The throttle stops hashing: the worker reads nothing and the
@@ -4591,7 +4596,7 @@ mod tests {
                 cloud_root_identity_of: None,
                 folder_if_absent: None,
                 own_object: None,
-                makes_the_folder: false,
+                makes_folders: Vec::new(),
             }),
         );
         let completed = pool.harvest();
@@ -4620,7 +4625,7 @@ mod tests {
                 cloud_root_identity_of: None,
                 folder_if_absent: None,
                 own_object: None,
-                makes_the_folder: false,
+                makes_folders: Vec::new(),
             };
             pool.dispatch(3, context(provider), ProviderJobKind::Probe(request));
             let completed = pool.harvest();

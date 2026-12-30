@@ -37,11 +37,9 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S327",
             name: "an-older-branch-in-the-cloud-does-not-come-back",
-            proves: "the same update while the cloud holds an older version of the hidden parts, which another program left there: the branch `build/first` on this device stays at its last commit",
+            proves: "the same update while the cloud holds an older version of the hidden parts, which another program left there, and git packed the branch here: the branch `build/first` on this device stays at its last commit, the cloud gets it and its reflog, and no conflict copy is made",
             needs: &[Need::NativeWatcher, Need::Filesystem],
-            expect: Expect::KnownGap(
-                "a branch that differs on both sides and that Vapor never synced keeps the version of the cloud, also an older one, and this device's becomes a conflict copy",
-            ),
+            expect: Expect::Pass,
             run: an_older_branch_in_the_cloud_does_not_come_back,
         },
         Scenario {
@@ -498,6 +496,10 @@ fn update_with_hidden_parts<'a>(
     cli.config_set("postIgnoreRules", "[]")?;
     write_file(&here.folder.join("main.c"), "int main2;\n")?;
     here.commit("third")?;
+    if already_there {
+        // Then the older version in the cloud is the only file of the branch.
+        here.git(&["pack-refs", "--all"])?;
+    }
 
     ctx.start_daemon()?;
     ctx.wait_same_content(
@@ -536,15 +538,19 @@ fn parts_of_a_repository_that_were_hidden_go_up(ctx: &mut Ctx) -> Result<(), Fai
 
 fn an_older_branch_in_the_cloud_does_not_come_back(ctx: &mut Ctx) -> Result<(), Failure> {
     let home = ctx.primary.clone();
-    ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
-    let (here, _) = update_with_hidden_parts(ctx, &home, true)?;
+    let (here, there) = update_with_hidden_parts(ctx, &home, true)?;
     let last = here.git(&["log", "-1", "--format=%s"])?;
     ensure!(
         last.trim() == "third",
         "the branch `build/first` went back to the commit {:?}: the older version of it in the cloud took its name on this device",
         last.trim()
     );
-    Ok(())
+    let copies = here.conflict_copies()?;
+    ensure!(
+        copies.is_empty(),
+        "conflict copies are in the `.git`: {copies:?}"
+    );
+    here.is_whole_in(&there, None)
 }
 
 fn what_no_other_device_can_use_stays_here(ctx: &mut Ctx) -> Result<(), Failure> {
