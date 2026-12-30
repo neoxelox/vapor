@@ -21,7 +21,8 @@ extension AppShellViewModel {
   public var trashContent: TrashPane.Content {
     guard profileSelection.profiles != nil || state.syncState == .checking else {
       let reason = state.syncState == .error ? state.syncDetail : nil
-      return .unreadable(reason: reason ?? localized("trash_profiles_unreadable_detail"))
+      return .unreadable(
+        reason: reason?.asSubtitle ?? localized("trash_profiles_unreadable_detail"))
     }
     return trash.content(for: profileSelection)
   }

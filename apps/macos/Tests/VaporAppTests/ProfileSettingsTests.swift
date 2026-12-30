@@ -275,16 +275,58 @@ func theLineUnderAProfileNamesBothFoldersAndSaysTheWayInWords() throws {
   #expect(places(modes.twoWay, cloud: nil).cloud == "Not set")
 }
 
+/// The daemon can hold a pause of a profile that is off in `vapor.json` too, so
+/// it gets the resume as well.
 @MainActor
 @Test
-func theSwitchOfAProfileRunsEnableOrDisable() async throws {
-  let app = try await ProfilesApp()
-
-  app.viewModel.setEnabled(true, of: home)
-  app.viewModel.setEnabled(false, of: home)
+func aProfileThatIsOffShowsAsPausedAndResumeSwitchesItOn() async throws {
+  var off = home
+  off.isEnabled = false
+  let app = try await ProfilesApp([off, work])
+  app.controller.statuses = [.sample(profiles: [.sample(id: "work")])]
+  app.viewModel.healthMonitor.readNow()
   await app.settle()
+  app.viewModel.selectProfile("home")
 
-  #expect(app.commands.filter { $0.contains("able(") } == ["disable(home)"])
+  #expect(app.viewModel.homeState.syncState == .paused)
+  #expect(app.viewModel.homeState.isPaused && app.viewModel.homeState.canSync)
+  app.viewModel.resumeHome()
+  await app.settle()
+  let asked = app.controller.operations.filter { $0.contains("able(") || $0.contains("resume") }
+  #expect(asked == ["enable(home)", "resume(home)"])
+}
+
+/// One that Vapor refuses to switch on keeps no other one in the pause.
+@MainActor
+@Test
+func resumeAllResumesEachProfileThatItCan() async throws {
+  let profiles = [home, work].map { profile in
+    var profile = profile
+    profile.isEnabled = false
+    return profile
+  }
+  let app = try await ProfilesApp(profiles)
+  app.controller.statuses = [.sample(runState: "unconfigured", profiles: [])]
+  app.controller.failures["enable(home)"] = VaporCLIServiceError.refused(
+    arguments: [], code: nil, reason: "its folder is the one of Work")
+  app.viewModel.healthMonitor.readNow()
+  await app.settle()
+  #expect(app.viewModel.everythingIsPaused)
+  #expect(app.viewModel.stateText(of: profiles[0]) == "Paused")
+
+  app.viewModel.resumeSync()
+  await app.settle()
+  let asked = app.controller.operations.filter { $0.contains("able(") || $0.contains("resume") }
+  #expect(asked == ["resume(all)", "enable(home)", "enable(work)"])
+  #expect(app.viewModel.state.actionFailure?.reason == "its folder is the one of Work")
+
+  // The user repairs it and switches it on in a terminal.
+  app.viewModel.apply(
+    DaemonReading(
+      service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
+      status: .sample(profiles: [.sample(id: "home"), .sample(id: "work")]),
+      profiles: [home, work], questions: nil))
+  #expect(app.viewModel.state.actionFailure == nil)
 }
 
 @MainActor

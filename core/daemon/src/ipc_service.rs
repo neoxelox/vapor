@@ -49,6 +49,10 @@ pub struct DaemonStatusSnapshot {
     pub work_items: Vec<WorkItem>,
     pub diagnostics_truncated: bool,
     pub resources: Option<ResourcesStatus>,
+    /// What the user paused is not saved, or could not be read.
+    pub pause_problem: Option<String>,
+    /// The profiles of the configuration that `profiles` does not show.
+    pub profiles_with_no_row: Vec<String>,
     /// Set when a restart-required configuration key changed under the
     /// running daemon; names the keys and the command to run.
     pub restart_required: Option<String>,
@@ -81,6 +85,8 @@ impl Default for DaemonStatusSnapshot {
             work_items: Vec::new(),
             diagnostics_truncated: false,
             resources: None,
+            pause_problem: None,
+            profiles_with_no_row: Vec::new(),
             restart_required: None,
             keeps_awake: false,
         }
@@ -185,8 +191,20 @@ impl DaemonIpcService {
             }
             return Self::ack(true, note);
         };
-        let profiles = self.snapshot().profiles;
+        let snapshot = self.snapshot();
+        let profiles = snapshot.profiles;
         let Some(status) = profiles.iter().find(|status| status.id == profile) else {
+            let is_of_a_pause = matches!(request, ControlRequest::Pause | ControlRequest::Resume);
+            if is_of_a_pause && snapshot.profiles_with_no_row.iter().any(|id| id == profile) {
+                self.control.request_for_profile(profile, request);
+                return Self::ack(
+                    true,
+                    format!(
+                        "profile '{profile}' does not run now; the request holds when it runs \
+                         (`vapor profiles enable {profile}` starts one that is disabled)"
+                    ),
+                );
+            }
             let listed = if profiles.is_empty() {
                 "the daemon has no enabled profile".to_string()
             } else {
@@ -230,6 +248,18 @@ impl DaemonIpcService {
         Self::ack(true, format!("profile '{profile}': {note}"))
     }
 
+    /// The save of a pause comes with the tick after it.
+    fn with_what_does_not_last(&self, mut answer: AckResponse) -> AckResponse {
+        if answer.accepted
+            && let Some(problem) = self
+                .control
+                .problem_of_the_pause(std::time::Duration::from_secs(2))
+        {
+            answer.note = format!("{}. {problem}", answer.note);
+        }
+        answer
+    }
+
     fn ack(accepted: bool, note: impl Into<String>) -> AckResponse {
         let (current, _) = daemon_supported_versions();
         AckResponse {
@@ -270,6 +300,7 @@ impl Service for DaemonIpcService {
             decisions: snapshot.decisions,
             mirror: snapshot.mirror,
             waiting_for_writer: snapshot.waiting_for_writer,
+            pause_problem: snapshot.pause_problem,
             restart_required: snapshot.restart_required,
             keeps_awake: snapshot.keeps_awake,
             resources: snapshot.resources,
@@ -278,19 +309,21 @@ impl Service for DaemonIpcService {
     }
 
     fn pause(&self, profile: Option<&str>) -> AckResponse {
-        self.control_request(
+        let answer = self.control_request(
             profile,
             ControlRequest::Pause,
-            "pause requested; runtime will apply on next tick",
-        )
+            "paused until you resume, also after a restart",
+        );
+        self.with_what_does_not_last(answer)
     }
 
     fn resume(&self, profile: Option<&str>) -> AckResponse {
-        self.control_request(
+        let answer = self.control_request(
             profile,
             ControlRequest::Resume,
             "resume requested; runtime will apply on next tick",
-        )
+        );
+        self.with_what_does_not_last(answer)
     }
 
     fn reconcile(&self, profile: Option<&str>) -> AckResponse {
@@ -607,7 +640,21 @@ mod tests {
             },
             ..ProfileStatus::default()
         }];
+        published.profiles_with_no_row = vec!["off".to_string()];
         let service = DaemonIpcService::new(published, control.clone());
+
+        // One that is disabled has a pause too, and no scan.
+        assert!(!service.reconcile(Some("off")).accepted);
+        let ack = service.resume(Some("off"));
+        assert!(
+            ack.accepted && ack.note.contains("enable off"),
+            "{}",
+            ack.note
+        );
+        assert_eq!(
+            control.take_profile_requests(),
+            vec![("off".to_string(), ControlRequest::Resume)]
+        );
 
         // Nothing can scan a profile that does not run.
         let ack = service.reconcile(Some("work"));

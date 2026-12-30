@@ -2249,7 +2249,7 @@ impl DaemonRuntime {
     /// cloud with no room too, and downloads go on then.
     pub(crate) fn work_can_go_on(&self) -> bool {
         let snapshot = self.app.snapshot();
-        snapshot.run_state != RunState::Paused
+        !self.is_paused()
             && snapshot.throttle_state != vapor_shared::ThrottleState::Suspended
             && self.cloud_root_ready
             && self.root_holds.any().is_none()
@@ -2783,6 +2783,7 @@ impl DaemonRuntime {
                     // as any slice does: what the slice found is taken in
                     // first, and the scan then waits for its retry.
                     let mut stop = None;
+                    let is_paused = self.is_paused();
                     if self.walk_in_doubt.is_none()
                         && let Some(walker) = self.reconcile_walker.as_mut()
                     {
@@ -2863,7 +2864,7 @@ impl DaemonRuntime {
                             } else {
                                 format!("cannot read {}: {kind}", root.display())
                             };
-                            if self.app.snapshot().run_state != RunState::Paused {
+                            if !is_paused {
                                 self.app.set_run_state(RunState::Error, reason.clone());
                             }
                             self.local_root_unreadable = Some(reason);
@@ -3268,7 +3269,7 @@ impl DaemonRuntime {
         if self.statistics.is_none() {
             return;
         }
-        let paused = self.app.snapshot().run_state == RunState::Paused;
+        let paused = self.is_paused();
         let admits_no_work = self.admits_no_work();
         let moment = self.moment(now);
         let tick = TickEnd {
@@ -3341,7 +3342,7 @@ impl DaemonRuntime {
     /// What makes this profile slower on purpose now: the cause that says
     /// most, when more than one holds.
     fn slowed_by(&self, now: SystemTime) -> Option<SlowCause> {
-        if self.app.snapshot().run_state == RunState::Paused {
+        if self.is_paused() {
             return None;
         }
         if self.cloud_unreachable() || self.the_cloud_is_away() {
@@ -5703,7 +5704,7 @@ impl DaemonRuntime {
         let mut rows = Vec::new();
         let mut active_ids = std::collections::BTreeSet::new();
         let workgate = self.app.workgate_snapshot();
-        let paused = self.app.snapshot().run_state == RunState::Paused;
+        let paused = self.is_paused();
 
         // The lane of small transfers, when it is open: a small
         // transfer waits only while the lane and the slots are full.
@@ -5997,9 +5998,7 @@ impl DaemonRuntime {
             return;
         };
         let shown = self.app.snapshot();
-        if shown.run_state == RunState::Paused
-            || (shown.run_state == RunState::Error && shown.reason == reason)
-        {
+        if self.is_paused() || (shown.run_state == RunState::Error && shown.reason == reason) {
             return;
         }
         self.app.set_run_state(RunState::Error, reason);
@@ -6361,11 +6360,17 @@ impl DaemonRuntime {
             || self.cloud_root_in_question
     }
 
+    /// The user paused, or there is nothing to sync. The word of the user holds
+    /// whatever the state shows.
+    fn is_paused(&self) -> bool {
+        self.user_paused || self.app.snapshot().run_state == RunState::Paused
+    }
+
     /// Whether the tick releases and leases no new work: the user
     /// paused, a root is held, not checked yet, or not ready, or another
     /// wait of the profile stands.
     fn admits_no_work(&self) -> bool {
-        self.app.snapshot().run_state == RunState::Paused
+        self.is_paused()
             || self.waits_for_a_root()
             || self.local_root_rules_unknown.is_some()
             || self.cloud_ancestry_unjudged
@@ -6415,7 +6420,7 @@ impl DaemonRuntime {
         );
         // Preserve an explicit pause: the root recovery path must not
         // silently resume either.
-        if self.app.snapshot().run_state != RunState::Paused {
+        if !self.is_paused() {
             self.app.set_run_state(
                 RunState::Error,
                 format!(
@@ -6501,7 +6506,7 @@ impl DaemonRuntime {
                 | CloudRootOutcome::Answered { .. }
                 | CloudRootOutcome::NewPlaceIsFree
         ) && self.release_sign_in_hold(now)
-            && self.app.snapshot().run_state != RunState::Paused
+            && !self.is_paused()
         {
             self.restore_run_state_after_root_recovery("signed in again");
         }
@@ -6738,10 +6743,7 @@ impl DaemonRuntime {
                 // another cause: the state names it.
                 let says_more =
                     was_away != self.cloud_root_away || cause_before != self.cloud_root_error;
-                if first_probe
-                    || sign_in_is_stored
-                    || (says_more && self.app.snapshot().run_state != RunState::Paused)
-                {
+                if first_probe || sign_in_is_stored || (says_more && !self.is_paused()) {
                     self.restore_run_state_after_root_recovery("cloud root checked");
                 }
             }
@@ -7286,7 +7288,7 @@ impl DaemonRuntime {
             away,
             "The cloud folder cannot be checked for a cause that stays; the check is tried again",
         );
-        if changed && self.app.snapshot().run_state != RunState::Paused {
+        if changed && !self.is_paused() {
             self.restore_run_state_after_root_recovery("the cloud answers again");
         }
         warned
@@ -7380,7 +7382,15 @@ impl DaemonRuntime {
     /// Re-derives the run state once a root is back. An explicit pause
     /// (the user's) stays a pause: recovery never resumes silently.
     fn restore_run_state_after_root_recovery(&mut self, what: &str) {
-        if self.app.snapshot().run_state != RunState::Paused
+        if self.user_paused {
+            // Nothing shows over the pause of the user. Its end comes here again.
+            if self.app.snapshot().run_state != RunState::Paused {
+                self.app
+                    .set_run_state(RunState::Paused, "user paused via vapor pause");
+            }
+            return;
+        }
+        if !self.is_paused()
             && let Some(reason) = self.sign_in_reason()
         {
             self.app.set_run_state(RunState::Error, reason);
@@ -7389,7 +7399,7 @@ impl DaemonRuntime {
         if let Some(hold) = self.root_holds.any() {
             // A hold that opens during a pause does not show over it
             // either. The end of the pause comes here again.
-            if self.app.snapshot().run_state == RunState::Paused {
+            if self.is_paused() {
                 return;
             }
             let reason = hold.reason.clone();
@@ -7438,7 +7448,7 @@ impl DaemonRuntime {
             self.app.set_run_state(RunState::Error, reason);
             return;
         }
-        if self.app.snapshot().run_state == RunState::Paused {
+        if self.is_paused() {
             return;
         }
         // A start that waits for a look that can read the folder says
@@ -7476,12 +7486,6 @@ impl DaemonRuntime {
         }
         if let Some(reason) = self.room_wait() {
             self.app.set_run_state(RunState::Error, reason);
-            return;
-        }
-        if self.user_paused {
-            // A hold that sat over the pause is gone. The pause is not.
-            self.app
-                .set_run_state(RunState::Paused, "user paused via vapor pause");
             return;
         }
         if let Some(wait) = &self.device_full {
@@ -7626,7 +7630,7 @@ impl DaemonRuntime {
              answer its question (vapor decisions list)",
             mode.as_config_value()
         );
-        if self.app.snapshot().run_state != RunState::Paused {
+        if !self.is_paused() {
             self.app.set_run_state(RunState::Error, reason.clone());
         }
         self.one_way_hold = Some(OneWayHold::ForTheUser(reason));
@@ -7695,7 +7699,7 @@ impl DaemonRuntime {
                     self.sync_scope.sync_mode.as_config_value(),
                     side.label()
                 );
-                if self.app.snapshot().run_state != RunState::Paused {
+                if !self.is_paused() {
                     self.app.set_run_state(RunState::Error, reason.clone());
                 }
                 self.one_way_hold = Some(OneWayHold::ForTheUser(reason));
@@ -8008,7 +8012,7 @@ impl DaemonRuntime {
             merging: None,
             unmarked_since: None,
         });
-        if self.app.snapshot().run_state != RunState::Paused {
+        if !self.is_paused() {
             self.app.set_run_state(RunState::Error, reason);
         }
         Ok(())
@@ -8149,7 +8153,7 @@ impl DaemonRuntime {
             merging: None,
             unmarked_since: None,
         });
-        if self.app.snapshot().run_state != RunState::Paused {
+        if !self.is_paused() {
             self.app.set_run_state(RunState::Error, reason);
         }
         Ok(())
@@ -8192,7 +8196,7 @@ impl DaemonRuntime {
             merging: Some(self.clock.now()),
             unmarked_since: None,
         });
-        if self.app.snapshot().run_state != RunState::Paused {
+        if !self.is_paused() {
             self.app.set_run_state(RunState::Starting, reason);
         }
         Ok(())
@@ -36423,6 +36427,100 @@ mod tests {
             assert_eq!(questions[0].evidence["asksAgain"], "nothing-syncs", "{row}");
             assert!(kept.is_file(), "{row}: nothing goes before the answer");
         }
+    }
+
+    /// The first look at the cloud sets the state, and so does its end.
+    #[test]
+    fn a_pause_of_before_the_start_holds_while_the_cloud_is_away_and_when_it_is_back() {
+        use crate::clock::Clock as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let temp = TempDir::new().expect("temp dir");
+        // The rows of the queue name the folder as the daemon does.
+        let root = vapor_shared::paths::canonicalize(temp.path()).expect("canonical");
+        let (local, cloud) = (root.join("watch"), root.join("cloud"));
+        std::fs::create_dir_all(&local).expect("local folder");
+        std::fs::create_dir_all(&cloud).expect("cloud folder");
+        std::fs::write(cloud.join("report.txt"), b"text").expect("a file of the cloud");
+        let offline = Arc::new(AtomicBool::new(true));
+        let clock = Arc::new(crate::clock::ManualClock::at_now());
+        // An upload waits for room in the cloud since the run before.
+        let note = local.join("note.txt");
+        std::fs::write(&note, b"note").expect("a file of this device");
+        let mut db = DurableStateDb::open(temp.path().join("state/vapor.sqlite")).expect("open");
+        let now = clock.now_system();
+        db.enqueue_intent(&note, PendingIntentKind::Upload, now)
+            .expect("an upload");
+        let upload = db.lease_next_ready(now).expect("lease").expect("a row");
+        let full = format!("{}no room", constants::engine::CLOUD_FULL_WAIT_PREFIX);
+        db.schedule_retry(
+            upload.id,
+            vapor_shared::RetryFailureKind::Transient,
+            &full,
+            now,
+        )
+        .expect("its wait");
+        let provider = SwitchedProvider {
+            inner: vapor_providers::FilesystemProvider::new(),
+            signed_out: Arc::default(),
+            downloads_fail: Arc::default(),
+            device_full: Arc::default(),
+            cloud_full: Arc::new(AtomicBool::new(true)),
+            offline: offline.clone(),
+            listings_held: Arc::default(),
+            root_calls: Arc::default(),
+            owed_copies: Arc::default(),
+            held_upload: Arc::default(),
+        };
+        let mut runtime = DaemonRuntime::build_with_app(
+            SyncScope {
+                local_root: Some(local.clone()),
+                cloud_root: cloud.to_string_lossy().into_owned(),
+                sync_mode: vapor_shared::SyncMode::TwoWay,
+            },
+            EventPathFilterOptions::default(),
+            db,
+            DaemonApp::new_with_clock(Box::new(provider), clock.clone()),
+            Arc::new(StaticMetricsSampler::default()),
+            clock.clone(),
+            Startup::DaemonProfile {
+                neighbour_mirror: None,
+            },
+        )
+        .expect("runtime");
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        runtime.attach_control(control.clone());
+        // The scan of a start finds the file.
+        runtime
+            .schedule_startup_reconcile(clock.now_system())
+            .expect("the scan");
+        let ticks = |runtime: &mut DaemonRuntime| {
+            for _ in 0..40 {
+                clock.advance(Duration::from_secs(6));
+                clock.advance_system(Duration::from_secs(6));
+                runtime.tick(clock.now_system()).expect("tick");
+                runtime.wait_for_the_workers();
+            }
+        };
+        let is_held = |runtime: &DaemonRuntime| {
+            assert_eq!(runtime.app().snapshot().run_state, RunState::Paused);
+            assert!(!local.join("report.txt").exists());
+        };
+
+        control.request_pause();
+        ticks(&mut runtime);
+        is_held(&runtime);
+        // The cloud answers again, and has no room still.
+        assert!(runtime.room_wait().is_some());
+        offline.store(false, Ordering::SeqCst);
+        ticks(&mut runtime);
+        is_held(&runtime);
+        // The gates ask the user and not the state that shows.
+        runtime.set_error_state("another reason");
+        assert!(runtime.admits_no_work() && !runtime.work_can_go_on());
+
+        control.request_resume();
+        ticks(&mut runtime);
+        assert!(local.join("report.txt").is_file());
     }
 
     #[test]

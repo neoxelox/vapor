@@ -212,6 +212,9 @@ public struct DaemonStatusSnapshot: Equatable, Sendable {
   /// Set when a restart-required key of `vapor.json` changed under the
   /// running daemon; the daemon phrases the notice.
   public var restartRequired: String?
+  /// What the user paused is not saved, or could not be read, in the words of
+  /// the daemon.
+  public var pauseProblem: String?
   /// Questions the daemon is waiting on the user for, conflicts
   /// included (`vapor decisions list`).
   public var decisions: UInt64
@@ -245,6 +248,7 @@ public struct DaemonStatusSnapshot: Equatable, Sendable {
     queued: UInt64,
     failed: UInt64,
     restartRequired: String? = nil,
+    pauseProblem: String? = nil,
     decisions: UInt64 = 0,
     runReason: String? = nil,
     reconcileState: String = "",
@@ -262,6 +266,7 @@ public struct DaemonStatusSnapshot: Equatable, Sendable {
     self.queued = queued
     self.failed = failed
     self.restartRequired = restartRequired
+    self.pauseProblem = pauseProblem
     self.decisions = decisions
     self.runReason = runReason
     self.reconcileState = reconcileState

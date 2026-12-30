@@ -302,7 +302,7 @@ extension AppShellViewModel {
     }
   }
 
-  /// The question of a tile, in the words of a person.
+  /// What a tile measures.
   public func wording(of question: StatsSummary.Question) -> String {
     localized("stats_question_\(question.rawValue)")
   }
@@ -348,7 +348,7 @@ extension AppShellViewModel {
     }
   }
 
-  /// "Up to 15%", with the higher limit for the time in which nobody uses
+  /// "Limit 15%", with the higher limit for the time in which nobody uses
   /// this Mac when that is on.
   public func limitText(_ limit: Double) -> String {
     guard limitSettings.usesIdleBoost, Double(limitSettings.awayCpuPercent) > limit else {

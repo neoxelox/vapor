@@ -2498,6 +2498,10 @@ fn carry_out_here(
     lock: SingletonLock,
     limit: Duration,
 ) -> Option<WaitsFor> {
+    // A pause of it that stays would hold a later profile with its id.
+    if let Err(error) = vapor_daemon::kept_pause::forget(state_directory, &order.profile_id) {
+        return Some(WaitsFor::state(&error));
+    }
     let (done, ended) = mpsc::channel();
     let profile_id = order.profile_id.clone();
     let state = state_directory.to_path_buf();
@@ -4024,6 +4028,9 @@ mod tests {
     #[test]
     fn the_command_ends_a_removal_itself_when_the_daemon_dies_meanwhile() {
         let install = one_to_remove();
+        // The user paused it: a later profile with this id is another one.
+        let pause = install.state().join("pause.json");
+        std::fs::write(&pause, r#"{"all": false, "profiles": ["work"]}"#).expect("a pause");
         let mut daemon = Some(install.daemon_lock().expect("the lock"));
         let mut looks = 0;
         let outcome = install
@@ -4037,6 +4044,7 @@ mod tests {
         assert!(!outcome.ending, "{outcome:?}");
         assert_eq!(looks, 10, "the lock is asked for once a second");
         assert!(!install.state().join("profiles/work").exists());
+        assert!(!pause.exists());
         assert_eq!(install.signed_in().len(), 1);
     }
 

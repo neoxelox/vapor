@@ -22,8 +22,7 @@ public enum SyncSurfaceState: String, CaseIterable, Codable, Sendable {
   case syncing = "Syncing"
   case idle = "Idle"
   case notSetUp = "Not set up"
-  /// There are profiles, and each one is switched off.
-  case turnedOff = "Turned off"
+  /// No daemon runs.
   case stopped = "Stopped"
 
   /// The catalog key of the name of the state. The one of
@@ -52,8 +51,6 @@ public enum SyncSurfaceState: String, CaseIterable, Codable, Sendable {
       return "sync_state_idle_label"
     case .notSetUp:
       return "sync_state_not_set_up_label"
-    case .turnedOff:
-      return "sync_state_turned_off_label"
     case .stopped:
       return "sync_state_stopped_label"
     }
@@ -83,8 +80,6 @@ public enum SyncSurfaceState: String, CaseIterable, Codable, Sendable {
       return "sync_state_idle_detail"
     case .notSetUp:
       return "sync_state_not_set_up_detail"
-    case .turnedOff:
-      return "sync_state_turned_off_detail"
     case .stopped:
       return "sync_state_stopped_detail"
     }
@@ -96,7 +91,7 @@ public enum SyncSurfaceState: String, CaseIterable, Codable, Sendable {
     case .error, .folderNotFound, .needsYou:
       return true
     case .paused, .suspended, .checking, .filesCannotSync, .throttled, .syncing, .idle,
-      .notSetUp, .turnedOff, .stopped:
+      .notSetUp, .stopped:
       return false
     }
   }
@@ -127,6 +122,9 @@ public enum MenuNotice: Equatable, Sendable {
   /// daemon.
   case restartRequired(String)
   case loginItemBlocked
+  /// A pause that does not last, or that nobody asked for, in the words of the
+  /// daemon.
+  case pause(String)
 }
 
 public struct AppShellState: Equatable, Codable, Sendable {
@@ -168,6 +166,7 @@ public struct AppShellState: Equatable, Codable, Sendable {
   public var serviceIsStopped: Bool
   /// The daemon's notice that a restart-required setting changed.
   public var restartRequired: String?
+  public var pauseProblem: String?
   /// Questions the daemon parked until the user answers them
   /// (`vapor decisions list`): a conflict, a missing or replaced sync
   /// root, a file that changed type.
@@ -343,7 +342,7 @@ public struct AppShellState: Equatable, Codable, Sendable {
   public var round: SyncRound? {
     switch syncState {
     case .syncing, .throttled, .needsYou, .filesCannotSync: running.flatMap { $0.isLong ? $0 : nil }
-    case .error, .folderNotFound, .paused, .suspended, .checking, .idle, .notSetUp, .turnedOff,
+    case .error, .folderNotFound, .paused, .suspended, .checking, .idle, .notSetUp,
       .stopped:
       nil
     }
@@ -354,7 +353,7 @@ public struct AppShellState: Equatable, Codable, Sendable {
     switch syncState {
     case .syncing, .throttled: cause != .cloudIsAway && running?.stillSince == nil
     case .needsYou, .filesCannotSync: running.map { $0.stillSince == nil } ?? false
-    case .error, .folderNotFound, .paused, .suspended, .checking, .idle, .notSetUp, .turnedOff,
+    case .error, .folderNotFound, .paused, .suspended, .checking, .idle, .notSetUp,
       .stopped:
       false
     }
@@ -373,17 +372,18 @@ public struct AppShellState: Equatable, Codable, Sendable {
       ? nil : worstProfile.flatMap { $0.syncState == syncState ? $0.round : nil }
   }
 
-  /// There is a daemon to ask and a profile to sync.
+  /// There is a daemon to ask and a profile to sync, or one to resume.
   public var canSync: Bool {
-    daemonIsReachable && !profiles.isEmpty
+    daemonIsReachable && (!profiles.isEmpty || isPaused)
   }
 
   /// A person can start a sync by hand.
   public var canSyncNow: Bool { canSync && !isPaused }
 
-  /// A pause of the user holds a profile.
+  /// A pause of the user holds a profile. One that is off in `vapor.json` has
+  /// no row, because the daemon does not run it, and is paused as well.
   public var isPaused: Bool {
-    profiles.contains(where: \.isPaused)
+    profiles.isEmpty ? syncState == .paused : profiles.contains(where: \.isPaused)
   }
 
   /// The one thing to do about the state of the install, if there is
@@ -405,8 +405,7 @@ public struct AppShellState: Equatable, Codable, Sendable {
       return autoLaunchEnabled ? .start : .turnOnStartAtLogin
     case .notSetUp:
       return .setUp
-    case .error, .paused, .suspended, .checking, .filesCannotSync, .throttled, .syncing, .idle,
-      .turnedOff:
+    case .error, .paused, .suspended, .checking, .filesCannotSync, .throttled, .syncing, .idle:
       return nil
     }
   }
@@ -417,6 +416,9 @@ public struct AppShellState: Equatable, Codable, Sendable {
   public var menuNotice: MenuNotice? {
     if let restartRequired, canRestart {
       return .restartRequired(restartRequired)
+    }
+    if let pauseProblem {
+      return .pause(pauseProblem)
     }
     return loginItemRequiresApproval ? .loginItemBlocked : nil
   }

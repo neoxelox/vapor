@@ -94,6 +94,10 @@ extension AppShellViewModel {
       return .init(
         title: localized("settings_restart_daemon"),
         detail: failureSentence(of: [.restart]) ?? MenuContent.short(reason), hint: reason)
+    case .pause(let problem):
+      return .init(
+        title: localized(endsWithAResume(problem) ? "menubar_resume" : "home_see_why"),
+        detail: failureSentence(of: [.resume]) ?? pauseText(of: problem), hint: problem)
     case .loginItemBlocked:
       return .init(
         title: localized("login_item_open_settings"),
@@ -187,9 +191,17 @@ extension AppShellViewModel {
     switch notice {
     case .restartRequired:
       restartDaemon()
+    case .pause(let problem):
+      endsWithAResume(problem) ? resumeSync() : openSettings(at: .help)
     case .loginItemBlocked:
       openLoginItemSettings()
     }
+  }
+
+  /// Nobody asked for the pause. One that is not saved needs another remedy, and
+  /// the daemon tries to save it again.
+  private func endsWithAResume(_ problem: String) -> Bool {
+    problem.hasPrefix(VaporConstants.pauseUnread)
   }
 
   /// Why the last click on the action of the state did not work.

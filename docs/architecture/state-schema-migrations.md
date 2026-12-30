@@ -16,6 +16,25 @@ Durable queue/state schema rules for daemon persistence.
   itself for the last user and removes the write-ahead log, and what
   the daemon writes after that is lost with a crash.
 
+## The file of the pause
+
+`state/pause.json` holds what the user paused: `all`, and the ids of single
+`profiles`. It is there from the first pause until a resume
+(`core/daemon/src/kept_pause.rs`).
+
+- The daemon reads it before its first tick, so nothing syncs against a pause.
+- A pause holds in memory at once. When the file cannot be written, the answer
+  of `vapor pause`, `pauseProblem` in the status, and Home of the Mac app say
+  that it does not last, and the daemon tries again every 30 seconds. The same
+  holds for a resume whose write fails.
+- A file that cannot be read counts as a pause of everything until the user
+  resumes: a wait can be undone, and a sync against the word of the user
+  cannot. The daemon does not write over it before that.
+- A profile that is removed leaves the file, with a daemon and without one. A
+  profile that is disabled can be in it.
+- `1.0.0-alpha.2` kept a pause in memory only. An update from it while sync is
+  paused starts to sync.
+
 ## The file of the statistics
 
 `state/statistics.sqlite` is no part of the state of sync. It holds what

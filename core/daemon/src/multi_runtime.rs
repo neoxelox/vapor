@@ -36,6 +36,7 @@ use crate::fs_events::{
     SharedEventPathFilter, normalize_watch_root,
 };
 use crate::ipc_service::{DaemonStatusSnapshot, StatusPublisher};
+use crate::kept_pause::{KeptPause, Paused};
 use crate::logging;
 use crate::metrics::MetricsSampler;
 use crate::path_filter::EventPathFilterOptions;
@@ -357,11 +358,10 @@ pub struct MultiProfileRuntime {
     /// Provider I/O runs on worker threads; a profile composed later
     /// gets the same.
     transfer_workers: bool,
-    /// The user paused the daemon and did not resume it yet.
-    paused_by_user: bool,
-    /// The profiles the user paused one by one. A profile that is
+    /// What the user paused and did not resume yet. A profile that is
     /// composed again while its name is here starts paused.
-    paused_profiles: std::collections::BTreeSet<String>,
+    paused: Paused,
+    kept_pause: KeptPause,
     /// What stops `vapor.json` from giving the profiles it means to,
     /// for the status of a daemon with no profile.
     config_problems: Vec<String>,
@@ -595,7 +595,7 @@ impl MultiProfileRuntime {
         // profile that joins while it holds starts paused, like the
         // ones that were there, and so does one the user paused by
         // name and that is composed again.
-        if self.paused_by_user || self.paused_profiles.contains(&slot.profile.id) {
+        if self.paused.all || self.paused.profiles.contains(&slot.profile.id) {
             slot.control.request_pause();
         }
     }
@@ -811,8 +811,8 @@ impl MultiProfileRuntime {
             last_missing_root_check_inst: None,
             parked_recreates: Vec::new(),
             transfer_workers: false,
-            paused_by_user: false,
-            paused_profiles: std::collections::BTreeSet::new(),
+            paused: Paused::default(),
+            kept_pause: KeptPause::default(),
             config_problems: Vec::new(),
             retiring: Vec::new(),
             awaiting_retirement,
@@ -1994,6 +1994,10 @@ impl MultiProfileRuntime {
                 &[("profile_id", id.clone())],
             );
             self.removals.insert(id.clone(), OpenRemoval::new(order));
+            // What the user says about the new profile can come before the
+            // removal of the old one is over, so the old pause goes first.
+            self.paused.profiles.remove(&id);
+            self.kept_pause.keep(&self.paused, false, self.clock.now());
             // The id can be back in the file before the daemon saw it
             // leave. Its runtime still runs on the state of the old
             // profile, so it ends, and the new profile waits.
@@ -2127,8 +2131,7 @@ impl MultiProfileRuntime {
         }
         for id in over {
             self.removals.remove(&id);
-            // A profile that gets this id later is another one.
-            self.paused_profiles.remove(&id);
+            self.forget_the_pause_of_a_removed(&id);
             self.timeline.push(
                 constants::timeline::KIND_PROFILE,
                 id,
@@ -2439,7 +2442,12 @@ impl MultiProfileRuntime {
     /// suspend only the offending profile.
     pub fn tick_all(&mut self, now: SystemTime) -> MultiTickReport {
         let began = self.clock.now();
-        let control_forwarded = self.forward_external_control();
+        let (control_forwarded, pause_is_asked) = self.forward_external_control();
+        self.kept_pause
+            .keep(&self.paused, pause_is_asked, self.clock.now());
+        if let Some(external) = &self.external_control {
+            external.answer_the_pause(self.kept_pause.problem());
+        }
         self.apply_config_changes(self.clock.now());
         // While a writer has the settings empty, no profile is composed
         // from the ones of before: the user may have resumed it for the
@@ -2828,13 +2836,37 @@ impl MultiProfileRuntime {
         }
     }
 
+    /// Takes up the pause of before the start, and keeps each later one in
+    /// the state directory. A profile that is there starts paused.
+    pub fn keep_the_pause_in(&mut self, state_directory: &Path) {
+        let (kept, mut paused) = KeptPause::read(state_directory);
+        if let Some(problem) = kept.problem() {
+            logging::warning(
+                "The pause cannot be read; every profile is paused until the user resumes",
+                &[("reason", problem.to_string())],
+            );
+        }
+        // A daemon that was killed did not take these out.
+        for id in self.removals.keys() {
+            if !self.profiles_with_no_row().any(|known| known == *id) {
+                paused.profiles.remove(id);
+            }
+        }
+        for slot in &self.slots {
+            if paused.all || paused.profiles.contains(&slot.profile.id) {
+                slot.control.request_pause();
+            }
+        }
+        (self.kept_pause, self.paused) = (kept, paused);
+    }
+
     /// Hands pending external control requests on: one with no profile
     /// to every profile, one that names a profile to that profile.
     /// Returns whether any request was forwarded (a status-publish
-    /// trigger).
-    fn forward_external_control(&mut self) -> bool {
+    /// trigger), and whether a pause or a resume was one of them.
+    fn forward_external_control(&mut self) -> (bool, bool) {
         let Some(external) = self.external_control.as_ref() else {
-            return false;
+            return (false, false);
         };
         let pause = external.take_pause_request();
         let reconcile = external.take_reconcile_request();
@@ -2842,10 +2874,12 @@ impl MultiProfileRuntime {
         let for_profile = external.take_profile_requests();
         let now_inst = self.clock.now();
         if let Some(pause) = pause {
-            self.paused_by_user = pause;
             // The whole daemon was just paused or resumed: what was
             // said about single profiles before no longer holds.
-            self.paused_profiles.clear();
+            self.paused = Paused {
+                all: pause,
+                ..Paused::default()
+            };
         }
         for slot in &mut self.slots {
             match pause {
@@ -2863,22 +2897,21 @@ impl MultiProfileRuntime {
         for (profile, request) in &for_profile {
             match request {
                 ControlRequest::Pause => {
-                    self.paused_profiles.insert(profile.clone());
+                    self.paused.profiles.insert(profile.clone());
                 }
                 ControlRequest::Resume => {
-                    if self.paused_by_user {
+                    if self.paused.all {
                         // One profile leaves a pause of the whole
                         // daemon: the others stay paused, by name.
-                        self.paused_by_user = false;
-                        self.paused_profiles = self
+                        self.paused.all = false;
+                        self.paused.profiles = self
                             .slots
                             .iter()
-                            .map(|slot| &slot.profile)
-                            .chain(&self.awaiting_retirement)
-                            .map(|profile| profile.id.clone())
+                            .map(|slot| slot.profile.id.clone())
+                            .chain(self.profiles_with_no_row())
                             .collect();
                     }
-                    self.paused_profiles.remove(profile);
+                    self.paused.profiles.remove(profile);
                 }
                 ControlRequest::Reconcile | ControlRequest::SignInChanged => {}
             }
@@ -2895,7 +2928,30 @@ impl MultiProfileRuntime {
                 }
             }
         }
-        pause.is_some() || reconcile || sign_in_changed || !for_profile.is_empty()
+        let pause_is_asked = pause.is_some()
+            || for_profile.iter().any(|(_, request)| {
+                matches!(request, ControlRequest::Pause | ControlRequest::Resume)
+            });
+        let is_forwarded =
+            pause_is_asked || reconcile || sign_in_changed || !for_profile.is_empty();
+        (is_forwarded, pause_is_asked)
+    }
+
+    /// A profile that gets the id later is another one. One that has it now
+    /// keeps what the user said about it.
+    fn forget_the_pause_of_a_removed(&mut self, id: &str) {
+        let is_known = self.slots.iter().any(|slot| slot.profile.id == id)
+            || self.profiles_with_no_row().any(|known| known == id);
+        if !is_known && self.paused.profiles.remove(id) {
+            self.kept_pause.keep(&self.paused, false, self.clock.now());
+        }
+    }
+
+    /// The profiles of the configuration that no row of the status shows: one
+    /// that is disabled, and one that ends to take its new settings.
+    fn profiles_with_no_row(&self) -> impl Iterator<Item = String> {
+        let ending = self.awaiting_retirement.iter().map(|profile| &profile.id);
+        ending.chain(&self.disabled_profiles).cloned()
     }
 
     /// Whether the daemon could not end the removal of an earlier profile
@@ -2976,6 +3032,8 @@ impl MultiProfileRuntime {
                 throttle_state: ThrottleState::Idle,
                 provider: "none".to_string(),
                 throttle_reason: "no sync profile to throttle".to_string(),
+                pause_problem: self.kept_pause.problem().map(str::to_string),
+                profiles_with_no_row: self.profiles_with_no_row().collect(),
                 ..DaemonStatusSnapshot::default()
             };
         };
@@ -2990,6 +3048,8 @@ impl MultiProfileRuntime {
             snapshot.throttle_state = live_snapshot.throttle_state;
             snapshot.throttle_reason = live_snapshot.throttle_reason;
         }
+        snapshot.pause_problem = self.kept_pause.problem().map(str::to_string);
+        snapshot.profiles_with_no_row = self.profiles_with_no_row().collect();
         snapshot.restart_required = (!self.restart_required.is_empty()).then(|| {
             format!(
                 "{} changed; restart the daemon to apply (vapor service restart)",
@@ -9826,6 +9886,122 @@ mod tests {
         assert!(fixture.cloud_roots["work"].join("note.txt").exists());
     }
 
+    /// Each `MultiFixture` over the same state directory is one start of the
+    /// daemon.
+    #[test]
+    fn a_pause_is_there_at_the_next_start_until_the_resume() {
+        let state = TempDir::new().expect("temp");
+        let start = |ids: &[&str]| {
+            let profiles: Vec<_> = ids
+                .iter()
+                .map(|id| (*id, SyncMode::TwoWay, false))
+                .collect();
+            let mut fixture = MultiFixture::new(&profiles);
+            let control = Arc::new(RuntimeControl::new());
+            fixture.multi.attach_control(control.clone());
+            fixture.multi.keep_the_pause_in(state.path());
+            fixture.tick(1_000);
+            (fixture, control)
+        };
+        let paused = |fixture: &mut MultiFixture, id: &str| {
+            let runtime = fixture.multi.runtime_for(id).expect("runtime");
+            runtime.app().snapshot().run_state == RunState::Paused
+        };
+
+        let (mut first, control) = start(&["work", "home"]);
+        assert!(!paused(&mut first, "work"));
+        control.request_for_profile("work", ControlRequest::Pause);
+        first.tick(1_000);
+        drop(first);
+
+        let (mut second, control) = start(&["work", "home"]);
+        assert!(paused(&mut second, "work") && !paused(&mut second, "home"));
+        control.request_pause();
+        second.tick(1_000);
+        drop(second);
+
+        // A profile that is new at this start is under the pause of all.
+        let (mut third, control) = start(&["work", "home", "new"]);
+        assert!(
+            ["work", "home", "new"]
+                .iter()
+                .all(|id| paused(&mut third, id))
+        );
+        // One that is off is under it too, and stays so when it is on again.
+        third.multi.disabled_profiles = vec!["off".to_string()];
+        control.request_for_profile("home", ControlRequest::Resume);
+        third.tick(1_000);
+        let kept = KeptPause::read(state.path()).1;
+        let ids = ["new", "off", "work"].map(str::to_string);
+        assert_eq!(
+            (kept.all, kept.profiles),
+            (false, std::collections::BTreeSet::from(ids))
+        );
+        control.request_resume();
+        third.tick(1_000);
+        drop(third);
+
+        let (mut fourth, _) = start(&["work", "home"]);
+        assert!(!paused(&mut fourth, "work") && !paused(&mut fourth, "home"));
+    }
+
+    #[test]
+    fn only_a_pause_or_a_resume_replaces_a_file_that_cannot_be_read() {
+        let state = TempDir::new().expect("temp");
+        let file = state.path().join("pause.json");
+        std::fs::write(&file, "{}").expect("write");
+        let mut fixture = MultiFixture::new(&[("work", SyncMode::TwoWay, false)]);
+        let status = Arc::new(LastStatus::default());
+        fixture.multi.attach_status_publisher(status.clone());
+        let control = Arc::new(RuntimeControl::new());
+        fixture.multi.attach_control(control.clone());
+        fixture.multi.keep_the_pause_in(state.path());
+        control.request_reconcile();
+        control.note_sign_in_change();
+        control.request_for_profile("work", ControlRequest::Reconcile);
+        fixture.tick(1_000);
+        assert_eq!(std::fs::read(&file).expect("read"), b"{}");
+        let has_a_problem = || {
+            let status = status.0.lock().expect("status");
+            status.as_ref().expect("a status").pause_problem.is_some()
+        };
+        assert!(has_a_problem());
+        control.request_for_profile("work", ControlRequest::Resume);
+        fixture.tick(1_000);
+        assert!(!file.exists() && !has_a_problem());
+    }
+
+    #[test]
+    fn a_pause_that_cannot_be_saved_holds_and_the_answer_and_the_status_say_so() {
+        let state = TempDir::new().expect("temp");
+        let folder = state.path().join("state");
+        let mut fixture = MultiFixture::new(&[("work", SyncMode::TwoWay, false)]);
+        let status = Arc::new(LastStatus::default());
+        fixture.multi.attach_status_publisher(status.clone());
+        let control = Arc::new(RuntimeControl::new());
+        fixture.multi.attach_control(control.clone());
+        fixture.multi.keep_the_pause_in(&folder);
+        // A file where the folder of the state has to be.
+        std::fs::write(&folder, b"x").expect("write");
+
+        control.request_pause();
+        fixture.tick(1_000);
+        let problem = control.problem_of_the_pause(Duration::from_secs(5));
+        assert!(problem.is_some_and(|problem| problem.contains("syncs again")));
+        let said = |status: &LastStatus| {
+            let status = status.0.lock().expect("status");
+            let status = status.as_ref().expect("a status");
+            (status.run_state.clone(), status.pause_problem.is_some())
+        };
+        assert_eq!(said(&status), ("paused".to_string(), true));
+
+        std::fs::remove_file(&folder).expect("remove");
+        fixture.tick(31_000);
+        fixture.tick(1_000);
+        assert_eq!(said(&status), ("paused".to_string(), false));
+        assert!(KeptPause::read(&folder).1.all);
+    }
+
     #[test]
     fn the_news_of_a_changed_sign_in_reaches_the_profile_that_it_names() {
         let mut fixture = MultiFixture::new(&[
@@ -9845,11 +10021,11 @@ mod tests {
         };
 
         control.request_for_profile("home", ControlRequest::SignInChanged);
-        assert!(fixture.multi.forward_external_control());
+        assert!(fixture.multi.forward_external_control().0);
         assert_eq!(told(&fixture), ["home"]);
 
         control.note_sign_in_change();
-        assert!(fixture.multi.forward_external_control());
+        assert!(fixture.multi.forward_external_control().0);
         assert_eq!(told(&fixture).len(), 2, "with no name it is for each one");
     }
 
@@ -15937,13 +16113,17 @@ mod tests {
     #[test]
     fn the_same_id_on_the_same_folders_after_a_removal_is_a_new_profile() {
         let mut fixture = RemovalFixture::new(&[("only", "only")]);
+        let state = fixture.path("state");
+        fixture.multi.keep_the_pause_in(&state);
         fixture
             .control
             .request_for_profile("only", ControlRequest::Pause);
         fixture.tick();
+        assert!(state.join("pause.json").is_file());
         let entry = fixture.profiles.clone();
         fixture.remove("only", "filesystem");
         assert!(fixture.tick_until(|fixture| fixture.ordered("only").is_none()));
+        assert!(fixture.tick_until(|_| !state.join("pause.json").exists()));
         assert_eq!(
             fixture.status().run_state,
             RunState::Unconfigured.wire_name()
@@ -16064,6 +16244,33 @@ mod tests {
             assert!(fixture.runs("only") && fixture.path("only-cloud/a.txt").is_file());
             assert!(!fixture.is_signed_in("only"));
         }
+    }
+
+    /// The user pauses the new profile while the store still refuses to end the
+    /// removal of the old one.
+    #[test]
+    fn a_pause_of_an_id_that_came_back_holds_when_the_removal_of_the_old_one_ends() {
+        let mut fixture = RemovalFixture::new(&[("only", "only")]);
+        let state = fixture.path("state");
+        fixture.multi.keep_the_pause_in(&state);
+        let entry = fixture.profiles.clone();
+        let refuses = fixture.store_refuses.clone();
+        refuses.store(true, std::sync::atomic::Ordering::SeqCst);
+        fixture.remove("only", "gdrive");
+        fixture.write_profiles(&entry);
+        fixture.tick_times(20);
+        assert!(fixture.ordered("only").is_some() && !fixture.runs("only"));
+        fixture
+            .control
+            .request_for_profile("only", ControlRequest::Pause);
+        fixture.tick();
+
+        refuses.store(false, std::sync::atomic::Ordering::SeqCst);
+        fixture.order("only", "gdrive", true);
+        assert!(fixture.tick_until(|fixture| fixture.runs("only")));
+        fixture.tick_times(3);
+        assert_eq!(fixture.status().run_state, RunState::Paused.wire_name());
+        assert!(KeptPause::read(&state).1.profiles.contains("only"));
     }
 
     #[test]

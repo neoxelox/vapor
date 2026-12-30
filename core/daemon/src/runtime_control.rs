@@ -20,13 +20,16 @@
 //! A pause acts at once. The others start work, and a profile takes them
 //! only while the settings that it runs with are the ones in `vapor.json`.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use crate::runtime::TickWaker;
 
 #[derive(Debug, Default)]
 pub struct RuntimeControl {
     inner: Mutex<RuntimeControlInner>,
+    /// The runtime took a pause or a resume, and tried to save it.
+    pause_answered: Condvar,
 }
 
 /// One of the control requests.
@@ -45,6 +48,12 @@ struct RuntimeControlInner {
     pause_request: Option<bool>,
     reconcile_pending: bool,
     sign_in_changed: bool,
+    /// How many pauses and resumes were asked for, how many of them the
+    /// runtime took, and how many it answered, with what it could not do.
+    pauses_asked: u64,
+    pauses_taken: u64,
+    pauses_answered: u64,
+    pause_problem: Option<String>,
     /// Requests for one profile each, in the order they came. Only the
     /// daemon's own control holds any: the multi-profile runtime hands
     /// each one to the control of the profile it names.
@@ -98,6 +107,7 @@ impl RuntimeControl {
     fn request_pause_or_resume(&self, pause: bool) {
         self.with_inner(|inner| {
             inner.pause_request = Some(pause);
+            inner.pauses_asked += 1;
             inner.for_profile.retain(|(_, request)| {
                 !matches!(request, ControlRequest::Pause | ControlRequest::Resume)
             });
@@ -117,8 +127,44 @@ impl RuntimeControl {
 
     /// A request for the profile `profile` alone.
     pub fn request_for_profile(&self, profile: &str, request: ControlRequest) {
-        self.with_inner(|inner| inner.for_profile.push((profile.to_string(), request)));
+        self.with_inner(|inner| {
+            if matches!(request, ControlRequest::Pause | ControlRequest::Resume) {
+                inner.pauses_asked += 1;
+            }
+            inner.for_profile.push((profile.to_string(), request));
+        });
         self.notify_waker();
+    }
+
+    /// The runtime did what it took, and `problem` says what of it does not
+    /// last.
+    pub(crate) fn answer_the_pause(&self, problem: Option<&str>) {
+        self.with_inner(|inner| {
+            inner.pauses_answered = inner.pauses_taken;
+            inner.pause_problem = problem.map(str::to_string);
+        });
+        self.pause_answered.notify_all();
+    }
+
+    /// Waits until the runtime did each pause and resume that was asked for
+    /// until now, for `limit` at most, and returns what does not last, or that
+    /// nobody said it in that time. With no runtime behind this control it does
+    /// not wait.
+    pub fn problem_of_the_pause(&self, limit: Duration) -> Option<String> {
+        let inner = self.inner.lock().expect("RuntimeControl mutex poisoned");
+        inner.waker.as_ref()?;
+        let asked = inner.pauses_asked;
+        let (inner, wait) = self
+            .pause_answered
+            .wait_timeout_while(inner, limit, |inner| inner.pauses_answered < asked)
+            .expect("RuntimeControl mutex poisoned");
+        if wait.timed_out() {
+            return Some(
+                "Vapor is busy and did not save it yet; `vapor status` says when it cannot"
+                    .to_string(),
+            );
+        }
+        inner.pause_problem.clone()
     }
 
     /// Returns + clears the requests that name a profile.
@@ -155,7 +201,10 @@ impl RuntimeControl {
 
     /// Returns + clears any pending pause/resume request.
     pub fn take_pause_request(&self) -> Option<bool> {
-        self.with_inner(|inner| inner.pause_request.take())
+        self.with_inner(|inner| {
+            inner.pauses_taken = inner.pauses_asked;
+            inner.pause_request.take()
+        })
     }
 
     /// Returns + clears any pending reconcile request.

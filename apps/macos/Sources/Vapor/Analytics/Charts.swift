@@ -27,6 +27,11 @@ struct Bars: View {
     isDense && steps < leastSteps
   }
 
+  /// The bars of all charts have the same ends.
+  static func radius(_ steps: Int) -> CGFloat {
+    Design.Radius.small + (steps > 12 ? -2 : 2)
+  }
+
   var body: some View {
     let top = points.compactMap(\.value).max() ?? 0
     let steps = max(points.count, isDense ? Self.leastSteps : points.count)
@@ -42,7 +47,8 @@ struct Bars: View {
             width: .ratio(steps > 12 ? 0.68 : 0.82)
           )
           .foregroundStyle(color(of: point, value: value))
-          .cornerRadius(steps > 12 ? 2 : 4, style: .continuous)
+          // A corner radius leaves the end on the ground square.
+          .clipShape(squircle(Self.radius(steps)))
           .accessibilityLabel(time(point.at))
           .accessibilityValue(point.value.map(text) ?? "")
         }
@@ -186,7 +192,7 @@ struct DayStrip: View {
   var body: some View {
     HStack(alignment: .bottom, spacing: steps.count > 12 ? 5 : 6) {
       ForEach(steps, id: \.at) { step in
-        squircle(steps.count > 12 ? Design.Radius.small - 2 : Design.Radius.small + 2)
+        squircle(Bars.radius(steps.count))
           .fill(step.state == .look ? Color.vaporAccent : Color.vaporFaint)
           .frame(height: height(of: step))
           .frame(maxWidth: .infinity)

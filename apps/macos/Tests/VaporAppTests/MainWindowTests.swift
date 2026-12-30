@@ -162,6 +162,8 @@ func eachProfileOfTheListHasTheStateThatTheAppKnowsForIt() async throws {
   viewModel.selectProfile("home")
   #expect(viewModel.homeState.syncState == .paused)
   #expect(viewModel.homeState.canSync)
+  viewModel.selectProfile("old")
+  #expect(viewModel.homeState.syncState == .paused, "one that is off counts as paused")
 
   fixture.controller.healths = [.stoppedExpected]
   try await fixture.read()
@@ -177,6 +179,8 @@ func eachProfileOfTheListHasTheStateThatTheAppKnowsForIt() async throws {
   try await fixture.read()
   #expect(viewModel.state(of: home)?.syncState == .error)
   #expect(!viewModel.homeState.canSync)
+  viewModel.selectProfile("old")
+  #expect(viewModel.homeState.syncState == .error, "the error is of the whole install")
 }
 
 @MainActor

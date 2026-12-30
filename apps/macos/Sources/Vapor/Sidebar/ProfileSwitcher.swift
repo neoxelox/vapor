@@ -30,7 +30,7 @@ struct ProfileSwitcher: View {
     let label = viewModel.localized(
       "profile_switcher_label_format", profile.name, viewModel.stateText(of: profile))
     return viewModel.anotherProfileNeedsUser
-      ? "\(label). \(viewModel.localized("profile_switcher_another"))" : label
+      ? [label, viewModel.localized("profile_switcher_another")].asParagraph() : label
   }
 
   private func row(_ profile: SyncProfile) -> some View {

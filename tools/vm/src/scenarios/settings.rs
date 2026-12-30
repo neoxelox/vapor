@@ -20,9 +20,10 @@ use super::app::{CLOSE_BUTTON, finder_to_the_front};
 use super::keychain::{FAKE_CLIENT_ID, FAKE_CLIENT_SECRET};
 use super::setup::open_add_profile;
 use crate::scenario::{
-    CLOUD_ROOT, Ctx, DIAGNOSTICS_STATUS_DETAIL, GuestKind, LOCAL_ROOT, MAIN_WINDOW, PAGE_TITLE,
-    PROCESS_TIMEOUT, PROFILE_NAME, READ_TIMEOUT, SETTINGS_AUTO_LAUNCH, SETTINGS_USE_GITIGNORE,
-    SETUP_CANCEL, SETUP_WINDOW, STATUS_TIMEOUT, Scenario, SettingsPage, Start, as_paragraph,
+    CLOUD_ROOT, Ctx, DIAGNOSTICS_STATUS_DETAIL, GuestKind, LOCAL_ROOT, MAIN_WINDOW,
+    OVERVIEW_ACTION, OVERVIEW_STATUS, PAGE_TITLE, PROCESS_TIMEOUT, PROFILE_NAME, READ_TIMEOUT,
+    SETTINGS_AUTO_LAUNCH, SETTINGS_USE_GITIGNORE, SETUP_CANCEL, SETUP_WINDOW, SIDEBAR_OVERVIEW,
+    STATUS_TIMEOUT, Scenario, SettingsPage, Start, as_paragraph,
 };
 use crate::scenarios::places::wait_theme;
 use crate::scenarios::window::{profile_state, wait_profile_state};
@@ -40,8 +41,6 @@ const RETENTION: &str = "id=settings.trash.retention-days";
 const RETENTION_STEPPER: &str = "id=settings.trash.retention-days.stepper";
 const USE_SYSTEM_TRASH: &str = "id=settings.trash.use-system";
 const TRASH_OFF: &str = "id=settings.trash.off";
-const PROFILE_ENABLED: &str = "id=settings.profile.enabled";
-const PROFILE_DISABLED: &str = "id=settings.profile.disabled";
 const MODE: &str = "id=settings.profile.mode";
 const MODE_WAITS: &str = "id=settings.profile.mode-waits";
 const USE_TWO_WAY: &str = "id=settings.profile.use-two-way";
@@ -129,10 +128,10 @@ pub fn scenarios() -> Vec<Scenario> {
         },
         Scenario {
             id: "V134",
-            name: "profile-enabled",
-            proves: "the switch of a profile disables it in vapor.json, its page says what that means, and the status has no row for it; on again, the profile runs",
+            name: "profile-that-is-off",
+            proves: "a profile that is off in vapor.json, as the switch of 1.0.0-alpha.2 left it, shows as paused, and Resume on Home switches it on",
             guest: GuestKind::Shared(Start::Profile),
-            run: profile_enabled,
+            run: profile_that_is_off,
         },
         Scenario {
             id: "V135",
@@ -700,38 +699,33 @@ fn profile_rename(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.shot("renamed")
 }
 
-fn profile_enabled(ctx: &mut Ctx) -> Result<(), Failure> {
+/// The switch "Sync this folder" of `1.0.0-alpha.2` wrote what `vapor profiles
+/// disable` writes.
+fn profile_that_is_off(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_profile_state(ctx, DEFAULT, "running")?;
-    ctx.profile_page(DEFAULT)?;
-    let toggle = ctx.app().wait_for(PROFILE_ENABLED, None)?;
-    ensure!(toggle.is_on(), "the switch is off for a profile that runs");
-    ensure!(
-        ctx.app().lacks(PROFILE_DISABLED, None),
-        "the page says that a profile that runs is disabled"
-    );
-
-    ctx.app().click(PROFILE_ENABLED, None)?;
-    wait_until(PROCESS_TIMEOUT, "vapor.json to disable the profile", || {
-        listed(ctx, DEFAULT)
-            .ok()
-            .flatten()
-            .is_some_and(|row| row["enabled"] == false)
-    })?;
-    ctx.wait_text(
-        PROFILE_DISABLED,
-        None,
-        "profiles_settings_disabled_caption",
-        READ_TIMEOUT,
-    )?;
+    ctx.vapor_ok(&format!("profiles disable {DEFAULT}"))?;
     wait_until(STATUS_TIMEOUT, "the status to drop the profile", || {
         ctx.status().is_some() && !status_has_row(ctx, DEFAULT)
     })?;
-    ctx.shot("disabled")?;
+    ctx.profile_page(DEFAULT)?;
+    ctx.app().wait_for(PROFILE_NAME, None)?;
+    ctx.shot("page-of-the-profile")?;
 
-    ctx.app().click(PROFILE_ENABLED, None)?;
+    ctx.app().click(SIDEBAR_OVERVIEW, Some(MAIN_WINDOW))?;
+    ctx.wait_text(
+        OVERVIEW_STATUS,
+        Some(MAIN_WINDOW),
+        "sync_state_paused_label",
+        STATUS_TIMEOUT,
+    )?;
+    ctx.shot("paused")?;
+    ctx.app().click(OVERVIEW_ACTION, Some(MAIN_WINDOW))?;
     wait_profile_state(ctx, DEFAULT, "running")?;
-    ctx.app().wait_gone(PROFILE_DISABLED, None)?;
-    ctx.shot("enabled-again")
+    ensure!(
+        listed(ctx, DEFAULT)?.is_some_and(|row| row["enabled"] == true),
+        "vapor.json still has the profile switched off"
+    );
+    ctx.shot("resumed")
 }
 
 fn profile_orb(ctx: &mut Ctx) -> Result<(), Failure> {

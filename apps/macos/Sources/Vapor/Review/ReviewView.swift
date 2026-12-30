@@ -40,7 +40,7 @@ struct ReviewView: View {
         viewModel.localized("decisions_no_profile_detail"))
     case .profileIsOff:
       message(
-        .off, viewModel.localized("decisions_profile_off_title"),
+        .pause, viewModel.localized("decisions_profile_off_title"),
         viewModel.localized("decisions_profile_off_detail"))
     case .unreadable(let reason):
       EmptyPage(

@@ -22,6 +22,21 @@ struct RestartNote: View {
   }
 }
 
+/// The pause does not last over a restart, or Vapor could not read it.
+struct PauseNote: View {
+  @ObservedObject var viewModel: AppShellViewModel
+
+  var body: some View {
+    if let problem = viewModel.state.pauseProblem {
+      HomeNote(
+        icon: .warning, text: viewModel.pauseText(of: problem),
+        identifier: AccessibilityID.Notice.pause
+      )
+      .help(problem)
+    }
+  }
+}
+
 /// macOS blocks the login item: the switch alone would say "starts at
 /// login" while the app never does. The button opens the place in System
 /// Settings that ends it.

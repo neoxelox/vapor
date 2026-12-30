@@ -17,7 +17,7 @@ public enum MenuBarFace: CaseIterable, Sendable {
       self = .error
     case .needsYou, .notSetUp:
       self = .needsYou
-    case .paused, .suspended, .turnedOff, .stopped:
+    case .paused, .suspended, .stopped:
       self = .notRunning
     // Checking ends by itself in a short time, and the daemon scans its
     // folders in that time when both start at login.

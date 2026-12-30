@@ -505,6 +505,11 @@ public enum VaporConstants {
     }
   }
 
+  /// How the daemon begins to say what is wrong with a pause. They mirror
+  /// `core/shared/src/constants.rs::runtime`.
+  public static let pauseUnread = "Vapor cannot read what you paused"
+  public static let earlierPauseReturns = "Vapor cannot save this, so an earlier pause returns"
+
   /// What `vapor trash` says about an item, and why it refuses. The
   /// reasons and the codes mirror `core/shared/src/constants.rs::trash::*`
   /// per AGENTS.md §8.6.

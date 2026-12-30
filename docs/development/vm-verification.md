@@ -811,7 +811,7 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V50 `menu-pause-and-resume` | shared | Pause Sync in the menu holds a new file back and becomes Resume Sync, which sends the file to the cloud folder and becomes Pause Sync again. |
 | V51 `start-at-login-switch` | shared | The switch of Start at login in Settings follows the setting, after a click on it and after a change from a terminal. |
 | V52 `help-restart` | shared | Restart on the page Help replaces the daemon process, and the menu has no such control. |
-| V53 `menu-turned-off` | shared | With every profile switched off the menu says that sync is off because of the profile, with the reason of the daemon under the pointer, and offers no pause. |
+| V53 `menu-profile-off` | shared | With every profile switched off in `vapor.json` the menu says that sync is paused, and its Resume switches the profile on. |
 | V54 `menu-start-sync` | shared | A daemon that was stopped from a terminal shows in the menu as Sync is off, and Turn On Sync starts it again. |
 | V55 `menu-state` | shared | A click on the state in the menu opens the window at Home in front of the other apps, with no window before and with one that shows Settings behind another app, and there is one window. |
 | V56 `menu-two-profiles` | shared | With two profiles the menu shows both and says the state of one: of the one that needs the user when it opens, or of the one of the window. A click on the other one shows that one and leaves the window as it is, a click on the state opens the window on the profile of the menu, and Pause names that profile and holds it alone. |
@@ -914,7 +914,7 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V196 `awake-switch` | shared | Performance says when Vapor keeps the Mac awake. The switch is on with no `keepAwake` in `vapor.json`, shows and writes that it is off and changes no other key, and shows what a command wrote. |
 | V132 `trash-settings` | shared | Each control of the page Trash in Settings writes its field of trash in `vapor.json`. With the trash off the page says what that means and takes the other two controls away. |
 | V133 `profile-rename` | shared | The first profile, which has no name, shows as Main and takes a name with an accented letter from the Name field, and `vapor.json` and `profiles list` have the letters as they were typed. |
-| V134 `profile-enabled` | shared | The switch of a profile disables it in `vapor.json`, its page says what that means, and the status has no row for it. On again, the profile runs. |
+| V134 `profile-that-is-off` | shared | A profile that is off in `vapor.json`, as the switch of `1.0.0-alpha.2` left it, shows as paused, and Resume on Home switches it on. |
 | V135 `profile-mode-cancel` | shared | A one-way mode asks in a sheet that says which folder is replaced and that its other files are deleted. Cancel keeps the profile waiting and its page says so. Use Two-Way ends the question and the profile runs. |
 | V136 `profile-mode-enable` | shared | A one-way mode that the user enables answers the question of the daemon, the profile runs in that mode, and its page counts what the mirror removed. |
 | V137 `cloud-folder-change` | shared | Change… of the cloud folder takes a folder from the folder panel and says first what the daemon does with a folder that exists. Cancel writes nothing. Change writes the path, and the daemon asks about the folder in Review. |

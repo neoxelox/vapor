@@ -302,7 +302,7 @@ func anInstallWithNoProfileToSyncSaysWhy() {
   #expect(empty("unconfigured", "no sync profile yet") == .init(.notSetUp, "no sync profile yet"))
   #expect(
     empty("unconfigured", "every profile is disabled (home)", enabled: false)
-      == .init(.turnedOff, "every profile is disabled (home)"))
+      == .init(.paused, nil))
   #expect(
     empty("unconfigured", "every profile is disabled (home)", enabled: false, true)
       == .init(.checking, nil),

@@ -261,13 +261,6 @@ extension AppShellViewModel {
     change(profile, .renameProfile) { try $0.rename(profile: profile.id, to: name) }
   }
 
-  public func setEnabled(_ enabled: Bool, of profile: SyncProfile) {
-    guard profile.isEnabled != enabled else {
-      return
-    }
-    change(profile, .switchProfile) { try $0.setEnabled(enabled, profile: profile.id) }
-  }
-
   /// To a one-way mode the profile waits for a confirmation, which the
   /// tab asks at once. To `two-way` nothing is asked: it loses nothing.
   public func setMode(_ mode: String, of profile: SyncProfile) {
@@ -429,7 +422,7 @@ extension AppShellViewModel {
     {
       profilesPane.question = .folder(change, profile: profile)
     } else {
-      let reason = checked?.uncheckedBecause?.message ?? checked?.path ?? ""
+      let reason = checked?.uncheckedBecause?.message.asSubtitle ?? checked?.path ?? ""
       profilesPane.question = .folderStopped(
         path: checked?.path ?? path, reason: reason, looked: false)
     }
@@ -619,7 +612,7 @@ extension AppShellViewModel {
 
   private func clearProfileFailure() {
     for action in [
-      ShellAction.renameProfile, .switchProfile, .changeMode, .changeFolder, .signOut,
+      ShellAction.renameProfile, .changeMode, .changeFolder, .signOut,
       .removeProfile,
     ] {
       clearFailure(of: action)

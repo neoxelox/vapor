@@ -10,7 +10,9 @@ extension Sequence where Element == String {
       return sentences.first ?? ""
     }
     return sentences.map { sentence in
-      sentence.last.map(".!?…:".contains) == true ? sentence : sentence + "."
+      // A sentence can end inside a quote: It says “done.”
+      let end = sentence.last { !"”\"’)".contains($0) }
+      return end.map(".!?…:".contains) == true ? sentence : sentence + "."
     }
     .joined(separator: separator)
   }

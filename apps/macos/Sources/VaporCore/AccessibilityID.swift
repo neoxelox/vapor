@@ -445,8 +445,6 @@ public enum AccessibilityID {
     }
     public static let noProfile = "settings.profiles.none"
     public static let profileName = "settings.profile.name"
-    public static let profileEnabled = "settings.profile.enabled"
-    public static let profileDisabled = "settings.profile.disabled"
     public static let provider = "settings.profile.provider"
     public static let changeProvider = "settings.profile.provider.change"
     /// The setup that changes the provider is open.
@@ -489,6 +487,7 @@ public enum AccessibilityID {
   /// Notices that Home and Settings share.
   public enum Notice {
     public static let restartRequired = "notice.restart-required"
+    public static let pause = "notice.pause"
     public static let restart = "notice.restart"
     public static let signIn = "notice.sign-in"
     public static let signInButton = "notice.sign-in-button"
