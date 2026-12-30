@@ -37,9 +37,9 @@ fn finder<'b>(ctx: &'b Ctx) -> Ui<'b> {
     Ui::new(ctx.guest, FINDER)
 }
 
-/// The title of the window that Put Back opens: the local folder.
-fn local_folder() -> &'static str {
-    LOCAL_ROOT.rsplit('/').next().unwrap_or(LOCAL_ROOT)
+/// The title of the window on the folder `path`.
+pub fn title_of(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
 
 fn put_back(ctx: &mut Ctx) -> Result<(), Failure> {
@@ -115,7 +115,7 @@ fn trash_and_put_back(ctx: &mut Ctx, file: &str) -> Result<(), Failure> {
     // A closed menu reads every item as enabled, and an open one with
     // no selection does too. The item counts only with the file
     // selected and the menu open, when Finder has checked it.
-    open_the_file_menu_on(ctx, file)?;
+    open_the_file_menu(ctx, &format!("Quick Look \u{201c}{file}\u{201d}"))?;
     let item = finder(ctx).wait(
         PUT_BACK,
         Some(MENU_BAR),
@@ -149,18 +149,25 @@ fn trash_and_put_back(ctx: &mut Ctx, file: &str) -> Result<(), Failure> {
     ctx.shot("put-back-done")
 }
 
-/// Opens the File menu, which names `file` when it is the selection.
-pub fn open_the_file_menu_on(ctx: &Ctx, file: &str) -> Result<(), Failure> {
+/// Opens the File menu, and waits for `item`, which names the selection.
+fn open_the_file_menu(ctx: &Ctx, item: &str) -> Result<(), Failure> {
     finder(ctx).press(FILE_MENU, Some(MENU_BAR))?;
     finder(ctx)
         .wait(
-            &format!("title=Quick Look \u{201c}{file}\u{201d}"),
+            &format!("title={item}"),
             Some(MENU_BAR),
             APPEAR_TIMEOUT,
-            &format!("the File menu to show {file} as the selection"),
+            &format!("the File menu to show `{item}`"),
             Node::is_on_screen,
         )
         .map(drop)
+}
+
+/// Checks that `file` is the selection in the folder that is in front, and
+/// leaves the File menu open. In a folder, and not in the Trash, this item
+/// names the selection.
+pub fn expect_selected(ctx: &Ctx, file: &str) -> Result<(), Failure> {
+    open_the_file_menu(ctx, &format!("New Folder with \u{201c}{file}\u{201d}"))
 }
 
 fn wait_queue_empty(ctx: &Ctx) -> Result<(), Failure> {
@@ -198,7 +205,7 @@ fn expect_nothing_else(ctx: &Ctx, file: &str) -> Result<(), Failure> {
 /// Closes what the scenario opened, the Trash and the local folder that
 /// Put Back shows, and takes the file out of the trash after a failure.
 fn leave_finder_clean(ctx: &Ctx, file: &str) -> Result<(), Failure> {
-    let mut first = close(ctx, &[TRASH, local_folder()]);
+    let mut first = close(ctx, &[TRASH, title_of(LOCAL_ROOT)]);
     keep_first(
         &mut first,
         ctx.guest.sh_ok(&format!("rm -f ~/.Trash/{file}")).map(drop),

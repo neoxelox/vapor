@@ -596,7 +596,7 @@ fn rows_open_the_finder(ctx: &mut Ctx, here: &Value, there: &Value) -> Result<()
         if part == "name" {
             ctx.shot("the-item-in-the-finder")?;
         }
-        finder::open_the_file_menu_on(ctx, file)?;
+        finder::expect_selected(ctx, file)?;
         finder::close(ctx, &[folder])?;
     }
     // The Finder writes this file when it wants to, so the scenario does it.
@@ -610,7 +610,8 @@ fn rows_open_the_finder(ctx: &mut Ctx, here: &Value, there: &Value) -> Result<()
     );
 
     // Restore is a button in the row, and opens no folder.
-    let folder = folder_of(there);
+    // The Finder shows the folder of the item, or the one it went back to.
+    let folders = [folder_of(there), finder::title_of(CLOUD_ROOT)];
     ctx.open_main_window()?;
     restore(ctx, there)?;
     ctx.app()
@@ -618,7 +619,7 @@ fn rows_open_the_finder(ctx: &mut Ctx, here: &Value, there: &Value) -> Result<()
     hold_for(
         Duration::from_secs(3),
         "the Finder has no window after a Restore",
-        || finder::has_a_window(ctx, &[folder]) == Some(false),
+        || finder::has_a_window(ctx, &folders) == Some(false),
     )
 }
 
