@@ -36,7 +36,7 @@ struct PerformancePage: View {
           }
         }
         SwitchRow(
-          title: viewModel.localized("settings_idle_boost"), isNextToCaptions: true,
+          title: viewModel.localized("settings_idle_boost"),
           identifier: AccessibilityID.Settings.idleBoost, isOn: idleBoostBinding)
         SwitchRow(
           title: viewModel.localized("settings_keep_awake"),
@@ -44,6 +44,7 @@ struct PerformancePage: View {
           captionID: AccessibilityID.Settings.keepAwakeDetail,
           identifier: AccessibilityID.Settings.keepAwake, isOn: keepAwakeBinding)
       }
+      .rowTitlesStandOut()
       ActionFailureNotice(viewModel: viewModel, actions: [.limits], standsAlone: true)
     }
   }

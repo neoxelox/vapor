@@ -291,7 +291,8 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
 
   - `fullSpeed: true` means that this first sync runs at full speed now
     (`data-flow.md` §A first sync at full speed). It is `false` while
-    something slows it down: the setting, heat, the battery, a busy device.
+    something slows it down (heat, the battery, a busy device), and when the
+    setup got a no.
 
   Why it counts this way:
   `docs/specs/2026-12-29-numbers-of-a-long-sync.md`.

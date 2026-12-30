@@ -51,6 +51,7 @@ struct TrashSettingsPage: View {
             identifier: AccessibilityID.Settings.trashOff)
         }
       }
+      .rowTitlesStandOut()
     }
   }
 

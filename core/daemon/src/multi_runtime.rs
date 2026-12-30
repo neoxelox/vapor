@@ -174,11 +174,13 @@ impl ProfileSlot {
             && self.runtime.work_can_go_on()
     }
 
-    /// The first sync of the profile gets further, and nothing holds it.
-    fn first_sync_runs(&self, now: Instant) -> bool {
+    /// The first sync of the profile gets further, nothing holds it, and the
+    /// user did not ask for the usual pace.
+    fn first_sync_runs_at_full_speed(&self, now: Instant) -> bool {
         self.failed.is_none()
             && self.round.is_a_first_sync_that_advances(now)
             && self.runtime.work_can_go_on()
+            && self.runtime.first_sync_takes_full_speed()
     }
 
     /// The user signed the profile out, or in again. The looks of a held
@@ -404,8 +406,6 @@ pub struct MultiProfileRuntime {
     /// Keeps the device awake while files move, once the daemon asks for
     /// it.
     awake_for_files: Option<crate::awake_for_files::AwakeForFiles>,
-    /// The `fastFirstSync` setting.
-    fast_first_sync: bool,
 }
 
 /// The removal of a profile that this daemon took up. Its order is
@@ -639,17 +639,11 @@ impl MultiProfileRuntime {
         ));
     }
 
-    /// From now on a first sync runs at full speed, when `is_on` (the
-    /// `fastFirstSync` setting) says so.
-    pub fn run_first_syncs_fast(&mut self, is_on: bool) {
-        self.fast_first_sync = is_on;
-    }
-
     /// The budget is one for every profile, so the first sync of one gives
     /// its speed to all of them.
     fn set_the_speed_of_a_first_sync(&mut self) {
         let now = self.clock.now();
-        let runs = self.fast_first_sync && self.slots.iter().any(|slot| slot.first_sync_runs(now));
+        let runs = (self.slots.iter()).any(|slot| slot.first_sync_runs_at_full_speed(now));
         self.shared_budget
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -827,7 +821,6 @@ impl MultiProfileRuntime {
             cloud_folders,
             user_activity: Arc::default(),
             awake_for_files: None,
-            fast_first_sync: false,
         })
     }
 
@@ -2242,9 +2235,6 @@ impl MultiProfileRuntime {
         {
             awake.set_on(config.keep_awake);
         }
-        if change.live.contains(&keys::KEY_FAST_FIRST_SYNC) {
-            self.run_first_syncs_fast(config.fast_first_sync);
-        }
         if !live_keys.is_empty() {
             logging::info(
                 "Applied a live configuration change",
@@ -2639,6 +2629,7 @@ impl MultiProfileRuntime {
                             && slot.failed.is_none()
                             && slot.round.advances(now_inst)
                             && slot.runtime.work_can_go_on()
+                            && slot.runtime.first_sync_takes_full_speed()
                             && !slot.runtime.is_slowed(now);
                     }
                 }
@@ -4588,8 +4579,12 @@ mod tests {
 
     impl LastStatus {
         fn round(&self) -> Option<vapor_ipc::SyncRoundStatus> {
+            self.round_of(0)
+        }
+
+        fn round_of(&self, profile: usize) -> Option<vapor_ipc::SyncRoundStatus> {
             let status = self.0.lock().expect("status");
-            status.as_ref()?.profiles.first()?.round.clone()
+            status.as_ref()?.profiles.get(profile)?.round.clone()
         }
     }
 
@@ -4890,6 +4885,15 @@ mod tests {
         assert!(!device.is_held(), "the profile stopped");
     }
 
+    /// The answer that the setup stores.
+    fn the_first_sync_runs_at_full_speed(fixture: &mut MultiFixture, is_on: bool) {
+        let runtime = &mut fixture.multi.slots[0].runtime;
+        let now = timestamp_ms(fixture.now_ms);
+        (runtime.state_db_mut())
+            .run_the_first_sync(is_on, now)
+            .expect("the answer");
+    }
+
     /// Somebody is at the device, and a program saves a new file all the
     /// time. The speed is for the files that the first scan found.
     #[test]
@@ -4908,7 +4912,7 @@ mod tests {
             });
             let status = Arc::new(LastStatus::default());
             fixture.multi.attach_status_publisher(status.clone());
-            fixture.multi.run_first_syncs_fast(is_on);
+            the_first_sync_runs_at_full_speed(&mut fixture, is_on);
             let pace = |fixture: &mut MultiFixture| {
                 let runtime = fixture.multi.runtime_for("work").expect("runtime");
                 let limit = runtime
@@ -4960,9 +4964,51 @@ mod tests {
         }
     }
 
+    /// The budget is one, so the first sync with a no is faster for that time.
+    /// Its own answer still holds for what the status says of it.
+    #[test]
+    fn a_first_sync_with_a_no_never_says_full_speed_next_to_one_with_a_yes() {
+        let inputs = Arc::new(ChangingInputs::default());
+        inputs.change(|inputs| inputs.user_active = true);
+        let specs = [
+            ("no", SyncMode::TwoWay, false),
+            ("yes", SyncMode::TwoWay, false),
+        ];
+        let mut fixture = MultiFixture::new_sampling(&specs, inputs, |temp| {
+            for profile in ["no", "yes"] {
+                let folder = temp.join(format!("local-{profile}"));
+                std::fs::create_dir_all(&folder).expect("the local folder");
+                for file in 0..100 {
+                    std::fs::write(folder.join(format!("{file}.txt")), b"text").expect("a file");
+                }
+            }
+        });
+        let status = Arc::new(LastStatus::default());
+        fixture.multi.attach_status_publisher(status.clone());
+        the_first_sync_runs_at_full_speed(&mut fixture, false);
+        let (mut next_to_a_fast_one, mut ticks, mut began) = (0, 0, false);
+        while ticks < 2_000 {
+            fixture.tick(300);
+            ticks += 1;
+            let (no, yes) = (status.round_of(0), status.round_of(1));
+            let goes_on = yes.as_ref().is_some_and(|round| round.first);
+            if began && !goes_on {
+                break;
+            }
+            began |= goes_on;
+            let is_fast = |round: Option<vapor_ipc::SyncRoundStatus>| {
+                round.is_some_and(|round| round.full_speed)
+            };
+            let no_is_first = no.as_ref().is_some_and(|round| round.first);
+            assert!(!is_fast(no), "tick {ticks}");
+            next_to_a_fast_one += usize::from(is_fast(yes) && no_is_first);
+        }
+        assert!(next_to_a_fast_one > 0, "of {ticks} ticks");
+    }
+
     /// Each thing that ends the speed of a first sync, and its way back.
     #[test]
-    fn a_pause_a_stand_still_and_the_setting_each_end_the_speed_of_a_first_sync() {
+    fn a_pause_a_stand_still_and_the_answer_of_the_user_each_end_the_speed_of_a_first_sync() {
         let inputs = Arc::new(ChangingInputs::default());
         inputs.change(|inputs| inputs.user_active = true);
         let specs = [("work", SyncMode::TwoWay, false)];
@@ -4970,7 +5016,6 @@ mod tests {
         fixture
             .multi
             .attach_status_publisher(Arc::new(LastStatus::default()));
-        fixture.multi.run_first_syncs_fast(true);
         fixture.converge(8);
         let runs = |fixture: &MultiFixture| {
             let budget = fixture.multi.shared_budget.lock().expect("budget");
@@ -4999,10 +5044,10 @@ mod tests {
         fixture.multi.set_the_speed_of_a_first_sync();
         assert!(runs(&fixture));
 
-        fixture.multi.run_first_syncs_fast(false);
+        the_first_sync_runs_at_full_speed(&mut fixture, false);
         fixture.multi.set_the_speed_of_a_first_sync();
-        assert!(!runs(&fixture), "the setting");
-        fixture.multi.run_first_syncs_fast(true);
+        assert!(!runs(&fixture), "the answer of the user");
+        the_first_sync_runs_at_full_speed(&mut fixture, true);
         fixture.multi.set_the_speed_of_a_first_sync();
         assert!(runs(&fixture));
 

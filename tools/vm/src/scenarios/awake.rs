@@ -88,8 +88,8 @@ fn a_long_sync_keeps_the_mac_awake(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.guest.sh_ok(&format!(
         "for n in $(seq {FILES}); do head -c 1000000 /dev/urandom > ~/{LOCAL_ROOT}/$n.bin; done"
     ))?;
-    // The files are a first sync, which would take limits of its own.
-    ctx.vapor_ok("config set fastFirstSync false")?;
+    // The files are a first sync, which takes the limits of the idle boost.
+    ctx.vapor_ok("config set idleBoost '{\"bandwidthPercent\": 1}'")?;
     ctx.vapor_ok("config set resourceLimits '{\"bandwidthPercent\": 1}'")?;
     // The guest is gone after this scenario.
     ctx.guest

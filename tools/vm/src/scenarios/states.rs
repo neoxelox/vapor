@@ -316,7 +316,10 @@ fn syncing(ctx: &mut Ctx) -> Result<(), Failure> {
 fn throttled(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_run_state(ctx, "running")?;
     // The profile is some seconds old, and a first sync does not go easy.
-    ctx.vapor_ok("config set fastFirstSync false")?;
+    wait_until(STATUS_TIMEOUT, "the first sync to be over", || {
+        let status = ctx.status();
+        status.is_some_and(|status| status["profiles"][0]["round"].is_null())
+    })?;
     ctx.open_main_window()?;
     make_work(ctx, LARGE_FILE_MEGABYTES)?;
 

@@ -53,10 +53,13 @@ public struct NewProfile: Equatable, Sendable {
   public var local: String
   public var cloud: String
   public var mode: String
+  /// Its first sync runs at full speed. The answer is for this one first sync,
+  /// so no setting holds it.
+  public var hasFastFirstSync: Bool
 
   public init(
     id: String? = nil, name: String? = nil, provider: String, local: String, cloud: String,
-    mode: String
+    mode: String, hasFastFirstSync: Bool = true
   ) {
     self.id = id
     self.name = name
@@ -64,6 +67,7 @@ public struct NewProfile: Equatable, Sendable {
     self.local = local
     self.cloud = cloud
     self.mode = mode
+    self.hasFastFirstSync = hasFastFirstSync
   }
 }
 

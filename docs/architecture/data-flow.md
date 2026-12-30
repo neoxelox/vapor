@@ -1063,8 +1063,17 @@ Idle-boost and the throttle controller update asynchronously on the same 1s cade
 ### A first sync at full speed
 
 A first sync gets the CPU and the bandwidth of the idle boost, also with a
-user at the device (`fastFirstSync`). Each tick decides it anew for the whole
-daemon, because the budget is one for all profiles.
+user at the device. Each tick decides it anew for the whole daemon, because the
+budget is one for all profiles.
+
+The setup asks for each new profile whether its first sync runs so
+(`vapor init`, `vapor profiles add --fast-first-sync <on|off>`). It is no
+setting. A no is an entry in the state database of the profile
+(`first_sync.usual_pace`), written before the profile is in `vapor.json`,
+because a running daemon begins the first sync at once. The entry goes when that
+first sync ends, or when another folder or an answer about a root begins the next
+one. While the first sync of another profile runs at full speed, this one is
+faster too, because the budget is one, and `round.fullSpeed` stays `false` for it.
 
 - It runs in a profile while its first sync goes on and gets further
   (`SyncRound::is_a_first_sync_that_advances`), and nothing holds the profile.
@@ -1095,10 +1104,13 @@ is not over. `vapor status` says it (`round.fullSpeed`), except while the
 device or the cloud slows the sync down.
 
 Limits. The speed of the reads and writes of the disk has no ceiling of its
-own: the one of the processor holds it. A first sync that an update to this
-version interrupts counts as over, because the version before did not store
-it. A system clock that is set back while a first sync goes on lets the files
-of that time count for it too.
+own: the one of the processor holds it. A database of `1.0.0-alpha.2` stored
+nothing about the first sync. With rows of synced files it goes on, at full
+speed, when at least 100 files and a tenth of all never synced. The daemon looks
+at the start and while the first whole scan runs, and with fewer files the first
+sync is over when that scan ends (`DurableStateDb::look_at_an_older_first_sync`).
+A system clock that is set back while a first sync goes on lets the files of that
+time count for it too.
 
 ## Awake while files move
 

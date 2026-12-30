@@ -52,7 +52,7 @@ setting changed in one place survives a save in another.
 
 - **Within a few seconds**, with the daemon running: `useGitignore`,
   `useVaporignore`, `preIgnoreRules`, `postIgnoreRules`,
-  `timelineLimit`, `keepAwake`, `fastFirstSync`, `userActivity`, and the
+  `timelineLimit`, `keepAwake`, `userActivity`, and the
   `resourceLimits`, `idleBoost`, and `trash` groups.
 - **Within a few seconds too**: which profiles there are, and the
   folders, the provider, and the mode of each one (`localRoot`,
@@ -495,7 +495,7 @@ memoryPercent: 10, bandwidthPercent: 25 }`.
 - `concurrentTransfers`: parallel uploads and, separately, parallel
   downloads, `1` to `16`. Absent means automatic: the idle width
   follows the core count (4 to 8 per direction) and collapses while you
-  use the device, except in a first sync (`fastFirstSync`). With automatic, small files (256 KiB at
+  use the device, except in a first sync at full speed. With automatic, small files (256 KiB at
   most) that go to a folder on a drive of this device also run five
   for each of those transfers, because they share one flush of the
   drive. A value you set counts every transfer, small ones too.
@@ -617,31 +617,6 @@ A running daemon applies a change within a few seconds. In the Mac app the
 switch is in Settings, Performance. On Linux and Windows the key changes
 nothing yet.
 
-### `fastFirstSync`
-
-Whether the first sync of a profile runs at full speed. Default `true`. A
-first sync can have hundreds of thousands of files, and next to a person who
-uses the device it took hours. With this key on, a user at the device slows
-it down no more. It gets the ceilings that the idle boost has for the
-processor and the network (`idleBoost.cpuPercent`,
-`idleBoost.bandwidthPercent`) at once, also with the idle boost off. The
-memory ceiling stays at `resourceLimits.memoryPercent`, and
-`resourceLimits.concurrentTransfers` still holds.
-
-These still slow it down, as any other sync: heat, the battery, Low Power
-Mode, other programs that keep the processor busy, and a cloud that asks for
-fewer requests. While nothing moves for 3 minutes, the usual limits hold.
-
-The speed ends when each file that the first scan found had its turn. A
-file that cannot sync does not keep it on, and neither does a file that a
-program keeps changing. The limits of the device are one budget for all
-profiles, so the others sync faster for that time too. A new folder for a
-profile, and an answer to a question about one of its folders, begin a first
-sync again.
-
-`false` ends it at once, also in the middle. `vapor status` says when a sync
-runs at full speed. A running daemon applies a change within a few seconds.
-
 ### `userActivity`
 
 Who counts as someone at the device when the daemon gives no keyboard
@@ -657,7 +632,7 @@ key changes nothing there either. Default `auto`.
   desktop counts nobody; a Linux desktop counts someone.
 - `always`: someone is at the device at all times. Sync runs at the
   pace it has while someone types (`throttled`), and the idle boost
-  stays off. A first sync still runs at full speed (`fastFirstSync`). It
+  stays off. A first sync at full speed keeps its speed. It
   slows sync and never stops it.
 - `never`: nobody is at the device. The idle boost may run, under its
   own conditions.

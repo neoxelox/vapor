@@ -89,6 +89,7 @@ struct SettingsCaption: View {
   var body: some View {
     Text(text)
       .font(Design.Font.note)
+      .fontWeight(.regular)
       .foregroundStyle(Color.vaporSecondary)
       .fixedSize(horizontal: false, vertical: true)
       .accessibilityIdentifier(identifier)

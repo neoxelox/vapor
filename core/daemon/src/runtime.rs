@@ -1619,6 +1619,9 @@ pub struct DaemonRuntime {
     last_whole_scope_scan_at: Option<SystemTime>,
     /// The last count of the first sync, and when the next one may come.
     first_sync_counted: Option<FirstSyncCounted>,
+    /// When to look next at the first sync of a version that stored nothing
+    /// about it.
+    next_look_at_an_older_first_sync: Option<Instant>,
     /// What old work was left at the last look, and when to look again.
     old_work_seen: Option<(OldWork, Instant)>,
     /// The names that cannot be synced which the whole-scope walk
@@ -5048,6 +5051,7 @@ impl DaemonRuntime {
             last_stale_lease_sweep_inst: None,
             last_whole_scope_scan_at: None,
             first_sync_counted: None,
+            next_look_at_an_older_first_sync: None,
             old_work_seen: None,
             unsyncable_seen_by_walk: Vec::new(),
             folder_names_seen_by_walk: std::collections::HashSet::new(),
@@ -5622,6 +5626,12 @@ impl DaemonRuntime {
         Ok(old_work)
     }
 
+    /// Whether the user left the first sync at full speed. A database that
+    /// cannot be read gives none.
+    pub(crate) fn first_sync_takes_full_speed(&self) -> bool {
+        self.state_db.first_sync_takes_full_speed().unwrap_or(false)
+    }
+
     /// How far the first sync is, while it goes on. The count looks at each
     /// queued file and at each row of the index, so it takes at most a
     /// fiftieth of the time, and what it gives is some seconds old. When
@@ -5633,11 +5643,20 @@ impl DaemonRuntime {
         now: SystemTime,
     ) -> Result<Option<crate::queue_tally::FirstSyncCount>, StateDbError> {
         const EVERY: Duration = Duration::from_secs(1);
+        let began = self.clock.now();
         if !self.state_db.first_sync_goes_on(now)? {
             self.first_sync_counted = None;
-            return Ok(None);
+            if (self.next_look_at_an_older_first_sync).is_some_and(|at| began < at) {
+                return Ok(None);
+            }
+            let goes_on = self.state_db.look_at_an_older_first_sync(now)?;
+            let ended = self.clock.now();
+            let took = ended.saturating_duration_since(began);
+            self.next_look_at_an_older_first_sync = Some(ended + EVERY.max(took * 50));
+            if !goes_on {
+                return Ok(None);
+            }
         }
-        let began = self.clock.now();
         let first_contacts = self.state_db.first_contacts();
         if let Some(counted) = &self.first_sync_counted
             && !nothing_goes_on

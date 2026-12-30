@@ -2015,30 +2015,92 @@ impl DurableStateDb {
     /// Whether the first sync of the profile goes on: from its first contact
     /// until it came to rest one time. A database of a version that did not
     /// store it cannot say whether its first scan ended. With rows of synced
-    /// files its first sync counts as over, except after an answer about a
-    /// root, which leaves a mark until its scan ends.
+    /// files that is not known, and [`Self::look_at_an_older_first_sync`] says
+    /// it. After an answer about a root, which leaves a mark until its scan
+    /// ends, it goes on.
     pub fn first_sync_goes_on(&mut self, now: SystemTime) -> Result<bool, StateDbError> {
         let key = constants::state::FIRST_SYNC_KEY;
         if let Some(entry) = self.state(key)? {
-            return Ok(entry.value != constants::state::FIRST_SYNC_ENDED);
+            return Ok(entry.value == constants::state::FIRST_SYNC_OPEN
+                || entry.value == constants::state::FIRST_SYNC_SCANNED);
         }
-        let is_over = self.sync_index_count()? > 0
+        let is_not_known = self.sync_index_count()? > 0
             && self
                 .state(constants::state::MERGE_WITHOUT_DELETIONS_KEY)?
                 .is_none();
-        let value = if is_over {
-            constants::state::FIRST_SYNC_ENDED
+        let value = if is_not_known {
+            constants::state::FIRST_SYNC_NOT_KNOWN
         } else {
             constants::state::FIRST_SYNC_OPEN
         };
         self.set_state(key, value, now)?;
-        Ok(!is_over)
+        Ok(!is_not_known)
+    }
+
+    /// A version before stored nothing about the first sync: it goes on when a
+    /// good part of all files never synced. A profile that was in sync has only
+    /// the few that came since. Says whether it goes on.
+    pub fn look_at_an_older_first_sync(&mut self, now: SystemTime) -> Result<bool, StateDbError> {
+        let key = constants::state::FIRST_SYNC_KEY;
+        let entry = self.state(key)?;
+        if !entry.is_some_and(|entry| entry.value == constants::state::FIRST_SYNC_NOT_KNOWN) {
+            return Ok(false);
+        }
+        let count = self.first_sync_count()?;
+        let goes_on = count.waiting >= constants::state::FIRST_SYNC_LEFT_MIN_FILES
+            && count.waiting * 100
+                >= (count.synced + count.waiting) * constants::state::FIRST_SYNC_LEFT_MIN_PERCENT;
+        if goes_on {
+            self.set_state(key, constants::state::FIRST_SYNC_OPEN, now)?;
+        }
+        Ok(goes_on)
     }
 
     /// A whole scan ended. The first sync has only the files left that wait.
     pub fn a_whole_scan_ended(&mut self, now: SystemTime) -> Result<(), StateDbError> {
-        self.first_sync_goes_on(now)?;
+        if !self.first_sync_goes_on(now)? && !self.look_at_an_older_first_sync(now)? {
+            return self.the_first_sync_ended();
+        }
         self.first_scan_ends_at(now, constants::state::FIRST_SYNC_OPEN)
+    }
+
+    /// Its pace was asked for this one first sync, and goes with it.
+    fn the_first_sync_ended(&mut self) -> Result<(), StateDbError> {
+        self.connection.execute(
+            "UPDATE state_entries SET value = ?1 WHERE key = ?2 AND value <> ?1",
+            params![
+                constants::state::FIRST_SYNC_ENDED,
+                constants::state::FIRST_SYNC_KEY
+            ],
+        )?;
+        self.delete_state(constants::state::FIRST_SYNC_AT_THE_USUAL_PACE_KEY)?;
+        Ok(())
+    }
+
+    /// The answer of the user for the first sync that goes on, or that comes:
+    /// at full speed, or at the pace of every other sync.
+    pub fn run_the_first_sync(
+        &mut self,
+        at_full_speed: bool,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        let key = constants::state::FIRST_SYNC_AT_THE_USUAL_PACE_KEY;
+        if at_full_speed {
+            self.delete_state(key)?;
+        } else {
+            let whose = if self.sync_index_count()? > 0 {
+                constants::state::USUAL_PACE_OF_THE_NEXT_FIRST_SYNC
+            } else {
+                constants::state::USUAL_PACE_OF_THIS_FIRST_SYNC
+            };
+            self.set_state(key, whose, now)?;
+        }
+        Ok(())
+    }
+
+    pub fn first_sync_takes_full_speed(&self) -> Result<bool, StateDbError> {
+        let key = constants::state::FIRST_SYNC_AT_THE_USUAL_PACE_KEY;
+        Ok(self.state(key)?.is_none())
     }
 
     /// A folder that the first scan could not list was compared now: what it
@@ -2074,13 +2136,7 @@ impl DurableStateDb {
     /// whose whole scan ended.
     pub fn nothing_goes_on(&mut self) -> Result<(), StateDbError> {
         if self.first_scan_ended()?.is_some() {
-            self.connection.execute(
-                "UPDATE state_entries SET value = ? WHERE key = ?",
-                params![
-                    constants::state::FIRST_SYNC_ENDED,
-                    constants::state::FIRST_SYNC_KEY
-                ],
-            )?;
+            self.the_first_sync_ended()?;
         }
         Ok(())
     }
@@ -7231,6 +7287,19 @@ impl DurableStateDb {
                 constants::state::FIRST_SYNC_KEY
             ],
         )?;
+        // The first sync of the folders before is gone, and its pace with it.
+        // With no row that one did not begin yet.
+        if rows > 0 {
+            let pace = constants::state::FIRST_SYNC_AT_THE_USUAL_PACE_KEY;
+            transaction.execute(
+                "DELETE FROM state_entries WHERE key = ?1 AND value = ?2",
+                params![pace, constants::state::USUAL_PACE_OF_THIS_FIRST_SYNC],
+            )?;
+            transaction.execute(
+                "UPDATE state_entries SET value = ?2 WHERE key = ?1",
+                params![pace, constants::state::USUAL_PACE_OF_THIS_FIRST_SYNC],
+            )?;
+        }
         transaction.commit()?;
         Ok(rows)
     }
@@ -11798,11 +11867,7 @@ mod tests {
     /// only after an answer about a root.
     #[test]
     fn a_database_of_a_version_before_says_by_its_rows_whether_the_first_sync_is_over() {
-        for (rows, answer_is_done, goes_on) in [
-            (true, true, false),
-            (true, false, true),
-            (false, true, true),
-        ] {
+        for (rows, answer_is_done, goes_on) in [(true, false, true), (false, true, true)] {
             let mut db = DurableStateDb::open_in_memory().expect("open");
             if rows {
                 index_a_file(&mut db, "/v/a");
@@ -11824,6 +11889,119 @@ mod tests {
                 goes_on,
                 "{case}"
             );
+        }
+    }
+
+    /// The version before stored nothing about the first sync. 200 files synced,
+    /// and so many more were never sent.
+    #[test]
+    fn an_older_first_sync_goes_on_only_with_a_good_part_of_the_files_left() {
+        for (left, scan_ended_first, goes_on) in [
+            (200, false, true),
+            (200, true, true),
+            (99, false, false),
+            (0, false, false),
+        ] {
+            let case = format!("{left} files left, scan ended first: {scan_ended_first}");
+            let mut db = DurableStateDb::open_in_memory().expect("open");
+            for file in 0..200 {
+                index_a_file(&mut db, &format!("/v/synced-{file}"));
+            }
+            for file in 0..left {
+                let path = PathBuf::from(format!("/v/new-{file}"));
+                db.enqueue_intent(&path, PendingIntentKind::Upload, timestamp_ms(1))
+                    .expect("queue");
+            }
+            // An edit of a synced file is no file that is left.
+            for file in 0..150 {
+                let path = PathBuf::from(format!("/v/synced-{file}"));
+                db.enqueue_intent(&path, PendingIntentKind::Upload, timestamp_ms(1))
+                    .expect("queue");
+            }
+            assert!(!db.first_sync_goes_on(timestamp_ms(2)).expect("read"));
+            if !scan_ended_first {
+                let looked = db.look_at_an_older_first_sync(timestamp_ms(2));
+                assert_eq!(looked.expect("look"), goes_on, "{case}");
+            }
+            db.a_whole_scan_ended(timestamp_ms(3)).expect("scan");
+            assert_eq!(
+                db.first_sync_goes_on(timestamp_ms(4)).expect("read"),
+                goes_on,
+                "{case}"
+            );
+            db.nothing_goes_on().expect("rest");
+            for _ in 0..2 {
+                assert!(!db.first_sync_goes_on(timestamp_ms(5)).expect("read"));
+                let looked = db.look_at_an_older_first_sync(timestamp_ms(5));
+                assert!(!looked.expect("look"), "{case}: it is over");
+            }
+        }
+    }
+
+    #[test]
+    fn the_pace_of_a_first_sync_outlives_a_restart_and_goes_with_that_first_sync() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let path = temp.path().join("vapor.sqlite");
+        let open = || DurableStateDb::open(&path).expect("open");
+        let is_fast = |db: &DurableStateDb| db.first_sync_takes_full_speed().expect("read");
+        let mut db = open();
+        assert!(is_fast(&db));
+        db.run_the_first_sync(false, timestamp_ms(1)).expect("pace");
+        drop(db);
+        let mut db = open();
+        db.forget_the_sync_index().expect("the first contact");
+        assert!(db.first_sync_goes_on(timestamp_ms(2)).expect("read"));
+        index_a_file(&mut db, "/v/a");
+        drop(db);
+        let mut db = open();
+        assert!(!is_fast(&db), "after the start and a restart");
+        db.a_whole_scan_ended(timestamp_ms(3)).expect("scan");
+        assert!(!is_fast(&db), "files still wait");
+        db.nothing_goes_on().expect("rest");
+        assert!(is_fast(&db), "it ended");
+
+        db.forget_the_sync_index().expect("another folder");
+        assert!(is_fast(&db), "the next first sync is another one");
+        db.run_the_first_sync(false, timestamp_ms(4)).expect("pace");
+        index_a_file(&mut db, "/v/b");
+        assert!(!is_fast(&db));
+        db.forget_the_sync_index().expect("another folder again");
+        assert!(is_fast(&db), "that first sync did not end, and is gone");
+        db.run_the_first_sync(false, timestamp_ms(5)).expect("pace");
+        db.run_the_first_sync(true, timestamp_ms(6)).expect("pace");
+        assert!(is_fast(&db));
+    }
+
+    /// Somebody took a profile out of `vapor.json`, and a new one has its id.
+    #[test]
+    fn the_pace_of_a_new_profile_stays_in_the_database_that_an_older_one_left() {
+        for older_version in [false, true] {
+            let mut db = DurableStateDb::open_in_memory().expect("open");
+            index_a_file(&mut db, "/v/a");
+            if !older_version {
+                assert!(!db.first_sync_goes_on(timestamp_ms(1)).expect("read"));
+                db.a_whole_scan_ended(timestamp_ms(2)).expect("scan");
+            }
+            db.run_the_first_sync(false, timestamp_ms(3)).expect("pace");
+            db.first_sync_goes_on(timestamp_ms(4)).expect("read");
+            db.forget_the_sync_index()
+                .expect("the folder of the new one");
+            assert!(db.first_sync_goes_on(timestamp_ms(5)).expect("read"));
+            let is_fast = |db: &DurableStateDb| db.first_sync_takes_full_speed().expect("read");
+            assert!(!is_fast(&db), "older version: {older_version}");
+
+            index_a_file(&mut db, "/w/a");
+            db.forget_the_sync_index().expect("another folder");
+            assert!(is_fast(&db), "that first sync is gone");
+
+            // The new profile has the folders of the old one, which synced.
+            index_a_file(&mut db, "/w/a");
+            db.a_whole_scan_ended(timestamp_ms(6)).expect("scan");
+            db.nothing_goes_on().expect("rest");
+            db.run_the_first_sync(false, timestamp_ms(7)).expect("pace");
+            assert!(!is_fast(&db));
+            db.a_whole_scan_ended(timestamp_ms(8)).expect("scan");
+            assert!(is_fast(&db), "no first sync is left for it");
         }
     }
 

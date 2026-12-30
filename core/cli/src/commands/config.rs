@@ -373,18 +373,13 @@ pub fn parse_switch(key: &str, raw: &str) -> Result<bool, ConfigError> {
 
 fn parse_value_for_key(key: &str, raw: &str) -> Result<Value, ConfigError> {
     use constants::config::{
-        KEY_AUTO_LAUNCH, KEY_FAST_FIRST_SYNC, KEY_IDLE_BOOST, KEY_KEEP_AWAKE,
-        KEY_POST_IGNORE_RULES, KEY_PRE_IGNORE_RULES, KEY_PROFILES, KEY_PROVIDER,
-        KEY_RESOURCE_LIMITS, KEY_SYNC_MODE, KEY_TIMELINE_LIMIT, KEY_TRASH, KEY_USE_GITIGNORE,
-        KEY_USE_VAPORIGNORE, KEY_USER_ACTIVITY,
+        KEY_AUTO_LAUNCH, KEY_IDLE_BOOST, KEY_KEEP_AWAKE, KEY_POST_IGNORE_RULES,
+        KEY_PRE_IGNORE_RULES, KEY_PROFILES, KEY_PROVIDER, KEY_RESOURCE_LIMITS, KEY_SYNC_MODE,
+        KEY_TIMELINE_LIMIT, KEY_TRASH, KEY_USE_GITIGNORE, KEY_USE_VAPORIGNORE, KEY_USER_ACTIVITY,
     };
     if matches!(
         key,
-        KEY_AUTO_LAUNCH
-            | KEY_FAST_FIRST_SYNC
-            | KEY_KEEP_AWAKE
-            | KEY_USE_GITIGNORE
-            | KEY_USE_VAPORIGNORE
+        KEY_AUTO_LAUNCH | KEY_KEEP_AWAKE | KEY_USE_GITIGNORE | KEY_USE_VAPORIGNORE
     ) {
         return parse_switch(key, raw).map(Value::Bool);
     }

@@ -117,9 +117,9 @@ extension VaporCLIServiceController {
   /// failed ends the command with exit code 1 and its report all the
   /// same, so the report is read first.
   public func initialize(_ profile: NewProfile, startAtLogin: Bool) throws -> InitReport {
-    let arguments = [
-      "init", "--stdin", "--auto-launch", startAtLogin ? "on" : "off", "--json",
-    ]
+    let arguments =
+      ["init", "--stdin", "--auto-launch", startAtLogin ? "on" : "off", "--json"]
+      + Self.speedOption(of: profile)
     let input = try Self.values(Self.fields(of: profile))
     logRun(arguments)
     let result = try runner.run(
@@ -142,10 +142,15 @@ extension VaporCLIServiceController {
       profileId: report.profiles.first?.id, question: report.question?.openQuestion)
   }
 
+  /// Full speed is what the CLI takes with no option.
+  private static func speedOption(of profile: NewProfile) -> [String] {
+    profile.hasFastFirstSync ? [] : ["--fast-first-sync", "off"]
+  }
+
   /// Start of "Add Profile": the running daemon takes the profile with
   /// no restart.
   public func add(_ profile: NewProfile) throws -> AddedProfile {
-    let arguments = ["profiles", "add", "--stdin", "--json"]
+    let arguments = ["profiles", "add", "--stdin", "--json"] + Self.speedOption(of: profile)
     let input = try Self.values(Self.fields(of: profile))
     let response: AddResponse = try decode(
       data: run(arguments, input: input, timeoutSeconds: Self.lookBoundSeconds),

@@ -25,7 +25,10 @@ extension AppShellViewModel {
         title: round.done == 0
           ? localized("headline_looking")
           : round.done == 1 ? localized("round_done_one") : localized("round_done_format", done),
-        detail: isStill ? whatIsLeft(of: round) : localized("round_counting_detail"),
+        detail: isStill
+          ? whatIsLeft(of: round)
+          : localized(
+            round.isAtFullSpeed ? "round_full_speed_counting" : "round_counting_detail"),
         hint: round.stillReason)
     }
     return Headline(
@@ -39,8 +42,12 @@ extension AppShellViewModel {
         "round_still_format", roughly(Date().timeIntervalSince(since)),
         whyItStandsStill(round.stillReason ?? ""))
     }
-    let bytes = round.bytesLeft > 0 ? size(Double(round.bytesLeft)) : nil
     let time = round.secondsLeft.map { roughly(Double($0)) }
+    if round.isAtFullSpeed {
+      return time.map { localized("round_full_speed_time_format", $0) }
+        ?? localized("round_full_speed")
+    }
+    let bytes = round.bytesLeft > 0 ? size(Double(round.bytesLeft)) : nil
     return switch (bytes, time) {
     case (let bytes?, let time?): localized("round_left_format", bytes, time)
     case (let bytes?, nil): localized("round_bytes_left_format", bytes)
@@ -60,6 +67,20 @@ extension AppShellViewModel {
   /// Nobody knows the time to a second, so it has whole minutes.
   private func roughly(_ seconds: Double) -> String {
     localization.duration(max((seconds / 60).rounded(), 1) * 60)
+  }
+
+  /// The same words for the narrow window of the menu bar item, where they have
+  /// to fit on one line: its buttons stand under them and must not move.
+  func shortFullSpeedText(of state: AppShellState) -> String? {
+    guard let round = state.round, round.isAtFullSpeed, round.stillSince == nil else {
+      return nil
+    }
+    if round.isCounting {
+      return localized("round_full_speed_short_counting")
+    }
+    return round.secondsLeft.map {
+      localized("round_full_speed_short_time_format", roughly(Double($0)))
+    }
   }
 
   private func questionsText(_ count: Int) -> String {

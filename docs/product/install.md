@@ -189,7 +189,10 @@ then.
 5. The sync mode (`two-way` by default).
 6. Whether Vapor starts at login and keeps running in the background
    (yes by default).
-7. `Start now`, under a summary of your answers.
+7. Whether the first sync runs at full speed, which uses more of the
+   device until all files are there (yes by default). The answer is for
+   this one first sync, and is no setting.
+8. `Start now`, under a summary of your answers.
 
 Until you say yes to the last one, the sign-in is the only thing that
 Vapor keeps: no profile, no folder, and no background service. Stop
@@ -228,6 +231,8 @@ vapor init --provider filesystem --local ~/Vapor --cloud /mnt/backup/Vapor
 - `--auto-launch off` records that Vapor does not start at login, and
   removes the service when one is registered. The daemon then runs by
   hand, with `vapor run`, which is what a container does.
+- `--fast-first-sync off` keeps the first sync at the usual pace. With no
+  flag it runs at full speed. `vapor profiles add` takes the flag too.
 - No flag answers the question of a one-way mode. The profile waits
   until `vapor decisions resolve` answers it, and `--json` prints the
   question.

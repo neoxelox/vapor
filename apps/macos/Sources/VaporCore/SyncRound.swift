@@ -14,10 +14,13 @@ public struct SyncRound: Equatable, Codable, Sendable {
   public var stillSince: Date?
   /// Why, in the words of the daemon.
   public var stillReason: String?
+  /// The first sync runs at full speed now.
+  public var isAtFullSpeed: Bool
 
   public init(
     files: UInt64, done: UInt64 = 0, isCounting: Bool = false, bytesLeft: UInt64 = 0,
-    secondsLeft: UInt64? = nil, stillSince: Date? = nil, stillReason: String? = nil
+    secondsLeft: UInt64? = nil, stillSince: Date? = nil, stillReason: String? = nil,
+    isAtFullSpeed: Bool = false
   ) {
     self.files = files
     self.done = done
@@ -26,6 +29,7 @@ public struct SyncRound: Equatable, Codable, Sendable {
     self.secondsLeft = secondsLeft
     self.stillSince = stillSince
     self.stillReason = stillReason
+    self.isAtFullSpeed = isAtFullSpeed
   }
 
   /// A person waits for so many files, and a few are there in a moment.

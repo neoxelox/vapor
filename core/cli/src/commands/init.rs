@@ -53,6 +53,9 @@ pub struct InitRequest {
     /// Whether Vapor starts at login. Left out, a terminal asks and a
     /// run with no terminal takes yes.
     pub auto_launch: Option<bool>,
+    /// Whether the first sync runs at full speed. Left out, a terminal asks
+    /// and a run with no terminal takes yes.
+    pub fast_first_sync: Option<bool>,
     /// The user's own answer about lingering, where the platform has
     /// it. Left out, the service step decides.
     pub linger: Option<bool>,
@@ -65,6 +68,7 @@ impl InitRequest {
             || self.local.is_some()
             || self.cloud.is_some()
             || self.mode.is_some()
+            || self.fast_first_sync.is_some()
     }
 }
 
@@ -314,8 +318,8 @@ pub fn run(
     } else {
         if request.names_a_profile() {
             host.note(
-                "A profile exists already, so the name, provider, folder, and mode options were \
-                 not used. `vapor profiles list` shows it; `vapor profiles add` adds another.",
+                "A profile exists already, so the options of a new one were not used. \
+                 `vapor profiles list` shows it; `vapor profiles add` adds another.",
             );
         }
         (sign_in_existing(config_path, storage, secrets, host)?, None)
@@ -356,7 +360,7 @@ struct Written {
 
 /// The steps of an install with no profile, in the order of the
 /// onboarding: provider, sign-in, the two folders, the mode, start at
-/// login, and the start.
+/// login, the speed of the first sync, and the start.
 fn first_profile(
     config_path: &Path,
     storage: &ProfileStorage,
@@ -463,11 +467,21 @@ fn first_profile(
         }
     }
     let service = plan_service(request, prompter.as_deref_mut(), host)?;
+    add.fast_first_sync = request.fast_first_sync;
+    if let Some(prompter) = prompter.as_deref_mut()
+        && add.fast_first_sync.is_none()
+    {
+        add.fast_first_sync = Some(profiles::ask_yes_no(
+            prompter,
+            "Run the first sync at full speed, which uses more of this device until all files are there",
+            true,
+        )?);
+    }
     if let Some(prompter) = prompter {
         // Planned again with the mode, so that a yes is to something
         // that can be written.
         let choices = profiles::preview(config_path, storage, &add)?;
-        host.note(&summary(&choices, &service));
+        host.note(&summary(&choices, &service, add.fast_first_sync));
         if !profiles::ask_yes_no(prompter, "Start now", true)? {
             let profile = InitStep::new(
                 names::STEP_PROFILE,
@@ -478,6 +492,9 @@ fn first_profile(
         }
     }
     let outcome = profiles::add_asked_later(config_path, storage, &add, now)?;
+    if let Some(note) = &outcome.note {
+        host.note(note);
+    }
     if let Some(left) = auth::forget_other_providers(
         secrets.store,
         &storage.state,
@@ -616,15 +633,20 @@ fn signed_in_before(config_path: &Path, secrets: &Secrets<'_>, profile_id: &str)
 }
 
 /// What a yes to the last question starts.
-fn summary(choices: &Preview, service: &ServicePlan) -> String {
+fn summary(choices: &Preview, service: &ServicePlan, fast_first_sync: Option<bool>) -> String {
     let start_at_login = match service {
         ServicePlan::Settled(step) if step.state == names::STATE_UNAVAILABLE => "not here",
         ServicePlan::Decline => "no",
         ServicePlan::Settled(_) | ServicePlan::Install => "yes",
     };
+    let speed = if fast_first_sync.unwrap_or(true) {
+        "at full speed"
+    } else {
+        "at the usual pace"
+    };
     format!(
         "Vapor is ready to start:\n  on this device: {}\n  in the cloud: {} ({})\n  \
-         sync mode: {}\n  start at login: {start_at_login}",
+         sync mode: {}\n  start at login: {start_at_login}\n  first sync: {speed}",
         choices.local_root.display(),
         choices.cloud_root,
         constants::provider::display_name(&choices.provider),
@@ -1391,8 +1413,9 @@ mod tests {
         };
         let local = install.typed_folder("local");
         // Provider, then the two folders, then the mode, then start at
-        // login, then the start. Empty answers take the suggestion.
-        let mut answers = Answers::new(&["gdrive", local, "/Vapor", "", "", ""]);
+        // login, then the speed of the first sync, then the start. Empty
+        // answers take the suggestion.
+        let mut answers = Answers::new(&["gdrive", local, "/Vapor", "", "", "", ""]);
         let report = install
             .run(&InitRequest::default(), Some(&mut answers), &mut host)
             .expect("init");
@@ -1406,6 +1429,8 @@ mod tests {
                 "Folder in the cloud",
                 "Sync mode (two-way, pull-only, push-only)",
                 "Start Vapor at login and keep it running in the background (yes, no)",
+                "Run the first sync at full speed, which uses more of this device until all files \
+                 are there (yes, no)",
                 "Start now (yes, no)",
             ]
         );
@@ -1429,7 +1454,8 @@ mod tests {
             host.notes,
             [format!(
                 "Vapor is ready to start:\n  on this device: {local}\n  in the cloud: /Vapor \
-                 (Google Drive)\n  sync mode: two-way\n  start at login: yes"
+                 (Google Drive)\n  sync mode: two-way\n  start at login: yes\n  first sync: at \
+                 full speed"
             )]
         );
         assert!(install.holds_a_sign_in());
@@ -1441,7 +1467,7 @@ mod tests {
     fn before_the_start_a_run_writes_the_sign_in_alone() {
         let install = Install::fresh();
         let local = install.typed_folder("local");
-        let answers = ["gdrive", local, "/Vapor", "push-only", "", "no"];
+        let answers = ["gdrive", local, "/Vapor", "push-only", "", "no", "no"];
         for stops_at in 0..=answers.len() {
             let install = Install::fresh();
             let mut host = Scripted {
@@ -1847,7 +1873,8 @@ mod tests {
                 ..Scripted::default()
             };
             let mut host = on_the_disk();
-            let mut answers = Answers::new(&["", local, cloud, mode, new, there, "", "yes", "yes"]);
+            let mut answers =
+                Answers::new(&["", local, cloud, mode, new, there, "", "", "yes", "yes"]);
             let report = install
                 .run(&InitRequest::default(), Some(&mut answers), &mut host)
                 .expect("init");
@@ -1908,7 +1935,7 @@ mod tests {
         ] {
             let install = Install::fresh();
             let mut host = Scripted::default();
-            let mut answers = Answers::new(&["", "push-only", "", "yes"]);
+            let mut answers = Answers::new(&["", "push-only", "", "", "yes"]);
             answers.answers.extend(after);
             let report = install
                 .run(&install.flags(), Some(&mut answers), &mut host)
@@ -1980,7 +2007,7 @@ mod tests {
             if holds_a_file {
                 std::fs::write(local.join("mine.txt"), b"mine").expect("file");
             }
-            let mut answers = Answers::new(&["", "push-only", "", "yes", "no", "no"]);
+            let mut answers = Answers::new(&["", "push-only", "", "", "yes", "no", "no"]);
             install
                 .run(&request, Some(&mut answers), &mut Scripted::default())
                 .expect("init");
@@ -2202,7 +2229,7 @@ mod tests {
         let mine = Path::new(&install.folder("local")).join("mine.txt");
         std::fs::create_dir_all(mine.parent().expect("a folder")).expect("folder");
         std::fs::write(&mine, b"mine").expect("file");
-        let mut answers = Answers::new(&["", "push-only", "", "yes", "no", "no"]);
+        let mut answers = Answers::new(&["", "push-only", "", "", "yes", "no", "no"]);
         install
             .run(
                 &install.flags(),
@@ -2270,7 +2297,7 @@ mod tests {
         let mine = Path::new(&install.folder("local")).join("mine.txt");
         std::fs::create_dir_all(mine.parent().expect("a folder")).expect("folder");
         std::fs::write(&mine, b"mine").expect("file");
-        let mut answers = Answers::new(&["", "push-only", "", "yes", "no", "no"]);
+        let mut answers = Answers::new(&["", "push-only", "", "", "yes", "no", "no"]);
         install
             .run(
                 &install.flags(),
@@ -2353,7 +2380,7 @@ mod tests {
         for after in [&[LEAVES][..], &["no", LEAVES][..]] {
             let install = Install::fresh();
             let mut host = Scripted::default();
-            let mut answers = Answers::new(&["", "push-only", "yes", "yes"]);
+            let mut answers = Answers::new(&["", "push-only", "yes", "", "yes"]);
             answers.answers.extend(after);
             let report = install
                 .run(&install.flags(), Some(&mut answers), &mut host)
@@ -2520,6 +2547,44 @@ mod tests {
         let report = install.run(&request, None, &mut host).expect("third run");
         assert_eq!(report.steps[2].state, "done");
         assert_eq!(host.calls, ["service", "install Some(false)"]);
+    }
+
+    /// The answer is a mark in the state of the new profile, and nothing in
+    /// `vapor.json`. Only a no needs one.
+    #[test]
+    fn the_answer_about_the_first_sync_goes_to_the_new_profile_and_into_no_setting() {
+        let is_fast = |install: &Install| {
+            let id = &profiles::list(&install.config(), &install.storage()).profiles[0].id;
+            let path =
+                vapor_shared::runtime_paths::profile_database_path_in(&install.storage().state, id);
+            path.exists().then(|| {
+                vapor_daemon::state_db::DurableStateDb::open(&path)
+                    .and_then(|state_db| state_db.first_sync_takes_full_speed())
+                    .expect("the state of the profile")
+            })
+        };
+        for (answer, flag, expected) in [
+            (Some("no"), None, Some(false)),
+            (Some("yes"), None, None),
+            (Some(""), None, None),
+            (None, Some(false), Some(false)),
+            (None, Some(true), None),
+            (None, None, None),
+        ] {
+            let install = Install::fresh();
+            let request = InitRequest {
+                fast_first_sync: flag,
+                ..install.flags()
+            };
+            let mut answers = Answers::new(&["", "", "", answer.unwrap_or_default(), ""]);
+            let prompter = answer.map(|_| &mut answers as &mut dyn Prompter);
+            let mut host = Scripted::default();
+            let report = install.run(&request, prompter, &mut host).expect("init");
+            assert!(report.initialized, "{report:?}");
+            assert_eq!(is_fast(&install), expected, "{answer:?}, {flag:?}");
+            let text = std::fs::read_to_string(install.config()).expect("the file");
+            assert!(!text.to_lowercase().contains("firstsync"), "{text}");
+        }
     }
 
     #[test]

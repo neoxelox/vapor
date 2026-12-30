@@ -38,14 +38,15 @@ done, how much is left, about how long it takes, and whether it moves.
 | D4 | The time that is left comes from the speed of the last 5 minutes, by the files and by the bytes, and the longer one counts. The first minute gives none (coordinator, 2026-12-29). There is none either while a full cloud or a full device holds files back: nobody knows when somebody makes room (coordinator, 2026-12-29). |
 | D5 | After 3 minutes in which no file ended and no byte moved, with files that wait, the numbers say since when and why. A large file whose bytes move does not stand still (coordinator, 2026-12-29). |
 | D6 | The first sync has the numbers of the whole folder, also after a restart: done are the rows of the sync index, and all are these rows and the files that wait and have none. The numbers say that it is the first sync (coordinator, 2026-12-29). |
-| D7 | The first sync ends when nothing waits that goes on by itself, after a whole scan. The state database keeps that in one value. A database of `1.0.0-alpha.2` has no such value, and nothing in it says whether its first scan ended. With rows in the index its first sync counts as over. Another folder, or an answer to a question about a root, begins a first sync again (coordinator, 2026-12-29). |
+| D7 | The first sync ends when nothing waits that goes on by itself, after a whole scan. The state database keeps that in one value. A database of `1.0.0-alpha.2` has no such value, and nothing in it says whether its first scan ended. With rows in the index its first sync counts as over (replaced by D19 of `2026-12-29-the-first-sync-ends-soon.md`: it goes on with many files left). Another folder, or an answer to a question about a root, begins a first sync again (coordinator, 2026-12-29). |
 | D8 | The count lives in the memory of the daemon, because of its cost in the database (coordinator, 2026-12-29). |
 | D9 | Work that only waits for other work counts as "cannot sync" after 2 minutes, and not after five looks. A failed try counts as before (coordinator, 2026-12-29). |
 
 ## Limits
 
 - An update from `1.0.0-alpha.2` in the middle of a first sync goes on with the
-  numbers of any other sync.
+  numbers of any other sync, when fewer than 100 files or less than a tenth of
+  all never synced.
 - A file whose last try failed has no size in `bytesLeft` until its transfer
   begins again: nobody knows whether it ever will.
 - The 2 minutes of D9 count from the moment when the work came into the queue.

@@ -99,6 +99,8 @@ public struct SetupFlow: Equatable, Sendable {
   /// Start registers the jobs and the login item with this. A first run
   /// only: an added profile keeps the setting of the install.
   public var startAtLogin = true
+  /// The first sync of the new profile runs at full speed.
+  public var hasFastFirstSync = true
   /// A command of this screen runs: Continue and Start wait for it.
   public private(set) var isBusy = false
   /// Why the last command of this screen did not work.
@@ -234,7 +236,8 @@ public struct SetupFlow: Equatable, Sendable {
     let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
     return NewProfile(
       id: profileId, name: purpose == .addProfile && !name.isEmpty ? name : nil,
-      provider: providerId, local: chosenLocal, cloud: chosenCloud, mode: mode)
+      provider: providerId, local: chosenLocal, cloud: chosenCloud, mode: mode,
+      hasFastFirstSync: hasFastFirstSync)
   }
 
   // MARK: - Moves

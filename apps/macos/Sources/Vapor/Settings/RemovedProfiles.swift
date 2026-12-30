@@ -11,7 +11,7 @@ struct RemovalRow: View {
   var body: some View {
     HStack(spacing: 12) {
       VStack(alignment: .leading, spacing: 2) {
-        Text(viewModel.localized("profiles_settings_removal_format", removal.name))
+        RowTitle(viewModel.localized("profiles_settings_removal_format", removal.name))
         SettingsCaption(text: removal.waitsFor.message.asSubtitle)
         if removal.isIDTaken {
           SettingsCaption(
@@ -39,8 +39,7 @@ struct RemovedProfileSection: View {
     if let removed = viewModel.profilesPane.removed {
       RowGroup {
         VStack(alignment: .leading, spacing: 2) {
-          Text(viewModel.localized("profiles_settings_removed_format", removed.name))
-            .fontWeight(.semibold)
+          RowTitle(viewModel.localized("profiles_settings_removed_format", removed.name))
           SettingsCaption(text: viewModel.whereFilesStay(after: removed))
           if let waits = removed.waitsFor {
             SettingsCaption(
@@ -65,7 +64,7 @@ struct RemovedProfileSection: View {
     let isEmptied = folder.isEmptiedByVapor(vaporDirectoryPath: viewModel.state.vaporDirectoryPath)
     return HStack(spacing: 12) {
       VStack(alignment: .leading, spacing: 2) {
-        Text(viewModel.localized("profiles_settings_removed_trash"))
+        RowTitle(viewModel.localized("profiles_settings_removed_trash"))
           .help(folder.path)
         SettingsCaption(
           text: viewModel.localized(

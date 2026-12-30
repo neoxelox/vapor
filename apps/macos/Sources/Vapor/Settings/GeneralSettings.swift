@@ -10,6 +10,8 @@ struct GeneralSettings<More: View>: View {
   /// What sync does while the switch is off.
   let offHint: String
   let startAtLoginID: String
+  /// The setup asks about the first sync too, which is no setting.
+  var hasFastFirstSync: Binding<Bool>?
   let languageID: String
   /// The rows that only one of the two places has.
   @ViewBuilder let more: More
@@ -25,6 +27,9 @@ struct GeneralSettings<More: View>: View {
       // item.
       ActionFailureNotice(viewModel: viewModel, actions: [.startAtLogin, .bootstrap])
       LoginItemNote(viewModel: viewModel)
+      if let hasFastFirstSync {
+        FirstSyncRow(viewModel: viewModel, isOn: hasFastFirstSync)
+      }
       LabeledContent(viewModel.localized("settings_language")) {
         Picker(viewModel.localized("settings_language"), selection: language) {
           ForEach(viewModel.availableLanguageCodes, id: \.self) { code in
@@ -37,6 +42,7 @@ struct GeneralSettings<More: View>: View {
       ActionFailureNotice(viewModel: viewModel, actions: [.language])
       more
     }
+    .rowTitlesStandOut()
     .labeledContentStyle(RowLabeledContentStyle())
     .multilineTextAlignment(.leading)
   }
@@ -54,6 +60,20 @@ struct GeneralSettings<More: View>: View {
       get: { viewModel.state.effectiveLanguageCode },
       set: { viewModel.setLanguage($0) }
     )
+  }
+}
+
+/// Whether the first sync of a new profile runs at full speed.
+struct FirstSyncRow: View {
+  @ObservedObject var viewModel: AppShellViewModel
+  @Binding var isOn: Bool
+
+  var body: some View {
+    SwitchRow(
+      title: viewModel.localized("fast_first_sync"),
+      caption: viewModel.localized("fast_first_sync_detail"),
+      captionID: AccessibilityID.Setup.fastFirstSyncDetail,
+      identifier: AccessibilityID.Setup.fastFirstSync, isOn: $isOn)
   }
 }
 

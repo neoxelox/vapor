@@ -58,7 +58,7 @@ extension RowGroup where Header == Text, Footer == EmptyView {
 struct RowLabeledContentStyle: LabeledContentStyle {
   func makeBody(configuration: Configuration) -> some View {
     HStack(spacing: Design.Space.medium) {
-      configuration.label
+      RowLabel(label: configuration.label)
       Spacer(minLength: Design.Space.medium)
       configuration.content
         .foregroundStyle(Color.vaporSecondary)
@@ -66,10 +66,33 @@ struct RowLabeledContentStyle: LabeledContentStyle {
   }
 }
 
+private struct RowLabel<Label: View>: View {
+  let label: Label
+  @Environment(\.rowTitlesStandOut) private var standsOut
+
+  var body: some View {
+    label
+      .fontWeight(standsOut ? .semibold : nil)
+  }
+}
+
+extension EnvironmentValues {
+  @Entry fileprivate var rowTitlesStandOut = false
+}
+
+extension View {
+  /// For a card where a row has a line under its name. All names in one card
+  /// have one weight, so the names with no line stand out too.
+  func rowTitlesStandOut() -> some View {
+    environment(\.rowTitlesStandOut, true)
+  }
+}
+
 /// The name of a row that has a line under it stands out from that line.
 struct RowTitle: View {
   let title: String
   var hasCaption = true
+  @Environment(\.rowTitlesStandOut) private var standsOut
 
   init(_ title: String, hasCaption: Bool = true) {
     self.title = title
@@ -78,7 +101,7 @@ struct RowTitle: View {
 
   var body: some View {
     Text(title)
-      .fontWeight(hasCaption ? .semibold : .regular)
+      .fontWeight(hasCaption || standsOut ? .semibold : .regular)
   }
 }
 
@@ -91,16 +114,13 @@ struct SwitchRow: View {
   let title: String
   var caption: String?
   var captionID = ""
-  /// The other rows of the group have a line under their name. This name
-  /// gets the weight of theirs.
-  var isNextToCaptions = false
   let identifier: String
   @Binding var isOn: Bool
 
   var body: some View {
     HStack(spacing: Design.Space.medium) {
       VStack(alignment: .leading, spacing: 2) {
-        RowTitle(title, hasCaption: caption != nil || isNextToCaptions)
+        RowTitle(title, hasCaption: caption != nil)
           .accessibilityHidden(true)
         if let caption {
           SettingsCaption(text: caption, identifier: captionID)

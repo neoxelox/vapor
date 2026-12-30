@@ -43,7 +43,8 @@ or durable state in Swift.
    - Onboarding, profile management, provider auth UI, root folder selection.
      The first run asks before it creates: the provider for the first
      profile, sign-in when the provider needs it, the two roots, the
-     sync mode, start at login. Until the user presses Start, the install
+     sync mode, start at login, and the speed of the first sync. Until
+     the user presses Start, the install
      is unconfigured: no job and no login item is registered, and no
      folder is made.
      The filesystem provider is the CLI's and the test suite's default,

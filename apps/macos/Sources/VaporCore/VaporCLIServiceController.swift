@@ -962,13 +962,14 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       let secondsLeft: UInt64?
       let stillSinceMs: Double?
       let stillReason: String?
+      let fullSpeed: Bool?
 
       var numbers: SyncRound {
         SyncRound(
           files: files ?? 0, done: done ?? 0, isCounting: counting ?? false,
           bytesLeft: bytesLeft ?? 0, secondsLeft: secondsLeft,
           stillSince: stillSinceMs.map { Date(timeIntervalSince1970: $0 / 1_000) },
-          stillReason: stillReason)
+          stillReason: stillReason, isAtFullSpeed: fullSpeed ?? false)
       }
     }
 

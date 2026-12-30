@@ -894,6 +894,20 @@ struct Replay {
 fn replay_ten_thousand(bench: &mut Bench) -> Result<Replay, Failure> {
     const FILES: usize = 10_000;
     let (local, cloud) = (bench.local(), bench.cloud());
+    // The first sync runs at full speed, also with a user at the device. It
+    // ends with the empty folder here, so the files after it get the limits of
+    // every other sync.
+    bench.start_running()?;
+    let db = bench.db.clone();
+    bench.until(Instant::now(), "the end of the first sync", || {
+        let ended = format!(
+            "SELECT 1 FROM state_entries WHERE key = '{}' AND value = '{}'",
+            constants::state::FIRST_SYNC_KEY,
+            constants::state::FIRST_SYNC_ENDED
+        );
+        db.scalar_i64(&ended) == Some(1)
+    })?;
+    bench.stop()?;
     for index in 0..FILES {
         write_file(
             &local.join(format!("tree/d{:02}/f{:03}.txt", index / 100, index % 100)),
@@ -902,11 +916,8 @@ fn replay_ten_thousand(bench: &mut Bench) -> Result<Replay, Failure> {
     }
 
     // With a user at the device the scan queues the files and one
-    // transfer at a time moves them, so the queue fills. A first sync
-    // leaves the user out, unless its key is off.
+    // transfer at a time moves them, so the queue fills.
     bench.set_station(Station::UserActive)?;
-    let fast_first_sync = constants::config::KEY_FAST_FIRST_SYNC;
-    bench.cli.config_set(fast_first_sync, "false")?;
     bench.start_running()?;
     // Every file is either queued or already in the cloud folder, at
     // the same moment: a queued file that moved leaves the queue as it
@@ -931,7 +942,6 @@ fn replay_ten_thousand(bench: &mut Bench) -> Result<Replay, Failure> {
     }
 
     bench.set_station(Station::Idle)?;
-    bench.cli.config_set(fast_first_sync, "true")?;
     let from = bench.start()?;
     let mut begins = None;
     let mut most_there = None;
@@ -978,7 +988,7 @@ fn replay_ten_thousand(bench: &mut Bench) -> Result<Replay, Failure> {
 /// killed: the replay after the start, the memory it takes, and what
 /// the daemon costs afterwards with nothing to do.
 pub fn ten_thousand(bench: &mut Bench, round: &mut Round) -> Result<(), Failure> {
-    // Each sample needs a daemon that never ran, so the first ones get
+    // Each sample needs a sandbox where nothing synced, so the first ones get
     // a sandbox of their own. The last one runs here, and the idle
     // window follows it.
     let mut replays = Vec::new();
