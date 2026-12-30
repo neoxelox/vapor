@@ -75,14 +75,20 @@ fn refuse(ctx: &Ctx, folder: &str) -> Result<(), Failure> {
 }
 
 /// Puts a script in the place of the daemon that starts the real one in the
-/// sandbox.
+/// sandbox, with the name that the supervisor looks for.
 fn keep_the_daemon_out(ctx: &Ctx) -> Result<(), Failure> {
     let daemon = format!("{APP_PATH}/Contents/MacOS/vapord");
+    let start = format!(
+        "#!/bin/bash\n\
+         exec /usr/bin/sandbox-exec -f ~/kept-out/rules.sb \
+         /bin/bash -c 'exec -a \"$0\" ~/kept-out/vapord \"$@\"' '{daemon}' \"$@\"\n"
+    );
     ctx.guest.sh_ok(&format!(
-        "mkdir -p ~/kept-out && sudo mv '{daemon}' ~/kept-out/vapord && \
-         printf '#!/bin/sh\\nexec /usr/bin/sandbox-exec -f %s %s \"$@\"\\n' \
-           \"$HOME/kept-out/rules.sb\" \"$HOME/kept-out/vapord\" > ~/kept-out/start && \
-         chmod 755 ~/kept-out/start && sudo cp ~/kept-out/start '{daemon}'"
+        "mkdir -p ~/kept-out && sudo mv '{daemon}' ~/kept-out/vapord"
+    ))?;
+    ctx.guest.sh_with_input("cat > ~/kept-out/start", &start)?;
+    ctx.guest.sh_ok(&format!(
+        "chmod 755 ~/kept-out/start && sudo cp ~/kept-out/start '{daemon}'"
     ))?;
     refuse(ctx, "Documents")
 }
@@ -119,6 +125,16 @@ fn holds(ctx: &mut Ctx, cause: &str, why: &str, waits: &str) -> Result<(), Failu
     ensure!(
         open_questions(ctx)? == 0,
         "a question about a folder that is there"
+    );
+
+    let repeated = ctx.guest.sh_ok(
+        "awk '/vapord started/ {delete seen} /Updated run state/ {$1 = \"\"; seen[$0]++} \
+         END {for (line in seen) if (seen[line] > 1) print seen[line], line}' \
+         ~/.vapor/logs/vapord.log",
+    )?;
+    ensure!(
+        repeated.trim().is_empty(),
+        "a hold that lasts writes its line again: {repeated}"
     );
 
     let status = ctx.vapor_ok("status")?;
