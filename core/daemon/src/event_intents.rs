@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use vapor_shared::constants;
 
+use crate::debounce::StabilizedEvent;
 use crate::fs_events::{FsEventErrorRecord, FsEventKind, FsEventRecord, FsEventRecording};
 use crate::logging;
 use crate::storm::{DeferredReconcileRecord, StormDetector, StormReason, StormThresholds};
@@ -51,6 +52,14 @@ impl PendingEventFlags {
             FsEventKind::Renamed => self.renamed = true,
             FsEventKind::Attributes | FsEventKind::Other => self.other = true,
         }
+    }
+
+    fn add(&mut self, earlier: Self) {
+        self.created |= earlier.created;
+        self.modified |= earlier.modified;
+        self.removed |= earlier.removed;
+        self.renamed |= earlier.renamed;
+        self.other |= earlier.other;
     }
 }
 
@@ -398,6 +407,24 @@ impl BoundedEventIntentMaps {
         }
 
         ready_records
+    }
+
+    /// Puts back `event`, whose file changed at `changed_at` with no report of it
+    /// yet. It waits for the end of the quiet window from there, and counts as
+    /// waiting since its first report.
+    pub(crate) fn wait_for_the_writer(&mut self, event: &StabilizedEvent, changed_at: SystemTime) {
+        // A report that came meanwhile is the later word.
+        if !self.event_map.contains_key(&event.path) {
+            self.record_event(FsEventRecord {
+                path: event.path.clone(),
+                kind: FsEventKind::Modified,
+                observed_at: changed_at,
+            });
+        }
+        if let Some(record) = self.event_map.get_mut(&event.path) {
+            record.first_observed_at = record.first_observed_at.min(event.first_observed_at);
+            record.flags.add(event.flags);
+        }
     }
 
     pub fn drain_pending_intents(&mut self) -> Vec<PendingIntentRecord> {
@@ -2094,6 +2121,39 @@ mod tests {
             0
         );
         assert_eq!(maps.pending_event_count(), 2);
+    }
+
+    /// A program can make a file again, and the watcher tells of the removal alone.
+    /// Another report can come while the first one goes back.
+    #[test]
+    fn an_event_that_goes_back_counts_from_its_first_report_as_a_file_that_is_written() {
+        let watch_root = PathBuf::from("/tmp/vapor-watch-root");
+        let path = watch_root.join("growing.csv");
+        for a_report_came in [false, true] {
+            let mut maps = BoundedEventIntentMaps::with_limits(
+                watch_root.clone(),
+                EventIntentLimits::new(10, 10),
+            );
+            let mut event = StabilizedEvent::of_a_removal(path.clone(), timestamp(1));
+            event.flags.include(FsEventKind::Created);
+            // An event that a rename of Vapor takes to this path can be the later one.
+            let (first, last) = if a_report_came { (0, 13) } else { (1, 12) };
+            if a_report_came {
+                for second in [first, last] {
+                    maps.record_event(fs_event(path.clone(), FsEventKind::Modified, second));
+                }
+            }
+            maps.wait_for_the_writer(&event, timestamp(12));
+
+            let window = |_: &PendingEventRecord| Duration::from_secs(2);
+            let waiting =
+                maps.files_written_for_longer_than(timestamp(13), Duration::from_secs(8), window);
+            assert_eq!(waiting.count(), 1, "{a_report_came}");
+            let back = maps.drain_ready_events_with(|_| Some(())).remove(0).0;
+            assert!(back.flags.created && back.flags.removed && back.flags.modified);
+            assert_eq!(back.first_observed_at, timestamp(first));
+            assert_eq!(back.last_observed_at, timestamp(last));
+        }
     }
 
     fn fs_event(path: PathBuf, kind: FsEventKind, seconds: u64) -> FsEventRecord {

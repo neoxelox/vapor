@@ -139,6 +139,16 @@ pub struct StabilizedEvent {
 }
 
 impl StabilizedEvent {
+    /// Whether its file changed again after the last report, within the quiet
+    /// window before `now`: the watcher is late, and the file only looks quiet. A
+    /// time after `now` says nothing about a write.
+    pub(crate) fn is_behind_its_file(&self, changed_at: SystemTime, now: SystemTime) -> bool {
+        changed_at > self.last_observed_at
+            && now
+                .duration_since(changed_at)
+                .is_ok_and(|age| age < self.quiet_window)
+    }
+
     /// A removal that the daemon found by itself, with no quiet window: the
     /// plan of the deletion looks for the file again.
     pub(crate) fn of_a_removal(path: PathBuf, now: SystemTime) -> Self {
