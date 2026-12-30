@@ -1338,6 +1338,57 @@ Vapor's trash off, such a file is gone at once.
 
 ### A file or a folder comes back, stays, or gets a second copy
 
+- [ ] P-381 (fault) Give a new folder its new name with every file, also while Google Drive
+      has a second folder of its name. Two devices make the same new folder in the same
+      seconds. Until Vapor joins the two (`core/providers/src/gdrive/twins.rs`), files of
+      this device can be in both. The user renames the folder in that time, and the move
+      takes the one that the path stands for. The files of the other one come back under
+      the old name, here and in the cloud. Nothing is lost.
+      Four orders are known. "Wrong" was 5 of 5 runs, and since #452 the other two are the
+      wrong ones:
+      1. The own folder answers first, and the check of the name is in time: wrong in
+         1.0.0-alpha.2, right since #452.
+      2. The same with a slow check: wrong in 1.0.0-alpha.2, right since #452.
+      3. The files go into the first folder before the own one is there, and the check is in
+         time: right in 1.0.0-alpha.2, wrong since #452.
+      4. The same with a slow check: right in 1.0.0-alpha.2, wrong since #452.
+
+      With a change of only the capitals, the cloud can keep two folders, each with the files.
+      That was seen with the second form below, before it changed the id in the index.
+      Three forms of a repair were built (#464, closed; the branch
+      `vap/rename-during-a-check` has the last one with its tests). Each review found the
+      next fault:
+      1. `move_object` said "not found" while there was another folder. The engine then drops
+         the index rows of a move that the cloud is owed, and of a change of the capitals, and
+         makes a second folder.
+      2. The engine asked the provider before the move and waited, and it wrote the id of the
+         first folder into the index at the start of the wait. A create with no answer stays
+         on record for 24 hours (`can_come_late`), so a normal rename could wait that long.
+         The id was wrong when the first folder left, and for a folder below the name. After a
+         start, the path can stand for the own folder, and the move took only that one.
+      3. Such a create did not count any more, an own folder of an earlier run did, and the
+         index took the new id only on the note that the folder in the trash carries
+         (`went_into`). But the check of a folder waits for the check of the cloud root, up to
+         10 minutes when this device made that root too (`waits_for_a_root_check`). So after a
+         start in that time, each rename of a new folder waited, with nobody else there. And a
+         renamed file could wait for the check of a new folder that has its old name.
+
+      To let the files decide when the id does not fit is wrong too: it breaks
+      `an_owed_folder_move_leaves_alone_another_cloud_object_under_the_old_name`.
+      What the next form needs: every move of a folder starts at one place (`RespellRunning`
+      in `core/daemon/src/executor.rs`). A wait there may start only when a look saw two
+      folders, never because no look was made yet. After a start, one read of the name says
+      it: an own folder that is alone or the first one joins nothing. The wait needs an end by
+      the clock, and then the move goes out as it does today. The write of the new id has to
+      compare the old one. Below two cloud roots that become one, a folder in the trash has no
+      note. An idea with no wait, only thought: give both folders the new name, and let the
+      check join them there.
+      These stay on purpose: two folders that cannot be joined (a file of one name with other
+      content in each, more than 1 000 entries, 20 refusals), and another device that renames
+      or removes the first folder in the same seconds.
+      Done when the tests of that branch are green, a normal rename is as fast as before, also
+      after a start and below a cloud root that this device just made, and a test holds each of
+      these. After the first release. 2026-12-30.
 - [ ] P-234 (fault) Follow two folders of a cloud folder on a disk that
       change names. The other device has `Photos` and `Invoices`, and lets
       them change names. Then two things go wrong on this device until the
