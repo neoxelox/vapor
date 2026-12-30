@@ -1637,15 +1637,20 @@ fn two_files_with_one_name_give_one_entry_and_the_choice_never_depends_on_the_or
             "with no time to go by, the file with the lower id, whatever order Drive answers in"
         );
         // The files that lost the name are no entries, and the listing
-        // says so: one name to ask about, however many files share it.
+        // says so: one name with all of its files, the one that syncs first.
         transport.push_response(200, listing(order[0], order[1], order[2]));
         let listed = provider
             .enumerate_with_unsyncable(&RemotePath::root())
             .expect("listing");
         assert_eq!(listed.entries.len(), 2);
-        assert_eq!(listed.unsyncable.len(), 1);
-        assert_eq!(listed.unsyncable[0].name, "report.txt");
-        assert!(listed.unsyncable[0].reason.contains("a second file"));
+        assert_eq!(listed.unsyncable, []);
+        let [twins] = listed.twins.as_slice() else {
+            panic!("one name: {:?}", listed.twins);
+        };
+        assert_eq!(twins.name, "report.txt");
+        let ids: Vec<&str> = twins.objects.iter().map(|one| one.id.as_str()).collect();
+        assert_eq!(ids, ["id-a", "id-b", "id-c"]);
+        assert!(!twins.are_equal());
 
         // A lookup of the path, on a provider that has listed nothing,
         // finds the same file.
@@ -4276,8 +4281,8 @@ fn a_lost_removal_makes_the_folder_of_its_path_next_to_a_file_that_has_its_name(
     assert_eq!(listed.entries.len(), 1);
     assert_eq!(listed.entries[0].path.as_str(), "Reports");
     assert_eq!(listed.entries[0].kind, RemoteEntryKind::File);
-    assert_eq!(listed.unsyncable.len(), 1);
-    assert_eq!(listed.unsyncable[0].name, "Reports");
+    assert_eq!(listed.twins.len(), 1);
+    assert_eq!(listed.twins[0].name, "Reports");
 }
 
 #[test]
@@ -13562,7 +13567,8 @@ fn a_listing_that_stops_early_reports_no_second_file_of_a_name() {
     let provider = ensured_provider(transport.clone());
     let x = |id: &str, day: u32| {
         let made = format!("2026-12-0{day}T12:00:00.000Z");
-        made_at(&a_file(id, "x.txt", "root-folder"), &made)
+        let file = a_file(id, "x.txt", "root-folder").replace("00ff", &format!("00f{day}"));
+        made_at(&file, &made)
     };
     let first_page = format!(
         r#"{{"files":[{},{}],"nextPageToken":"page-2"}}"#,

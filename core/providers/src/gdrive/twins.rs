@@ -41,7 +41,9 @@ use super::{
     names_the_path_first, oauth, parse_rfc3339_millis,
 };
 use crate::{FollowUpChange, ProviderError, RemoteChange, RemoteChangeKind, RemotePath, logging};
+use vapor_shared::new_name::NAME_OF_NOTHING;
 
+pub(super) mod equal;
 mod root;
 
 pub(super) use root::RootReport;
@@ -100,6 +102,65 @@ const TWIN_REQUESTS_PER_POLL: usize = REPLACED_WORK_PER_POLL;
 pub(super) enum TwinRecord {
     NewFile(NewFile),
     NewFolder(NewFolder),
+    LeavingFile(LeavingFile),
+}
+
+/// A file that goes to the trash because another object of its name stays: the later
+/// one of two equal files that no create of this device made, or one that the user did
+/// not choose ([`equal`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct LeavingFile {
+    /// The cloud root that it is in.
+    root_id: String,
+    parent_id: String,
+    name: String,
+    /// What it holds.
+    md5: String,
+    id: String,
+    /// The object that stays under the name, and what it holds.
+    stays: String,
+    stays_md5: String,
+    /// The user said which one stays. Else the two are equal, and Drive made the one
+    /// that stays first.
+    chosen: bool,
+    /// When the engine asked for it, in milliseconds since the Unix epoch.
+    made_at_ms: u64,
+}
+
+impl LeavingFile {
+    /// What a read of the name says. Both files have to be as they were when the record
+    /// was made. Of two equal ones the first has to be the one that Drive made first
+    /// still, and the later one has to be of this account and open to nobody else, or
+    /// both to others.
+    fn verdict(&self, named: &[&GdFile]) -> Verdict {
+        let is = |object: &GdFile, id: &str, md5: &str| {
+            object.id == id
+                && object.md5_checksum.as_deref() == Some(md5)
+                && object.mime_type != FOLDER_MIME
+                && !is_google_native_non_folder(&object.mime_type)
+        };
+        let Some(own) = named.iter().find(|one| is(one, &self.id, &self.md5)) else {
+            return Verdict::Gone;
+        };
+        let stays = (named.iter()).find(|one| is(one, &self.stays, &self.stays_md5));
+        let Some(stays) = stays.filter(|stays| self.chosen || self.can_go(own, stays, named))
+        else {
+            return Verdict::Differs;
+        };
+        Verdict::IsTheLater {
+            own: Box::new((*own).clone()),
+            first: Box::new((*stays).clone()),
+        }
+    }
+
+    fn can_go(&self, own: &GdFile, stays: &GdFile, named: &[&GdFile]) -> bool {
+        let first = (named.iter()).min_by(|left, right| names_the_path_first(left, right));
+        first.is_some_and(|first| first.id == stays.id)
+            && own.md5_checksum == stays.md5_checksum
+            && own.size == stays.size
+            && equal::why_it_stays(stays, own).is_none()
+    }
 }
 
 /// A file that an upload of this device made under a name that its
@@ -186,6 +247,7 @@ impl TwinRecord {
         match self {
             Self::NewFile(file) => &file.root_id,
             Self::NewFolder(folder) => &folder.root_id,
+            Self::LeavingFile(leaving) => &leaving.root_id,
         }
     }
 
@@ -193,6 +255,7 @@ impl TwinRecord {
         match self {
             Self::NewFile(file) => &file.parent_id,
             Self::NewFolder(folder) => &folder.parent_id,
+            Self::LeavingFile(leaving) => &leaving.parent_id,
         }
     }
 
@@ -200,6 +263,7 @@ impl TwinRecord {
         match self {
             Self::NewFile(file) => &file.name,
             Self::NewFolder(folder) => &folder.name,
+            Self::LeavingFile(leaving) => &leaving.name,
         }
     }
 
@@ -207,6 +271,7 @@ impl TwinRecord {
         match self {
             Self::NewFile(file) => file.made_at_ms,
             Self::NewFolder(folder) => folder.made_at_ms,
+            Self::LeavingFile(leaving) => leaving.made_at_ms,
         }
     }
 
@@ -219,6 +284,7 @@ impl TwinRecord {
         match self {
             Self::NewFile(file) => file.id.as_deref(),
             Self::NewFolder(folder) => folder.id.as_deref(),
+            Self::LeavingFile(leaving) => Some(leaving.id.as_str()),
         }
         .filter(|id| !id.is_empty())
     }
@@ -228,6 +294,7 @@ impl TwinRecord {
         match &mut known {
             Self::NewFile(file) => file.id = Some(id.to_string()),
             Self::NewFolder(folder) => folder.id = Some(id.to_string()),
+            Self::LeavingFile(_) => {}
         }
         known
     }
@@ -236,11 +303,16 @@ impl TwinRecord {
         matches!(self, Self::NewFolder(_))
     }
 
+    /// Whether an upload of this device made the file.
+    fn is_a_new_file(&self) -> bool {
+        matches!(self, Self::NewFile(_))
+    }
+
     /// The path of a create that the daemon told this provider of.
     fn told_at(&self) -> Option<&str> {
         match self {
             Self::NewFile(file) => file.told_at.as_deref(),
-            Self::NewFolder(_) => None,
+            Self::NewFolder(_) | Self::LeavingFile(_) => None,
         }
     }
 
@@ -248,7 +320,7 @@ impl TwinRecord {
     fn upload(&self) -> Option<&str> {
         match self {
             Self::NewFile(file) => Some(&file.op_id),
-            Self::NewFolder(_) => None,
+            Self::NewFolder(_) | Self::LeavingFile(_) => None,
         }
     }
 
@@ -259,6 +331,7 @@ impl TwinRecord {
         match &mut moved {
             Self::NewFile(file) => file.parent_id = parent_id.to_string(),
             Self::NewFolder(folder) => folder.parent_id = parent_id.to_string(),
+            Self::LeavingFile(leaving) => leaving.parent_id = parent_id.to_string(),
         }
         moved
     }
@@ -304,6 +377,11 @@ impl TwinRecord {
                 object.mime_type == FOLDER_MIME
                     && property(object, MADE_PROPERTY) == Some(folder.token.as_str())
             }
+            Self::LeavingFile(leaving) => {
+                object.id == leaving.id
+                    && object.mime_type != FOLDER_MIME
+                    && !is_google_native_non_folder(&object.mime_type)
+            }
         }
     }
 
@@ -312,9 +390,23 @@ impl TwinRecord {
     fn is_the_object(&self, object: &GdFile) -> bool {
         self.made(object)
             && match self {
-                Self::NewFile(file) => object.md5_checksum.as_deref() == Some(file.md5.as_str()),
+                Self::NewFile(NewFile { md5, .. }) | Self::LeavingFile(LeavingFile { md5, .. }) => {
+                    object.md5_checksum.as_deref() == Some(md5.as_str())
+                }
                 Self::NewFolder(_) => true,
             }
+    }
+
+    /// Whether `first`, which has the name now, still is what the object of this record
+    /// went for. Of two equal files that nobody chose from, the one that stays has to hold
+    /// what both held: with another text they are two files, and the user has the word.
+    fn went_for(&self, first: &GdFile) -> bool {
+        match self {
+            Self::LeavingFile(leaving) => {
+                leaving.chosen || first.md5_checksum.as_deref() == Some(&leaving.stays_md5)
+            }
+            Self::NewFile(_) | Self::NewFolder(_) => true,
+        }
     }
 }
 
@@ -518,6 +610,9 @@ pub(super) struct TwinState {
     /// id of the object at a path from a listing, so each one is
     /// reported for a walk of the folder that holds it.
     walks: BTreeSet<String>,
+    /// The paths that ask for one listing of a folder and no walk under it: a file of it
+    /// left its name, or was to leave it and stays ([`TwinRecord::LeavingFile`]).
+    looks: BTreeSet<String>,
     /// A wait between the answer of a create and its check. Only a
     /// test sets one, to keep a check from running. A check runs at
     /// the first poll after its create: Drive gives an object its
@@ -547,6 +642,13 @@ pub(super) struct TwinState {
     /// provider works in: the next answer of the feed says that the
     /// root changed.
     root_in_question: bool,
+    /// Which files stay under their names, whatever a record says: the profile is a
+    /// mirror.
+    leaves_alone: Option<crate::TwinsLeftAlone>,
+    /// The files that Drive did not let this device put into the trash, and when. The rule
+    /// for equal files asks for one again after a day, and a choice of the user at once. By
+    /// the clock on the wall, which goes on while the device sleeps.
+    refused: BTreeMap<String, SystemTime>,
 }
 
 impl TwinState {
@@ -690,6 +792,14 @@ impl TwinState {
         true
     }
 
+    /// Whether Drive refused to put the file `id` into the trash less than `within` ago.
+    fn refused_lately(&self, id: &str, within: Duration) -> bool {
+        let is_recent = |since: &SystemTime| {
+            (crate::time::wall().duration_since(*since)).is_ok_and(|age| age < within)
+        };
+        self.refused.get(id).is_some_and(is_recent)
+    }
+
     fn note_left(&mut self, id: &str) {
         if !self.left.iter().any(|known| known == id) {
             self.left.push_back(id.to_string());
@@ -793,6 +903,7 @@ impl NewObjectReport {
         match &mut record {
             TwinRecord::NewFile(file) => file.made_at_ms = made_at_ms,
             TwinRecord::NewFolder(folder) => folder.made_at_ms = made_at_ms,
+            TwinRecord::LeavingFile(leaving) => leaving.made_at_ms = made_at_ms,
         }
         let key = text_of(&record);
         state.changes.push(FollowUpChange::Started(key.clone()));
@@ -934,7 +1045,7 @@ enum Verdict {
 /// content for a file, a folder for a folder.
 fn stands_for(record: &TwinRecord, first: &GdFile, own: &GdFile) -> bool {
     match record {
-        TwinRecord::NewFile(_) => {
+        TwinRecord::NewFile(_) | TwinRecord::LeavingFile(_) => {
             first.mime_type != FOLDER_MIME
                 && !is_google_native_non_folder(&first.mime_type)
                 && first
@@ -976,6 +1087,9 @@ fn are_of_one_moment(record: &TwinRecord, first: &GdFile, own: &GdFile) -> bool 
 /// `record`. `named` holds every object in the folder that a listing
 /// shows under the name.
 fn verdict(record: &TwinRecord, named: &[&GdFile]) -> Verdict {
+    if let TwinRecord::LeavingFile(leaving) = record {
+        return leaving.verdict(named);
+    }
     let Some(own) = named.iter().find(|object| record.is_the_object(object)) else {
         return Verdict::Gone;
     };
@@ -1177,7 +1291,7 @@ impl GoogleDriveProvider {
     pub(super) fn place_of_a_create_in_the_feed(&self, id: &str) -> Option<(String, String)> {
         let mut state = self.twin_state();
         let made = state.made.values_mut().find(|made| {
-            !made.record.is_a_folder() && made.due.is_some() && made.record.id() == Some(id)
+            made.record.is_a_new_file() && made.due.is_some() && made.record.id() == Some(id)
         })?;
         made.in_the_feed = true;
         Some((
@@ -1211,7 +1325,7 @@ impl GoogleDriveProvider {
             let Some(made) = state.made.get(key) else {
                 return;
             };
-            if made.in_the_feed || made.record.is_a_folder() {
+            if made.in_the_feed || !made.record.is_a_new_file() {
                 return;
             }
             let Some(id) = made.record.id() else {
@@ -1329,7 +1443,7 @@ impl GoogleDriveProvider {
     /// that the create gave it.
     pub(super) fn is_an_unchecked_create(&self, file: &GdFile) -> bool {
         self.twin_state().made.values().any(|made| {
-            !made.record.is_a_folder()
+            made.record.is_a_new_file()
                 && made.due.is_some()
                 && made.record.id() == Some(file.id.as_str())
                 && made.record.name() == file.name
@@ -1600,6 +1714,7 @@ impl GoogleDriveProvider {
         }
         if std::mem::take(&mut state.walk_everything) {
             state.walks.clear();
+            state.looks.clear();
             return vec![bare_change(
                 RemotePath::root(),
                 RemoteChangeKind::FolderMoved,
@@ -1614,6 +1729,10 @@ impl GoogleDriveProvider {
                     .map_or(String::new(), |(folder, _)| folder.to_string())
             })
             .collect();
+        let looks = std::mem::take(&mut state.looks);
+        let looks = looks
+            .into_iter()
+            .filter_map(|look| RemotePath::new(look).ok());
         // The walk of a folder covers every folder under it.
         folders
             .iter()
@@ -1630,6 +1749,7 @@ impl GoogleDriveProvider {
                     RemotePath::new(folder.clone()).ok()
                 }
             })
+            .chain(looks)
             .map(|folder| bare_change(folder, RemoteChangeKind::FolderMoved, now, ""))
             .collect()
     }
@@ -1801,7 +1921,7 @@ impl GoogleDriveProvider {
         page_size: usize,
     ) -> Result<Option<Vec<GdFile>>, ProviderError> {
         let url = format!(
-            "{API_BASE}/files?q={}&fields=nextPageToken,files({FILE_FIELDS},originalFilename)&pageSize={page_size}",
+            "{API_BASE}/files?q={}&fields=nextPageToken,files({FILE_FIELDS},originalFilename,ownedByMe,shared)&pageSize={page_size}",
             oauth::url_encode(query)
         );
         let list: GdFileList = self.api_json("GET", url, None)?;
@@ -1944,7 +2064,14 @@ impl GoogleDriveProvider {
         } else {
             0
         };
-        for (parent_id, names) in self.twin_checks_due(&root_id) {
+        // What this device made comes first: a merge or an upload can wait for it.
+        self.end_the_old_checks(&root_id);
+        let of_this_device = self.twin_checks_due(false);
+        let leaving = self.twin_checks_due(true);
+        let files_that_leave =
+            |due: &BTreeMap<String, Vec<String>>| due.values().map(Vec::len).sum::<usize>();
+        let leaving_before = files_that_leave(&leaving);
+        for (parent_id, names) in of_this_device.into_iter().chain(leaving) {
             if budget.0 <= kept_for_merges {
                 break;
             }
@@ -1990,14 +2117,18 @@ impl GoogleDriveProvider {
             }
             worked.insert(key);
         }
-        self.twin_state().more_work_waits = budget.0 == 0;
+        // The files of one large folder can need many polls, and one listing after the
+        // last of them says what became of all. A file that Drive gives no answer about
+        // holds nothing up.
+        let leaving_after = files_that_leave(&self.twin_checks_due(true));
+        let goes_on = leaving_after > 0 && leaving_after < leaving_before;
+        self.twin_state().more_work_waits = budget.0 == 0 || goes_on;
     }
 
-    /// The names whose check is due, by their folder. A record of
-    /// another cloud root, or one too old to be worth a check, ends
-    /// here.
-    fn twin_checks_due(&self, root_id: &str) -> BTreeMap<String, Vec<String>> {
-        let now = crate::time::instant();
+    /// Ends the records of another cloud root, and those that are too old to be worth a
+    /// check. One time in a poll, before the checks: a record that a check of this poll
+    /// leaves waits for the next one.
+    fn end_the_old_checks(&self, root_id: &str) {
         let wall = crate::time::wall();
         let mut state = self.twin_state();
         let ended: Vec<String> = state
@@ -2015,9 +2146,17 @@ impl GoogleDriveProvider {
         for key in ended {
             state.end(&key);
         }
+    }
+
+    /// The names whose check is due, by their folder. `leaving` is for the files that only
+    /// leave a name ([`LeavingFile`]), and the others are the creates of this device.
+    fn twin_checks_due(&self, leaving: bool) -> BTreeMap<String, Vec<String>> {
+        let now = crate::time::instant();
+        let state = self.twin_state();
         let mut due: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for made in state.made.values() {
             if made.merge.is_none()
+                && matches!(made.record, TwinRecord::LeavingFile(_)) == leaving
                 && made.due.is_some_and(|due| due <= now)
                 // A create that the daemon told of, whose folder is
                 // not read yet.
@@ -2048,18 +2187,28 @@ impl GoogleDriveProvider {
             return;
         }
         for key in keys {
-            let ended = {
+            let (record, is_the_last) = {
                 let mut state = self.twin_state();
                 let Some(made) = state.made.get_mut(key) else {
                     continue;
                 };
                 made.attempts += 1;
-                (made.attempts >= REPLACED_WORK_ATTEMPTS).then(|| made.record.clone())
+                (made.record.clone(), made.attempts >= REPLACED_WORK_ATTEMPTS)
             };
-            let Some(record) = ended else { continue };
+            let is_leaving = matches!(record, TwinRecord::LeavingFile(_));
+            // Drive keeps such a file as it is, as it does with one of somebody else, and
+            // more tries change nothing.
+            let is_refused = is_leaving && error.kind == vapor_shared::ProviderErrorKind::Permanent;
+            if !is_the_last && !is_refused {
+                continue;
+            }
             if let Some(id) = record.id()
                 && let Err(back) = self.put_back_if_it_left(id)
             {
+                // The record is what brings the file back, so it stays for another try.
+                if !is_the_last {
+                    continue;
+                }
                 logging::warning(
                     "An object that this device put in the trash of Google Drive as the later one of two may still be there; take it back out of the trash by hand",
                     &[("name", record.name().to_string()), ("error", back.message)],
@@ -2082,7 +2231,17 @@ impl GoogleDriveProvider {
                     &fields,
                 );
             }
-            self.twin_state().end(key);
+            {
+                let mut state = self.twin_state();
+                state.end(key);
+                if let (true, Some(id)) = (is_leaving, record.id()) {
+                    state.refused.insert(id.to_string(), crate::time::wall());
+                }
+            }
+            if is_leaving {
+                let ended = BTreeSet::from([key.clone()]);
+                self.tell_of_what_stays(record.parent_id(), &ended);
+            }
         }
     }
 
@@ -2110,7 +2269,14 @@ impl GoogleDriveProvider {
             let due = state.made.iter().filter(|(_, made)| made.due.is_some());
             due.map(|(key, _)| key.clone()).collect()
         };
-        let read = self.read_names(parent_id, names, budget)?;
+        // In a folder that one page does not hold each name is a request, and each can need
+        // one more to take its object out. So the reads take half of what is left, and a
+        // folder with many names goes on at each poll.
+        let mut reading = Budget(budget.0.div_ceil(2));
+        budget.0 -= reading.0;
+        let read = self.read_names(parent_id, names, &mut reading);
+        budget.0 += reading.0;
+        let read = read?;
         let mut left: Vec<Left> = Vec::new();
         let mut failures = Vec::new();
         for (name, named) in read {
@@ -2227,6 +2393,14 @@ impl GoogleDriveProvider {
                             Err(error) => failures.push((key, error)),
                         }
                     }
+                    Verdict::IsTheLater { .. }
+                        if self.twin_state().leaves_alone.is_some_and(|which| {
+                            let all = which == crate::TwinsLeftAlone::All;
+                            matches!(&record, TwinRecord::LeavingFile(file) if all || file.chosen)
+                        }) =>
+                    {
+                        self.twin_state().end(&key);
+                    }
                     Verdict::IsTheLater { own, first } => {
                         // The record holds the id of its object from
                         // now on, so a removal that a stop cuts is
@@ -2265,7 +2439,37 @@ impl GoogleDriveProvider {
         }
         // The read after a removal is owed, whatever else failed.
         failures.extend(self.confirm_taken_out(parent_id, None, left).0);
+        self.tell_of_what_stays(parent_id, &before_the_read);
         Ok(failures)
+    }
+
+    /// Asks for a look at the folder `parent_id` when a file that was to leave its name
+    /// there stays, and nobody works on that any more: the engine counts with one object
+    /// of the name. `before` are the keys of the records of before the work.
+    fn tell_of_what_stays(&self, parent_id: &str, before: &BTreeSet<String>) {
+        let stays = {
+            let state = self.twin_state();
+            (before.iter())
+                .filter(|key| !state.made.contains_key(*key))
+                .filter_map(|key| serde_json::from_str(key).ok())
+                .any(|record| match record {
+                    TwinRecord::LeavingFile(leaving) => {
+                        leaving.parent_id == parent_id && !state.left.contains(&leaving.id)
+                    }
+                    _ => false,
+                })
+        };
+        if stays {
+            self.look_at_the_names_of(parent_id);
+        }
+    }
+
+    /// Asks the engine for one listing of the folder `folder_id`. It walks nothing under
+    /// it: the file that stays has the path already.
+    fn look_at_the_names_of(&self, folder_id: &str) {
+        if let Some(look) = self.path_in(folder_id, NAME_OF_NOTHING) {
+            self.twin_state().looks.insert(look);
+        }
     }
 
     /// Whether `own`, the folder of the create of `record`, was in the
@@ -2372,6 +2576,7 @@ impl GoogleDriveProvider {
             .to_string();
         let first = self.read_object(&first_id)?.filter(|first| {
             !first.trashed
+                && record.went_for(first)
                 && first.name == place.1
                 && first
                     .parents
@@ -2381,7 +2586,7 @@ impl GoogleDriveProvider {
         let stays = match (&first, record) {
             // What the other object holds by now is not asked: the own
             // one was compared before it went.
-            (Some(first), TwinRecord::NewFile(_)) => {
+            (Some(first), TwinRecord::NewFile(_) | TwinRecord::LeavingFile(_)) => {
                 first.mime_type != FOLDER_MIME && !is_google_native_non_folder(&first.mime_type)
             }
             // A folder went only when a listing showed it empty. What
@@ -2408,7 +2613,10 @@ impl GoogleDriveProvider {
             &first_id,
             record.is_a_folder(),
         );
-        self.ask_for_a_walk(path, &gone);
+        match record {
+            TwinRecord::LeavingFile(_) => self.look_at_the_names_of(&place.0),
+            _ => self.ask_for_a_walk(path, &gone),
+        }
         Ok(Finish::Done)
     }
 
@@ -2422,7 +2630,8 @@ impl GoogleDriveProvider {
     /// back.
     ///
     /// An other object that has the name and holds other bytes by now
-    /// changes nothing. The own object was compared: it held the same
+    /// changes nothing for a create of this device
+    /// ([`TwinRecord::went_for`]). The own object was compared: it held the same
     /// bytes as the other one, and those are the bytes that the newer
     /// write replaced. With one object that version is gone in the
     /// same way, and here the trash of Drive keeps it.
@@ -2463,10 +2672,15 @@ impl GoogleDriveProvider {
         let mut stay = Vec::new();
         let mut failures = Vec::new();
         for one in left {
+            let record = (self.twin_state().made.get(&one.key)).map(|made| made.record.clone());
+            let is_the_first = |object: &GdFile| {
+                object.id == one.first.id
+                    && record.as_ref().is_none_or(|record| record.went_for(object))
+            };
             let still_there = into_holds
                 && matches!(
                     read.get(&one.own.name),
-                    Some(Named::Read(named)) if named.iter().any(|object| object.id == one.first.id)
+                    Some(Named::Read(named)) if named.iter().any(is_the_first)
                 );
             if still_there {
                 stay.push(one);
@@ -2503,11 +2717,22 @@ impl GoogleDriveProvider {
                 &one.first.id,
                 false,
             );
-            logging::info(
-                "Two devices made one new file in Google Drive at the same moment, with the same content; the later object went to the trash of Google Drive",
-                &[("file", path.clone().unwrap_or_else(|| one.own.name.clone()))],
-            );
-            self.ask_for_a_walk(path, &one.own);
+            let file = [("file", path.clone().unwrap_or_else(|| one.own.name.clone()))];
+            let is_leaving = (self.twin_state().made.get(&one.key))
+                .is_some_and(|made| matches!(made.record, TwinRecord::LeavingFile(_)));
+            if is_leaving {
+                logging::info(
+                    "Google Drive had more than one file of one name; one of them went to the trash of Google Drive",
+                    &file,
+                );
+                self.look_at_the_names_of(folder_id);
+            } else {
+                logging::info(
+                    "Two devices made one new file in Google Drive at the same moment, with the same content; the later object went to the trash of Google Drive",
+                    &file,
+                );
+                self.ask_for_a_walk(path, &one.own);
+            }
             self.twin_state().end(&one.key);
         }
         (failures, into_holds)
@@ -2837,7 +3062,8 @@ impl GoogleDriveProvider {
                         .made
                         .iter()
                         .find(|(_, made)| {
-                            made.record.parent_id() == own_id
+                            !matches!(made.record, TwinRecord::LeavingFile(_))
+                                && made.record.parent_id() == own_id
                                 && made.record.name() == child.name
                                 && made.record.is_the_object(child)
                         })
@@ -3571,7 +3797,8 @@ impl GoogleDriveProvider {
                         .made
                         .iter()
                         .find(|(_, made)| {
-                            made.record.parent_id() == own_id
+                            !matches!(made.record, TwinRecord::LeavingFile(_))
+                                && made.record.parent_id() == own_id
                                 && made.record.name() == child.name
                                 && made.record.is_the_object(child)
                         })

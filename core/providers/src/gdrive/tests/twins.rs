@@ -348,16 +348,17 @@ fn two_objects_with_other_content_stay_and_the_user_is_asked() {
         "the check ended"
     );
 
-    // The listing of the folder asks about the name, as it did before:
-    // the two were made a moment ago, and they are not the same.
+    // The listing of the folder tells of the two at once: they were made a
+    // moment ago, and they are not the same.
     transport.push_response(200, both);
     let listing = provider
         .enumerate_with_unsyncable(&RemotePath::root())
         .expect("listing");
     assert_eq!(listing.entries.len(), 1);
     assert_eq!(listing.entries[0].id.as_deref(), Some("a-theirs"));
-    assert_eq!(listing.unsyncable.len(), 1);
-    assert_eq!(listing.unsyncable[0].name, "n.txt");
+    assert_eq!(listing.twins.len(), 1);
+    assert_eq!(listing.twins[0].name, "n.txt");
+    assert!(!listing.twins[0].are_equal());
 }
 
 #[test]
@@ -1800,30 +1801,32 @@ fn two_objects_that_two_devices_made_a_moment_ago_give_no_question_yet() {
     ]);
     assert_eq!(young.entries.len(), 1, "one entry for the name");
     assert!(
-        young.unsyncable.is_empty(),
+        young.twins.is_empty(),
         "the later object still goes: {:?}",
-        young.unsyncable
+        young.twins
     );
     // The same two an hour later: nobody took the later one out, and
-    // the user is asked.
+    // the listing tells of two equal files.
     let old = listing_of(&[
         file("a", "n.txt", ROOT, b"same", "dev-x-op1", &long_ago),
         file("b", "n.txt", ROOT, b"same", "dev-y-op1", &long_ago),
     ]);
-    assert_eq!(old.unsyncable.len(), 1);
-    // Other content is asked about at once.
+    assert_eq!(old.twins.len(), 1);
+    assert!(old.twins[0].are_equal());
+    // Other content is told at once.
     let differ = listing_of(&[
         file("a", "n.txt", ROOT, b"one", "dev-x-op1", &now),
         file("b", "n.txt", ROOT, b"two", "dev-y-op1", &now),
     ]);
-    assert_eq!(differ.unsyncable.len(), 1);
+    assert_eq!(differ.twins.len(), 1);
+    assert!(!differ.twins[0].are_equal());
     // So is a second file that no upload of Vapor made.
     let by_hand = listing_of(&[
         file("a", "n.txt", ROOT, b"same", "dev-x-op1", &now),
         file("b", "n.txt", ROOT, b"same", "dev-y-op1", &now)
             .replace(r#""appProperties":{"vaporOpId":"dev-y-op1"},"#, ""),
     ]);
-    assert_eq!(by_hand.unsyncable.len(), 1);
+    assert_eq!(by_hand.twins.len(), 1);
 
     // Two folders that uploads made.
     let young = listing_of(&[
@@ -1831,12 +1834,12 @@ fn two_objects_that_two_devices_made_a_moment_ago_give_no_question_yet() {
         folder("b", "docs", ROOT, "token-y", &now),
     ]);
     assert_eq!(young.entries.len(), 1);
-    assert!(young.unsyncable.is_empty());
+    assert!(young.twins.is_empty());
     let old = listing_of(&[
         folder("a", "docs", ROOT, "token-x", &long_ago),
         folder("b", "docs", ROOT, "token-y", &long_ago),
     ]);
-    assert_eq!(old.unsyncable.len(), 1);
+    assert_eq!(old.twins.len(), 1);
 }
 
 #[test]
@@ -2399,7 +2402,7 @@ fn a_child_with_other_content_stays_and_its_folder_with_it() {
         .expect("listing");
     assert_eq!(listing.entries.len(), 1);
     assert_eq!(listing.entries[0].id.as_deref(), Some("fy"));
-    assert_eq!(listing.unsyncable.len(), 1, "the user is asked now");
+    assert_eq!(listing.twins.len(), 1, "the user is asked now");
 
     // The folder and its record are done with. `a.txt` and `z.txt`
     // keep theirs, and their checks run now: each is alone under its
@@ -5493,7 +5496,7 @@ fn two_objects_that_are_in_drive_from_before_follow_the_new_rule_and_nothing_is_
         listing.entries[0].content_hash.as_deref(),
         Some(md5_hex_of_bytes(b"the older bytes").as_str())
     );
-    assert_eq!(listing.unsyncable.len(), 1, "the question stays open");
+    assert_eq!(listing.twins.len(), 1, "the question stays open");
 
     // A lookup of the path gives the same object from now on.
     transport.push_response(200, older);
@@ -5589,7 +5592,8 @@ fn a_time_that_another_program_set_orders_the_two_objects_as_it_says() {
             .enumerate_with_unsyncable(&RemotePath::root())
             .expect("listing");
         assert_eq!(listing.entries[0].id.as_deref(), Some(has_the_name));
-        assert_eq!(listing.unsyncable.len(), 1);
+        assert_eq!(listing.twins.len(), 1);
+        assert_eq!(listing.twins[0].objects[0].id, has_the_name);
     }
 }
 

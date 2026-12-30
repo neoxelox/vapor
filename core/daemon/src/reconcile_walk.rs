@@ -150,7 +150,7 @@ struct CloudFolder {
     left_out_folds_names: bool,
     /// The names under which the folder holds more than the listing shows:
     /// Google Drive permits two objects of one name.
-    shown_in_part: Vec<String>,
+    twins: Vec<vapor_providers::RemoteTwins>,
     /// The order ticket of the moment the listing was asked for.
     listed: u64,
 }
@@ -210,6 +210,12 @@ pub struct ReconcileWalker {
     folder_names: Vec<crate::folder_names::NamesOfAFolder>,
     /// The folders with an open question about such names.
     folders_asked_about: std::collections::HashSet<PathBuf>,
+    /// What this walk found of names that more than one object of the cloud has, for
+    /// each folder with some, and for those of `folders_with_twins`.
+    twins_found: Vec<crate::folder_twins::TwinsOfAFolder>,
+    /// The folders that the runtime knows with such names, and those names of each that
+    /// no question lists.
+    folders_with_twins: std::collections::HashMap<PathBuf, Vec<String>>,
     /// The names here that the cloud folder refused because it holds
     /// another spelling of them.
     names_taken: BTreeMap<PathBuf, crate::unsyncable::TakenHere>,
@@ -374,6 +380,9 @@ struct HolderPass {
     holder: PathBuf,
     /// The name of the folder, folded.
     folded: String,
+    /// The names, folded, that had several objects in the cloud and have one now. The end of
+    /// that is the end of a question or of a wait, so the pass compares them too.
+    freed: BTreeSet<String>,
 }
 
 impl ReconcileWalker {
@@ -398,6 +407,8 @@ impl ReconcileWalker {
             unsyncable_names: Vec::new(),
             folder_names: Vec::new(),
             folders_asked_about: Default::default(),
+            twins_found: Vec::new(),
+            folders_with_twins: Default::default(),
             names_taken: BTreeMap::new(),
             name_verdicts: Vec::new(),
             stale_temp_folders: Vec::new(),
@@ -464,6 +475,7 @@ impl ReconcileWalker {
         self.holder_pass = Some(HolderPass {
             holder: holder.to_path_buf(),
             folded: crate::name_collision::widest_fold(name),
+            freed: BTreeSet::new(),
         });
         self.pending_dirs = VecDeque::from([holder.to_path_buf()]);
         self
@@ -515,8 +527,12 @@ impl ReconcileWalker {
 
     /// Whether the holder pass leaves `name` in `directory` out.
     fn outside_the_pass(&self, directory: &Path, name: &str) -> bool {
-        self.pass_in(directory)
-            .is_some_and(|folded| crate::name_collision::widest_fold(name) != folded)
+        (self.holder_pass.as_ref())
+            .filter(|pass| pass.holder == directory)
+            .is_some_and(|pass| {
+                let name = crate::name_collision::widest_fold(name);
+                name != pass.folded && !pass.freed.contains(&name)
+            })
     }
 
     /// The cloud size of each file that this walk queued a download
@@ -668,6 +684,20 @@ impl ReconcileWalker {
 
     pub fn take_name_verdicts(&mut self) -> Vec<(PathBuf, crate::unsyncable::NameVerdict)> {
         std::mem::take(&mut self.name_verdicts)
+    }
+
+    /// Says which folders have names that more than one object of the cloud has, each with
+    /// the names of its equal files: the walk tells of each folder, also when no such name
+    /// is left.
+    pub fn note_folders_with_twins(
+        &mut self,
+        folders: std::collections::HashMap<PathBuf, Vec<String>>,
+    ) {
+        self.folders_with_twins = folders;
+    }
+
+    pub fn take_twins(&mut self) -> Vec<crate::folder_twins::TwinsOfAFolder> {
+        std::mem::take(&mut self.twins_found)
     }
 
     /// Says which folders have an open question about their names: the walk tells of
@@ -2028,19 +2058,6 @@ impl ReconcileWalker {
                     continue;
                 }
             };
-            // A name the cloud folder holds and no sync path can carry
-            // is no entry of the comparison. The user is asked about
-            // it, as about such a name on this device.
-            let (shared, unsyncable_there): (Vec<_>, Vec<_>) = listing
-                .unsyncable
-                .into_iter()
-                .partition(|name| name.shared_by.is_some());
-            let unsyncable: Vec<_> = shared
-                .iter()
-                .filter(|name| !self.outside_the_pass(&directory, &name.name))
-                .map(|name| crate::unsyncable::UnsyncableName::in_the_cloud(&directory, name))
-                .collect();
-            self.unsyncable_names.extend(unsyncable);
             if left_out.directory {
                 // The provider leaves the cloud folder itself out (a
                 // disk was mounted over it, or above it, since the
@@ -2053,23 +2070,6 @@ impl ReconcileWalker {
                     break;
                 }
                 continue;
-            }
-            // The question about a name of the cloud ends when the listing
-            // of its folder has nothing to say about it any more. A walk of
-            // everything ends these questions when it is done.
-            if !self.is_whole_scope() {
-                for path in crate::unsyncable::asked_about_the_cloud_in(state_db, &directory)? {
-                    let is_compared = (path.file_name())
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| !self.outside_the_pass(&directory, name));
-                    let is_there = |name: &crate::unsyncable::UnsyncableName| {
-                        name.in_the_cloud && name.shown_path == path
-                    };
-                    if is_compared && !self.unsyncable_names.iter().any(is_there) {
-                        self.name_verdicts
-                            .push((path, crate::unsyncable::NameVerdict::Free));
-                    }
-                }
             }
             if let Some(folder) = self.set_aside_before.take(&directory) {
                 self.set_aside_dirs_listed.push(folder);
@@ -2085,10 +2085,10 @@ impl ReconcileWalker {
                 &directory,
                 CloudFolder {
                     entries: listing.entries,
-                    unsyncable: unsyncable_there,
+                    unsyncable: listing.unsyncable,
                     left_out_folds_names: left_out.folds_names,
                     left_out: left_out.names,
-                    shown_in_part: shared.into_iter().map(|name| name.name).collect(),
+                    twins: listing.twins,
                     listed: requested_ticket,
                 },
                 requested_at,
@@ -2344,6 +2344,64 @@ impl ReconcileWalker {
         }
     }
 
+    /// The names of `directory` that had several objects in the cloud until this listing,
+    /// folded.
+    fn freed_names(
+        &self,
+        state_db: &DurableStateDb,
+        directory: &Path,
+        twins: &[vapor_providers::RemoteTwins],
+    ) -> Result<BTreeSet<String>, StateDbError> {
+        let Some(known) = self.folders_with_twins.get(directory) else {
+            return Ok(BTreeSet::new());
+        };
+        let mut names = crate::folder_twins::names_asked_about(state_db, directory)?;
+        names.extend(known.iter().cloned());
+        names.retain(|name| twins.iter().all(|twins| twins.name != *name));
+        let folded = |name: &String| crate::name_collision::widest_fold(name);
+        Ok(names.iter().map(folded).collect())
+    }
+
+    /// The names of `directory` that more than one object of the cloud has, also none for a
+    /// folder that the runtime knows with some. A name that a rule hides for each of its
+    /// objects is no business of the user. Each listing shows all of them, and a pass that
+    /// compares one name of the folder is no exception.
+    fn twins_to_tell(
+        &self,
+        directory: &Path,
+        twins: &[vapor_providers::RemoteTwins],
+        entries: &[RemoteEntry],
+    ) -> Option<crate::folder_twins::TwinsOfAFolder> {
+        let mut hidden = std::collections::HashSet::new();
+        let mut seen = Vec::new();
+        for twins in twins {
+            let path = directory.join(&twins.name);
+            let (out, shown): (Vec<_>, Vec<_>) =
+                (twins.objects.iter()).partition(|object| self.ignores(&path, object.folder));
+            if !shown.is_empty() {
+                hidden.extend(out.into_iter().map(|object| object.id.clone()));
+                seen.push(twins.clone());
+            }
+        }
+        let twins = seen;
+        if twins.is_empty() && !self.folders_with_twins.contains_key(directory) {
+            return None;
+        }
+        let mut others = Vec::new();
+        if !twins.is_empty() {
+            let there = entries.iter().filter_map(|entry| entry.path.file_name());
+            others.extend(there.map(str::to_string));
+            let here = fs::read_dir(directory).into_iter().flatten().flatten();
+            others.extend(here.map(|entry| entry.file_name().to_string_lossy().into_owned()));
+        }
+        Some(crate::folder_twins::TwinsOfAFolder {
+            folder: directory.to_path_buf(),
+            twins,
+            hidden,
+            others,
+        })
+    }
+
     /// The entry here, when no sync path can carry its name and no rule hides it.
     fn bad_name_here(&self, entry: &fs::DirEntry) -> Option<BadName> {
         let name = entry.file_name();
@@ -2546,7 +2604,7 @@ impl ReconcileWalker {
             unsyncable: unsyncable_there,
             left_out: left_out_in_the_cloud,
             left_out_folds_names,
-            shown_in_part,
+            twins,
             listed: listing_ticket,
         } = cloud;
         // Every name that the cloud folder holds, whatever the steps
@@ -2607,6 +2665,13 @@ impl ReconcileWalker {
             now,
         )? {
             return Ok(());
+        }
+        let in_the_pass = self.pass_in(directory).is_some();
+        if in_the_pass {
+            let freed = self.freed_names(state_db, directory, &twins)?;
+            if let Some(pass) = &mut self.holder_pass {
+                pass.freed = freed;
+            }
         }
         if let Some(folder) = crate::remote_sync::first_respelled_folder(directory) {
             // The folder of another cloud folder can land under this name
@@ -2722,7 +2787,6 @@ impl ReconcileWalker {
         // folder, as this folder reads names: no comparison, but no
         // folder either.
         let mut links_here: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        let in_the_pass = self.pass_in(directory).is_some();
         // Told only when the folder is compared: what its rules hide has to be known.
         let names_of_the_pass = match in_the_pass {
             true => {
@@ -2730,6 +2794,7 @@ impl ReconcileWalker {
             }
             false => None,
         };
+        let twins_to_tell = self.twins_to_tell(directory, &twins, &remote_entries);
         let mut bad_names: Vec<BadName> = Vec::new();
         match fs::read_dir(directory) {
             Ok(entries) => {
@@ -2955,9 +3020,8 @@ impl ReconcileWalker {
         // local copy, not with the name it cannot have here.
         let aliases: BTreeMap<String, String> =
             state_db.name_aliases_in(directory)?.into_iter().collect();
-        let shown_in_part: BTreeSet<String> = shown_in_part
-            .into_iter()
-            .map(|name| aliases.get(&name).cloned().unwrap_or(name))
+        let shown_in_part: BTreeSet<String> = (twins.into_iter())
+            .map(|twins| aliases.get(&twins.name).cloned().unwrap_or(twins.name))
             .collect();
         for entry in remote_entries {
             let Some(name) = entry.path.file_name().map(ToOwned::to_owned) else {
@@ -3127,6 +3191,7 @@ impl ReconcileWalker {
             }
         }
         self.folder_names.extend(names_of_the_pass);
+        self.twins_found.extend(twins_to_tell);
         // The second look at a folder has only a part of its names. A folder that the first
         // look held is compared whole then.
         if !in_the_pass && held_here.is_none() {
@@ -3496,10 +3561,8 @@ impl ReconcileWalker {
                             // synced folder has nothing to lose to a file.
                             let was_shared = !self.merge_without_deletions
                                 && !shown_in_part.contains(&name)
-                                && (crate::unsyncable::asks_about_the_cloud(
-                                    state_db,
-                                    &local_path,
-                                )? || state_db.is_displaced(&local_path)?
+                                && (crate::folder_twins::asks_about(state_db, &local_path)?
+                                    || state_db.is_displaced(&local_path)?
                                     || state_db.holds_files_with_no_path(&local_path)?);
                             let swap = match swap {
                                 None if local.is_dir
@@ -6734,20 +6797,25 @@ mod tests {
             &self,
             directory: &RemotePath,
         ) -> Result<vapor_providers::RemoteListing, ProviderError> {
+            let twin = |entry: &RemoteEntry| vapor_providers::RemoteTwin {
+                id: entry.id.clone().unwrap_or_default(),
+                folder: entry.kind == RemoteEntryKind::Directory,
+                size_bytes: entry.size_bytes,
+                modified_at: entry.modified_at,
+                content_hash: entry.content_hash.clone(),
+            };
             let mut listing = vapor_providers::RemoteListing::default();
             for entry in self.enumerate(directory)? {
-                if listing.entries.iter().all(|shown| shown.path != entry.path) {
-                    listing.entries.push(entry);
-                } else {
-                    listing
-                        .unsyncable
-                        .push(vapor_providers::UnsyncableRemoteName {
-                            id: "id-1".to_string(),
-                            folder: false,
-                            name: entry.path.file_name().expect("name").to_string(),
-                            reason: "a second entry has this name".to_string(),
-                            shared_by: Some("two files"),
-                        });
+                let shown = listing
+                    .entries
+                    .iter()
+                    .find(|shown| shown.path == entry.path);
+                match shown {
+                    None => listing.entries.push(entry),
+                    Some(shown) => listing.twins.push(vapor_providers::RemoteTwins {
+                        name: entry.path.file_name().expect("name").to_string(),
+                        objects: vec![twin(shown), twin(&entry)],
+                    }),
                 }
             }
             Ok(listing)
@@ -9240,23 +9308,36 @@ mod tests {
             std::fs::remove_dir_all(fixture.cloud_root.join("lib")).expect("the folder goes");
             std::fs::write(fixture.cloud_root.join("lib"), b"a file").expect("the file");
             if let Some(state) = name {
-                let kind = crate::unsyncable::DECISION_KIND;
-                let evidence = serde_json::json!({ "side": "cloud" });
-                let options = crate::unsyncable::options();
+                use crate::folder_twins::{DECISION_KIND, Twins, evidence, options};
+                let twin = |id: &str, folder: bool| vapor_providers::RemoteTwin {
+                    id: id.to_string(),
+                    folder,
+                    size_bytes: 6,
+                    modified_at: ts(0),
+                    content_hash: None,
+                };
+                let twins = [Twins::new(
+                    &vapor_providers::RemoteTwins {
+                        name: "lib".to_string(),
+                        objects: vec![twin("id-lib", true), twin("id-file", false)],
+                    },
+                    None,
+                )];
+                let (options, evidence) = (options(&twins, SyncMode::TwoWay), evidence(&twins));
                 let scope = crate::state_db::DecisionScope::Path;
                 let id = (fixture.state_db)
                     .create_decision(
-                        kind,
+                        DECISION_KIND,
                         scope,
-                        Some(&lib),
-                        "a name",
+                        Some(&fixture.local_root),
+                        "two of one name",
                         &options,
                         &evidence,
                         ts(0),
                     )
                     .expect("the question about the name");
                 if state == "skipped" {
-                    let skip = crate::unsyncable::OPTION_SKIP;
+                    let skip = crate::folder_twins::OPTION_SKIP;
                     (fixture.state_db.resolve_decision(id, skip, ts(0))).expect("the skip");
                     (fixture.state_db.mark_decision_applied(id, ts(0))).expect("applied");
                 }
@@ -10003,7 +10084,7 @@ mod tests {
                         unsyncable: Vec::new(),
                         left_out: vec!["docs".to_string()],
                         left_out_folds_names: true,
-                        shown_in_part: Vec::new(),
+                        twins: Vec::new(),
                         listed: 0,
                     },
                     ts(0),

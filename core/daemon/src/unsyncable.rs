@@ -11,8 +11,7 @@
 //! folder holds.
 //!
 //! A file here has no name in the cloud either when a cloud folder that
-//! an ignore rule hides has that very name. And Google Drive lets two objects
-//! in one folder have one name, of which a device can hold one.
+//! an ignore rule hides has that very name.
 //!
 //! `rename` gives an entry here the same name with a number, which replaces
 //! nothing. `skip` stops the asking. After a rename by hand the walk finds the
@@ -34,11 +33,6 @@ pub const NEW_NAME: &str = "newName";
 /// takes the place of the name here.
 pub const TAKEN_BY: &str = "takenBy";
 
-/// The key of the evidence that says what the two objects of one name in
-/// the cloud are. A surface tells such a name from one that cannot be
-/// synced: the first of the two does sync.
-pub const SHARED_BY: &str = "sharedBy";
-
 /// A name the walk could not carry, with the reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnsyncableName {
@@ -47,13 +41,9 @@ pub struct UnsyncableName {
     /// scope key.
     pub shown_path: PathBuf,
     pub reason: String,
-    /// The name is in the cloud folder, not on this device.
-    pub in_the_cloud: bool,
     /// The name that the cloud folder holds in the place of this one,
     /// when it cannot tell the two apart.
     pub taken_by: Option<String>,
-    /// Two objects in the cloud have the name: what the two are, in words.
-    pub shared_by: Option<&'static str>,
 }
 
 /// A name here that the cloud folder holds under another spelling.
@@ -97,26 +87,7 @@ impl UnsyncableName {
             reason: format!(
                 "the folder in the cloud has \"{stored}\", and it cannot hold two names {which}"
             ),
-            in_the_cloud: false,
             taken_by: Some(stored.to_string()),
-            shared_by: None,
-        }
-    }
-
-    /// A name that the provider found in the cloud folder that
-    /// `local_directory` syncs with, and that cannot be a sync path.
-    /// The key is where the file would be on this device. A `/` cannot
-    /// be in a name there, so it shows as the division slash.
-    pub fn in_the_cloud(
-        local_directory: &Path,
-        name: &vapor_providers::UnsyncableRemoteName,
-    ) -> Self {
-        Self {
-            shown_path: shown_in(local_directory, &name.name),
-            reason: name.reason.clone(),
-            in_the_cloud: true,
-            taken_by: None,
-            shared_by: name.shared_by,
         }
     }
 
@@ -126,16 +97,15 @@ impl UnsyncableName {
         Self {
             shown_path: path.to_path_buf(),
             reason: "the cloud has a folder of this name, which an ignore rule hides".to_string(),
-            in_the_cloud: false,
             taken_by: None,
-            shared_by: None,
         }
     }
 
-    /// What `rename` makes of the name. An entry of the cloud has none, and in
-    /// `pull-only` nothing here goes up under any name.
+    /// What `rename` makes of the name. In `pull-only` nothing here goes up under
+    /// any name.
     pub fn new_name(&self, sync_mode: vapor_shared::SyncMode) -> Option<String> {
-        let is_offered = !self.in_the_cloud && sync_mode != vapor_shared::SyncMode::PullOnly;
+        let side = crate::folder_names::Side::Local;
+        let is_offered = crate::folder_names::may_rename(sync_mode, side);
         let (folder, name) = (
             self.shown_path.parent()?,
             self.shown_path.file_name()?.to_str()?,
@@ -147,13 +117,10 @@ impl UnsyncableName {
     pub fn evidence(&self) -> serde_json::Value {
         let mut evidence = serde_json::json!({
             "reason": self.reason,
-            "side": if self.in_the_cloud { "cloud" } else { "local" },
+            "side": "local",
         });
         if let Some(stored) = &self.taken_by {
             evidence[TAKEN_BY] = stored.as_str().into();
-        }
-        if let Some(the_two) = self.shared_by {
-            evidence[SHARED_BY] = the_two.into();
         }
         evidence
     }
@@ -202,30 +169,6 @@ pub fn freed_by<'a>(
         .map(|(name, _)| name)
 }
 
-/// Whether the user is asked about the name at `path` for an entry of the cloud, such as the second
-/// one of a name.
-pub fn asks_about_the_cloud(state_db: &DurableStateDb, path: &Path) -> Result<bool, StateDbError> {
-    let asked = state_db.open_decision(DECISION_KIND, Some(path))?;
-    Ok(asked.is_some_and(|asked| asked.evidence["side"] == "cloud"))
-}
-
-/// The names in `folder` that the user is asked about for an entry of the cloud
-/// ([`asks_about_the_cloud`]).
-pub fn asked_about_the_cloud_in(
-    state_db: &DurableStateDb,
-    folder: &Path,
-) -> Result<Vec<PathBuf>, StateDbError> {
-    let asked = state_db.open_decision_paths(DECISION_KIND, "side")?;
-    let is_in_it = |path: &Path, side: &Option<String>| {
-        side.as_deref() == Some("cloud") && path.parent() == Some(folder)
-    };
-    Ok(asked
-        .into_iter()
-        .filter(|(path, side)| is_in_it(path, side))
-        .map(|(path, _)| path)
-        .collect())
-}
-
 /// Whether the user is asked about the name at `path`, or answered that
 /// they want to hear no more of it.
 pub fn was_told(state_db: &DurableStateDb, path: &Path) -> Result<bool, StateDbError> {
@@ -234,30 +177,6 @@ pub fn was_told(state_db: &DurableStateDb, path: &Path) -> Result<bool, StateDbE
 }
 
 pub fn question(name: &UnsyncableName) -> String {
-    if let Some(the_two) = name.shared_by {
-        return format!(
-            "The cloud has {the_two} named \"{}\" in one place, and Vapor syncs the one that was \
-             made first. What this device had of the other one stays here, and a change of it \
-             waits. Rename one of the two in the cloud, and both sync; choose skip to stop being \
-             asked about it.",
-            name.shown_path
-                .file_name()
-                .unwrap_or(name.shown_path.as_os_str())
-                .to_string_lossy(),
-        );
-    }
-    if name.in_the_cloud {
-        return format!(
-            "{} in the cloud cannot be synced: {}. What this device has of it stays here, \
-             and a change of it waits. Rename it there and it syncs; choose skip to stop being \
-             asked about it.",
-            name.shown_path
-                .file_name()
-                .unwrap_or(name.shown_path.as_os_str())
-                .to_string_lossy(),
-            name.reason
-        );
-    }
     if let Some(stored) = &name.taken_by {
         return format!(
             "{} cannot be synced: {}. It stays on this device only. Rename it here, or rename \
@@ -327,25 +246,7 @@ mod tests {
                 assert!(asked.contains(&part), "{part:?} is not in {asked:?}");
             }
             assert_eq!(taken.evidence()["takenBy"], stored);
-            assert!(taken.evidence().get("sharedBy").is_none());
         }
-    }
-
-    /// The app has words of its own for it, because one of the two syncs.
-    #[test]
-    fn the_evidence_says_that_two_in_the_cloud_have_the_name() {
-        let twice = UnsyncableName::in_the_cloud(
-            Path::new("/home/sam/Sync"),
-            &vapor_providers::UnsyncableRemoteName {
-                id: "id-1".to_string(),
-                folder: false,
-                name: "Photos".to_string(),
-                reason: "a second folder there has this name".to_string(),
-                shared_by: Some("two folders"),
-            },
-        );
-        assert_eq!(twice.evidence()["sharedBy"], "two folders");
-        assert_eq!(twice.evidence()["side"], "cloud");
     }
 
     /// A name that the user skipped can have synced since, so a walk

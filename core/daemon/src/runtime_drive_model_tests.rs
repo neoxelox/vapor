@@ -24,6 +24,8 @@ use vapor_providers::http::{HttpRequest, HttpResponse, HttpTransport, HttpTransp
 mod late_reports;
 #[path = "runtime_names_tests.rs"]
 mod names;
+#[path = "runtime_twins_tests.rs"]
+mod twins;
 
 const FOLDER: &str = "application/vnd.google-apps.folder";
 const MY_DRIVE: &str = "my-drive";
@@ -106,6 +108,11 @@ struct Book {
     /// The last time that an object got: no two get the same one.
     last_ms: u64,
     objects: BTreeMap<String, Object>,
+    /// The objects that belong to another account, and those that a link opens.
+    of_others: BTreeSet<String>,
+    shared: BTreeSet<String>,
+    /// How many objects one page of a listing holds. `None` for all of them.
+    page: Option<usize>,
     /// Each change: the time from which the feed shows it, and the object.
     log: Vec<(u64, String)>,
     /// How long the feed can take to show a change.
@@ -1146,6 +1153,8 @@ impl Book {
             "trashed": self.reads_as_trashed(&object.id),
             "explicitlyTrashed": object.trashed,
             "appProperties": object.properties,
+            "ownedByMe": !self.of_others.contains(&object.id),
+            "shared": self.shared.contains(&object.id),
             "createdTime": rfc3339(object.made_ms),
             "modifiedTime": rfc3339(object.changed_ms),
         });
@@ -1571,7 +1580,16 @@ impl Drive {
                             .collect::<Vec<_>>()
                     })
                     .collect();
-                json_answer(200, &json!({"files": files}))
+                let from =
+                    parameter(query, "pageToken").map_or(0, |at| at.parse().expect("a place"));
+                let to = book
+                    .page
+                    .map_or(files.len(), |page| files.len().min(from + page));
+                let mut answer = json!({"files": files[from..to]});
+                if to < files.len() {
+                    answer["nextPageToken"] = json!(to.to_string());
+                }
+                json_answer(200, &answer)
             }
             ("GET", ["files", "root"]) => json_answer(
                 200,
@@ -1663,6 +1681,14 @@ impl Drive {
                 }
                 if parameter(query, "addParents").is_some_and(|parent| book.is_a_file(&parent)) {
                     return a_file_is_no_parent();
+                }
+                // Only the owner puts a file into the trash.
+                if said["trashed"].as_bool() == Some(true) && book.of_others.contains(&id) {
+                    book.writes
+                        .push(format!("refused: {id} is of somebody else"));
+                    let errors =
+                        json!([{"domain": "global", "reason": "insufficientFilePermissions"}]);
+                    return json_answer(403, &json!({"error": {"code": 403, "errors": errors}}));
                 }
                 let was_gone = book.objects[&id].trashed;
                 let was_marked = book.reads_as_trashed(&id);
@@ -3317,6 +3343,11 @@ impl Run {
     /// As [`Self::run_for`], for a time in which the test only waits for the outcome. While
     /// nothing is in work, the clock goes in the long steps of [`Self::come_to_rest`].
     fn run_out(&mut self, ms: u64) {
+        self.run_out_by(ms, 6_000);
+    }
+
+    /// [`Self::run_out`] with long steps of `long_ms`.
+    fn run_out_by(&mut self, ms: u64, long_ms: u64) {
         let until = self.device.now_ms + ms;
         let mut quiet = 0;
         while self.device.now_ms < until {
@@ -3324,7 +3355,7 @@ impl Run {
             if self.waits_for_a_worker(None) {
                 continue;
             }
-            let step = if quiet < 2 { 1_000 } else { 6_000 };
+            let step = if quiet < 2 { 1_000 } else { long_ms };
             let nothing_active = self.tick((until - self.device.now_ms).min(step));
             let walks = self.device.runtime().running_reconcile_intent_id.is_some();
             quiet = if nothing_active && !walks {
@@ -4450,6 +4481,7 @@ fn the_whole_table_of_orders_on_google_drive() {
     what_goes_into_a_cloud_folder_that_leaves(Part::All);
     two_files_stay_when_a_move_has_no_answer(Part::All);
     two_devices_make_one_new_folder(Part::All);
+    twins::an_equal_file_when_the_first_one_leaves(Part::All);
     a_removal_while_two_folders_become_one(Part::All);
     new_folders_with_lost_answers_and_stops(Part::All);
     a_new_folder_at_the_place_of_a_moved_one(Part::All);
@@ -12819,10 +12851,12 @@ fn a_download_over_a_folder_whose_file_comes_back_is_a_question() {
 }
 
 fn asks_about_a_name(run: &Run) -> bool {
-    use vapor_shared::constants::decision::{KIND_FOLDER_NAMES, KIND_UNSYNCABLE_NAME};
-    open_questions(&run.device)
-        .iter()
-        .any(|one| [KIND_FOLDER_NAMES, KIND_UNSYNCABLE_NAME].contains(&one.kind.as_str()))
+    use vapor_shared::constants::decision::{
+        KIND_FOLDER_NAMES, KIND_FOLDER_TWINS, KIND_UNSYNCABLE_NAME,
+    };
+    open_questions(&run.device).iter().any(|one| {
+        [KIND_FOLDER_NAMES, KIND_FOLDER_TWINS, KIND_UNSYNCABLE_NAME].contains(&one.kind.as_str())
+    })
 }
 
 fn tagged(case: &str, lines: String) -> String {
