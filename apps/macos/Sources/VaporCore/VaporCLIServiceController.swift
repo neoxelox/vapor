@@ -547,7 +547,8 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
         isFolder: $0.kind == VaporConstants.Trash.folderKind,
         reason: $0.reason,
         removedAtMs: $0.discardedAtMs,
-        sizeBytes: $0.sizeBytes)
+        sizeBytes: $0.sizeBytes,
+        storedAt: $0.storedAt)
     }
     let marks = response.places.map {
       (TrashPlace(profileId: $0.profileId, location: $0.location), $0.mark)
@@ -865,6 +866,7 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       let sizeBytes: UInt64
       let restoresTo: String?
       let refusal: String?
+      let storedAt: String?
     }
 
     struct Place: Decodable {

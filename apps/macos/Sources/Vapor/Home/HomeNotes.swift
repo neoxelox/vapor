@@ -36,11 +36,11 @@ struct HomeNotes: View {
           viewModel: viewModel,
           actions: [
             .syncNow, .pause, .resume, .bootstrap, .startAtLogin, .acknowledgeCrashLoop, .restart,
-          ])
+          ], standsAlone: true)
         if let profile = viewModel.selectedProfile {
           ActionFailureNotice(
             viewModel: viewModel, actions: [.syncNow, .pause, .resume, .openInBrowser],
-            profile: profile.id)
+            profile: profile.id, standsAlone: true)
         }
       }
       .padding(.top, Design.Space.medium)

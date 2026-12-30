@@ -45,6 +45,8 @@ public struct TrashItem: Equatable, Identifiable, Sendable {
   /// keeps the day only: this is the start of that day in UTC.
   public var removedAtMs: UInt64
   public var sizeBytes: UInt64
+  /// Where the item is in the trash. `nil` when it left it after the list.
+  public var storedAt: String?
 
   public init(
     id: ID,
@@ -54,7 +56,8 @@ public struct TrashItem: Equatable, Identifiable, Sendable {
     isFolder: Bool = false,
     reason: String = "",
     removedAtMs: UInt64 = 0,
-    sizeBytes: UInt64 = 0
+    sizeBytes: UInt64 = 0,
+    storedAt: String? = nil
   ) {
     self.id = id
     self.originalPath = originalPath
@@ -64,6 +67,7 @@ public struct TrashItem: Equatable, Identifiable, Sendable {
     self.reason = reason
     self.removedAtMs = removedAtMs
     self.sizeBytes = sizeBytes
+    self.storedAt = storedAt
   }
 
   public var name: String { URL(filePath: originalPath).lastPathComponent }

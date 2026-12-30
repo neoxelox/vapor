@@ -375,6 +375,29 @@ func aRestoreOfAnItemThatIsGoneReadsTheListAndSaysSo() async throws {
 
 @MainActor
 @Test
+func aClickShowsTheItemInTheFinderAndOneThatLeftGoesFromThePage() async throws {
+  let place = FileManager.default.temporaryDirectory
+    .appendingPathComponent("vapor-trash-tests-\(UUID().uuidString)")
+  try Data("text".utf8).write(to: place)
+  var one = item("1")
+  one.storedAt = place.path
+  let app = try await TrashApp([item("2"), one])
+  var shown: [String] = []
+
+  app.viewModel.show(one) { shown.append($0.path) }
+  #expect(shown == [place.path])
+  #expect(app.controller.operations.isEmpty)
+
+  try FileManager.default.removeItem(at: place)
+  app.controller.trash.removeLast()
+  app.viewModel.show(one) { shown.append($0.path) }
+  await app.settle()
+  #expect(shown.count == 1)
+  #expect(app.shown == ["2"])
+}
+
+@MainActor
+@Test
 func emptyWaitsForTheListAfterAChangeAlsoWhileTheDaemonStarts() async throws {
   let app = try await TrashApp([item("2"), item("1")])
   let followUps = app.fixture.holdFollowUps()

@@ -121,7 +121,7 @@ struct AnalyticsView: View {
           text: viewModel.notRunningText(summary),
           identifier: AccessibilityID.Analytics.notRunning)
       }
-      ActionFailureNotice(viewModel: viewModel, actions: [.exportStats])
+      ActionFailureNotice(viewModel: viewModel, actions: [.exportStats], standsAlone: true)
     }
     .pageColumn()
     .padding(.bottom, Design.Space.large)

@@ -232,6 +232,12 @@ impl ListedCloudTrash {
             .collect()
     }
 
+    /// Where the file `id` is now, when the trash held it at the list.
+    pub fn stored_at(&self, id: &str) -> Result<PathBuf, ProviderError> {
+        let edge = self.edge.as_ref().ok_or_else(|| no_edge(&self.root, id))?;
+        file_to_restore(edge, id, &self.files).map(|(file, _)| file)
+    }
+
     /// Puts the file `id` back in the cloud folder, when the trash held
     /// it at the list: at the path it had, or next to it when that path
     /// is taken. Returns where it is now.

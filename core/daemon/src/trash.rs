@@ -1581,6 +1581,14 @@ impl LocalTrash {
             })
     }
 
+    /// Where the entry `id` is now: the file or the folder that a restore
+    /// moves back.
+    pub fn stored_at(&self, id: &str) -> Option<PathBuf> {
+        let entry_dir = self.entry_dir(id)?;
+        let entry = read_whole_entry(&entry_dir, &mut FirstFailure::default())?;
+        Some(payload_path(&entry_dir, &entry.file_name))
+    }
+
     /// Puts an entry back at its original path, or next to it under
     /// `<stem>~restored-<id><ext>` when that path is taken. Returns
     /// where it landed. Nothing is replaced: an item that takes the

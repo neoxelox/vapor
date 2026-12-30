@@ -53,6 +53,18 @@ extension AppShellViewModel {
     }
   }
 
+  /// Gives `finder` the place of an item in the trash. One that left the trash
+  /// after the list goes from the page.
+  public func show(_ item: TrashItem, in finder: (URL) -> Void) {
+    // A link counts too, also one that leads nowhere.
+    guard let path = item.storedAt,
+      (try? FileManager.default.attributesOfItem(atPath: path)) != nil
+    else {
+      return readTrash()
+    }
+    finder(URL(filePath: path))
+  }
+
   /// The user wants another try, of the profiles too when those are what
   /// is missing.
   public func readTrashAgain() {

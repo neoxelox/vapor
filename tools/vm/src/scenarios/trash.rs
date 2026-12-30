@@ -17,7 +17,10 @@ use crate::scenario::{
     CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, NOTICE_ACTION_FAILURE, PROCESS_TIMEOUT,
     READ_TIMEOUT, STATUS_TIMEOUT, Scenario, Start, as_paragraph,
 };
+use crate::scenarios::app::CLOSE_BUTTON;
+use crate::scenarios::finder::FINDER;
 use crate::scenarios::window::{select_profile, wait_a_profile};
+use crate::ui::Ui;
 
 const SIDEBAR_TRASH: &str = "id=sidebar.trash";
 /// What the page says when it has no item to show.
@@ -107,6 +110,13 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "in push-only, Restore puts an item of the cloud folder in the local folder and says so, and the mirror sends it; in pull-only no row has a Restore, one line says why, and Empty asks about the trash of this Mac alone and leaves the one of the cloud folder",
             guest: GuestKind::Shared(Start::Profile),
             run: trash_of_a_mirror,
+        },
+        Scenario {
+            id: "V206",
+            name: "trash-in-the-finder",
+            proves: "a click on a row of Trash opens the folder of the item in the Finder, and so does the arrow of the row, for an item of this Mac and for one of the cloud folder",
+            guest: GuestKind::Shared(Start::Profile),
+            run: trash_in_the_finder,
         },
     ]
 }
@@ -533,6 +543,49 @@ fn empty_the_trash_of_this_mac(ctx: &Ctx) -> Result<(), Failure> {
     ctx.app().click(EMPTY, Some(MAIN_WINDOW))?;
     wait_question(ctx, DEVICE, 1)?;
     answer(ctx, CONFIRM_EMPTY)
+}
+
+/// Whether the Finder has a window on `folder`. Its menus name a folder that
+/// was open too, so only the list of the windows says it.
+fn shows_the_folder(ctx: &Ctx, folder: &str) -> Option<bool> {
+    let windows = crate::ui::windows(ctx.guest).ok()?;
+    let is_it = |window: &crate::ui::Window| window.owner == "Finder" && window.title == folder;
+    Some(windows.iter().any(is_it))
+}
+
+fn trash_in_the_finder(ctx: &mut Ctx) -> Result<(), Failure> {
+    sync_file(ctx, &DEFAULT, "shopping.txt", "bread and milk")?;
+    sync_file(ctx, &DEFAULT, "errands.txt", "post office")?;
+    let here = delete(ctx, &DEFAULT, "shopping.txt", DEVICE)?;
+    let there = delete(ctx, &DEFAULT, "errands.txt", CLOUD)?;
+    open_trash(ctx)?;
+    wait_row(ctx, &here)?;
+    wait_row(ctx, &there)?;
+    ctx.shot("rows")?;
+    for (item, part) in [
+        (&here, "name"),
+        (&here, "show"),
+        (&there, "name"),
+        (&there, "show"),
+    ] {
+        ctx.open_main_window()?;
+        ctx.app().click(&row(part, item), Some(MAIN_WINDOW))?;
+        let stored = text(item, "storedAt");
+        let folder = stored.rsplit('/').nth(1).unwrap_or_default().to_string();
+        wait_until(
+            PROCESS_TIMEOUT,
+            &format!("a Finder window on `{folder}` after a click on the {part}"),
+            || shows_the_folder(ctx, &folder) == Some(true),
+        )?;
+        if part == "name" {
+            ctx.shot("the-item-in-the-finder")?;
+        }
+        Ui::new(ctx.guest, FINDER).press(CLOSE_BUTTON, Some(&format!("title={folder}")))?;
+        wait_until(PROCESS_TIMEOUT, "the Finder to close it", || {
+            shows_the_folder(ctx, &folder) == Some(false)
+        })?;
+    }
+    Ok(())
 }
 
 fn trash_with_no_daemon(ctx: &mut Ctx) -> Result<(), Failure> {

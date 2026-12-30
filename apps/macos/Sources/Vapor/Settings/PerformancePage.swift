@@ -44,7 +44,7 @@ struct PerformancePage: View {
           captionID: AccessibilityID.Settings.keepAwakeDetail,
           identifier: AccessibilityID.Settings.keepAwake, isOn: keepAwakeBinding)
       }
-      ActionFailureNotice(viewModel: viewModel, actions: [.limits])
+      ActionFailureNotice(viewModel: viewModel, actions: [.limits], standsAlone: true)
     }
   }
 

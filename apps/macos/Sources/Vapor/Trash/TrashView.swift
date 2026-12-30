@@ -151,7 +151,7 @@ struct TrashView: View {
     return !unread.isEmpty || !problems.isEmpty
       || viewModel.trash.refused.contains { $0.item.id.profileId == profile }
       || viewModel.trash.restoredElsewhere.contains { $0.item.id.profileId == profile }
-      || viewModel.state.actionFailure?.action == .emptyTrash
+      || viewModel.failure(of: [.emptyTrash], profile: profile) != nil
   }
 
   private func itemCount(_ count: Int) -> String {
@@ -213,7 +213,8 @@ private struct TrashNotices: View {
               "trash_pull_only", forKind: viewModel.selectedProfile?.providerKind),
           identifier: AccessibilityID.Trash.pullOnly)
       }
-      ActionFailureNotice(viewModel: viewModel, actions: [.emptyTrash], profile: profile)
+      ActionFailureNotice(
+        viewModel: viewModel, actions: [.emptyTrash], profile: profile, standsAlone: true)
       ForEach(refusedWithNoRow, id: \.item.id) { refused in
         HomeNote(
           icon: .warning,
@@ -237,6 +238,7 @@ private struct TrashNotices: View {
   private var isEmpty: Bool {
     problems.isEmpty && unread.isEmpty && !items.contains(where: \.isPulledOnly)
       && refusedWithNoRow.isEmpty && restoredElsewhere.isEmpty
+      && viewModel.failure(of: [.emptyTrash], profile: profile) == nil
   }
 
   private var profile: String? { viewModel.selectedProfile?.id }
