@@ -2503,6 +2503,24 @@ Vapor's trash off, such a file is gone at once.
       Done when a forced test has the save under its name on both sides and no copy,
       with Google Drive and with a cloud folder on a disk, and a text that another
       device saved there in that time still gives two versions. 2026-12-30.
+- [ ] P-415 (fault) Record each folder above a file that goes up to Google Drive. The order:
+      1. A program empties `exports` and `exports/sub` on this device and makes both anew.
+      2. A file goes up from `exports/sub`. When Google Drive confirmed that folder in the 5
+         seconds before (`FOLDER_WRITE_TRUST`), the answer names only that one. So the index
+         keeps the number of the old `exports`.
+      3. Another device changes the file, or removes it.
+      What a user sees: the change leaves one conflict copy, or the removed file stays on this
+      device and goes up again. Nothing is lost. The next download into the folder or the next
+      scan from above it ends the state. `1.0.0-alpha.2` does the same.
+      The cause, from reading the code: the row of each file in a folder that is another one
+      than the index knows is no evidence (`row_is_of_an_entry_elsewhere`), and the end of an
+      upload records only the folders that the cloud named. The end of a download records each
+      folder above the file (`record_the_folders_of_a_landing` in
+      `core/daemon/src/executor.rs`).
+      The plan: do the same at the end of an upload, with what told the folders before the
+      upload read its file (`folders_here` of its plan), because the user can have replaced a
+      folder since. Done when a test with a cloud that names only the lowest folder is green,
+      and red without the repair. 2026-12-30.
 
 ### A change comes late, waits, or goes file by file
 

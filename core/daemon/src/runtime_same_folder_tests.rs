@@ -921,3 +921,99 @@ fn two_cloud_folders_that_swap_their_names_bring_their_content() {
     assert_eq!(names_and_bodies(&device.cloud.root), swapped);
     assert_eq!(names_and_bodies(&device.watch_root), swapped);
 }
+
+/// The user puts the folder back from a backup, and a file of another device lands
+/// in it. `is_killed` ends the daemon in the tick of the landing, before the index
+/// has a word of it. `None` where nothing tells the folder from the one before.
+fn a_file_lands_in_a_restored_folder(ids: Ids, is_killed: bool) -> Option<Device> {
+    let lands_after = |ticks: Option<usize>| {
+        let mut device = device_on_a_cloud_with(ids);
+        let folder = device.local("in");
+        crate::root_identity::what_tells_a_folder_inside(&folder)?;
+        let backup = device.temp.path().join("backup");
+        copy_with_times(&folder, &backup, &["a.txt", "x.raw"]);
+        std::fs::remove_dir_all(&folder).expect("removal");
+        std::fs::rename(&backup, &folder).expect("the copy");
+        device.cloud.create("in/theirs.txt", NEW_THERE);
+        let lands = device.local("in/theirs.txt");
+        let mut done = 0;
+        while !lands.exists() && ticks != Some(done) {
+            device.tick(1_000);
+            done += 1;
+            assert!(done < 60, "the file lands");
+        }
+        Some((device, done))
+    };
+    let (device, ticks) = lands_after(None)?;
+    if !is_killed {
+        return Some(device);
+    }
+    let (mut device, _) = lands_after(Some(ticks - 1))?;
+    device.tick_that_is_not_saved(1_000);
+    assert!(device.local("in/theirs.txt").exists(), "it landed");
+    assert!(!device.has_row("in/theirs.txt"), "the index knows nothing");
+    device.stop();
+    device.start();
+    Some(device)
+}
+
+fn both_sides_hold(device: &Device, files: &[(&str, &[u8])], what: &str) {
+    let files = files
+        .iter()
+        .map(|(name, body)| (name.to_string(), body.to_vec()));
+    let files: Vec<_> = files.collect();
+    for root in [&device.watch_root, &device.cloud.root] {
+        assert_eq!(names_and_bodies(root), files, "{what}: {}", root.display());
+    }
+}
+
+/// A landing tells the index which folder is there now. It speaks for the file that
+/// landed, and not for those that the user put back: until a scan saw both sides, a
+/// removal in the cloud takes none of them. After it the folder follows the other
+/// devices again.
+#[test]
+fn a_landing_in_a_restored_folder_speaks_for_its_own_file_only() {
+    let (restored, landed) = (Some("in/a.txt"), Some("in/theirs.txt"));
+    // A file whose landing the index does not know is one of the user.
+    let cases = [
+        (None, false),
+        (restored, false),
+        (landed, false),
+        (None, true),
+        (restored, true),
+    ];
+    for ids in Ids::ALL {
+        for (removed_before_the_scan, is_killed) in cases {
+            let Some(mut device) = a_file_lands_in_a_restored_folder(ids, is_killed) else {
+                return;
+            };
+            let what = format!("{ids:?}, {removed_before_the_scan:?}, killed: {is_killed}");
+            if let Some(removed) = removed_before_the_scan {
+                device.cloud.remove(removed);
+                let removal = PendingIntentKind::ApplyRemoteDelete;
+                let removal = (device.local(removed), removal, timestamp_ms(device.now_ms));
+                (device.running().runtime.state_db_mut())
+                    .enqueue_intents_coalesced(&[removal], crate::safeguards::IntentSource::Fresh)
+                    .expect("the removal is known before the scan");
+            }
+            let mut files: Vec<(&str, &[u8])> = vec![
+                ("in/a.txt", b"old a"),
+                ("in/theirs.txt", NEW_THERE),
+                ("in/x.raw", b"old x, longer"),
+                ("third/t.txt", b"a folder that stays"),
+            ];
+            let all_stay = removed_before_the_scan != landed;
+            files.retain(|(name, _)| all_stay || Some(*name) != landed);
+            comes_to_rest(&mut device).expect("the work ends");
+            both_sides_hold(&device, &files, &what);
+            assert_eq!(device.trash_is_empty(), all_stay, "{what}");
+
+            device.cloud.remove("in/x.raw");
+            device.cloud.create("in/a.txt", b"a new version of a");
+            files.retain(|(name, _)| *name != "in/x.raw");
+            files[0].1 = b"a new version of a";
+            comes_to_rest(&mut device).expect("the work ends");
+            both_sides_hold(&device, &files, &what);
+        }
+    }
+}

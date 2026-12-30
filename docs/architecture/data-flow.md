@@ -3342,10 +3342,14 @@ for that (`DurableStateDb::row_behind_a_cloud_removal`). When the cloud has a
 file at the place of a folder, and a folder in it is another one than the
 index knows, the user is asked, as for a folder that never synced.
 
-There is one gap: Google Drive takes an upload into a folder that the
+There are two gaps. Google Drive takes an upload into a folder that the
 provider found up to 5 seconds before by its id (`FOLDER_WRITE_TRUST`), and
 when another device moved the folder in these seconds, a new folder whose
-file goes up then counts as the moved one.
+file goes up then counts as the moved one. So does a new folder that a
+download lands in before the changes feed names the move of the cloud folder:
+a download trusts a folder for up to 60 seconds (`FOLDER_ID_TRUST`). The new
+folder then follows the move with all its files, and each file is compared
+there, so both versions stay.
 
 A folder that another device puts in the trash in that time is no gap.
 Google Drive takes a write for an object in the trash, and makes a new file
@@ -3753,13 +3757,23 @@ the same sizes next to the old one. So two more things count:
 When another folder took a path, the older rows under it describe the files of the
 folder before (`sync_folders.another_since_ms`). They are no evidence for a
 removal in the cloud: a copy from a backup can have the same files, and the user
-put them there. The first upload or move from the new folder asks for a scan of
-it. The scan renews the row of each file that both sides have, and a file that
-only this device has goes up. When the folder gets another path first, its older
-rows go, and the files are compared as ones that never synced. When the cloud
-folder left the path and this device has another folder there, the old rows go
-too. A disk that covers the path is no other folder: the rows of the files under
-it stay.
+put them there. The first transfer after that, an upload or a move from the new
+folder or a download into it, records the folder. While the cloud folder is the same
+one, it also asks for a scan of the folder. The row of the transferred file counts from
+then on. The scan renews the row of each other file that both sides have, and a file
+that only this device has goes up. When the folder gets another path first, its older
+rows go, and the files are compared as ones that never synced. When the cloud folder
+left the path and this device has another folder there, the old rows go too. A disk
+that covers the path is no other folder: the rows of the files under it stay.
+
+A program can empty a folder and make it anew, as `git pack-refs` does with the one of
+the branches, and then the next file can come from the cloud. So a download records
+the folder that it lands in, and each folder above that one. With no record, each
+later version of the file would leave a conflict copy, and a removal in the cloud
+would leave the file here. An upload to Google Drive often names only the lowest
+folder. A new folder above that one is on record after the next download into it or the
+next scan. A stop between the landing and the record leaves the index as it was, and
+the download runs one more time.
 
 When both sides gave an entry the same new name and no number proves it, the two
 are compared as a pair that never synced, which keeps both versions where they
