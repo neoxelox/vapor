@@ -45,6 +45,8 @@ struct QuestionPicture: View {
             .init(old: twins.name, new: $0.newName, isFolder: $0.isFolder)
           }
         })
+    case VaporConstants.Decision.repository where !question.devices.isEmpty:
+      RepositoryPicture(viewModel: viewModel, question: question)
     case VaporConstants.Decision.rootMissing, VaporConstants.Decision.rootReplaced:
       if let places = viewModel.places(of: question) {
         RootPicture(viewModel: viewModel, question: question, places: places)
@@ -191,6 +193,81 @@ private struct NamesPicture: View {
       .truncationMode(.middle)
       .frame(maxWidth: .infinity, alignment: .leading)
       .help(name)
+  }
+}
+
+/// The devices that worked in one git repository, each with its last commit, and
+/// the command that joins their work.
+private struct RepositoryPicture: View {
+  @ObservedObject var viewModel: AppShellViewModel
+  let question: OpenQuestion
+
+  var body: some View {
+    let newest = viewModel.newestDevice(of: question)
+    VStack(spacing: Design.Space.medium) {
+      ChoiceGrid(count: question.devices.count) {
+        ForEach(question.devices) { card(of: $0, isNewest: $0 == newest) }
+      }
+      if let command = question.mergeCommand {
+        merge(command)
+      }
+    }
+  }
+
+  private func card(of device: OpenQuestion.Device, isNewest: Bool) -> some View {
+    let commit = viewModel.commit(of: device)
+    return VStack(alignment: .leading, spacing: 2) {
+      HStack(spacing: Design.Space.small) {
+        Text(viewModel.title(of: device))
+          .font(Design.Font.section)
+          .foregroundStyle(Color.vaporText)
+        Spacer(minLength: 0)
+        if isNewest {
+          GlassTag(text: viewModel.localized("decisions_newer"))
+        }
+      }
+      // As high as the tag, so the two cards have their lines at one height.
+      .frame(minHeight: 20)
+      Text(commit)
+        .font(Design.Font.rowTitle)
+        .foregroundStyle(Color.vaporText)
+        .help(commit)
+        .padding(.top, Design.Space.small)
+        .accessibilityIdentifier(AccessibilityID.Decisions.commit(device.name, of: question.number))
+      Text(viewModel.facts(of: device, in: question))
+        .font(Design.Font.note)
+        .foregroundStyle(Color.vaporSecondary)
+    }
+    .lineLimit(1)
+    .truncationMode(.middle)
+    .padding(Design.Space.medium)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .tile(Design.Radius.card)
+    .accessibilityElement(children: .contain)
+  }
+
+  private func merge(_ command: String) -> some View {
+    HStack(spacing: Design.Space.medium) {
+      VStack(alignment: .leading, spacing: 2) {
+        Text(viewModel.mergeSteps(of: question))
+          .font(Design.Font.note)
+          .foregroundStyle(Color.vaporSecondary)
+        Text(command)
+          .font(.system(size: 12.5, design: .monospaced))
+          .foregroundStyle(Color.vaporText)
+          .textSelection(.enabled)
+          .accessibilityIdentifier(AccessibilityID.Decisions.merge(question.number))
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      Button(viewModel.localized("stats_copy")) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(command, forType: .string)
+      }
+      .buttonStyle(.vapor)
+      .accessibilityIdentifier(AccessibilityID.Decisions.copyMerge(question.number))
+    }
+    .padding(Design.Space.medium)
+    .tile(Design.Radius.card)
   }
 }
 

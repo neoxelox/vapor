@@ -76,6 +76,7 @@ pub mod remote_sync;
 mod repositories;
 pub mod repository_merge;
 mod repository_order;
+mod repository_question;
 mod repository_removals;
 pub mod repository_state;
 mod repository_work;

@@ -11,16 +11,18 @@ use serde_json::Value;
 use vapor_e2e::wait::{wait_for, wait_until};
 use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::decision::{
-    KIND_FOLDER_NAMES, KIND_FOLDER_TWINS, KIND_TYPE_MISMATCH, OPTION_KEEP_BOTH,
+    KIND_FOLDER_NAMES, KIND_FOLDER_TWINS, KIND_REPOSITORY, KIND_TYPE_MISMATCH, OPTION_KEEP_BOTH,
     OPTION_KEEP_ONE_PREFIX, OPTION_PREFER_CLOUD, OPTION_PREFER_LOCAL, OPTION_RENAME, OPTION_SKIP,
 };
+use vapor_shared::constants::engine::THROTTLE_INPUTS_STATIC;
+use vapor_shared::constants::env::VAPOR_THROTTLE_INPUTS;
 use vapor_shared::constants::install::MACOS_BUNDLE_ID;
 use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 
 use crate::scenario::{
-    CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, NOTICE_ACTION_FAILURE, OVERVIEW_ACTION,
-    OVERVIEW_STATUS, OVERVIEW_STATUS_DETAIL, PROCESS_TIMEOUT, READ_TIMEOUT, SIDEBAR_DECISIONS,
-    SIDEBAR_OVERVIEW, STATUS_TIMEOUT, Scenario, Start,
+    CLI_PATH, CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, NOTICE_ACTION_FAILURE,
+    OVERVIEW_ACTION, OVERVIEW_STATUS, OVERVIEW_STATUS_DETAIL, PROCESS_TIMEOUT, READ_TIMEOUT,
+    SIDEBAR_DECISIONS, SIDEBAR_OVERVIEW, STATUS_TIMEOUT, Scenario, Start,
 };
 use crate::scenarios::window::{
     HOME, WORK, add_two_profiles, profile_state, select_profile, wait_a_profile,
@@ -123,6 +125,13 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "a name that is a folder on this Mac and a file in the cloud asks in Review with a card for each side; both cards and both buttons are whole inside the window; Keep Both brings the file down and keeps the folder under a conflict name",
             guest: GuestKind::Shared(Start::Profile),
             run: type_mismatch_answers,
+        },
+        Scenario {
+            id: "V217",
+            name: "a-repository-of-two-devices",
+            proves: "two devices commit on one branch of a git repository before they sync: Review shows one card with the last commit of each device, its button copies the command that joins their work, and with the trash off an answer asks first, says what is staged no longer, and gives this Mac the state of the other device while a ref leads to the commit that was here",
+            guest: GuestKind::Shared(Start::Profile),
+            run: a_repository_of_two_devices,
         },
         Scenario {
             id: "V199",
@@ -1071,6 +1080,164 @@ fn wait_names_of(ctx: &Ctx, open: usize, folder: &str) -> Result<Value, Failure>
         .into_iter()
         .find(|question| field(question, "path").is_ok_and(|path| path.ends_with(folder)))
         .ok_or_else(|| Failure::new(format!("no question is about the names in {folder}")))
+}
+
+/// A device of its own in the guest: its folder, its runtime directory, and its daemon.
+struct SecondDevice {
+    pid: String,
+}
+
+impl SecondDevice {
+    const NAME: &str = "mac-studio";
+    /// Under the folder that the reset before the next scenario removes.
+    const FILES: &str = "VaporTest/second/files";
+    const STATE: &str = "VaporTest/second/state";
+
+    fn start(ctx: &Ctx) -> Result<Self, Failure> {
+        let vapor = |arguments: &str| {
+            let state = Self::STATE;
+            format!(
+                "VAPOR_DIR=\"$HOME/{state}\" {VAPOR_THROTTLE_INPUTS}={THROTTLE_INPUTS_STATIC} \
+                 '{CLI_PATH}' {arguments}"
+            )
+        };
+        ctx.guest.sh_ok(&format!("mkdir -p ~/{}", Self::STATE))?;
+        for (key, value) in [
+            ("deviceId", Self::NAME.to_string()),
+            ("localRoot", format!("$HOME/{}", Self::FILES)),
+            ("cloudRoot", format!("$HOME/{CLOUD_ROOT}")),
+        ] {
+            ctx.guest
+                .sh_ok(&vapor(&format!("config set {key} \"{value}\"")))?;
+        }
+        // The variables stand before the program, so `env` starts it.
+        let run = format!("nohup env {} >/dev/null 2>&1 </dev/null &", vapor("run"));
+        let pid = ctx.guest.sh_ok(&format!("{run} echo $!"))?;
+        Ok(Self {
+            pid: pid.trim().to_string(),
+        })
+    }
+
+    fn stop(self, ctx: &Ctx) -> Result<(), Failure> {
+        let pid = &self.pid;
+        ctx.guest.sh_ok(&format!("kill {pid}"))?;
+        wait_until(PROCESS_TIMEOUT, "the second device to go off", || {
+            !ctx.guest.succeeds(&format!("kill -0 {pid} 2>/dev/null"))
+        })
+    }
+}
+
+/// Runs git in the project `app` under `root`.
+fn git_in(ctx: &Ctx, root: &str, arguments: &str) -> Result<String, Failure> {
+    let read = ctx.guest.sh_ok(&format!(
+        "git -C ~/{root}/app -c user.name=Sam -c user.email=sam@example.com {arguments}"
+    ))?;
+    Ok(read.trim().to_string())
+}
+
+/// Commits a new file, and gives the id of the commit.
+fn commit_in(ctx: &Ctx, root: &str, file: &str, message: &str) -> Result<String, Failure> {
+    ctx.guest
+        .sh_ok(&format!("echo '{message}' > ~/{root}/app/{file}"))?;
+    git_in(ctx, root, &format!("add {file}"))?;
+    git_in(ctx, root, &format!("commit --quiet -m '{message}'"))?;
+    git_in(ctx, root, "rev-parse main")
+}
+
+fn main_is_at(ctx: &Ctx, root: &str, commit: &str) -> bool {
+    let read = ctx
+        .guest
+        .sh_ok(&format!("cat ~/{root}/app/.git/refs/heads/main"));
+    read.is_ok_and(|read| read.trim() == commit)
+}
+
+fn a_repository_of_two_devices(ctx: &mut Ctx) -> Result<(), Failure> {
+    const HERE: &str = "macbook-air";
+    const THERE: &str = SecondDevice::NAME;
+
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    ctx.vapor_ok(&format!("config set deviceId {HERE}"))?;
+    ctx.vapor_ok("config set trash.enabled false")?;
+    ctx.restart_daemon_on_neutral_inputs()?;
+    wait_profile_state(ctx, DEFAULT, "running")?;
+    ctx.guest
+        .sh_ok(&format!("git init --quiet -b main ~/{LOCAL_ROOT}/app"))?;
+    let first = commit_in(ctx, LOCAL_ROOT, "readme.txt", "Start")?;
+    let second = SecondDevice::start(ctx)?;
+    wait_until(
+        STATUS_TIMEOUT,
+        "the repository on the second device",
+        || {
+            main_is_at(ctx, SecondDevice::FILES, &first)
+                && git_in(ctx, SecondDevice::FILES, "status --short").is_ok()
+        },
+    )?;
+
+    ctx.vapor_ok("pause")?;
+    wait_profile_state(ctx, DEFAULT, "paused")?;
+    let here = commit_in(ctx, LOCAL_ROOT, "login.txt", "Fix the login")?;
+    ctx.guest
+        .sh_ok(&format!("echo draft > ~/{LOCAL_ROOT}/app/notes.txt"))?;
+    git_in(ctx, LOCAL_ROOT, "add notes.txt")?;
+    let there = commit_in(ctx, SecondDevice::FILES, "page.txt", "Add the new page")?;
+    wait_until(STATUS_TIMEOUT, "the new commit in the cloud folder", || {
+        main_is_at(ctx, CLOUD_ROOT, &there)
+    })?;
+    ctx.vapor_ok("resume")?;
+    ctx.vapor_ok("reconcile")?;
+
+    let question = wait_question(ctx, DEFAULT, KIND_REPOSITORY)?;
+    open_decisions(ctx)?;
+    wait_row(ctx, &question)?;
+    let title = ctx
+        .copy
+        .get("question_repository_format")?
+        .replace("%@", "app");
+    ctx.app().wait_says(&title, Some(MAIN_WINDOW))?;
+    for (device, subject) in [(HERE, "Fix the login"), (THERE, "Add the new page")] {
+        ctx.app().wait(
+            &format!("{}.{device}", part("commit", &question)),
+            Some(MAIN_WINDOW),
+            READ_TIMEOUT,
+            &format!("the card of {device} to say \"{subject}\""),
+            |node| node.text() == subject,
+        )?;
+    }
+    ctx.shot("both-devices")?;
+    click(ctx, &part("copy-merge", &question))?;
+    let command = format!("git merge {THERE}/main");
+    wait_until(APPEAR_TIMEOUT, "the command on the clipboard", || {
+        ctx.guest.sh_ok("pbpaste").is_ok_and(|read| read == command)
+    })?;
+
+    expect_loss(&question, THERE, "permanent")?;
+    click_answer(ctx, &question, THERE)?;
+    wait_confirmation(ctx, &question, THERE)?;
+    let staged = ctx.copy.get("loss_staged_mac")?;
+    ctx.app()
+        .wait_for(&format!("value~={staged}"), Some(CONFIRMATION))?;
+    ctx.shot("confirmation")?;
+    let label = shown_label(option(&question, THERE)?)?;
+    close_confirmation(ctx, CONFIRM_ANSWER, &label)?;
+    wait_message(ctx, "decisions_empty_title")?;
+    ctx.shot("answered")?;
+    second.stop(ctx)?;
+
+    wait_until(STATUS_TIMEOUT, "the state of the second device", || {
+        main_is_at(ctx, LOCAL_ROOT, &there)
+    })?;
+    let named = git_in(ctx, LOCAL_ROOT, &format!("for-each-ref --contains {here}"))?;
+    ensure!(
+        named.contains(&format!("refs/remotes/{HERE}/main")),
+        "no ref leads to the commit of this Mac: {named}"
+    );
+    let staged = git_in(ctx, LOCAL_ROOT, "diff --cached --name-only")?;
+    ensure!(staged.is_empty(), "still staged: {staged}");
+    let draft = ctx
+        .guest
+        .sh_ok(&format!("cat ~/{LOCAL_ROOT}/app/notes.txt"))?;
+    ensure!(draft == "draft\n", "the staged file changed: {draft}");
+    git_in(ctx, LOCAL_ROOT, "fsck").map(drop)
 }
 
 fn names_that_cannot_sync(ctx: &mut Ctx) -> Result<(), Failure> {

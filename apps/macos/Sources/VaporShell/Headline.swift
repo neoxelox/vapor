@@ -284,7 +284,7 @@ extension AppShellViewModel {
     guard count <= 1 else {
       return localized("headline_questions_format", Int64(count))
     }
-    guard let name = path.map(Self.name(of:)) else {
+    guard let name = path.map({ Self.name(of: $0, askedAs: kind) }) else {
       return localized(
         kind == VaporConstants.Decision.oneWayMode
           ? "headline_question_one_way" : "headline_question_other")
@@ -299,6 +299,8 @@ extension AppShellViewModel {
       localized("headline_question_names_format", name)
     case VaporConstants.Decision.folderTwins:
       localized("headline_question_twins_format", forKind: providerKind, name)
+    case VaporConstants.Decision.repository:
+      localized("question_repository_format", name)
     case VaporConstants.Decision.cloudOnlyFiles:
       localized("headline_question_cloud_only_format", forKind: providerKind, name)
     case VaporConstants.Decision.oneWayMode: localized("headline_question_one_way")
@@ -337,6 +339,13 @@ extension AppShellViewModel {
   public nonisolated static func name(of path: String) -> String {
     let name = (path as NSString).lastPathComponent
     return name.isEmpty ? path : name
+  }
+
+  /// What a person calls the thing at `path` that a question of this kind is about. A
+  /// question about a git repository has the path of its `.git`.
+  nonisolated static func name(of path: String, askedAs kind: String) -> String {
+    let isInside = kind == VaporConstants.Decision.repository && name(of: path) == ".git"
+    return name(of: isInside ? (path as NSString).deletingLastPathComponent : path)
   }
 
   /// What the app calls a provider. One that this build does not know

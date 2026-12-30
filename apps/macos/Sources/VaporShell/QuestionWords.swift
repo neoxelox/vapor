@@ -12,7 +12,7 @@ public struct QuestionWords: Equatable, Sendable {
 
 extension AppShellViewModel {
   public func words(for question: OpenQuestion) -> QuestionWords {
-    let name = question.path.map(Self.name(of:)) ?? ""
+    let name = question.path.map { Self.name(of: $0, askedAs: question.kind) } ?? ""
     let provider = providerKind(of: question)
     switch question.kind {
     case VaporConstants.Decision.conflict:
@@ -41,6 +41,18 @@ extension AppShellViewModel {
       return words(forNames: question.badNames, in: name, provider: provider)
     case VaporConstants.Decision.folderTwins:
       return words(forTwins: question.twins, in: name, question)
+    case VaporConstants.Decision.repository:
+      return QuestionWords(
+        title: localized("question_repository_format", name),
+        detail: question.devices.first { !$0.isWhole }.map {
+          localized("question_repository_away_format", $0.name)
+        }
+          ?? [
+            question.othersDiffer ? localized("question_repository_others") : nil,
+            localized(
+              question.devices.contains(where: \.isStaged)
+                ? "question_repository_detail" : "question_repository_detail_none"),
+          ].compactMap { $0 }.asParagraph())
     case VaporConstants.Decision.cloudOnlyFiles:
       let objects = question.objectsInTheCloud
       guard let first = objects.first else {
@@ -392,7 +404,8 @@ extension AppShellViewModel {
     }
     let profile = profileSelection.profiles?.first { $0.id == question.profileId }
     let name =
-      question.holdsTheProfile ? profile?.name : question.path.map(Self.name(of:))
+      question.holdsTheProfile
+      ? profile?.name : question.path.map { Self.name(of: $0, askedAs: question.kind) }
     return QuestionWords(
       title: words(for: question).title,
       detail: waitingQuestions.contains(question.id)
@@ -448,7 +461,18 @@ extension AppShellViewModel {
       let gone = question.twins.reduce(0) { $0 + $1.objects.count - 1 }
       return localized("loss_twins_format", forKind: providerKind(of: question), Int64(gone))
     }
-    return [lossText(of: question), localized("cannot_undo")].compactMap { $0 }.asParagraph()
+    let loss = stagedLoss(of: answer) ?? lossText(of: question)
+    return [loss, localized("cannot_undo")].compactMap { $0 }.asParagraph()
+  }
+
+  /// Each commit of a repository stays, and the list of staged files of the device
+  /// that nobody chose does not.
+  private func stagedLoss(of answer: DecisionsPane.Answer) -> String? {
+    let other = answer.question.devices.first { $0.name != answer.option.key }
+    return other.map {
+      $0.isThisOne
+        ? localized("loss_staged_mac") : localized("loss_staged_device_format", $0.name)
+    }
   }
 
   /// Whether an answer runs only after a second look. The card of a mirror has its
@@ -512,9 +536,60 @@ extension AppShellViewModel {
       case configuration.deviceId: return localized("answer_keep_mac_version")
       default: return option.label
       }
+    case VaporConstants.Decision.repository
+    where question.devices.contains { $0.isThisOne && $0.name == option.key }:
+      return localized("answer_use_mac")
     default:
       return option.label
     }
+  }
+
+  // MARK: The devices of a repository
+
+  public func title(of device: OpenQuestion.Device) -> String {
+    device.isThisOne ? localized("this_mac") : device.name
+  }
+
+  /// The message of its last commit.
+  public func commit(of device: OpenQuestion.Device) -> String {
+    device.subject.map(inOneLine)
+      ?? device.commit.map { localized("repository_commit_format", String($0.prefix(7))) }
+      ?? localized("repository_no_commit")
+  }
+
+  /// Its branch, when it committed, and what is staged, or why only the other device or only
+  /// this Mac can be chosen.
+  public func facts(of device: OpenQuestion.Device, in question: OpenQuestion) -> String {
+    let times = question.devices.compactMap(\.committedAt)
+    let branch = device.branch ?? localized("repository_no_branch")
+    let more =
+      if !device.isWhole {
+        [localized("repository_commit_away")]
+      } else if device.isThisOne && question.hasAnOpenOperation {
+        [localized("repository_open")]
+      } else {
+        [
+          facts(changed: device.committedAt, among: times, size: nil),
+          device.isStaged ? localized("repository_staged") : "",
+        ]
+      }
+    return ([branch] + more).filter { !$0.isEmpty }.joined(separator: " · ")
+  }
+
+  /// What a person does to have the work of both, before the command.
+  public func mergeSteps(of question: OpenQuestion) -> String {
+    localized(
+      question.endsWithTheMerge ? "question_repository_merge" : "question_repository_merge_first")
+  }
+
+  /// The one device that committed after the other one.
+  public func newestDevice(of question: OpenQuestion) -> OpenQuestion.Device? {
+    let times = question.devices.compactMap(\.committedAt)
+    guard times.count > 1, times.count == question.devices.count else {
+      return nil
+    }
+    let newest = question.devices.filter { $0.committedAt == times.max() }
+    return newest.count == 1 ? newest[0] : nil
   }
 
   // MARK: The versions of a file

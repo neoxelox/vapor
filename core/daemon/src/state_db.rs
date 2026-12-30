@@ -8175,8 +8175,7 @@ const UNKNOWN_RULES_PREFIXES: [&str; 2] = [
 /// How the reason starts of a row that waits until the user repairs or ends
 /// something else, which the rest of the reason names. It is blocked from its
 /// first moment.
-const BLOCKED_BY_THEIR_REASON: [&str; 3] = [
-    constants::engine::REPOSITORY_OPEN_PREFIX,
+const BLOCKED_BY_THEIR_REASON: [&str; 2] = [
     constants::engine::REPOSITORY_BLOCKED_PREFIX,
     constants::engine::GIT_WAIT_LASTS_PREFIX,
 ];

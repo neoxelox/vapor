@@ -345,6 +345,143 @@ func aNameWithTheEndOfALineStaysInItsLine() throws {
   #expect(try viewModel().inOneLine("a\u{0}b\nc é.txt") == "a\\0b\\nc é.txt")
 }
 
+private func device(
+  _ name: String, isThis: Bool = false, on branch: String? = "main",
+  subject: String = "Fix the login", at time: Int? = 1, staged: Bool = true,
+  commit: String? = "0123456789abcdef", isWhole: Bool = true
+) -> JSONValue {
+  .object([
+    "name": .string(name), "thisDevice": .bool(isThis),
+    "branch": branch.map(JSONValue.string) ?? .null,
+    "commit": commit.map(JSONValue.string) ?? .null,
+    "subject": .string(subject), "committedAt": time.map { .integer($0) } ?? .null,
+    "staged": .bool(staged), "isWhole": .bool(isWhole),
+  ])
+}
+
+private func repository(
+  _ devices: [JSONValue], path: String = "/Users/sam/Code/app/.git",
+  loss: AnswerLoss = .trash, more: [String: JSONValue] = [:]
+) -> OpenQuestion {
+  let evidence: [String: JSONValue] = [
+    "devices": .array(devices), "merge": .string("git merge mac-studio/main"),
+    "mergeEnds": .bool(true),
+  ]
+  return OpenQuestion(
+    profileId: "home", number: 7, kind: kinds.repository, scope: "path", path: path,
+    text: "From the daemon.", options: [option("macbook-air", loss), option("mac-studio", loss)],
+    evidence: .object(evidence.merging(more) { $1 }))
+}
+
+@MainActor
+@Test
+func aRepositoryOfTwoDevicesHasItsNameAndOneButtonForEachDevice() throws {
+  let viewModel = try viewModel()
+  let here = device("macbook-air", isThis: true)
+  let asked = repository([here, device("mac-studio", at: 2)])
+
+  #expect(
+    viewModel.words(for: asked)
+      == QuestionWords(
+        title: "“app” was changed on two devices",
+        detail: "No commit is lost, only what is staged on the other one"))
+  #expect(
+    viewModel.answers(to: asked).map { viewModel.shortTitle(of: $0, in: asked) }
+      == ["Use This Mac", "Label of mac-studio"])
+  // Vapor cannot know which one a person wants.
+  #expect(viewModel.mainAnswer(to: asked) == nil && viewModel.proposal(of: asked) == nil)
+  #expect(
+    viewModel.questionSentence(
+      kind: asked.kind, path: asked.path, count: 1, providerKind: "filesystem")
+      == "“app” was changed on two devices")
+  // A submodule has its data in the repository around it.
+  let submodule = repository([here], path: "/Users/sam/Code/app/.git/modules/lib")
+  #expect(viewModel.words(for: submodule).title == "“lib” was changed on two devices")
+}
+
+@MainActor
+@Test
+func aDeviceOfARepositorySaysWhatItHasAndTheLaterOneIsNewer() throws {
+  let viewModel = try viewModel()
+  let asked = repository([
+    device("macbook-air", isThis: true, at: 60_000),
+    device("mac-studio", on: nil, subject: "", at: 120_000),
+  ])
+  let (here, there) = (asked.devices[0], asked.devices[1])
+
+  #expect(viewModel.title(of: here) == "This Mac" && viewModel.title(of: there) == "mac-studio")
+  #expect(viewModel.commit(of: here) == "Fix the login")
+  #expect(viewModel.commit(of: there) == "Commit 0123456")
+  #expect(viewModel.facts(of: here, in: asked).hasPrefix("main · "))
+  #expect(viewModel.facts(of: there, in: asked).hasPrefix("No branch · "))
+  #expect(viewModel.newestDevice(of: asked) == there)
+  for times: [Int?] in [[1, 1], [1, nil]] {
+    let unknown = repository([device("a", at: times[0]), device("b", at: times[1])])
+    #expect(viewModel.newestDevice(of: unknown) == nil)
+  }
+}
+
+/// The daemon offers no answer or one, and the card says why.
+@MainActor
+@Test
+func aRepositoryWithoutBothAnswersSaysWhy() throws {
+  let viewModel = try viewModel()
+  let here = device("macbook-air", isThis: true)
+  var away = repository([here, device("mac-studio", isWhole: false)])
+  away.options = []
+
+  #expect(viewModel.answers(to: away).isEmpty)
+  #expect(
+    viewModel.words(for: away).detail == "You can choose when mac-studio has sent all its commits")
+  #expect(viewModel.commit(of: away.devices[1]) == "Fix the login")
+  #expect(viewModel.facts(of: away.devices[1], in: away) == "main · A commit is not here yet")
+  let merging = repository([here, device("mac-studio")], more: ["open": .string("a merge")])
+  #expect(
+    viewModel.facts(of: merging.devices[0], in: merging) == "main · A merge or rebase is open")
+  #expect(viewModel.facts(of: merging.devices[1], in: merging).hasSuffix(" · staged"))
+}
+
+@MainActor
+@Test
+func theCardOfARepositorySaysOnlyWhatIsTrueForIt() throws {
+  let viewModel = try viewModel()
+  let clean = [
+    device("macbook-air", isThis: true, staged: false), device("mac-studio", staged: false),
+  ]
+  let plain = repository(clean)
+  #expect(viewModel.words(for: plain).detail == "No commit is lost")
+  #expect(!viewModel.facts(of: plain.devices[0], in: plain).contains("staged"))
+  #expect(
+    viewModel.mergeSteps(of: plain) == "To keep the work of both, commit all files, then run this")
+
+  let more = repository(clean, more: ["othersDiffer": .bool(true), "mergeEnds": .bool(false)])
+  #expect(
+    viewModel.words(for: more).detail
+      == "Other branches, tags, or stashes differ too. No commit is lost.")
+  #expect(
+    viewModel.mergeSteps(of: more)
+      == "To keep the work of both, commit all files, run this, then use this Mac")
+
+  let empty = repository([device("macbook-air", isThis: true, subject: "", commit: nil)])
+  #expect(viewModel.commit(of: empty.devices[0]) == "No commit")
+}
+
+@MainActor
+@Test
+func anAnswerForARepositoryNamesTheDeviceWhoseStagedFilesGo() throws {
+  let viewModel = try viewModel()
+  let devices = [device("macbook-air", isThis: true), device("mac-studio")]
+  let asked = repository(devices)
+  #expect(!asked.options.contains { viewModel.asksAgain(for: $0, in: asked) })
+  let forGood = repository(devices, loss: .permanent)
+  #expect(forGood.options.allSatisfy { viewModel.asksAgain(for: $0, in: forGood) })
+  #expect(
+    forGood.options.map { viewModel.confirmation(of: .init(question: forGood, option: $0)) } == [
+      "What is staged on mac-studio is no longer staged. You can’t undo this.",
+      "What is staged on this Mac is no longer staged. You can’t undo this.",
+    ])
+}
+
 private func twins(
   _ name: String, folders: [Bool] = [false, false], why: String? = nil, at times: [Int] = [2, 1]
 ) -> JSONValue {

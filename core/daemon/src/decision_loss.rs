@@ -12,10 +12,10 @@ use vapor_shared::config::VaporConfigLoadResult;
 use vapor_shared::constants::config::KEY_TRASH;
 use vapor_shared::constants::decision::{
     KIND_CLOUD_ONLY_FILES, KIND_CONFLICT, KIND_FOLDER_NAMES, KIND_FOLDER_TWINS, KIND_ONE_WAY_MODE,
-    KIND_ROOT_MISSING, KIND_ROOT_REPLACED, KIND_TYPE_MISMATCH, KIND_UNSYNCABLE_NAME, LOSS_NONE,
-    LOSS_PERMANENT, LOSS_TRASH, OPTION_ENABLE, OPTION_KEEP, OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD,
-    OPTION_PREFER_LOCAL, OPTION_REATTACH, OPTION_RECREATE, OPTION_REMOVE, OPTION_RENAME,
-    OPTION_SKIP,
+    KIND_REPOSITORY, KIND_ROOT_MISSING, KIND_ROOT_REPLACED, KIND_TYPE_MISMATCH,
+    KIND_UNSYNCABLE_NAME, LOSS_NONE, LOSS_PERMANENT, LOSS_TRASH, OPTION_ENABLE, OPTION_KEEP,
+    OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD, OPTION_PREFER_LOCAL, OPTION_REATTACH, OPTION_RECREATE,
+    OPTION_REMOVE, OPTION_RENAME, OPTION_SKIP,
 };
 
 /// What an option loses, the least first. Where one part of an answer
@@ -121,6 +121,10 @@ pub fn of_option(kind: &str, option: &str, evidence: &Value, trashes: Trashes) -
         // files go. The cloud may not hold a version yet, so only the
         // trash of this device counts.
         (KIND_CONFLICT, _) => Loss::of_a_removal(trashes.device),
+        // Each commit keeps a name. What is staged on the other device goes to the trash of
+        // this one with its index.
+        (KIND_REPOSITORY, kept) if nothing_is_staged_besides(evidence, kept) => Loss::None,
+        (KIND_REPOSITORY, _) => Loss::of_a_removal(trashes.device),
         // A mirror overwrites, and an overwrite has no undo.
         (KIND_ONE_WAY_MODE, OPTION_ENABLE) => Loss::Permanent,
         _ => Loss::Permanent,
@@ -132,6 +136,17 @@ fn holds_only(evidence: &Value, kept: &str) -> bool {
     evidence["versions"]
         .as_array()
         .is_some_and(|versions| matches!(versions.as_slice(), [only] if only["file"] == kept))
+}
+
+/// Whether each device but `kept` has everything in commits. A device that says nothing about
+/// it can have staged work.
+fn nothing_is_staged_besides(evidence: &Value, kept: &str) -> bool {
+    let devices = evidence["devices"].as_array().into_iter().flatten();
+    let mut others = devices
+        .filter(|device| device["name"] != kept)
+        .map(|device| device["staged"] == false)
+        .peekable();
+    others.peek().is_some() && others.all(|is_clean| is_clean)
 }
 
 #[cfg(test)]
@@ -193,6 +208,12 @@ mod tests {
             drive,
         };
         let nothing = [Loss::None; 2];
+        let two_devices = |is_there_staged: bool| {
+            serde_json::json!({ "devices": [
+                { "name": "macbook-air", "staged": is_there_staged },
+                { "name": "mac-studio", "staged": true },
+            ]})
+        };
         let by_the_setting = [Loss::Trash, Loss::Permanent];
         let for_good = [Loss::Permanent; 2];
         let none = Value::Null;
@@ -308,6 +329,28 @@ mod tests {
                 none.clone(),
                 by_the_setting,
                 [Loss::Trash; 2],
+            ),
+            row(
+                KIND_REPOSITORY,
+                "mac-studio",
+                none.clone(),
+                by_the_setting,
+                by_the_setting,
+            ),
+            row(
+                KIND_REPOSITORY,
+                "mac-studio",
+                two_devices(true),
+                by_the_setting,
+                by_the_setting,
+            ),
+            // Only the device that goes on has something staged.
+            row(
+                KIND_REPOSITORY,
+                "mac-studio",
+                two_devices(false),
+                nothing,
+                nothing,
             ),
             row(KIND_ONE_WAY_MODE, OPTION_ENABLE, none, for_good, for_good),
             // The copies that go can be on this device only.
@@ -436,6 +479,12 @@ mod tests {
                 ));
             }
         }
+        let devices = crate::repository_work::Names {
+            here: "this-mac".to_string(),
+            there: "other-mac".to_string(),
+        };
+        let options = crate::repository_question::options(&devices, None);
+        offered.push((KIND_REPOSITORY, options));
         let at = |name: &str| Path::new("/home/sam/Photos").join(name);
         for clash in [None, Some(at("report.md"))] {
             let conflict = crate::conflict::Conflict {
@@ -493,7 +542,7 @@ mod tests {
     /// prints the same words.
     #[test]
     fn every_answer_has_the_capitals_of_a_title() {
-        let names = ["report.md", "other-mac"];
+        let names = ["report.md", "other-mac", "this-mac"];
         let wrong: BTreeSet<_> = offered()
             .into_iter()
             .flat_map(|(kind, options)| options.into_iter().map(move |option| (kind, option)))
@@ -538,7 +587,8 @@ mod tests {
         let with_a_row: BTreeSet<_> = rows().iter().map(|row| (row.kind, row.option)).collect();
         for (kind, options) in offered() {
             assert!(!options.is_empty(), "{kind}");
-            if kind == KIND_CONFLICT {
+            // Their keys are names of files and of devices.
+            if kind == KIND_CONFLICT || kind == KIND_REPOSITORY {
                 continue;
             }
             for option in options {

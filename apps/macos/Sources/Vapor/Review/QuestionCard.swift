@@ -167,6 +167,7 @@ private struct AnswerConfirmation: ViewModifier {
               name: answer.question.path.map(AppShellViewModel.name(of:)) ?? "",
               isFolder: [
                 VaporConstants.Decision.cloudOnlyFiles, VaporConstants.Decision.folderTwins,
+                VaporConstants.Decision.repository,
               ].contains(answer.question.kind), size: 64)
           }
         }

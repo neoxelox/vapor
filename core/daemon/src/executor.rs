@@ -6749,20 +6749,26 @@ impl StagedExecutor {
         now: SystemTime,
         report: &mut StagedExecutorReport,
     ) -> Result<bool, StateDbError> {
+        use crate::repositories::Hold;
         if env.sync_mode != vapor_shared::SyncMode::TwoWay {
             return Ok(false);
         }
-        let Some((until, reason)) = self.repositories.hold(&intent.path, now) else {
-            return Ok(false);
-        };
-        let reason = reason.to_string();
-        // A row that came to the queue since. One that waited goes back again and again.
-        let waited = intent.last_error.as_deref();
-        if !waited.is_some_and(crate::repositories::is_a_wait_for_a_state) {
-            self.repositories.changed(&intent.path, now);
+        match self.repositories.hold(&intent.path, now) {
+            None => return Ok(false),
+            Some(Hold::Until(until)) => {
+                let reason = constants::engine::REPOSITORY_ORDER_WAIT_REASON;
+                // A row that came to the queue since. One that waited goes back again and again.
+                if intent.last_error.as_deref() != Some(reason) {
+                    self.repositories.changed(&intent.path, now);
+                }
+                state_db.requeue_leased(intent.id, until, Some(reason))?;
+                report.retried += 1;
+            }
+            Some(Hold::UntilTheAnswer) => {
+                self.repositories.changed(&intent.path, now);
+                self.complete(state_db, intent, report)?;
+            }
         }
-        state_db.requeue_leased(intent.id, until, Some(&reason))?;
-        report.retried += 1;
         Ok(true)
     }
 
@@ -10817,7 +10823,13 @@ fn continue_plan_delete(
                 );
                 PlanOutcome::Noop("another cloud file has the name of the removed one; kept")
             } else if index.is_some() {
-                crate::logging::warning(
+                // git removes files by itself, such as the one of a ref that it packed. Nobody has
+                // to look at that.
+                let log = match crate::repository_order::is_of_a_repository(&plan.local_path) {
+                    true => crate::logging::info,
+                    false => crate::logging::warning,
+                };
+                log(
                     "Remote changed since last sync; preserving it over a local deletion",
                     &[("path", plan.local_path.display().to_string())],
                 );
@@ -14829,8 +14841,7 @@ impl StagedExecutor {
         }
         let is_two_way = env.sync_mode == vapor_shared::SyncMode::TwoWay;
         if is_two_way && crate::repositories::is_of_a_state(&intent.path) {
-            // The state of a repository is one thing, and both whole states say more than
-            // this one file.
+            // The state of a repository is one thing, and gets no conflict copy.
             match self.repositories.begin(state_db, &intent.path, now) {
                 Ok(true) => return PlanOutcome::WaitsWithItsRepository,
                 Ok(false) => {}
@@ -14843,11 +14854,11 @@ impl StagedExecutor {
             }
         }
         if is_two_way
-            && crate::repositories::is_of_a_fetch(&intent.path)
+            && crate::repositories::is_made_again(&intent.path)
             && entry_here(env.local_root, &intent.path).is_ok_and(|found| found.is_file())
         {
-            // The next `git fetch` writes it again, so no version of it needs a copy. One that
-            // keeps a commit gets another name.
+            // git writes it again, so no version of it needs a copy. One that keeps a commit gets
+            // another name.
             self.repositories.gives_another_name(&intent.path, now);
             let download = [(intent.path.clone(), PendingIntentKind::Download, now)];
             let source = crate::safeguards::IntentSource::Fresh;
@@ -18263,7 +18274,7 @@ fn apply_downloaded_payload_keep_both(
         index: index.as_ref(),
         incoming_hash,
         displaced_hash,
-        is_of_a_fetch: crate::repositories::is_of_a_fetch(&plan.local_path),
+        is_made_again: crate::repositories::is_made_again(&plan.local_path),
     };
     let mut displaced = Displaced::Nothing;
     let mut kept_both = false;
@@ -18401,8 +18412,8 @@ struct JudgeOfTheSetAside<'a> {
     incoming_hash: &'a str,
     /// The hash of the local file that the download worker read.
     displaced_hash: Option<&'a LocalFileHash>,
-    /// The next `git fetch` writes the file again.
-    is_of_a_fetch: bool,
+    /// git writes the file again by itself.
+    is_made_again: bool,
 }
 
 impl JudgeOfTheSetAside<'_> {
@@ -18429,7 +18440,7 @@ impl JudgeOfTheSetAside<'_> {
         if hash == Some(self.incoming_hash) {
             return Some(Displaced::SameBytes);
         }
-        if self.is_of_a_fetch {
+        if self.is_made_again {
             return Some(Displaced::OtherBytes);
         }
         let index = self.index?;

@@ -409,7 +409,10 @@ public enum VaporConstants {
     public static let folderNames = "folder-names"
     /// Names in one cloud folder that more than one object has.
     public static let folderTwins = "folder-twins"
-    /// Its answer that keeps the newest file of each name. `keep-1` keeps the
+    /// A git repository in which two devices worked before they synced. The key
+    /// of an answer is the name of a device.
+    public static let repository = "repository"
+    /// The answer of `folder-twins` that keeps the newest file of each name. `keep-1` keeps the
     /// first object of the one name that it lists, and so on.
     public static let keepNewest = "keep-newest"
     public static let keepOnePrefix = "keep-"

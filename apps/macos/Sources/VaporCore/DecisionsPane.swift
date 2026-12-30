@@ -174,6 +174,62 @@ extension OpenQuestion {
     return twins[0].objects[number - 1]
   }
 
+  /// Where a device stands in a git repository in which two of them worked.
+  public struct Device: Equatable, Identifiable, Sendable {
+    public var name: String
+    public var isThisOne: Bool
+    /// `nil` for a commit that is checked out with no branch.
+    public var branch: String?
+    public var commit: String?
+    /// The first line of the message of the commit.
+    public var subject: String?
+    public var committedAt: Date?
+    /// Something is staged there, and no commit has it.
+    public var isStaged = true
+    /// All its commits are on this device. Until then nobody can choose.
+    public var isWhole = true
+
+    public var id: String { name }
+  }
+
+  public var devices: [Device] {
+    guard kind == VaporConstants.Decision.repository, case .array(let all)? = evidence["devices"]
+    else {
+      return []
+    }
+    return all.compactMap { device in
+      device["name"]?.string.map { name in
+        Device(
+          name: name, isThisOne: device["thisDevice"] == .bool(true),
+          branch: device["branch"]?.string, commit: device["commit"]?.string,
+          subject: device["subject"]?.string.flatMap { $0.isEmpty ? nil : $0 },
+          committedAt: device["committedAt"]?.number.map { Date(timeIntervalSince1970: $0 / 1000) },
+          isStaged: device["staged"] != .bool(false), isWhole: device["isWhole"] != .bool(false))
+      }
+    }
+  }
+
+  /// The command that joins the work of both devices.
+  public var mergeCommand: String? {
+    evidence["merge"]?.string
+  }
+
+  /// The question ends with that command. Else the user chooses this device after it.
+  public var endsWithTheMerge: Bool {
+    evidence["mergeEnds"] == .bool(true)
+  }
+
+  /// More of the repository differs than what is checked out.
+  public var othersDiffer: Bool {
+    evidence["othersDiffer"] == .bool(true)
+  }
+
+  /// git waits for the user on this Mac, as in a merge with a conflict. Until that ends only
+  /// this Mac can be chosen.
+  public var hasAnOpenOperation: Bool {
+    evidence["open"]?.string != nil
+  }
+
   /// The files and folders that only the cloud has.
   public var objectsInTheCloud: [(name: String, isFolder: Bool)] {
     guard case .array(let objects)? = evidence["objects"] else {

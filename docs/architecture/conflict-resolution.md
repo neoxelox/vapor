@@ -27,6 +27,10 @@ cloud, its copy is `report~conflict-older-<ms>.md`. The time in that name is the
 one at which it was written. When the daemon ended right after it made that copy,
 the next landing takes it and makes no second one.
 
+The state of a git repository gets no copy: git fails over a conflict copy in
+`refs/`. When two devices worked in one repository, one question stands for all
+of it (`data-flow.md` §When a repository has two states).
+
 One more case has no device that lost the race. Two uploads of one file can
 land in the same moment, each having checked the cloud before the other
 wrote. The later one then replaced a version that its device never saw.

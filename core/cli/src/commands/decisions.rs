@@ -565,7 +565,7 @@ pub fn render_list(report: &DecisionListReport) -> String {
             decision.id, decision.profile_id, decision.kind, state, decision.question
         ));
         if decision.choice.is_none() {
-            for option in option_lines(&decision.options, true) {
+            for option in option_lines(decision, true) {
                 lines.push(format!("    {option}"));
             }
             if decision.options.is_empty() {
@@ -586,6 +586,9 @@ pub fn render_list(report: &DecisionListReport) -> String {
 /// for. Vapor waits for it. The question goes by itself when the folder
 /// is back, or when the profile gets another folder or another mode.
 fn no_answer_lines(decision: &DecisionJson) -> Vec<String> {
+    if decision.kind == constants::decision::KIND_REPOSITORY {
+        return vec!["No answer to choose yet: Vapor waits for the commit.".to_string()];
+    }
     if decision.kind != constants::decision::KIND_ROOT_MISSING {
         return vec![
             "No answer to choose: the question closes by itself when what it is about changes."
@@ -612,7 +615,8 @@ fn no_answer_lines(decision: &DecisionJson) -> Vec<String> {
 /// line up (a conflict's keys are file names). Under it, while the
 /// question is `open`, what the option loses: the value is the one of
 /// this moment, and it says nothing about an answer given before.
-fn option_lines(options: &[DecisionOptionJson], open: bool) -> Vec<String> {
+fn option_lines(decision: &DecisionJson, open: bool) -> Vec<String> {
+    let options = &decision.options;
     let width = options
         .iter()
         .map(|option| option.key.len())
@@ -621,11 +625,45 @@ fn option_lines(options: &[DecisionOptionJson], open: bool) -> Vec<String> {
     let mut lines = Vec::new();
     for option in options {
         lines.push(format!("--choose {:<width$}  {}", option.key, option.label));
+        lines.extend(stand_line(decision, &option.key).map(|line| format!("    {line}")));
         if open {
             lines.push(format!("    {}", loss_in_words(option.loss)));
         }
     }
     lines
+}
+
+/// Where the device `key` stands in the git repository of the question: its
+/// branch, and its last commit.
+fn stand_line(decision: &DecisionJson, key: &str) -> Option<String> {
+    if decision.kind != constants::decision::KIND_REPOSITORY {
+        return None;
+    }
+    let devices = decision.evidence["devices"].as_array()?;
+    let device = devices.iter().find(|device| device["name"] == key)?;
+    let mut parts = vec![match device["branch"].as_str() {
+        Some(branch) => branch.to_string(),
+        None => "on no branch".to_string(),
+    }];
+    let subject = device["subject"]
+        .as_str()
+        .filter(|subject| !subject.is_empty());
+    let commit = device["commit"].as_str().and_then(|commit| commit.get(..7));
+    parts.push(match (subject, commit) {
+        (Some(subject), _) => format!("\"{subject}\""),
+        (None, Some(commit)) => format!("commit {commit}"),
+        (None, None) => "no commit".to_string(),
+    });
+    parts.extend(device["committedAt"].as_u64().map(super::when::clock));
+    if device["staged"] == true {
+        parts.push("with staged changes".to_string());
+    }
+    let this = if device["thisDevice"] == true {
+        " (this device)"
+    } else {
+        ""
+    };
+    Some(format!("{}{this}", parts.join(", ")))
 }
 
 fn loss_in_words(loss: &str) -> &'static str {
@@ -652,7 +690,7 @@ pub fn render_show(decision: &DecisionJson) -> String {
         lines.extend(no_answer_lines(decision));
     } else {
         lines.push("Options:".to_string());
-        for option in option_lines(&decision.options, decision.choice.is_none()) {
+        for option in option_lines(decision, decision.choice.is_none()) {
             lines.push(format!("  {option}"));
         }
     }
