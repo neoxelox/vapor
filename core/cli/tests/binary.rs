@@ -26,7 +26,11 @@ fn vapor(home: &Path, args: &[&str]) -> Output {
 /// The command that [`vapor`] runs, for a test that sets more of its
 /// environment.
 fn command(home: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_vapor"));
+    command_of(env!("CARGO_BIN_EXE_vapor"), home, args)
+}
+
+fn command_of(program: &str, home: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(program);
     command
         .args(args)
         .env("VAPOR_DIR", home)
@@ -141,6 +145,132 @@ fn a_service_command_that_fails_prints_one_line_on_stderr_and_no_json() {
     let message = stderr(&output);
     assert!(message.starts_with("vapor: "), "{message:?}");
     assert_eq!(message.trim_end().lines().count(), 1, "{message:?}");
+}
+
+/// A list of processes shows `vapors`, so a person can start it by hand.
+/// Only the arguments that the CLI gives it do anything.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn the_supervisor_started_by_hand_says_what_it_is_and_touches_nothing() {
+    let home = TempDir::new().expect("home");
+    let start = |arguments: &[&str]| {
+        command_of(env!("CARGO_BIN_EXE_vapors"), home.path(), arguments)
+            .output()
+            .expect("vapors runs")
+    };
+    for arguments in [
+        &[][..],
+        &["--help"],
+        &["service", "uninstall"],
+        &["service", "check"],
+        &["service", "check", "--loop", "--now"],
+    ] {
+        let output = start(arguments);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}");
+        assert_eq!(
+            stderr(&output).trim_end(),
+            "vapors: this is a part of Vapor that starts by itself; use `vapor service status` \
+             to see it"
+        );
+        assert!(output.stdout.is_empty(), "{arguments:?}");
+    }
+    let version = stdout(&start(&["--version"]));
+    let of_the_cli = stdout(&vapor(home.path(), &["--version"]));
+    assert_eq!(
+        version.trim_end(),
+        of_the_cli.trim_end().replacen("vapor ", "vapors ", 1)
+    );
+    assert_eq!(
+        std::fs::read_dir(home.path()).expect("home").count(),
+        0,
+        "it made a file"
+    );
+}
+
+/// The job of launchd names the CLI, which becomes the `vapors` next to it.
+/// One that does not start, or that is of another build because an install
+/// stopped in the middle, leaves the work to the CLI.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn the_cli_becomes_only_a_supervisor_that_starts_and_is_of_its_build() {
+    // Another process writes each program. One that this process has open for
+    // writing can reach the child of another test, and does not start then.
+    let sh = |script: &str, arguments: [&str; 2]| {
+        let mut shell = Command::new("sh");
+        let made = shell.args(["-c", script, "sh"]).args(arguments).status();
+        assert!(made.expect("sh").success(), "{script}");
+    };
+    let home = TempDir::new().expect("home");
+    let programs = TempDir::new().expect("programs");
+    let cli = programs.path().join("vapor");
+    let place = |path: &Path| path.to_str().expect("UTF-8").to_string();
+    sh(
+        r#"cp "$1" "$2""#,
+        [env!("CARGO_BIN_EXE_vapor"), &place(&cli)],
+    );
+    std::fs::write(programs.path().join("vapord"), "").expect("a daemon to find");
+    let version = stdout(&vapor(home.path(), &["--version"]));
+    let of_this_build = version.trim_end().replacen("vapor ", "vapors ", 1);
+    let supervise = |supervisor: Option<String>| {
+        let program = programs.path().join("vapors");
+        let _ = std::fs::remove_file(&program);
+        if let Some(text) = supervisor {
+            sh(
+                r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#,
+                [&text, &place(&program)],
+            );
+        }
+        let cli = &place(&cli);
+        let arguments = ["service", "check", "--loop", "--interval", "7"];
+        command_of(cli, home.path(), &arguments)
+            .output()
+            .expect("vapor runs")
+    };
+    let program = |version: &str, end: &str| {
+        Some(format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version}'; {end}; fi\necho \"became it: $*\"\n"
+        ))
+    };
+
+    let became = supervise(program(&of_this_build, "exit 0"));
+    assert_eq!(
+        stdout(&became).trim_end(),
+        "became it: service check --loop --interval 7"
+    );
+    // The CLI does the work itself: with a home of its own it finds that it
+    // reaches no service manager.
+    for (what, supervisor, says) in [
+        ("missing", None, None),
+        (
+            "of another build",
+            program("vapors 0.0.0 (old)", "exit 0"),
+            Some("another build"),
+        ),
+        (
+            "killed at its start",
+            program(&of_this_build, "kill -9 $$"),
+            Some("it ended with"),
+        ),
+        (
+            "no program",
+            Some("no program".to_string()),
+            Some("vapors is not used"),
+        ),
+    ] {
+        let itself = supervise(supervisor);
+        assert_eq!(itself.status.code(), Some(0), "{what}: {}", stderr(&itself));
+        assert!(!stdout(&itself).contains("became"), "{what}");
+        assert!(
+            stderr(&itself).contains("service manager was not reached"),
+            "{what}: {}",
+            stderr(&itself)
+        );
+        assert!(
+            says.is_none_or(|says| stderr(&itself).contains(says)),
+            "{what}: {}",
+            stderr(&itself)
+        );
+    }
 }
 
 /// The exit codes of `core/cli/README.md`, command by command, on a

@@ -124,7 +124,8 @@ profile without it.
   automatically, for the current user. Configures the OS restart
   policy to match `core/lifecycle::CrashLoopGuard`. It registers two
   jobs: the daemon, which the service manager never restarts, and the
-  supervisor (`service check --loop`), which the service manager keeps
+  supervisor (`service check --loop`, which becomes the program `vapors`
+  next to the CLI), which the service manager keeps
   alive and which is the one thing that restarts a crashed daemon. On a
   Linux host with no desktop it turns lingering on, so the daemon keeps
   running after the last logout; `--linger`, which exists only in the

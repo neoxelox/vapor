@@ -442,6 +442,11 @@ pub fn lifecycle_state_path() -> PathBuf {
     state_directory().join(constants::runtime::LIFECYCLE_STATE_FILE_NAME)
 }
 
+/// The lock of a change of the jobs of this install.
+pub fn jobs_lock_path() -> PathBuf {
+    state_directory().join(constants::runtime::JOBS_LOCK_FILE_NAME)
+}
+
 /// Cross-platform home directory resolution.
 ///
 /// Unix honors `HOME`. Windows honors `USERPROFILE` (preferred) and falls

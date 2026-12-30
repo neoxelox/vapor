@@ -75,7 +75,7 @@ if [[ -f "$ROOT_DIR/Cargo.toml" ]]; then
   fi
 
   # Only what ships: lint and the tests compile every other crate.
-  echo "[rust-build] building the vapor and vapord that ship"
+  echo "[rust-build] building the vapor, vapors, and vapord that ship"
   # shellcheck source=scripts/rust/shipping.sh
   source "$ROOT_DIR/scripts/rust/shipping.sh"
   vapor_build_shipping_binaries "$ROOT_DIR"
@@ -91,7 +91,7 @@ if [[ -f "$ROOT_DIR/Cargo.toml" ]]; then
     *) size_is_judged=1 ;;
   esac
   target_dir="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/release"
-  for binary in vapor vapord; do
+  for binary in vapor vapors vapord; do
     file="$target_dir/$binary"
     [[ -f "$file" ]] || file="$file.exe"
     if [[ ! -f "$file" ]]; then

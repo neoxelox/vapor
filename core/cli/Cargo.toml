@@ -32,3 +32,9 @@ path = "src/main.rs"
 # whoever runs it. `tests/binary.rs` runs the binary with a home of its
 # own.
 test = false
+
+# The supervisor, under a name of its own. The logic is in the library.
+[[bin]]
+name = "vapors"
+path = "src/supervisor.rs"
+test = false

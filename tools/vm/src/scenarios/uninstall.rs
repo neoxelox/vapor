@@ -204,7 +204,9 @@ fn install_of(ctx: &Ctx) -> [(&'static str, bool); 9] {
         ),
         (
             "a process",
-            ctx.process_runs("Vapor") || ctx.process_runs("vapord"),
+            ["Vapor", "vapord", "vapors"]
+                .iter()
+                .any(|name| ctx.process_runs(name)),
         ),
         ("the login item of the app", ctx.login_item_registered()),
     ]
@@ -227,7 +229,7 @@ fn everything_is_there(ctx: &Ctx, when: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-fn nothing_is_left(ctx: &Ctx, when: &str) -> Result<(), Failure> {
+pub(super) fn nothing_is_left(ctx: &Ctx, when: &str) -> Result<(), Failure> {
     let left: Vec<&str> = install_of(ctx)
         .into_iter()
         .filter(|(_, there)| *there)

@@ -5,9 +5,16 @@
 //! from the daemon crate's `build.rs` so every binary in the workspace
 //! agrees on the published version.
 
+use vapor_shared::constants;
+
 pub fn version_string() -> String {
+    of(constants::runtime::CLI_BINARY_NAME)
+}
+
+/// The version line of a program of this build.
+pub fn of(program: &str) -> String {
     format!(
-        "vapor {} ({})",
+        "{program} {} ({})",
         vapor_daemon::build_info::VERSION,
         vapor_daemon::build_info::GIT_COMMIT_SHORT
     )

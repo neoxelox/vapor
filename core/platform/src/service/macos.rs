@@ -15,6 +15,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use vapor_shared::constants;
+
 use super::{ServiceDescriptor, ServiceInstallError, ServiceInstaller, ServiceStatus};
 
 /// macOS-native `ServiceInstaller` driving `launchctl` against a
@@ -189,12 +191,32 @@ impl NativeServiceInstaller {
             .is_ok_and(|output| output.status.success())
     }
 
-    fn bootstrap(&self) -> Result<(), ServiceInstallError> {
-        self.run_launchctl(&[
+    /// Loads the job from its file. The caller saw that launchd does not have
+    /// the job. The supervisor and a command can load it at one moment, and
+    /// launchd refuses the second one. The job that is there then is of this
+    /// file too, because the file was there before either of them.
+    fn load(&self) -> Result<(), ServiceInstallError> {
+        let loaded = self.run_launchctl(&[
             "bootstrap",
             &self.domain_target(),
             &self.plist_path.display().to_string(),
-        ])
+        ]);
+        if loaded.is_err() && self.is_loaded() {
+            return Ok(());
+        }
+        loaded
+    }
+
+    /// Whether launchd let the job go within `wait`.
+    fn is_gone_within(&self, wait: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + wait;
+        while self.is_loaded() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(STOP_POLL);
+        }
+        true
     }
 
     /// Runs launchctl with captured stdio. Capturing matters twice
@@ -257,9 +279,8 @@ impl ServiceInstaller for NativeServiceInstaller {
         // The same definition, already loaded: nothing to install. The
         // boot-out and boot-in below would stop a healthy daemon and
         // let `RunAtLoad` start it again, at every app start.
-        let unchanged =
-            fs::read_to_string(&self.plist_path).is_ok_and(|current| current == definition);
-        if unchanged && self.is_loaded() {
+        let before = fs::read_to_string(&self.plist_path).ok();
+        if before.as_ref() == Some(&definition) && self.is_loaded() {
             return Ok(());
         }
         self.write_plist(&definition)?;
@@ -269,8 +290,22 @@ impl ServiceInstaller for NativeServiceInstaller {
             &self.domain_target(),
             &self.plist_path.display().to_string(),
         ]);
+        // A job that still ends keeps its old definition. The file is as
+        // before then, so the next install finds a change to make.
+        if !self.is_gone_within(UNLOAD_WAIT) {
+            if let Some(before) = before {
+                self.write_plist(&before)?;
+            }
+            return Err(ServiceInstallError::Backend(Box::new(
+                std::io::Error::other(format!(
+                    "launchd still holds {} with its old definition after {} s; try again",
+                    self.service_target(),
+                    UNLOAD_WAIT.as_secs()
+                )),
+            )));
+        }
         self.run_launchctl(&["enable", &self.service_target()])?;
-        self.bootstrap()
+        self.load()
     }
 
     fn disable_and_uninstall(&self) -> Result<(), ServiceInstallError> {
@@ -291,7 +326,7 @@ impl ServiceInstaller for NativeServiceInstaller {
         // `kickstart` cannot start a job that launchd does not know.
         // Loading it starts it too (`RunAtLoad`).
         if !self.is_loaded() {
-            return self.bootstrap();
+            return self.load();
         }
         // No `-k`: that flag stops a running instance first, so a start
         // of a daemon that runs would be a restart.
@@ -376,7 +411,9 @@ impl ServiceInstaller for NativeServiceInstaller {
                     .to_string_lossy()
                     .into_owned()
             });
-        if job_process_runs(&String::from_utf8_lossy(&processes.stdout), &executable) {
+        let listing = String::from_utf8_lossy(&processes.stdout);
+        let runs = |program: &str| job_process_runs(&listing, program);
+        if runs(&executable) || supervisor_next_to(&executable).is_some_and(|it| runs(&it)) {
             Ok(ServiceStatus::Running)
         } else {
             Ok(ServiceStatus::Stopped)
@@ -400,6 +437,15 @@ fn registered_executable(definition: &str) -> Option<String> {
     )
 }
 
+/// The program that the CLI becomes when the job of the supervisor starts
+/// it, for a job that names the CLI. The process stays the one of the job.
+fn supervisor_next_to(executable: &str) -> Option<String> {
+    let directory = executable.strip_suffix(constants::runtime::CLI_BINARY_NAME)?;
+    directory
+        .ends_with('/')
+        .then(|| format!("{directory}{}", constants::runtime::SUPERVISOR_BINARY_NAME))
+}
+
 /// Whether `listing` (one `ppid command` line for each process) holds
 /// a process that launchd started from `executable`. launchd is the
 /// parent of every job it runs, and it starts a job by the path in the
@@ -421,6 +467,10 @@ fn job_process_runs(listing: &str, executable: &str) -> bool {
 /// wait (`constants.rs` asserts it).
 const STOP_WAIT: std::time::Duration =
     std::time::Duration::from_secs(vapor_shared::constants::service::STOP_KILL_AFTER_SECONDS);
+/// How long launchd may take to let a job go. The daemon ends within
+/// [`STOP_WAIT`]. One that hangs is killed by launchd after 20 seconds, and the
+/// next try of the user finds it gone.
+const UNLOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// How long a kill waits for the process to go.
 const KILL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const STOP_POLL: std::time::Duration = std::time::Duration::from_millis(100);
@@ -536,6 +586,21 @@ mod tests {
             &format!("    1 {spaced} extra\n"),
             spaced
         ));
+    }
+
+    #[test]
+    fn only_a_job_that_names_the_cli_can_run_as_the_supervisor_next_to_it() {
+        let helpers = "/Applications/Vapor.app/Contents/Helpers";
+        assert_eq!(
+            supervisor_next_to(&format!("{helpers}/vapor")),
+            Some(format!("{helpers}/vapors"))
+        );
+        for other in [
+            "/Applications/Vapor.app/Contents/MacOS/vapord",
+            "/opt/myvapor",
+        ] {
+            assert_eq!(supervisor_next_to(other), None, "{other}");
+        }
     }
     use super::*;
     use tempfile::TempDir;

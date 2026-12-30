@@ -178,8 +178,8 @@ protection. `launchd` is intentionally passive (`KeepAlive = false`):
 Every install registers a second LaunchAgent next to the daemon's,
 `sh.arn.vapor.supervisor`: `vapor service install`, `vapor service
 bootstrap` (what the app runs at its start), and `vapor init` all do
-it. Its program is the `vapor` binary itself running `service check
---loop`: one supervision tick every 30 seconds (`--interval` to change
+it. It starts `vapor service check --loop`, which becomes the program
+`vapors` (below): one supervision tick every 30 seconds (`--interval` to change
 it), and one as soon as the daemon stops answering its socket,
 printing an outcome only when it changes. A crashed daemon so comes
 back within about a second, with the app open, with the app closed,
@@ -265,6 +265,55 @@ starts nothing.
 
 The `--full` e2e run installs both jobs, kills the daemon, and asserts
 the supervisor alone brings it back.
+
+### Its program is `vapors`
+
+A list of processes shows `Vapor` (the app), `vapord` (the daemon), and
+`vapors` (the supervisor). `vapors` is in `Contents/Helpers`, next to the
+CLI.
+
+The job file does not name it. `ProgramArguments` of the supervisor stays
+`Contents/Helpers/vapor service check --loop`, for good (coordinator,
+2026-12-29), and the CLI becomes `vapors` in the same process. The reason
+is the update. A job file is on the disk of a user, and the app that it
+points into changes under it, in both directions:
+
+- A newer app comes over an older one: the job file of the older version
+  is right as it is.
+- An older app comes back: it has no `vapors`, and the job starts its CLI,
+  which does the work itself as before.
+- An install stops in the middle: with no `vapors` next to it, or one of
+  another build, the CLI does the work itself, and ends when the right
+  program comes. The supervisor watches both files.
+- `vapors` does not start, for a damaged signature or a missing part: macOS
+  would end it after the CLI became it, again and again. So
+  the CLI first asks it for its version, and does the work itself when it
+  gets no answer. The supervisor log says so.
+
+launchd starts the job again some seconds after each such end (`KeepAlive`),
+so at most one supervisor runs at each moment.
+
+`vapors` takes only the arguments that the CLI gives it. Started by hand
+with others it prints one line, ends with status 2, and touches nothing.
+
+### One change of the jobs at a time
+
+An app that starts registers the jobs, and so does a command in a terminal.
+Each of them writes the file of the job, unloads the job, and loads it again,
+and launchd refuses a second load with "Bootstrap failed: 5". So a command that
+registers or removes a job holds
+`<vapor_dir>/state/service.lock` from its first look at the jobs to its last
+change. The second one waits, up to 10 seconds, and then finds the work
+done. It asks only then which build of the daemon runs, so it restarts no
+daemon that the first one just started. After 10 seconds it ends and says
+why, because the app gives a command 30 seconds in all.
+
+Each start of the daemon takes the same turn: `vapor service start`,
+`restart`, and `check`, and the supervisor, at its own start and at each tick.
+A start loads a job that launchd does not have, and an install would take it
+for the old one that it waits for. The supervisor waits for a command for 60
+seconds. After that it goes on: such a command hangs, and the daemon needs its
+supervisor. A daemon that a command started has the time of a start to answer.
 
 ## Start at login and the key
 

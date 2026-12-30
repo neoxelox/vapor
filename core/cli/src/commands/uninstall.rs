@@ -1042,6 +1042,7 @@ impl Found {
             // No key can be written into this file, and it goes with
             // the directory.
             let jobs = service.reached().map_err(|error| error.to_string())?;
+            let _change = jobs.change.hold().map_err(|error| error.to_string())?;
             jobs.supervisor
                 .disable_and_uninstall()
                 .map_err(|error| error.to_string())?;
@@ -1055,7 +1056,7 @@ impl Found {
             Scope::Install => AutoLaunchDoor::Service,
             Scope::Directory => AutoLaunchDoor::Key,
         };
-        set_auto_launch(false, door, service, None, now)
+        set_auto_launch(false, door, service, &|| None, now)
             .map(drop)
             .map_err(|error| error.to_string())
     }
@@ -1588,7 +1589,9 @@ mod tests {
 
     use super::super::service::Jobs;
     use super::*;
-    use vapor_lifecycle::{DaemonLifecycleManager, JsonFileAutoLaunchSettingStore, OwnedInstaller};
+    use vapor_lifecycle::{
+        DaemonLifecycleManager, JobsLock, JsonFileAutoLaunchSettingStore, OwnedInstaller,
+    };
     use vapor_platform::{
         InMemoryAppInstall, InMemorySecretStore, InMemoryServiceInstaller, ServiceDescriptor,
     };
@@ -1760,6 +1763,7 @@ mod tests {
                     jobs: Ok(Jobs {
                         daemon,
                         supervisor: owned(&self.supervisor),
+                        change: JobsLock::new(self.directory().join("state/service.lock")),
                     }),
                 }),
                 app: (self.scope == Scope::Install)

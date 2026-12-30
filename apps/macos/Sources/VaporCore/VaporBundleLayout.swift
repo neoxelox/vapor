@@ -4,6 +4,8 @@ public enum VaporBundleLayout {
   public static let appExecutableName = "Vapor"
   public static let daemonExecutableName = "vapord"
   public static let cliExecutableName = "vapor"
+  /// The supervisor, which the CLI becomes when launchd starts it.
+  public static let supervisorExecutableName = "vapors"
   public static let executablesDirectoryRelativePath = "Contents/MacOS"
   /// The `vapor` CLI cannot live in `Contents/MacOS/`: the default
   /// macOS filesystem is case-insensitive, so `vapor` would collide
@@ -16,6 +18,9 @@ public enum VaporBundleLayout {
     "\(executablesDirectoryRelativePath)/\(daemonExecutableName)"
   public static let cliExecutableRelativePath =
     "\(helpersDirectoryRelativePath)/\(cliExecutableName)"
+
+  public static let supervisorExecutableRelativePath =
+    "\(helpersDirectoryRelativePath)/\(supervisorExecutableName)"
 
   public enum ValidationError: Error, Equatable {
     case missingExecutable(path: String)
@@ -60,6 +65,10 @@ public enum VaporBundleLayout {
     )
     try validateExecutable(
       at: bundleURL.appendingPathComponent(cliExecutableRelativePath),
+      fileManager: fileManager
+    )
+    try validateExecutable(
+      at: bundleURL.appendingPathComponent(supervisorExecutableRelativePath),
       fileManager: fileManager
     )
   }

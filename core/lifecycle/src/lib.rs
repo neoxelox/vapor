@@ -15,6 +15,7 @@
 mod auto_launch;
 mod crash_loop;
 mod durable;
+mod jobs_lock;
 mod manager;
 mod ownership;
 
@@ -28,6 +29,7 @@ pub use durable::{
     LIFECYCLE_STATE_SCHEMA_VERSION, LifecycleStateStore, PersistedLifecycleState, SystemWallClock,
     WallClock,
 };
+pub use jobs_lock::{JobsChange, JobsLock};
 pub use manager::{
     CrashLoopStateSnapshot, DaemonHealthCheckOutcome, DaemonLifecycleActionResult,
     DaemonLifecycleError, DaemonLifecycleManager,

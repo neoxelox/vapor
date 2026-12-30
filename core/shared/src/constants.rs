@@ -47,6 +47,9 @@ pub mod runtime {
     /// in a build directory they sit side by side.
     pub const CLI_BINARY_NAME: &str = "vapor";
     pub const DAEMON_BINARY_NAME: &str = "vapord";
+    /// The supervisor, next to the CLI. No service definition names it: the
+    /// CLI that the definition names becomes it.
+    pub const SUPERVISOR_BINARY_NAME: &str = "vapors";
     pub const VAPOR_DIRECTORY_NAME: &str = ".vapor";
     pub const LOGS_DIRECTORY_NAME: &str = "logs";
     pub const STATE_DIRECTORY_NAME: &str = "state";
@@ -95,6 +98,9 @@ pub mod runtime {
     /// backoff survives process restarts and is shared by every surface
     /// that drives the lifecycle (`vapor` CLI, macOS app shim).
     pub const LIFECYCLE_STATE_FILE_NAME: &str = "lifecycle.json";
+    /// Under the state directory: the lock of a command that registers or
+    /// removes a job. Empty, and it stays.
+    pub const JOBS_LOCK_FILE_NAME: &str = "service.lock";
     pub const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
     pub const PRIVATE_FILE_MODE: u32 = 0o600;
     /// Size cap for a single structured-log file before it is rotated.
@@ -1612,6 +1618,15 @@ pub mod service {
     /// restart has died, and the supervisor starts the daemon. Longer
     /// than any stop takes, so the two never start one at the same time.
     pub const RESTART_LIMIT_SECONDS: u64 = 40;
+    /// How long a command waits for another one that registers or removes a
+    /// job. Such a change takes about a second, and longer only for a daemon
+    /// that is slow to end. The Mac app gives a command 30 seconds. This wait
+    /// and the longest unload of a job (15 seconds) fit into them.
+    pub const JOBS_CHANGE_WAIT_SECONDS: u64 = 10;
+    /// How long the supervisor starts nothing while a command changes the
+    /// jobs. Longer than any change, so a command that still holds its lock
+    /// then hangs.
+    pub const JOBS_CHANGE_HANGS_SECONDS: u64 = 60;
     /// The supervisor: a second service definition, registered by
     /// every install, that runs `vapor service check --loop`. It is the
     /// one thing that restarts a crashed daemon, under the crash-loop

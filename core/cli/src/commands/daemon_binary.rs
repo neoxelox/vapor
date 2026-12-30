@@ -42,14 +42,50 @@ pub fn locate() -> Option<DaemonBinary> {
     locate_from(current.as_deref(), std::env::var_os("PATH").as_deref())
 }
 
+/// The daemon that a command drives, with a warning about one that is not
+/// next to this program.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn located() -> Option<PathBuf> {
+    let daemon = locate()?;
+    if daemon.source == DaemonBinarySource::SearchPath {
+        eprintln!(
+            "vapor: warning: using vapord from PATH ({}) instead of a sibling of this \
+             binary; the service definition will pin this path.",
+            daemon.path.display()
+        );
+    }
+    Some(daemon.path)
+}
+
+/// The daemon of a service, or why there is none.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn for_a_service() -> Result<PathBuf, String> {
+    located().ok_or_else(|| {
+        "vapord binary not found near the running CLI; install via the macOS app or set PATH"
+            .to_string()
+    })
+}
+
 /// The running CLI as the file it is. An installer puts a link to the
 /// CLI on the `PATH`, and on macOS a program started through a link is
 /// told the path of the link: the daemon is next to the binary, not
 /// next to the link, and a service definition must pin the binary.
+///
+/// The program of the supervisor stands for the CLI next to it: a service
+/// definition names the CLI only.
 pub fn cli_path() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .map(|invoked| behind_links(&invoked))
+    let program = behind_links(&std::env::current_exe().ok()?);
+    let is_the_supervisor = program
+        .file_stem()
+        .is_some_and(|name| name == constants::runtime::SUPERVISOR_BINARY_NAME);
+    if !is_the_supervisor {
+        return Some(program);
+    }
+    Some(program.with_file_name(format!(
+        "{}{}",
+        constants::runtime::CLI_BINARY_NAME,
+        std::env::consts::EXE_SUFFIX
+    )))
 }
 
 /// `path` with every link in it followed. A path that cannot be
