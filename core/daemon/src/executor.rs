@@ -604,6 +604,9 @@ pub struct StagedExecutor {
     /// runtime holds its tick ([`Self::hold_until_saved`]). `None`
     /// while nothing is held: the rename runs at once.
     held_conflict_renames: Option<Vec<ConflictRename>>,
+    /// How many downloads of an older version each upload asked for that waits for one
+    /// ([`Self::waits_for_the_older_version`]).
+    older_versions_asked: BTreeMap<i64, usize>,
     /// An owed transfer found the cloud full, and none ended since: the
     /// provider still owes it. A failure of another kind keeps it.
     owed_transfer_waits_for_cloud_room: bool,
@@ -993,7 +996,7 @@ enum HeldDownload {
     /// read, which is over soon.
     ForTheRules {
         outcome: vapor_providers::TransferOutcome,
-        displaced: Option<LocalFileHash>,
+        displaced: Box<crate::local_hash::DisplacedRead>,
     },
 }
 
@@ -1227,6 +1230,7 @@ impl StagedExecutor {
             owed_transfer_failures: 0,
             owed_transfer_waits_until: None,
             held_conflict_renames: None,
+            older_versions_asked: BTreeMap::new(),
             owed_transfer_waits_for_cloud_room: false,
             questions_not_applied: None,
             an_ignore_file_landed: false,
@@ -2543,7 +2547,10 @@ impl StagedExecutor {
                     stage: ActiveStage::DownloadRunning { permit, plan },
                     stage_started_inst,
                 },
-                ProviderJobOutcome::TransferCompleted { outcome, displaced },
+                ProviderJobOutcome::TransferCompleted {
+                    outcome,
+                    displaced: *displaced,
+                },
                 now,
                 now_inst,
                 report,
@@ -2969,7 +2976,7 @@ impl StagedExecutor {
                         } else if local_root_is_in_doubt(env, state_db) {
                             PlanOutcome::LocalRootSuspect
                         } else {
-                            self.resolve_upload_conflict(env, state_db, &intent, now)
+                            self.resolve_upload_conflict(env, state_db, &intent, None, now)
                         }
                     }
                     _ if goes && goes_after_the_others(env, state_db, &intent, &probe) => {
@@ -3143,6 +3150,8 @@ impl StagedExecutor {
                         return Ok(None);
                     }
                     let is_gone = matches!(probe.look(), Ok(None));
+                    let written_there =
+                        (probe.look().ok().flatten()).map(|entry| entry.modified_at);
                     let keep_both = match another_file_has_the_name(state_db, &plan, &mut probe)? {
                         Ok(keep_both) => keep_both,
                         Err(error) => {
@@ -3155,7 +3164,14 @@ impl StagedExecutor {
                     };
                     if keep_both {
                         app.release_work(permit);
-                        self.finish_as_conflict(app, state_db, env, &intent, now, report)?;
+                        self.finish_as_conflict(
+                            app,
+                            state_db,
+                            env,
+                            (&intent, written_there),
+                            now,
+                            report,
+                        )?;
                         return Ok(None);
                     }
                     if let Some(Ok(Some(entry))) = &probe.stat
@@ -3367,7 +3383,14 @@ impl StagedExecutor {
                             // Both copies moved away from the last sync (or
                             // there was none): a genuine conflict.
                             app.release_work(permit);
-                            self.finish_as_conflict(app, state_db, env, &intent, now, report)?;
+                            self.finish_as_conflict(
+                                app,
+                                state_db,
+                                env,
+                                (&intent, written_there),
+                                now,
+                                report,
+                            )?;
                             Ok(None)
                         }
                         _ if is_gone => {
@@ -4424,7 +4447,7 @@ impl StagedExecutor {
                     if a_guard_failed {
                         // The object changed a second time while this
                         // device sent its version: keep both.
-                        self.finish_as_conflict(app, state_db, env, &intent, now, report)?;
+                        self.finish_as_conflict(app, state_db, env, (&intent, None), now, report)?;
                         return Ok(None);
                     }
                     if intent.kind != PendingIntentKind::Delete
@@ -4455,7 +4478,10 @@ impl StagedExecutor {
             },
 
             ActiveStage::DownloadRunning { permit, plan } => match outcome {
-                ProviderJobOutcome::TransferCompleted { outcome, displaced } => {
+                ProviderJobOutcome::TransferCompleted {
+                    outcome,
+                    displaced: read,
+                } => {
                     #[cfg(test)]
                     hooks::run(&hooks::AT_THE_END_OF_A_TRANSFER);
                     if !may_start(env, &intent) && waits_for_a_read_alone(env, &intent) {
@@ -4464,12 +4490,16 @@ impl StagedExecutor {
                             stage: ActiveStage::DownloadHeld {
                                 permit,
                                 plan,
-                                held: HeldDownload::ForTheRules { outcome, displaced },
+                                held: HeldDownload::ForTheRules {
+                                    outcome,
+                                    displaced: Box::new(read),
+                                },
                             },
                             stage_started_inst,
                         }));
                     }
                     app.release_work(permit);
+                    let displaced = read.hash.clone();
                     let began = now
                         .checked_sub(now_inst.saturating_duration_since(stage_started_inst))
                         .unwrap_or(now);
@@ -4629,6 +4659,24 @@ impl StagedExecutor {
                     {
                         let there = Some(id);
                         send_again_what_loses_its_object(state_db, &plan.local_path, there, now)?;
+                    }
+                    if self
+                        .this_device_has_the_newer_version(env, state_db, &plan, &outcome, &read)?
+                        && version_of_the_cloud_becomes_a_copy(
+                            state_db, &plan, &outcome, &read, now,
+                        )?
+                    {
+                        note_creates_the_index_does_not_know(app, state_db, &plan);
+                        the_cloud_has_the_older_version(state_db, &plan, &outcome, now)?;
+                        report.conflict_paths.push(plan.local_path.clone());
+                        self.complete(state_db, &intent, report)?;
+                        return Ok(None);
+                    }
+                    // With a row the copy was here before, and what comes is an edit of it.
+                    if let (Some(staging), Ok(None)) =
+                        (&plan.staging_path, state_db.synced_row(&plan.local_path))
+                    {
+                        crate::conflict::give_an_older_version_its_time(staging, &plan.local_path);
                     }
                     let apply_result = if env.sync_mode == vapor_shared::SyncMode::TwoWay {
                         apply_downloaded_payload_keep_both(
@@ -6343,6 +6391,7 @@ impl StagedExecutor {
             return Ok(());
         }
         note_download_ended(intent, report);
+        self.the_older_version_is_settled(state_db, intent)?;
         report
             .ended
             .push(crate::statistics::change_key(&intent.path, intent.kind));
@@ -6363,6 +6412,74 @@ impl StagedExecutor {
         // fails leaves the count and the waits of this intent right.
         self.folder_pairs
             .forget_answers_about(state_db, &intent.path)
+    }
+
+    /// Asks for the older version in the cloud, and says whether the upload `intent` waits for
+    /// it. It does not when the queue says that something stops that download, or when a few
+    /// of them ended with nothing here. Memory only: a start begins anew.
+    fn waits_for_the_older_version(
+        &mut self,
+        state_db: &mut DurableStateDb,
+        intent: &DurableIntentRecord,
+        now: SystemTime,
+    ) -> Result<bool, StateDbError> {
+        // A download that waits behind a first scan comes to the front with this.
+        let ask = [(intent.path.clone(), PendingIntentKind::Download, now)];
+        let fresh = crate::safeguards::IntentSource::Fresh;
+        let is_new = state_db.enqueue_intents_coalesced(&ask, fresh)? > 0;
+        let asked = self.older_versions_asked.entry(intent.id).or_default();
+        *asked += usize::from(is_new);
+        let wait = Duration::from_secs(constants::conflict::OLDER_VERSION_WAIT_SECONDS);
+        let epoch = SystemTime::UNIX_EPOCH;
+        let then = now.checked_sub(wait).unwrap_or(epoch).max(epoch);
+        let waits = *asked <= constants::conflict::OLDER_VERSION_DOWNLOADS
+            && !state_db.a_download_is_stopped(&intent.path, then)?;
+        if !waits {
+            self.older_versions_asked.remove(&intent.id);
+        }
+        Ok(waits)
+    }
+
+    /// The work of `intent` left the queue. An upload that waits for that download looks
+    /// again.
+    fn the_older_version_is_settled(
+        &mut self,
+        state_db: &mut DurableStateDb,
+        intent: &DurableIntentRecord,
+    ) -> Result<(), StateDbError> {
+        self.older_versions_asked.remove(&intent.id);
+        if intent.kind == PendingIntentKind::Download && !self.older_versions_asked.is_empty() {
+            state_db.end_the_wait_for_the_older_version(&intent.path)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the file here is newer than the version that `plan` brings, at a
+    /// first contact, and this device did not write the object itself. (One of its own
+    /// objects can come to a name with no row, when somebody swaps two names in the
+    /// cloud.)
+    fn this_device_has_the_newer_version(
+        &self,
+        env: &ExecutionEnv<'_>,
+        state_db: &DurableStateDb,
+        plan: &TransferPlan,
+        outcome: &vapor_providers::TransferOutcome,
+        read: &crate::local_hash::DisplacedRead,
+    ) -> Result<bool, StateDbError> {
+        if !is_a_first_contact(env, state_db, &plan.local_path)? {
+            return Ok(false);
+        }
+        let own = own_op_id_prefix(env.device_id, env.profile_id);
+        if (plan.remote_op_id.as_ref()).is_some_and(|writer| writer.starts_with(&own)) {
+            return Ok(false);
+        }
+        let Ok(here) = entry_here(env.local_root, &plan.local_path) else {
+            return Ok(false);
+        };
+        // A large file of the same size is not read. Then nobody knows that the two are the
+        // same, and both stay, as at each conflict.
+        let is_the_same = (read.hash.as_ref()).is_some_and(|hash| hash.was(&outcome.content_hash));
+        Ok(!is_the_same && is_a_newer_file(&here, outcome.remote_modified_at))
     }
 
     /// The watcher said that the file at `path` changed. What a worker read of it
@@ -7093,6 +7210,7 @@ impl StagedExecutor {
                 )?;
                 end_of_a_deletion(state_db, intent)?;
                 note_download_ended(intent, report);
+                self.the_older_version_is_settled(state_db, intent)?;
                 note_failed_for_good(intent, report);
                 crate::logging::error(
                     "Intent failed terminally after exhausting its retry budget",
@@ -7129,6 +7247,7 @@ impl StagedExecutor {
                 app.finalize_failure(state_db, intent.id, failure, message, now)?;
                 end_of_a_deletion(state_db, intent)?;
                 note_download_ended(intent, report);
+                self.the_older_version_is_settled(state_db, intent)?;
                 note_failed_for_good(intent, report);
                 crate::logging::error(
                     "Intent failed terminally",
@@ -7208,6 +7327,7 @@ impl StagedExecutor {
         self.active_paths.clear();
         self.respells_running.clear();
         self.renames_behind_work.clear();
+        self.older_versions_asked.clear();
         for (_id, execution) in active {
             match execution.stage {
                 ActiveStage::Planner { permit }
@@ -8331,6 +8451,105 @@ fn unknown_rules_that_hold(
 fn may_start(env: &ExecutionEnv<'_>, intent: &DurableIntentRecord) -> bool {
     env.path_filter
         .is_none_or(|filter| filter.may_start(&intent.path, intent.kind))
+}
+
+/// Whether no row says what either side of `path` had before. The files of a `.git` say
+/// together what the repository is, so there the time of one file decides nothing.
+fn is_a_first_contact(
+    env: &ExecutionEnv<'_>,
+    state_db: &DurableStateDb,
+    path: &Path,
+) -> Result<bool, StateDbError> {
+    let is_in_a_git_folder = path.iter().any(|name| name.eq_ignore_ascii_case(".git"));
+    Ok(env.sync_mode == vapor_shared::SyncMode::TwoWay
+        && !is_in_a_git_folder
+        && state_db.synced_row(path)?.is_none())
+}
+
+/// Whether the file `here` was written after the version of the cloud, `there`. It says
+/// which of two versions keeps the name at a first contact, and a time never decides
+/// anything else. Two seconds is the step of a clock on a card.
+fn is_a_newer_file(here: &fs::Metadata, there: Option<SystemTime>) -> bool {
+    let first = Duration::from_millis(constants::conflict::FIRST_KNOWN_TIME_MILLIS);
+    let is_known = |time: &SystemTime| *time >= SystemTime::UNIX_EPOCH + first;
+    let newer_by = (here.modified().ok())
+        .zip(there.filter(is_known))
+        .and_then(|(here, there)| here.duration_since(there).ok());
+    here.is_file() && newer_by.is_some_and(|newer_by| newer_by > Duration::from_secs(2))
+}
+
+/// The version of the cloud is older than the file here. The row takes it as what synced
+/// last, so the file here is an edit of it, and goes up.
+fn the_cloud_has_the_older_version(
+    state_db: &mut DurableStateDb,
+    plan: &TransferPlan,
+    outcome: &vapor_providers::TransferOutcome,
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    state_db.record_synced_version(
+        &plan.local_path,
+        &outcome.content_hash,
+        outcome.bytes_total,
+        None,
+        outcome.remote_modified_at,
+        plan.remote_op_id.as_deref().unwrap_or(""),
+        now,
+    )?;
+    record_remote_id(state_db, &plan.local_path, outcome.remote_id.as_deref());
+    let kind = match plan.local_path.symlink_metadata() {
+        Ok(_) => PendingIntentKind::Upload,
+        Err(_) => PendingIntentKind::Delete,
+    };
+    let next = [(plan.local_path.clone(), kind, now)];
+    state_db.enqueue_intents_coalesced(&next, crate::safeguards::IntentSource::Fresh)?;
+    Ok(())
+}
+
+/// The file here keeps its name, and the version of the cloud that `plan` brought
+/// stays next to it as a copy. `false` when the copy found no place: then the
+/// download lands as at every conflict.
+fn version_of_the_cloud_becomes_a_copy(
+    state_db: &mut DurableStateDb,
+    plan: &TransferPlan,
+    outcome: &vapor_providers::TransferOutcome,
+    read: &crate::local_hash::DisplacedRead,
+    now: SystemTime,
+) -> Result<bool, StateDbError> {
+    let Some(staging) = &plan.staging_path else {
+        return Ok(false);
+    };
+    // The daemon can have ended right after it made the copy.
+    let made_before = read.copy.as_ref().filter(|(copy, hash)| {
+        let found = copy.symlink_metadata().ok().filter(fs::Metadata::is_file);
+        found.is_some_and(|found| {
+            let version = LocalVersion::of(&found);
+            hash.of_file_with(found.len(), version).is_some()
+        })
+    });
+    let copy = if let Some((copy, _)) = made_before {
+        let _ = fs::remove_file(staging);
+        copy.clone()
+    } else {
+        let written = outcome.remote_modified_at.unwrap_or(now);
+        let copy = crate::conflict::older_copy_path(&plan.local_path, written, |copy| {
+            crate::conflict::is_taken(copy, state_db)
+        });
+        crate::conflict::give_an_older_version_its_time(staging, &copy);
+        if fs_ops::noclobber_rename_on_this_device(staging, &copy).is_err() {
+            return Ok(false);
+        }
+        copy
+    };
+    let upload = [(copy.clone(), PendingIntentKind::Upload, now)];
+    state_db.enqueue_intents_coalesced(&upload, crate::safeguards::IntentSource::Fresh)?;
+    crate::logging::warning(
+        "Resolved concurrent divergence by keeping both versions",
+        &[
+            ("canonical", plan.local_path.display().to_string()),
+            ("conflict_copy", copy.display().to_string()),
+        ],
+    );
+    Ok(true)
 }
 
 /// Whether work that may not start waits for nothing but a read of the
@@ -13758,17 +13977,44 @@ impl StagedExecutor {
     /// loses the writes and the rename together, and the upload runs
     /// again. A crash after it leaves the file at its name with no row,
     /// and the download that waits keeps both versions.
+    ///
+    /// At a first contact the newer version keeps the name. When that is the file here,
+    /// the version of the cloud, `written_there`, has to come down first: the download
+    /// lands it as a copy, and this upload goes over it then. A download that finds no
+    /// room, or that the cloud refuses, does not hold this upload for ever.
     fn resolve_upload_conflict(
         &mut self,
         env: &mut ExecutionEnv<'_>,
         state_db: &mut DurableStateDb,
         intent: &DurableIntentRecord,
+        written_there: Option<SystemTime>,
         now: SystemTime,
     ) -> PlanOutcome {
         // The conflict name is a change in the folder. The file can hold
         // what a rule hides, and no rule may hide the new name.
         if !may_start(env, intent) {
             return PlanOutcome::RulesNotKnown;
+        }
+        if is_a_first_contact(env, state_db, &intent.path).unwrap_or(false)
+            && entry_here(env.local_root, &intent.path)
+                .is_ok_and(|here| is_a_newer_file(&here, written_there))
+        {
+            match self.waits_for_the_older_version(state_db, intent, now) {
+                Ok(true) => {
+                    return PlanOutcome::Defer {
+                        delay: Duration::from_secs(constants::conflict::OLDER_VERSION_WAIT_SECONDS),
+                        reason: constants::conflict::OLDER_VERSION_WAIT_REASON,
+                    };
+                }
+                // It does not come down. Both stay, and the older one has the name.
+                Ok(false) => {}
+                Err(error) => {
+                    return PlanOutcome::Fail {
+                        failure: RetryFailureKind::Transient,
+                        message: format!("cannot wait for the older version of a file: {error}"),
+                    };
+                }
+            }
         }
         match entry_here(env.local_root, &intent.path) {
             // The user put a link in the place of the local loser: it is
@@ -15690,7 +15936,7 @@ impl StagedExecutor {
         app: &mut DaemonApp,
         state_db: &mut DurableStateDb,
         env: &mut ExecutionEnv<'_>,
-        intent: &DurableIntentRecord,
+        (intent, written_there): (&DurableIntentRecord, Option<SystemTime>),
         now: SystemTime,
         report: &mut StagedExecutorReport,
     ) -> Result<(), StateDbError> {
@@ -15698,10 +15944,15 @@ impl StagedExecutor {
         if local_root_is_in_doubt(env, state_db) {
             return self.hold_for_local_root(state_db, intent, now, report);
         }
-        match self.resolve_upload_conflict(env, state_db, intent, now) {
+        match self.resolve_upload_conflict(env, state_db, intent, written_there, now) {
             PlanOutcome::ConflictResolved => {
                 report.conflict_paths.push(intent.path.clone());
                 self.complete(state_db, intent, report)
+            }
+            PlanOutcome::Defer { delay, reason } => {
+                state_db.defer_leased(intent.id, now + delay, reason)?;
+                report.retried += 1;
+                Ok(())
             }
             PlanOutcome::LinkInTheWay(met) => {
                 report.links_in_the_way.push(met);
@@ -17255,7 +17506,7 @@ fn settle_the_set_aside(
         )
         .map_err(|error| format!("cannot enqueue conflict-copy upload: {error}"))?;
     crate::logging::warning(
-        "Kept both versions on download-apply (local edit diverged from the incoming payload)",
+        "Resolved concurrent divergence by keeping both versions",
         &[
             ("canonical", plan.local_path.display().to_string()),
             ("conflict_copy", copy.display().to_string()),
@@ -21947,6 +22198,218 @@ mod tests {
                     "{case}"
                 );
             }
+        }
+    }
+
+    /// Two full folders meet for the first time.
+    #[test]
+    fn at_a_first_contact_the_newer_version_keeps_the_name_and_both_stay() {
+        let hour = Duration::from_secs(3_600);
+        for here_is_newer in [true, false] {
+            for kind in [PendingIntentKind::Upload, PendingIntentKind::Download] {
+                let case = format!("{kind:?}, newer here: {here_is_newer}");
+                let mut fixture = Fixture::new();
+                let here = fixture.local_root.join("notes.txt");
+                let there = fixture.cloud_root.join("notes.txt");
+                let now = SystemTime::now();
+                for (path, text, is_newer) in [
+                    (&here, "of this device", here_is_newer),
+                    (&there, "of the cloud", !here_is_newer),
+                ] {
+                    std::fs::write(path, text).expect("write");
+                    let time = if is_newer { now - hour } else { now - 2 * hour };
+                    (std::fs::File::options().write(true).open(path))
+                        .and_then(|file| file.set_modified(time))
+                        .expect("a time");
+                }
+                (fixture.state_db)
+                    .enqueue_intent(&here, kind, fixture.now)
+                    .expect("enqueue");
+                run_the_queue_to_its_end(&mut fixture);
+                let (newer, older) = match here_is_newer {
+                    true => ("of this device", "of the cloud"),
+                    false => ("of the cloud", "of this device"),
+                };
+                for root in [&fixture.local_root, &fixture.cloud_root] {
+                    let mut names = names_in(root);
+                    // A volume that keeps no tag has a file with it next to each file.
+                    names.retain(|name| {
+                        !name.ends_with(constants::provider::OP_ID_SIDE_FILE_SUFFIX)
+                    });
+                    let marker = constants::conflict::COPY_MARKER;
+                    let copy = names.iter().find(|name| name.contains(marker));
+                    let text = |name: &str| std::fs::read_to_string(root.join(name)).expect("text");
+                    assert_eq!(names.len(), 2, "{case}: {names:?}");
+                    assert_eq!(text("notes.txt"), newer, "{case}");
+                    assert_eq!(text(copy.expect("a copy")), older, "{case}");
+                }
+            }
+        }
+    }
+
+    /// What can happen to the download of the older version.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Stop {
+        /// The object left the cloud.
+        ItIsGone,
+        /// This device has no room for it.
+        NoRoom,
+        /// The same, and the user saves the file again and again.
+        NoRoomWithSaves,
+        /// Each try fails.
+        ItFails,
+        /// Thirteen minutes of other downloads are before it, and it waited for a place.
+        NotItsTurn,
+    }
+
+    /// The file here goes up in each case. It loses the name only when the older version
+    /// cannot come down, and not when that one waits for its turn.
+    #[test]
+    fn the_newer_version_goes_up_also_when_the_older_one_cannot_come_down() {
+        const LONGEST: u64 = constants::conflict::OLDER_VERSION_WAIT_SECONDS / 60;
+        for (stop, after, name_of_the_copy) in [
+            (Stop::ItIsGone, 0, None),
+            (Stop::NoRoom, LONGEST, Some("testdev")),
+            (Stop::NoRoomWithSaves, LONGEST, Some("testdev")),
+            (Stop::ItFails, LONGEST, Some("testdev")),
+            (
+                Stop::NotItsTurn,
+                13,
+                Some(constants::conflict::OLDER_VERSION),
+            ),
+        ] {
+            let mut fixture = Fixture::new();
+            let here = fixture.local_root.join("notes.txt");
+            let there = fixture.cloud_root.join("notes.txt");
+            std::fs::write(&here, "of this device").expect("write");
+            std::fs::write(&there, "of the cloud").expect("write");
+            let written = SystemTime::now() - Duration::from_secs(3_600);
+            (std::fs::File::options().write(true).open(&there))
+                .and_then(|file| file.set_modified(written))
+                .expect("a time");
+            let upload = PendingIntentKind::Upload;
+            (fixture.state_db)
+                .enqueue_intent(&here, upload, fixture.now)
+                .expect("enqueue");
+            let mut went_up_after = None;
+            for minute in 0..20 {
+                while let Some(intent) = (fixture.state_db)
+                    .lease_next_ready(fixture.now)
+                    .expect("lease")
+                {
+                    let is_the_download = intent.kind == PendingIntentKind::Download;
+                    let put_back = match stop {
+                        Stop::NoRoom | Stop::NoRoomWithSaves => {
+                            Some((1, Some(constants::engine::DEVICE_FULL_WRITE_WAIT_PREFIX)))
+                        }
+                        Stop::NotItsTurn if minute < 13 => Some((1, Some("waits for a place"))),
+                        _ => None,
+                    };
+                    if let Some((minutes, reason)) = put_back.filter(|_| is_the_download) {
+                        let until = fixture.now + Duration::from_secs(minutes * 60);
+                        (fixture.state_db)
+                            .requeue_leased(intent.id, until, reason)
+                            .expect("a wait");
+                        continue;
+                    }
+                    if stop == Stop::ItFails && is_the_download {
+                        let failure = RetryFailureKind::Transient;
+                        (fixture.state_db)
+                            .schedule_retry(intent.id, failure, "the line is cut", fixture.now)
+                            .expect("a try");
+                        continue;
+                    }
+                    if stop == Stop::ItIsGone && is_the_download && there.exists() {
+                        std::fs::remove_file(&there).expect("somebody removes it");
+                    }
+                    (fixture.executor).try_start(&mut fixture.app, intent, timestamp_ms(0));
+                    fixture.run_on_worker_threads();
+                }
+                let own = |name: &String| {
+                    let text = std::fs::read(fixture.cloud_root.join(name));
+                    text.is_ok_and(|text| text == b"of this device")
+                };
+                if names_in(&fixture.cloud_root).iter().any(own) {
+                    went_up_after = Some(minute);
+                    break;
+                }
+                fixture.now += Duration::from_secs(60);
+                if stop == Stop::NoRoomWithSaves {
+                    let save = [(here.clone(), upload, fixture.now)];
+                    (fixture.state_db)
+                        .enqueue_intents_coalesced(&save, crate::safeguards::IntentSource::Fresh)
+                        .expect("a save");
+                }
+            }
+            assert_eq!(went_up_after, Some(after), "{stop:?}");
+            let names = names_in(&fixture.local_root);
+            let marker = constants::conflict::COPY_MARKER;
+            let copy = names.iter().find(|name| name.contains(marker));
+            assert_eq!(
+                copy.is_some(),
+                name_of_the_copy.is_some(),
+                "{stop:?}: {names:?}"
+            );
+            if let (Some(copy), Some(device)) = (copy, name_of_the_copy) {
+                assert!(
+                    copy.contains(&format!("{marker}{device}")),
+                    "{stop:?}: {copy}"
+                );
+            }
+        }
+    }
+
+    /// A device that made no copy itself gets it with the time at which it was written. An
+    /// edit of the copy on another device is the newest version, and keeps a time of its own.
+    #[test]
+    fn an_older_copy_comes_with_its_time_and_an_edit_of_it_with_a_new_one() {
+        let mut fixture = Fixture::new();
+        let written = SystemTime::now() - Duration::from_secs(3_600);
+        let notes = fixture.local_root.join("notes.txt");
+        let copy = crate::conflict::older_copy_path(&notes, written, |_| false);
+        let there = fixture.cloud_root.join(copy.file_name().expect("a name"));
+        for (text, is_an_edit) in [("older", false), ("older, and edited", true)] {
+            std::fs::write(&there, text).expect("write");
+            (fixture.state_db)
+                .enqueue_intent(&copy, PendingIntentKind::Download, fixture.now)
+                .expect("enqueue");
+            run_the_queue_to_its_end(&mut fixture);
+            assert_eq!(std::fs::read_to_string(&copy).expect("a text"), text);
+            let time = std::fs::metadata(&copy).and_then(|copy| copy.modified());
+            let is_new = time.expect("a time") > written + Duration::from_secs(60);
+            assert_eq!(is_new, is_an_edit, "{text}");
+        }
+    }
+
+    /// The daemon ends after the version of the cloud got the name of the copy, and
+    /// the state database knows nothing of it. The next landing takes that copy.
+    #[test]
+    fn a_landing_that_is_done_again_makes_no_second_copy() {
+        for copy_is_the_one in [true, false] {
+            let mut fixture = Fixture::new();
+            let here = fixture.local_root.join("notes.txt");
+            let there = fixture.cloud_root.join("notes.txt");
+            std::fs::write(&here, "of this device").expect("write");
+            std::fs::write(&there, "of the cloud").expect("write");
+            let written = SystemTime::now() - Duration::from_secs(3_600);
+            (std::fs::File::options().write(true).open(&there))
+                .and_then(|file| file.set_modified(written))
+                .expect("a time");
+            let copy = crate::conflict::older_copy_path(&here, written, |_| false);
+            let text = ["of the clown", "of the cloud"][usize::from(copy_is_the_one)];
+            std::fs::write(&copy, text).expect("the copy from before");
+            (fixture.state_db)
+                .enqueue_intent(&here, PendingIntentKind::Download, fixture.now)
+                .expect("enqueue");
+            run_the_queue_to_its_end(&mut fixture);
+            let copies = if copy_is_the_one { 1 } else { 2 };
+            let names = names_in(&fixture.local_root);
+            assert_eq!(names.len(), 1 + copies, "{names:?}");
+            let text = |path: &Path| std::fs::read_to_string(path).expect("a text");
+            assert_eq!(text(&here), "of this device");
+            assert_eq!(text(&there), "of this device");
+            let there = fixture.cloud_root.join(copy.file_name().expect("a name"));
+            assert_eq!(there.exists(), copy_is_the_one, "the copy goes up");
         }
     }
 
@@ -36717,6 +37180,7 @@ mod tests {
                 &mut env,
                 &mut fixture.state_db,
                 &conflict,
+                None,
                 now,
             );
             assert!(

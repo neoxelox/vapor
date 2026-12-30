@@ -126,6 +126,29 @@ func aMirrorSaysWhichFolderIsReplacedAndWhyItAsksAgain() throws {
       .hasPrefix("Vapor can’t tell if the folder on this Mac is the right one. It becomes") == true)
 }
 
+/// Two full folders met for the first time. The file under the name is the newer one,
+/// and "the version of the disk" would name the wrong one of the two.
+@MainActor
+@Test(arguments: [
+  ("older", ["Keep the Newer Version", "Keep the Older Version"], "The newer version"),
+  ("replaced", ["Keep the Disk’s Version", "Label of copy.txt"], "On the disk"),
+])
+func aQuestionSaysWhichVersionIsTheNewerOne(
+  device: String, answers: [String], underTheName: String
+) throws {
+  let viewModel = try viewModel()
+  let asked = question(
+    kinds.conflict, options: [option("plan.txt"), option("copy.txt")],
+    evidence: [
+      "versions": .array([
+        version("plan.txt", device: nil, at: 2), version("copy.txt", device: device, at: 1),
+      ])
+    ])
+  #expect(asked.options.map { viewModel.title(of: $0, in: asked) } == answers)
+  let origins = asked.versions.map { viewModel.origin(of: $0, in: asked) }
+  #expect(origins == [underTheName, "The \(device) version"])
+}
+
 /// Nothing runs before the button, so the card may propose the version that
 /// most people keep.
 @MainActor

@@ -15,8 +15,8 @@ public enum AnswerLoss: String, Sendable {
 public struct ConflictVersion: Equatable, Sendable {
   public var url: URL
   /// The `deviceId` whose edit a copy holds, or
-  /// `VaporConstants.Decision.replacedVersion`. `nil` for the file under
-  /// the name.
+  /// `VaporConstants.Decision.replacedVersion` or `olderVersion`. `nil` for
+  /// the file under the name.
   public var device: String?
   public var sizeBytes: Int64?
   public var modifiedAt: Date?
@@ -44,6 +44,15 @@ extension OpenQuestion {
           Date(timeIntervalSince1970: $0 / 1000)
         })
     }
+  }
+
+  /// Two versions met with no sync before. The file under the name is the
+  /// newer one, and any device can have made it. With a third version the
+  /// two words say too little.
+  public var isAboutANewerAndAnOlderVersion: Bool {
+    let devices = versions.map(\.device)
+    return devices.count == 2 && devices.contains(nil)
+      && devices.contains(VaporConstants.Decision.olderVersion)
   }
 
   /// Whether the name of a `type-mismatch` is a folder on this device,

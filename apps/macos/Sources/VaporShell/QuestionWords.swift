@@ -353,6 +353,10 @@ extension AppShellViewModel {
         return option.label
       }
       switch version.device {
+      case nil where question.isAboutANewerAndAnOlderVersion:
+        return localized("answer_keep_newer_version")
+      case VaporConstants.Decision.olderVersion where question.isAboutANewerAndAnOlderVersion:
+        return localized("answer_keep_older_version")
       case nil: return localized("answer_keep_cloud_version", forKind: kind)
       case configuration.deviceId: return localized("answer_keep_mac_version")
       default: return option.label
@@ -366,9 +370,13 @@ extension AppShellViewModel {
 
   /// Where a version is from. The file under the name is always the one
   /// that the cloud has under that name, whoever made it. A copy carries
-  /// the device that made it.
+  /// the device that made it. At a first contact the age says more.
   public func origin(of version: ConflictVersion, in question: OpenQuestion) -> String {
     switch version.device {
+    case nil where question.isAboutANewerAndAnOlderVersion:
+      return localized("origin_newer")
+    case VaporConstants.Decision.olderVersion:
+      return localized("origin_older")
     case nil:
       return localized("origin_cloud", forKind: providerKind(of: question))
     case VaporConstants.Decision.replacedVersion:

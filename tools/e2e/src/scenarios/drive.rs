@@ -1248,7 +1248,6 @@ fn save_in_a_backup_is_a_second_version(ctx: &mut Ctx) -> Result<(), Failure> {
     // The upload of the save or the download of the new file makes the copy,
     // whichever sees the two versions first.
     ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
-    ctx.allow_warning("Kept both versions on download-apply");
     // The other device needs two requests while the save goes up.
     let cli = ctx.cli_for(&home);
     cli.config_set("resourceLimits", SLOW)?;
@@ -2084,7 +2083,6 @@ fn conflict_keeps_both(ctx: &mut Ctx) -> Result<(), Failure> {
         "no conflict entry on the timeline names doc.txt: {timeline}"
     );
     ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
-    ctx.allow_warning("Kept both versions on download-apply");
     Ok(())
 }
 

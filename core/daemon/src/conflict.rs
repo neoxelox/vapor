@@ -21,7 +21,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use vapor_platform::fs_ops::{NodeId, node_now_at};
 use vapor_shared::constants;
@@ -128,6 +128,51 @@ pub(crate) fn is_taken(copy: &Path, queue: &crate::state_db::DurableStateDb) -> 
     fs::symlink_metadata(copy).is_ok() || queue.has_work_at_a_copy_name(copy).unwrap_or(false)
 }
 
+/// The path for the older version of the cloud, when `original` on this device keeps
+/// the name. A landing that is done again gives the same one: it has the time at which
+/// that version was `written`.
+pub fn older_copy_path(
+    original: &Path,
+    written: SystemTime,
+    path_exists: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    let written = written.duration_since(SystemTime::UNIX_EPOCH);
+    conflict_copy_path(
+        original,
+        constants::conflict::OLDER_VERSION,
+        written.unwrap_or_default().as_millis() as u64,
+        path_exists,
+    )
+}
+
+/// Gives `file` the time in the name of `copy`, when that is the name of an older version.
+/// The question shows when each version was written, and proposes the newest one. A landing
+/// gives a file the time of its download, on each device another one. Only the first
+/// landing of the copy asks for this. A later one brings an edit, which is newer.
+pub(crate) fn give_an_older_version_its_time(file: &Path, copy: &Path) {
+    let name = copy.file_name().and_then(|name| name.to_str());
+    let written = (name.and_then(parse_conflict_copy_name))
+        .filter(|name| name.device_id == constants::conflict::OLDER_VERSION)
+        .and_then(|name| {
+            SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(name.timestamp_ms))
+        });
+    let Some(written) = written else {
+        return;
+    };
+    let set = vapor_platform::fs_ops::with_owner_write(file, || {
+        (fs::File::options().write(true).open(file))?.set_modified(written)
+    });
+    if let Err(error) = set {
+        crate::logging::warning(
+            "The older version of a file has the time of its download",
+            &[
+                ("path", copy.display().to_string()),
+                ("error", error.to_string()),
+            ],
+        );
+    }
+}
+
 /// Whether an item that had the name of `original` waits in its folder
 /// under the name that [`aside_path`] gave it. One whose name was too long
 /// for the temp name can be it. An old file that nobody needs is none
@@ -226,7 +271,8 @@ pub struct ConflictCopyName {
     pub canonical_file_name: String,
     /// The device whose divergent version the copy preserves, or
     /// [`constants::conflict::REPLACED_VERSION`] for a version that an
-    /// upload of another device replaced.
+    /// upload of another device replaced, or
+    /// [`constants::conflict::OLDER_VERSION`].
     pub device_id: String,
     /// When the divergence was observed (the conflicting intent's
     /// event time, epoch milliseconds).
@@ -723,6 +769,12 @@ pub fn question(conflict: &Conflict, this_device: &str, trash_enabled: bool) -> 
             })
             .collect::<Vec<_>>(),
     });
+    let is_older = |device: Option<&str>| device == Some(constants::conflict::OLDER_VERSION);
+    // Any device can have made the newer version, so its age is what is true on each of
+    // them. With a third version the two words say too little.
+    let are_newer_and_older = conflict.under_the_name().is_some()
+        && conflict.versions.len() == 2
+        && (conflict.versions.iter()).any(|version| is_older(device_of(version).as_deref()));
     let options = conflict
         .keepable()
         .iter()
@@ -730,7 +782,12 @@ pub fn question(conflict: &Conflict, this_device: &str, trash_enabled: bool) -> 
             key: file_name(version),
             label: match (&conflict.clash, device_of(version)) {
                 (Some(_), _) => format!("Keep Only {}", file_name(version)),
+                (None, None) if are_newer_and_older => "Keep the Newer Version".to_string(),
                 (None, None) => "Keep the Cloud's Version".to_string(),
+                (None, device) if is_older(device.as_deref()) => match are_newer_and_older {
+                    true => "Keep the Older Version".to_string(),
+                    false => format!("Keep Only {}", file_name(version)),
+                },
                 (None, Some(device)) if device == this_device => {
                     "Keep This Device's Version".to_string()
                 }
@@ -901,6 +958,47 @@ mod tests {
         assert_eq!(versions[0]["device"], serde_json::Value::Null);
         assert_eq!(versions[1]["device"], "this-mac");
         assert_eq!(versions[2]["sizeBytes"], THEIRS.len() as u64);
+    }
+
+    /// Any device can have made the newer version, so "the version of the cloud" would name
+    /// the wrong one.
+    #[test]
+    fn with_an_older_version_next_to_it_the_file_is_the_newer_one() {
+        const OLDER: &str = "report~conflict-older-1750000000123.md";
+        let temp = TempDir::new().expect("temp");
+        let original = seed(temp.path(), &[OLDER]);
+        let copy = original.with_file_name(OLDER);
+        give_an_older_version_its_time(&copy, &copy);
+        let conflict = Conflict::find(&original).expect("listable");
+        let asked = question(&conflict.expect("a conflict"), "this-mac", true);
+        let options = asked.options.iter();
+        let options: Vec<_> = options
+            .map(|one| (one.key.as_str(), one.label.as_str()))
+            .collect();
+        assert_eq!(
+            options,
+            [
+                ("report.md", "Keep the Newer Version"),
+                (OLDER, "Keep the Older Version"),
+            ]
+        );
+        // On another device each other file has the time of its download.
+        let versions = &asked.evidence["versions"];
+        assert_eq!(versions[1]["modifiedAtMs"], 1_750_000_000_123u64);
+        assert!(versions[0]["modifiedAtMs"].as_u64() > versions[1]["modifiedAtMs"].as_u64());
+
+        // Later two devices edited the file at one time.
+        fs::write(original.with_file_name(MINE), "mine").expect("write");
+        let conflict = Conflict::find(&original).expect("listable");
+        let asked = question(&conflict.expect("a conflict"), "this-mac", true);
+        let labels: Vec<_> = (asked.options.iter())
+            .map(|one| one.label.as_str())
+            .collect();
+        assert!(labels.contains(&"Keep the Cloud's Version"), "{labels:?}");
+        assert!(
+            labels.contains(&format!("Keep Only {OLDER}").as_str()),
+            "{labels:?}"
+        );
     }
 
     #[test]

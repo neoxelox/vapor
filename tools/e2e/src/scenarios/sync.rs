@@ -366,6 +366,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: statistics_over_restarts,
         },
+        Scenario {
+            id: "S347",
+            name: "the-newer-version-keeps-the-name-at-a-first-contact",
+            proves: "two full folders meet for the first time, and three files differ: the newer version of each keeps the name on both sides, whichever side it comes from, the older one stays next to it on both sides, and of two versions with one time the one of the cloud keeps the name; Vapor asks for each of the three which version stays, and where this device kept the name the answers say which one is newer and which one is older; the answer for the older one gives that one the name",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: the_newer_version_keeps_the_name_at_a_first_contact,
+        },
     ]
 }
 
@@ -2957,4 +2965,128 @@ fn cloud_folder_replaced_while_stopped(ctx: &mut Ctx) -> Result<(), Failure> {
         "a question that nobody needs: {decisions}"
     );
     Ok(())
+}
+
+fn the_newer_version_keeps_the_name_at_a_first_contact(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
+    let day = Duration::from_secs(24 * 60 * 60);
+    let now = std::time::SystemTime::now();
+    let cases = [
+        ("newer-here.txt", 1, 300, "device"),
+        ("newer-there.txt", 300, 1, "cloud"),
+        ("one-time.txt", 2, 2, "cloud"),
+    ];
+    for (name, days_here, days_there, _) in cases {
+        for (root, side, days) in [
+            (&home.local, "device", days_here),
+            (&home.cloud, "cloud", days_there),
+        ] {
+            let path = root.join("work").join(name);
+            write_file(&path, format!("{name} of the {side}\n"))?;
+            let file = fs::File::options().write(true).open(&path)?;
+            file.set_modified(now - day * days)?;
+        }
+    }
+    ctx.start_daemon()?;
+    let both = |root: &Path| -> std::io::Result<Vec<(String, String)>> {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(root.join("work"))? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with('.') {
+                files.push((name, fs::read_to_string(entry.path())?));
+            }
+        }
+        files.sort();
+        Ok(files)
+    };
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "both versions of each file on both sides",
+        || {
+            let sides = [&home.local, &home.cloud].map(|root| both(root).unwrap_or_default());
+            sides[0].len() == 2 * cases.len() && sides[0] == sides[1]
+        },
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    for root in [&home.local, &home.cloud] {
+        let files = both(root)?;
+        ensure!(files.len() == 2 * cases.len(), "too many files: {files:?}");
+        for (name, _, _, keeps) in cases {
+            let wanted = (name.to_string(), format!("{name} of the {keeps}\n"));
+            ensure!(
+                files.contains(&wanted),
+                "the version of the {keeps} did not keep the name {name}: {files:?}"
+            );
+        }
+    }
+    let cli = ctx.cli();
+    let asked = || -> Result<Vec<serde_json::Value>, Failure> {
+        let list = cli.json(&["decisions", "list", "--json"])?;
+        let questions = list["decisions"].as_array().cloned().unwrap_or_default();
+        let is_one = |question: &serde_json::Value| {
+            question["kind"] == constants::decision::KIND_CONFLICT && question["choice"].is_null()
+        };
+        Ok(questions.into_iter().filter(is_one).collect())
+    };
+    ctx.wait_until(CONVERGE_TIMEOUT, "a question for each file", || {
+        asked().is_ok_and(|questions| questions.len() == cases.len())
+    })?;
+    let questions = asked()?;
+    for (name, _, _, keeps) in cases {
+        let path = home.local.join("work").join(name);
+        let question = questions
+            .iter()
+            .find(|question| question["path"].as_str() == path.to_str());
+        let question = question
+            .ok_or_else(|| Failure::new(format!("no question for {name}: {questions:?}")))?;
+        let options = question["options"].as_array().cloned().unwrap_or_default();
+        ensure!(options.len() == 2, "{name} has no two answers: {question}");
+        let is_older = |option: &&serde_json::Value| option["key"].as_str() != Some(name);
+        let older = options.iter().find(is_older);
+        let older = older.and_then(|option| option["key"].as_str());
+        // The app proposes the version with the newest time.
+        let versions = question["evidence"]["versions"].as_array().cloned();
+        let time = |is_the_file: bool| {
+            let version = (versions.iter().flatten())
+                .find(|version| (version["file"].as_str() == Some(name)) == is_the_file);
+            version.and_then(|version| version["modifiedAtMs"].as_u64())
+        };
+        if keeps == "device" {
+            let labels: Vec<_> = options.iter().map(|option| &option["label"]).collect();
+            ensure!(
+                labels == ["Keep the Newer Version", "Keep the Older Version"],
+                "the answers for {name} name the wrong version: {question}"
+            );
+            ensure!(
+                time(true) > time(false),
+                "the older version of {name} looks newer: {question}"
+            );
+        }
+        cli.ok(&[
+            "decisions",
+            "resolve",
+            &question["id"].to_string(),
+            "--choose",
+            older.unwrap_or_default(),
+        ])?;
+    }
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the version that the user chose on both sides",
+        || {
+            [&home.local, &home.cloud].iter().all(|root| {
+                let wanted: Vec<(String, String)> = cases
+                    .iter()
+                    .map(|(name, _, _, kept)| {
+                        let chosen = if *kept == "cloud" { "device" } else { "cloud" };
+                        (name.to_string(), format!("{name} of the {chosen}\n"))
+                    })
+                    .collect();
+                both(root).is_ok_and(|files| files == wanted)
+            })
+        },
+    )
 }

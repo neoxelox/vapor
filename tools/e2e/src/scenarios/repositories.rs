@@ -39,14 +39,14 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "the same update while the cloud holds an older version of the hidden parts, which another program left there: the branch `build/first` on this device stays at its last commit",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::KnownGap(
-                "a file that differs on both sides and that Vapor never synced keeps the version of the cloud, also an older one, and this device's becomes a conflict copy",
+                "a branch that differs on both sides and that Vapor never synced keeps the version of the cloud, also an older one, and this device's becomes a conflict copy",
             ),
             run: an_older_branch_in_the_cloud_does_not_come_back,
         },
         Scenario {
             id: "S328",
             name: "what-no-other-device-can-use-stays-here",
-            proves: "a new install syncs a folder `vendor`, and leaves out at each depth what the tools make: the packages of Python and Yarn, the lock of an open document, the worktree of a coding agent, and the index of its checkpoint in `.git`, at the start and for a turn of the agent made meanwhile; the checkpoints themselves are refs, and they sync; `git fsck` is clean in the copy",
+            proves: "a new install syncs a folder `vendor`, and leaves out at each depth what the tools make: the packages of Python and Yarn, the lock of an open document, the worktree of a coding agent, what Crush, Aider, and the Playwright server keep in a project, and the index of a checkpoint in `.git`, at the start and for a turn of the agent made meanwhile; the checkpoints themselves are refs, and they sync; `git fsck` is clean in the copy",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: what_no_other_device_can_use_stays_here,
@@ -390,6 +390,9 @@ fn what_no_other_device_can_use_stays_here(ctx: &mut Ctx) -> Result<(), Failure>
         "web/.yarn/cache/six.zip",
         "~$plan.docx",
         ".~lock.plan.odt#",
+        ".crush/crush.db",
+        ".aider.tags.cache.v4/cache.db",
+        ".playwright-mcp/page.yml",
         ".git/t3-checkpoint-indexes/thread/index.1",
     ] {
         write_file(&here.folder.join(path), "made by a tool\n")?;
@@ -402,6 +405,9 @@ fn what_no_other_device_can_use_stays_here(ctx: &mut Ctx) -> Result<(), Failure>
             "~$plan.docx",
             ".~lock.plan.odt#",
             ".claude/worktrees",
+            ".crush",
+            ".aider.tags.cache.v4",
+            ".playwright-mcp",
             ".git/t3-checkpoint-indexes",
             ".git/t3-checkpoint-index-2",
         ] {

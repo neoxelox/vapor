@@ -1995,6 +1995,44 @@ impl DurableStateDb {
         Ok(true)
     }
 
+    /// The download of the older version of the file at `path` ended, so the upload that
+    /// waits for it is due.
+    pub(crate) fn end_the_wait_for_the_older_version(
+        &mut self,
+        path: &Path,
+    ) -> Result<(), StateDbError> {
+        self.connection
+            .prepare_cached(
+                "UPDATE queue_intents SET available_at_ms = MIN(available_at_ms, enqueued_at_ms)
+                 WHERE path_text = ?1 AND state = ?2 AND last_error = ?3",
+            )?
+            .execute(params![
+                path_to_text(path)?,
+                STATE_PENDING,
+                constants::conflict::OLDER_VERSION_WAIT_REASON
+            ])?;
+        Ok(())
+    }
+
+    /// Whether something stops the download of the file at `path`: it is blocked, or this
+    /// device has no room for it since `then` or longer. One that waits for its turn is not.
+    pub(crate) fn a_download_is_stopped(
+        &self,
+        path: &Path,
+        then: SystemTime,
+    ) -> Result<bool, StateDbError> {
+        let download = intent_kind_label(PendingIntentKind::Download);
+        let no_room = ROOM_WAIT_PREFIXES.map(|prefix| format!("NOT ({})", without_prefix(prefix)));
+        let mut at = self.connection.prepare_cached(&format!(
+            "SELECT 1 FROM queue_intents WHERE path_text = ?1 AND kind = ?2
+               AND ({} OR ({}) AND enqueued_at_ms <= ?3)",
+            cannot_sync(),
+            no_room.join(" OR ")
+        ))?;
+        let then = system_time_to_millis(then)?;
+        Ok(at.exists(params![path_to_text(path)?, download, then])?)
+    }
+
     /// Puts a leased intent back for `available_at` because the
     /// planner chose to wait (a deletion that may be half of a rename),
     /// counting the wait apart from the failed tries and recording the
@@ -3838,6 +3876,7 @@ impl DurableStateDb {
             for prefix in [
                 constants::engine::DEVICE_FULL_WRITE_WAIT_PREFIX,
                 constants::engine::CLOUD_FULL_WAIT_PREFIX,
+                constants::conflict::OLDER_VERSION_WAIT_REASON,
             ] {
                 wake_waits_with_prefix(&transaction, &path_text, *observed_at, prefix)?;
             }
@@ -7819,8 +7858,10 @@ const FOLDER_WAIT_REASONS: [&str; 3] = [
 /// deletion, the wait of work for the capitals of its folder, the
 /// wait of a download for the move of its folder, the waits for a
 /// folder that is not at its path in the cloud, the wait for the
-/// ignore rules of a folder, and the wait of a scan for its turn.
-const SELF_ENDING_WAIT_REASONS: [&str; 11] = [
+/// ignore rules of a folder, the wait of a scan for its turn, and the
+/// wait of an upload for the older version of its file.
+const SELF_ENDING_WAIT_REASONS: [&str; 12] = [
+    constants::conflict::OLDER_VERSION_WAIT_REASON,
     constants::engine::CLOUD_ROOT_WAIT_REASON,
     constants::engine::CLOUD_REMOVAL_WAIT_REASON,
     constants::engine::IGNORE_RULES_WAIT_REASON,
