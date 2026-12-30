@@ -314,19 +314,22 @@ fn goes_on(ctx: &Ctx, waited: &str) -> Result<(), Failure> {
 fn a_folder_that_macos_keeps_from_vapor(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.install()?;
     ctx.guest.sh_ok(&format!(
-        "mkdir -p ~/{SYNCED}/letters ~/{CLOUD_ROOT} && cd ~/{SYNCED} && \
+        "mkdir -p ~/{SYNCED}/letters \"$(dirname ~/{CLOUD_ROOT})\" && cd ~/{SYNCED} && \
          for n in $(seq 1 {FILES}); do echo \"letter $n\" > letters/letter-$n.txt; done"
     ))?;
     ctx.vapor_ok(&format!("config set localRoot \"$HOME/{SYNCED}\""))?;
     ctx.vapor_ok(&format!("config set cloudRoot \"$HOME/{CLOUD_ROOT}\""))?;
-    // At the first contact macOS keeps the daemon out of the cloud folder.
-    keep_the_daemon_out(ctx, CLOUD_ROOT)?;
+    // At the first contact macOS keeps the daemon out of the folder that the
+    // new cloud folder goes into.
+    let above = CLOUD_ROOT.rsplit_once('/').map_or(CLOUD_ROOT, |it| it.0);
+    keep_the_daemon_out(ctx, above)?;
     ctx.launch_app()?;
     ctx.wait_service_running()?;
     names_the_cloud_folder(ctx, "home-at-the-first-contact")?;
     ensure!(
-        files(ctx, CLOUD_ROOT)?.is_empty() && files(ctx, SYNCED)?.len() == FILES,
-        "a file moved before the first contact"
+        ctx.guest.succeeds(&format!("test ! -e ~/{CLOUD_ROOT}"))
+            && files(ctx, SYNCED)?.len() == FILES,
+        "something moved before the first contact"
     );
     stop_the_daemon(ctx)?;
     let_the_daemon_in(ctx)?;

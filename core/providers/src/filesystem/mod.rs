@@ -2342,10 +2342,17 @@ impl Provider for FilesystemProvider {
                  `provider` is \"filesystem\"",
                 expanded.display()
             );
+            // The folder is not there, so no permission of it is the cause,
+            // and the text names the path already.
             let above = deepest_existing_ancestor(&expanded);
-            return Err(ProviderError::permanent(with_the_refusal(
-                &above, &error, message,
-            )));
+            return Err(ProviderError::permanent(
+                match fs_ops::Refusal::of_a_change(&error, &above) {
+                    Some(refusal @ fs_ops::Refusal::Macos) => {
+                        format!("{message}; {}", refusal.words())
+                    }
+                    _ => message,
+                },
+            ));
         }
         let canonical = vapor_shared::paths::canonicalize(&expanded).map_err(|error| {
             ProviderError::permanent(format!(
@@ -3638,8 +3645,8 @@ pub(crate) fn root_failure(error: &io::Error, message: String) -> ProviderError 
 }
 
 /// `message` of a change in `folder`, with what a person can do when the system
-/// does not let Vapor read the folder either. One that can be read has another
-/// cause: a lock, or no right to write.
+/// does not let Vapor read the folder either. One that can be listed has
+/// another cause: a lock, or no right to write in it or to enter it.
 fn with_the_refusal(folder: &Path, error: &io::Error, message: String) -> String {
     let refusal = (error.kind() == io::ErrorKind::PermissionDenied)
         .then(|| fs_ops::Refusal::of_a_list(folder))
@@ -9967,8 +9974,9 @@ mod tests {
         let refused = std::fs::read_dir(&root).is_err();
         let identity = provider.root_identity(&root_text);
         let taken = provider.take_cloud_root(&root_text, None);
-        // The first contact with a folder that is there.
+        // The first contact with a folder that is there, and with a new one.
         let adopted = provider.adopt_root(&root_text, "device-a");
+        let not_made = provider.ensure_cloud_root(&format!("{root_text}/new"));
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).expect("open");
         let marker = crate::root_marker::marker_path(&root);
         let marker_folder = marker.parent().expect("a folder").to_path_buf();
@@ -9985,6 +9993,9 @@ mod tests {
             return;
         }
         // It can be read, so nothing refuses that.
+        // A new folder under a refused one is not there, so nothing names it.
+        let not_made = not_made.expect_err("no folder can be made there");
+        assert_eq!(fs_ops::Refusal::hinted_in(&not_made.message), None);
         let not_written = not_written.expect_err("a folder that takes no file");
         assert_eq!(fs_ops::Refusal::hinted_in(&not_written.message), None);
         for (call, answer) in [
