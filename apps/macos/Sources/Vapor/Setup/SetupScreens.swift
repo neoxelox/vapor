@@ -440,7 +440,13 @@ struct StartScreen: View {
           .foregroundStyle(Color.vaporSecondary)
           .accessibilityIdentifier(AccessibilityID.Setup.summaryAccount)
       }
-      // An added profile keeps the settings of the install.
+      // An added profile keeps the settings of the install, and has a first
+      // sync of its own.
+      if flow.purpose == .addProfile, flow.oneWay == nil {
+        RowGroup {
+          FirstSyncRow(viewModel: viewModel, isOn: hasFastFirstSync)
+        }
+      }
       if flow.purpose == .firstRun, flow.oneWay == nil {
         GeneralSettings(
           viewModel: viewModel,
@@ -448,10 +454,16 @@ struct StartScreen: View {
             get: { setup.flow.startAtLogin }, set: { setup.setStartAtLogin($0) }),
           offHint: "setup_start_at_login_off_detail",
           startAtLoginID: AccessibilityID.Setup.startAtLogin,
+          hasFastFirstSync: hasFastFirstSync,
           languageID: AccessibilityID.Setup.language
         ) {}
       }
     }
+  }
+
+  private var hasFastFirstSync: Binding<Bool> {
+    Binding(
+      get: { setup.flow.hasFastFirstSync }, set: { setup.setHasFastFirstSync($0) })
   }
 }
 

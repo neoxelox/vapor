@@ -300,6 +300,14 @@ func theReportOfInitIsReadAlsoWhenAStepWaits() throws {
       ["provider": "filesystem", "local": "/a", "cloud": "/b", "mode": "pull-only"]
     ],
     "the first profile has no id and no name")
+  _ = try controller.initialize(
+    NewProfile(
+      provider: "filesystem", local: "/a", cloud: "/b", mode: "pull-only", hasFastFirstSync: false),
+    startAtLogin: false)
+  #expect(
+    runner.invocations.last == [
+      "init", "--stdin", "--auto-launch", "off", "--json", "--fast-first-sync", "off",
+    ])
   #expect(!report.initialized)
   #expect(report.profileId == "default")
   #expect(report.step("profile")?.state == "waits")
@@ -358,6 +366,14 @@ func anAddedProfileHasItsIdAndTheQuestionOfItsMode() throws {
       ]
     ])
   #expect(runner.invocations == [["profiles", "add", "--stdin", "--json"]])
+  _ = try controller.add(
+    NewProfile(
+      id: "photos", provider: "gdrive", local: "/a", cloud: "/b", mode: "two-way",
+      hasFastFirstSync: false))
+  #expect(
+    runner.invocations.last == [
+      "profiles", "add", "--stdin", "--json", "--fast-first-sync", "off",
+    ])
 }
 
 @Test

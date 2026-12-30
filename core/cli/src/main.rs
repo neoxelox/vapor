@@ -81,6 +81,11 @@ enum Command {
         /// stops its daemon.
         #[arg(long, value_name = "on|off")]
         auto_launch: Option<Switch>,
+        /// Whether the first sync runs at full speed and uses more of this
+        /// device until all files are there. Left out with no terminal, it
+        /// does. The answer is for this first sync only.
+        #[arg(long, value_name = "on|off")]
+        fast_first_sync: Option<Switch>,
         /// Lingering keeps the daemon running after the last logout.
         /// Vapor turns it on where no desktop keeps a session open;
         /// `off` leaves the setting alone, `on` sets it on a desktop too.
@@ -487,6 +492,11 @@ enum ProfilesAction {
         /// needs a confirmation before it runs.
         #[arg(long, value_name = "MODE")]
         mode: Option<String>,
+        /// Whether the first sync runs at full speed and uses more of this
+        /// device until all files are there. It does when this is left out.
+        /// The answer is for this first sync only.
+        #[arg(long, value_name = "on|off")]
+        fast_first_sync: Option<Switch>,
         /// Read the options from stdin, as one JSON object with their
         /// names. A path keeps its accents as they are.
         #[arg(long)]
@@ -1004,6 +1014,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             token,
             stdin,
             auto_launch,
+            fast_first_sync,
             #[cfg(target_os = "linux")]
             linger,
             json,
@@ -1018,6 +1029,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 cloud,
                 mode,
                 auto_launch: auto_launch.map(Switch::is_on),
+                fast_first_sync: fast_first_sync.map(Switch::is_on),
                 linger: linger.map(Switch::is_on),
             };
             if stdin
@@ -1452,6 +1464,7 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
             local,
             cloud,
             mode,
+            fast_first_sync,
             stdin,
             json,
         } => {
@@ -1462,6 +1475,7 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
                 local,
                 cloud,
                 mode,
+                fast_first_sync: fast_first_sync.map(Switch::is_on),
             };
             // `--stdin` refuses a value that is an option too.
             let typed = request.cloud.is_some();

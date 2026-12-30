@@ -67,7 +67,7 @@ struct GlassLine<Action: View>: View {
     GlassLine(text: "12 questions for you", isTinted: true, identifier: "a") {
       Button("Review") {}
     }
-    GlassLine(text: "First sync at full speed", identifier: "b") { Button("Slow Down") {} }
+    GlassLine(text: "1 file cannot sync", identifier: "b") { Button("Show") {} }
   }
   .padding(24)
   .tile()

@@ -277,6 +277,8 @@ func startWritesTheFoldersAsTheChecksGaveThem() {
         provider: drive.id, local: "/Users/mary/Vapor", cloud: "/Fotos",
         mode: VaporConstants.SyncModes.twoWay),
     "the first profile has no id and no name")
+  flow.hasFastFirstSync = false
+  #expect(flow.newProfile?.hasFastFirstSync == false)
 }
 
 @Test

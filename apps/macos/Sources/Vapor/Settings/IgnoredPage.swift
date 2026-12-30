@@ -56,7 +56,7 @@ struct IgnoredPage: View {
     _ identifier: String
   ) -> some View {
     VStack(alignment: .leading, spacing: 6) {
-      Text(viewModel.localized(titleKey))
+      RowTitle(viewModel.localized(titleKey))
       SettingsCaption(text: viewModel.localized(helpKey))
       TextEditor(text: text)
         .font(.system(size: 12, design: .monospaced))

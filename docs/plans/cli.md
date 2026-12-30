@@ -43,7 +43,7 @@ recompile + CI job once those waves land, not a rewrite.
 ## 3) Command surface
 
 ```
-vapor init [--name --provider --local --cloud --mode --token - --auto-launch on|off] [--stdin] [--json]
+vapor init [--name --provider --local --cloud --mode --token - --auto-launch on|off --fast-first-sync on|off] [--stdin] [--json]
                                         # the first run: profile, sign-in, background service
 vapor status [--json]                   # what the daemon does and why
 vapor pause|resume [--json]
@@ -90,8 +90,9 @@ profile without it.
 - `init`: the first run of an install, and the same onboarding as an
   app's: the same steps in the same order (`AGENTS.md` §2). The order is
   provider, sign-in when the provider has an account, folder on this
-  device, folder in the cloud, sync mode, start at login, then a
-  summary and `Start now`. On a terminal nothing but the sign-in is
+  device, folder in the cloud, sync mode, start at login, the speed of
+  the first sync, then a summary and `Start now`. On a terminal nothing
+  but the sign-in is
   written before that yes: no profile, no folder, no service. The
   data-loss question of a one-way mode comes right after it, and a no
   offers `two-way`. Each step reads its state from what

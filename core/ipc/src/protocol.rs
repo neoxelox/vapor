@@ -593,9 +593,9 @@ pub struct SyncRoundStatus {
     /// Why nothing moves, with `stillSinceMs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub still_reason: Option<String>,
-    /// This first sync runs at full speed now (`fastFirstSync`). It is
-    /// `false` while something slows it down: heat, the battery, Low Power
-    /// Mode, a busy device, or the setting.
+    /// This first sync runs at full speed now. It is `false` while something
+    /// slows it down (heat, the battery, Low Power Mode, a busy device), and
+    /// when the user answered no in the setup.
     #[serde(default)]
     pub full_speed: bool,
 }

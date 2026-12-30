@@ -37,7 +37,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V117",
             name: "setup-filesystem",
-            proves: "the setup of a filesystem profile with the suggested folders writes nothing until Start, and Start makes the two folders, registers both jobs and the login item, opens the main window, and syncs a file",
+            proves: "the setup of a filesystem profile with the suggested folders writes nothing until Start, and Start makes the two folders, registers both jobs and the login item, has a switch for the speed of the first sync, on at first, whose answer is no setting, opens the main window, and syncs a file",
             guest: GuestKind::Fresh,
             run: filesystem,
         },
@@ -130,6 +130,7 @@ pub(super) const CLOUD_RESULT: &str = "id=setup.cloud-result";
 pub(super) const ADVANCED: &str = "id=setup.advanced";
 const SUMMARY_MODE: &str = "id=setup.summary-mode";
 const START_AT_LOGIN: &str = "id=setup.start-at-login";
+const FAST_FIRST_SYNC: &str = "id=setup.fast-first-sync";
 const SETUP_LANGUAGE: &str = "id=setup.language";
 const USE_TWO_WAY: &str = "id=setup.use-two-way";
 /// The two buttons of the warning of a one-way mode. Their text is the
@@ -474,8 +475,21 @@ fn filesystem(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_step(ctx, "setup_start_title", &[])?;
     let switch = ctx.app().wait_for(START_AT_LOGIN, Some(SETUP_WINDOW))?;
     ensure!(switch.is_on(), "Start Vapor at login is off at first");
+    let fast = ctx.app().wait_for(FAST_FIRST_SYNC, Some(SETUP_WINDOW))?;
+    ensure!(
+        fast.is_on(),
+        "Full speed for the first sync is off at first"
+    );
     ctx.app().wait_for(SETUP_LANGUAGE, Some(SETUP_WINDOW))?;
     ctx.shot("start")?;
+    ctx.app().click(FAST_FIRST_SYNC, Some(SETUP_WINDOW))?;
+    ctx.app().wait(
+        FAST_FIRST_SYNC,
+        Some(SETUP_WINDOW),
+        READ_TIMEOUT,
+        "the switch of the first sync to be off",
+        |node| !node.is_on(),
+    )?;
     nothing_set_up(ctx)?;
 
     start(ctx)?;
@@ -492,6 +506,10 @@ fn filesystem(ctx: &mut Ctx) -> Result<(), Failure> {
     }
     let written = ctx.guest.sh_ok("cat ~/.vapor/vapor.json")?;
     ctx.note(format!("vapor.json after Start: {}", written.trim()));
+    ensure!(
+        !written.to_lowercase().contains("firstsync"),
+        "the answer about the first sync is no setting: {written}"
+    );
     syncs(ctx, &local, &cloud, "hello.txt")?;
     ctx.shot("main-window-after-start")
 }

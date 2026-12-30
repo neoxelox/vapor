@@ -55,6 +55,40 @@ func aLongSyncSaysHowFarItIsAndWhatIsLeft() throws {
   #expect(words(SyncRound(files: 900, done: 1, isCounting: true)).title == "1 file synced")
   #expect(words(SyncRound(files: 900, isCounting: true)).title == "Looking for changes")
 
+  // The speed is why this Mac is busy, so it comes before the bytes.
+  let fast = SyncRound(
+    files: 60, done: 1, bytesLeft: gigabytes, secondsLeft: 3_010, isAtFullSpeed: true)
+  #expect(words(fast).detail == "First sync at full speed, about 50 min")
+  #expect(
+    words(SyncRound(files: 60, done: 1, isAtFullSpeed: true)).detail
+      == "First sync at full speed")
+  #expect(
+    words(
+      SyncRound(files: 60, done: 1, isCounting: true, isAtFullSpeed: true)
+    )
+    .detail == "First sync at full speed, still finding files")
+}
+
+/// The window of the menu bar item is narrow.
+@MainActor
+@Test
+func theMenuSaysTheSpeedOfAFirstSyncInFewerWords() throws {
+  let app = try AppFixture()
+  func words(_ round: SyncRound) -> String? {
+    show(.sample(queued: 9, round: round), in: app)
+    return app.viewModel.menuContent.items[.status]?.detail
+  }
+  func fast(_ seconds: UInt64? = nil, isCounting: Bool = false) -> SyncRound {
+    SyncRound(
+      files: 60, done: 1, isCounting: isCounting, bytesLeft: 9, secondsLeft: seconds,
+      isAtFullSpeed: true)
+  }
+  #expect(words(fast(isCounting: true)) == "Full speed, still finding files")
+  #expect(words(fast()) == "First sync at full speed")
+  #expect(words(fast(3_010)) == "Full speed, about 50 min")
+  #expect(
+    words(SyncRound(files: 60, done: 1, isCounting: true))
+      == "Still finding files")
 }
 
 /// The daemon gives the reason as text for a terminal. The app has short

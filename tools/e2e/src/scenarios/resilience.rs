@@ -364,7 +364,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S355",
             name: "first-sync-at-full-speed-next-to-a-person",
-            proves: "with a user at the device a first sync runs at the ceilings of the idle boost, also after a kill of the daemon in the middle, with the memory ceiling as it was; the battery and fastFirstSync off each slow it down and it comes back; after it the usual limits hold, also for a later change",
+            proves: "with a user at the device a first sync runs at the ceilings of the idle boost, also after a kill of the daemon in the middle, with the memory ceiling as it was; the battery slows it down and it comes back; after it the usual limits hold, also for a later change, and also for the first sync of a second profile that was added with --fast-first-sync off, across a kill of the daemon",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: first_sync_at_full_speed_next_to_a_person,
@@ -3264,6 +3264,21 @@ fn a_long_sync_keeps_the_device_awake(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.settle(CONVERGE_TIMEOUT)
 }
 
+/// Until the first sync of the second profile runs and sent a file.
+fn wait_for_the_second_first_sync(ctx: &Ctx) -> Result<(), Failure> {
+    let cli = ctx.cli();
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the first sync of a second profile",
+        || {
+            let status = cli.status();
+            let profiles = status.map(|status| status.profiles).unwrap_or_default();
+            let round = profiles.last().and_then(|second| second.round.as_ref());
+            profiles.len() == 2 && round.is_some_and(|round| round.first && round.done > 0)
+        },
+    )
+}
+
 fn first_sync_at_full_speed_next_to_a_person(ctx: &mut Ctx) -> Result<(), Failure> {
     const FILES: usize = 24;
     const FILE_BYTES: usize = 1024 * 1024;
@@ -3299,7 +3314,7 @@ fn first_sync_at_full_speed_next_to_a_person(ctx: &mut Ctx) -> Result<(), Failur
     let pace = || {
         let status = cli.status()?;
         let resources = status.resources?;
-        let round = status.profiles.first()?.round.as_ref();
+        let round = status.profiles.last()?.round.as_ref();
         Some((
             status.throttle.state,
             [
@@ -3325,12 +3340,8 @@ fn first_sync_at_full_speed_next_to_a_person(ctx: &mut Ctx) -> Result<(), Failur
     let daemon = ctx.start_daemon()?;
     wait_for(&fast, "a first sync at full speed")?;
     ctx.kill_daemon(daemon)?;
-    ctx.start_daemon()?;
+    let daemon = ctx.start_daemon()?;
     wait_for(&fast, "full speed after the restart")?;
-    cli.config_set(constants::config::KEY_FAST_FIRST_SYNC, "false")?;
-    wait_for(&slow, "the usual pace with the setting off")?;
-    cli.config_set(constants::config::KEY_FAST_FIRST_SYNC, "true")?;
-    wait_for(&fast, "full speed with the setting on")?;
     write_throttle_inputs(
         &inputs_path,
         vapor_shared::ThrottleInputs {
@@ -3359,6 +3370,58 @@ fn first_sync_at_full_speed_next_to_a_person(ctx: &mut Ctx) -> Result<(), Failur
     ensure!(
         paces.iter().eq(slow.as_ref()),
         "a later change does not get the speed of a first sync: {paces:?}"
+    );
+
+    let second = |side: &str| ctx.sandbox.root.join("second").join(side);
+    // One of these takes about 8 seconds at the usual pace.
+    const SECOND_FILES: usize = 8;
+    for number in 0..SECOND_FILES {
+        let payload = vec![number as u8 + 101; FILE_BYTES];
+        write_file(&second("local").join(format!("{number:02}.bin")), payload)?;
+    }
+    let (local, cloud) = (second("local"), second("cloud"));
+    cli.json(&[
+        "profiles",
+        "add",
+        "--id",
+        "second",
+        "--provider",
+        "filesystem",
+        "--local",
+        &local.to_string_lossy(),
+        "--cloud",
+        &cloud.to_string_lossy(),
+        "--fast-first-sync",
+        "off",
+        "--json",
+    ])?;
+    // At full speed all of them are there in about a second, and the usual
+    // limits hold after that too.
+    let last = cloud.join(format!("{:02}.bin", SECOND_FILES - 1));
+    let goes_on = |when: &str| {
+        ensure!(
+            !last.exists(),
+            "the first sync with a no was over {when}, so its pace proves nothing"
+        );
+        Ok(())
+    };
+    wait_for_the_second_first_sync(ctx)?;
+    wait_for(&slow, "the usual pace of a first sync with a no")?;
+    goes_on("before the kill")?;
+    ctx.kill_daemon(daemon)?;
+    ctx.start_daemon()?;
+    wait_for_the_second_first_sync(ctx)?;
+    wait_for(&slow, "the usual pace after the kill")?;
+    goes_on("after the kill")?;
+    cli.config_set("resourceLimits", r#"{"bandwidthPercent": 50}"#)?;
+    let mut paces = std::collections::BTreeSet::new();
+    ctx.wait_until(CONVERGE_TIMEOUT, "the files of the second profile", || {
+        paces.extend(pace());
+        last.is_file()
+    })?;
+    ensure!(
+        !paces.iter().any(|(_, _, is_fast)| *is_fast),
+        "a first sync with --fast-first-sync off ran at full speed: {paces:?}"
     );
     ctx.settle(CONVERGE_TIMEOUT)
 }

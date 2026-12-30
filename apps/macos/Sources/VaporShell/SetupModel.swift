@@ -119,6 +119,10 @@ public final class SetupModel: ObservableObject {
     flow.startAtLogin = isOn
   }
 
+  public func setHasFastFirstSync(_ isOn: Bool) {
+    flow.hasFastFirstSync = isOn
+  }
+
   public func choose(provider id: String) {
     flow.choose(provider: id)
     logger.info("Chose a provider", metadata: ["provider": id])
@@ -567,6 +571,7 @@ public final class SetupModel: ObservableObject {
         metadata: [
           "provider": profile.provider, "mode": profile.mode,
           "startAtLogin": String(startAtLogin),
+          "hasFastFirstSync": String(profile.hasFastFirstSync),
         ])
       writes.async { [weak self] in
         let result = Result { try manager.initialize(profile, startAtLogin: startAtLogin) }
@@ -575,7 +580,10 @@ public final class SetupModel: ObservableObject {
     case .addProfile:
       logger.info(
         "Adding a profile",
-        metadata: ["profile": profile.id ?? "", "provider": profile.provider, "mode": profile.mode])
+        metadata: [
+          "profile": profile.id ?? "", "provider": profile.provider, "mode": profile.mode,
+          "hasFastFirstSync": String(profile.hasFastFirstSync),
+        ])
       // As above.
       writes.async {
         let result = Result { try manager.add(profile) }

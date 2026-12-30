@@ -49,6 +49,7 @@ struct ProfilePage: View {
         ModeRows(viewModel: viewModel, profile: profile)
           .disabled(changesProvider)
       }
+      .rowTitlesStandOut()
       RowGroup {
         Button(viewModel.localized("profiles_settings_remove"), role: .destructive) {
           viewModel.askRemoval(of: profile)

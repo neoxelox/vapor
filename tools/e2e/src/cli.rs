@@ -180,10 +180,15 @@ impl Cli {
     }
 
     /// Slows the link down with `limits`, a value of `resourceLimits`, for
-    /// each sync. A first sync has limits of its own, which would replace
-    /// them, so it runs as any other sync.
+    /// each sync. A first sync takes the limits of the idle boost, so these get
+    /// the same bandwidth.
     pub fn slow_link(&self, limits: &str) -> Result<(), Failure> {
-        self.config_set(constants::config::KEY_FAST_FIRST_SYNC, "false")?;
+        let given: Value = serde_json::from_str(limits)?;
+        let bandwidth = &given[constants::resource_limits::KEY_BANDWIDTH_PERCENT];
+        self.config_set(
+            constants::config::KEY_IDLE_BOOST,
+            &format!("{{\"bandwidthPercent\": {bandwidth}}}"),
+        )?;
         self.config_set("resourceLimits", limits).map(|_| ())
     }
 

@@ -252,6 +252,8 @@ public enum AccessibilityID {
     public static let summaryBefore = "setup.summary-before"
     public static let changeEffect = "setup.change-effect"
     public static let startAtLogin = "setup.start-at-login"
+    public static let fastFirstSync = "setup.fast-first-sync"
+    public static let fastFirstSyncDetail = "setup.fast-first-sync.detail"
     public static let language = "setup.language"
     public static let notifications = "setup.notifications"
     /// The sheet of a one-way mode after Start, and what the screen

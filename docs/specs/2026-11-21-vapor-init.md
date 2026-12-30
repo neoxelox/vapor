@@ -102,9 +102,9 @@ Each decision below is the owner's (owner, 2026-11-21).
 
 | # | Decision |
 |---|---|
-| D9 | Sign-in comes right after the provider, before the two folders. The folder step can then show the folders of the account, so the user picks one that exists or makes a new one. The order is: provider, sign-in when the provider needs it, folder on this device, folder in the cloud, sync mode with the one-way question, start at login, then a summary with the status. D9 replaces D2. |
+| D9 | Sign-in comes right after the provider, before the two folders. The folder step can then show the folders of the account, so the user picks one that exists or makes a new one. The order is: provider, sign-in when the provider needs it, folder on this device, folder in the cloud, sync mode with the one-way question, start at login, then a summary with the status. D9 replaces D2. A step for the speed of the first sync comes after start at login since 2026-12-30 (`2026-12-29-the-first-sync-ends-soon.md` D15). |
 | D10 | D3 is kept by a written rule for contributors. No code enforces it. |
-| D11 | The flags are `--provider <kind>`, `--local <path>`, `--cloud <path>`, `--mode <mode>`, `--token -`, `--auto-launch <on\|off>`, `--linger <on\|off>`, and `--json`. The first five mean what they mean on `vapor profiles add` and `vapor auth login`. |
+| D11 | The flags are `--provider <kind>`, `--local <path>`, `--cloud <path>`, `--mode <mode>`, `--token -`, `--auto-launch <on\|off>`, `--linger <on\|off>`, and `--json`. `--fast-first-sync <on\|off>` came on 2026-12-30. The first five mean what they mean on `vapor profiles add` and `vapor auth login`. |
 | D12 | With no terminal and no flag, start at login and lingering take the answer yes. |
 | D13 | `vapor init` exits with 0 when Vapor is initialized. It exits with 1 when a step failed or waits for a person, and it names the step. |
 | D14 | `vapor init` registers the supervisor job on every host. The daemon is one for the app and the CLI, and so is the job: a registration that finds the job adds no second one. |

@@ -54,7 +54,7 @@ extension AppShellViewModel {
     let failure = (action == .start ? nil : failedStart) ?? failedRestart
     let words = headline(of: shown)
     let detail =
-      failure.map(MenuContent.short) ?? words.detail
+      failure.map(MenuContent.short) ?? shortFullSpeedText(of: shown) ?? words.detail
       ?? (shown.syncState == .idle ? menuLastChangeText : nil)
     // The words of the daemon are in the tooltip.
     let reason = (failure ?? shown.syncDetail)?.asSubtitle ?? detail

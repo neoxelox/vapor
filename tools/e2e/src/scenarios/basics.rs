@@ -308,8 +308,15 @@ fn init_sets_an_install_up(ctx: &mut Ctx) -> Result<(), Failure> {
         &cloud,
         "--auto-launch",
         "off",
+        "--fast-first-sync",
+        "off",
         "--json",
     ])?;
+    let written: serde_json::Value = serde_json::from_slice(&fs::read(home.config_path())?)?;
+    ensure!(
+        written.get("fastFirstSync").is_none(),
+        "the answer about the first sync is no setting: {written}"
+    );
     let states = |report: &serde_json::Value| -> Vec<(String, String)> {
         report["steps"]
             .as_array()

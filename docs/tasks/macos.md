@@ -59,9 +59,9 @@ is shown to the owner before its pull request merges.
 - [ ] M3-43 (improvement) Ask in the last step of the setup of a profile whether the first sync
       may use much more of this Mac, on by default (owner, 2026-12-28). It changes D75 of
       `docs/specs/2026-12-26-mac-app-redesign.md` and the steps of D9 of
-      `docs/specs/2026-11-21-vapor-init.md`. The core does the work (the key `fastFirstSync`), and
-      `vapor init` gets the same step in the same change. Done when the switch is there, Home says that
-      the first sync runs at full speed, and a person can end it there. Then measure a first sync
+      `docs/specs/2026-11-21-vapor-init.md`. The core does the work, and
+      `vapor init` gets the same step in the same change. Done when the switch is there and Home says that
+      the first sync runs at full speed (no button there: owner, 2026-12-30). Then measure a first sync
       with Google Drive with a person at the device and without one: the two have to be about as
       fast. 2026-12-28.
 

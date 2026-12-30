@@ -454,6 +454,9 @@ pub struct AddRequest {
     pub local: Option<String>,
     pub cloud: Option<String>,
     pub mode: Option<String>,
+    /// Whether the first sync of the profile runs at full speed. Left out, it
+    /// does. This is no setting: the answer goes with that first sync.
+    pub fast_first_sync: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -717,6 +720,7 @@ pub fn ask_for_missing(
         local: profile.local,
         cloud: profile.cloud,
         mode: profile.mode,
+        fast_first_sync: request.fast_first_sync,
     })
 }
 
@@ -1265,6 +1269,31 @@ pub fn add(
     add_profile(config_path, storage, request, Some(asks), now)
 }
 
+/// Stores the answer about the first sync of a new profile. An id can have a
+/// database already, of a try that wrote no profile, or of a profile that
+/// somebody took out of `vapor.json`. One that does not open stops no new
+/// profile: the daemon sets it aside or carries it over, and the first sync
+/// runs at full speed then. Gives the text that says so to a no.
+fn store_the_pace(
+    storage: &ProfileStorage,
+    id: &str,
+    fast_first_sync: Option<bool>,
+    now: SystemTime,
+) -> Option<String> {
+    use vapor_daemon::state_db::DurableStateDb;
+    let database = vapor_shared::runtime_paths::profile_database_path_in(&storage.state, id);
+    let is_fast = fast_first_sync.unwrap_or(true);
+    if is_fast && !database.exists() {
+        return None;
+    }
+    let stored = DurableStateDb::open(&database)
+        .and_then(|mut state_db| state_db.run_the_first_sync(is_fast, now));
+    let error = stored.err().filter(|_| !is_fast)?;
+    Some(format!(
+        "the first sync runs at full speed, because the answer about it cannot be stored: {error}"
+    ))
+}
+
 /// [`add`] for `vapor init`, which asks about a one-way mode after the
 /// start: the profile is written with no question open.
 pub fn add_asked_later(
@@ -1314,6 +1343,7 @@ fn add_profile(
             looked_for = Some(planned);
         }
     }
+    let mut pace_note = None;
     let planned = with_config_lock(config_path, || {
         let PlanOnDisk {
             planned,
@@ -1327,6 +1357,8 @@ fn add_profile(
                 "vapor.json changed while the question was open; run the command again".to_string(),
             ));
         }
+        // Before the profile: a daemon that runs begins its first sync at once.
+        pace_note = store_the_pace(storage, &planned.id, request.fast_first_sync, now);
         write_profile(&mut document, &config, &planned);
         vapor_shared::runtime_paths::write_config_document(config_path, &Value::Object(document))?;
         Ok(planned)
@@ -1334,7 +1366,7 @@ fn add_profile(
 
     // A look for another plan says nothing of this one.
     let found = found.filter(|_| looked_for.as_ref() == Some(&planned));
-    let (mut question, mut note) = (None, None);
+    let (mut question, mut note) = (None, pace_note);
     let one_way = planned.mirror().map(|mirror| {
         let load = vapor_shared::config::load_from(config_path);
         let Some(Asks { look, .. }) = asks else {
@@ -1352,11 +1384,15 @@ fn add_profile(
         match mirror.ask(&load, storage, found, look, now) {
             Ok(asked) => question = asked,
             Err(refusal) => {
-                note = Some(format!(
+                let asked_later = format!(
                     "the question about the one-way mode cannot be written now, and the daemon \
                      asks it when it starts: {}",
                     refusal.message
-                ));
+                );
+                note = Some(match note.take() {
+                    Some(before) => format!("{before}; {asked_later}"),
+                    None => asked_later,
+                });
             }
         }
         "asks"
@@ -3557,6 +3593,41 @@ mod tests {
         std::fs::rename(&local, local.with_extension("full")).expect("the disk leaves");
         std::fs::rename(local.with_extension("empty"), &local).expect("the empty folder");
         assert_ne!(look().folder, Some(connected));
+    }
+
+    /// A try that wrote no profile, or a profile that somebody took out of
+    /// `vapor.json`, leaves its database.
+    #[test]
+    fn an_old_database_takes_the_new_answer_about_the_first_sync_and_stops_no_profile() {
+        use vapor_daemon::state_db::DurableStateDb;
+        let temp = TempDir::new().expect("temp dir");
+        let (path, storage) = (config_path(&temp), storage(&temp));
+        let database = vapor_shared::runtime_paths::profile_database_path_in(&storage.state, FIRST);
+        let add_with = |answer| {
+            let asked = AddRequest {
+                fast_first_sync: answer,
+                ..request(&temp, "work")
+            };
+            let _ = std::fs::remove_file(&path);
+            add(&path, &storage, &asked, with_no_terminal(), now()).expect("a profile")
+        };
+        let is_fast = || {
+            let state_db = DurableStateDb::open(&database).expect("state");
+            state_db.first_sync_takes_full_speed().expect("read")
+        };
+        assert_eq!(add_with(Some(false)).note, None);
+        assert!(!is_fast());
+        add_with(None);
+        assert!(is_fast(), "a yes takes the older no away");
+
+        std::fs::write(
+            &database,
+            b"no database at all, and long enough to be read as one",
+        )
+        .expect("damage");
+        assert_eq!(add_with(None).note, None, "a yes needs no database");
+        let note = add_with(Some(false)).note.expect("a note");
+        assert!(note.contains("runs at full speed"), "{note}");
     }
 
     #[test]

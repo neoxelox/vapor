@@ -1,9 +1,8 @@
 # The first sync ends soon
 
-Status: the device stays awake (D1 to D8) is built in the daemon, the CLI, and
-the Mac app. The speed (D9 to D14) is built in the daemon and the CLI. Its
-switch in the app, the button on Home, and the question of the setup are open:
-`docs/tasks/macos.md` M3-43.
+Status: built. The device stays awake (D1 to D8) with a switch in the Mac app,
+and the first sync runs at full speed (D9 to D16, D19) with a question in the
+setup.
 
 ## Goal
 
@@ -55,11 +54,19 @@ The owner answered two questions of the coordinator with "ok" (owner,
 | D10 | The load of other programs still slows it down, as heat, the battery, and Low Power Mode do. A person who compiles gets the processor (coordinator, 2026-12-29). |
 | D11 | The speed ends when the first scan ended and each file that it found had its turn. One turn is one upload that ended, also when a program changed the file during it. A file that comes later is a change as any other (coordinator, 2026-12-29; what one turn is: worker of the stage). |
 | D12 | With nothing that moves for 3 minutes the usual limits hold, and the first file that moves brings the speed back (coordinator, 2026-12-29). |
-| D13 | One key for the device, `fastFirstSync`, `true` by default. The setup writes it, and a running daemon applies a change (coordinator, 2026-12-29). |
+| D13 | Replaced by D15. It was: one key for the device, `fastFirstSync`, `true` by default (coordinator, 2026-12-29). No published version has the key. |
 | D14 | Another folder, and an answer about a root, begin a first sync again, at full speed (coordinator, 2026-12-29). |
+| D15 | The speed is no setting. The owner on the switch in Settings: "should not be a 'saveable' option ... that option is just a toggle after creating a profile ... its more like a 'flag'" (owner, 2026-12-30). So the last step of the setup asks for each new profile, also for a second one, and so does `vapor init`. It is on at first. `--fast-first-sync <on\|off>` answers it for `vapor init` and `vapor profiles add`. The answer is kept with the state of that one first sync, outlives a restart, and goes when that first sync ends, or when another folder or an answer about a root begins the next one (coordinator, 2026-12-30; where it is kept: worker of the stage, 2026-12-30). |
+| D16 | Home says "First sync at full speed" under the numbers, and has no button for it. The owner on that button: "i dont like the extra icon you added on the home to 'end it early', just remove that button/icon, no need for that" (owner, 2026-12-30). |
+| D19 | A database of `1.0.0-alpha.2` does not say whether its first sync ended. It goes on, at full speed, when at least 100 files and a tenth of all never synced. The look comes at the start and at the latest when the next whole scan ends. A profile that was in sync mostly has fewer. No surface says "First sync" there then, and its first sync is over (coordinator, 2026-12-30; the two numbers: worker of the stage, 2026-12-30). |
 
 ## Limits
 
+- Home has the words of a first sync with the numbers of a long sync: at once
+  from 50 files on, and with fewer about a minute after the scan ended.
+- The limits of the device are one budget for all profiles. So a first sync with
+  a no runs faster while the first sync of another profile has a yes. No surface
+  says "full speed" for it.
 - One file that Vapor reads for longer than 3 minutes before its first byte
   goes up moves nothing in that time. The device can sleep then, and the sync
   goes on at the wake.
@@ -79,11 +86,21 @@ The owner answered two questions of the coordinator with "ok" (owner,
   files that move count.
 - Linux and Windows cannot hold off the sleep yet (`docs/tasks/core.md` P-359
   and P-360). The status says `false` there.
-- After such an update that first sync gets no full speed either: with files in
-  the index it counts as over.
+- After such an update a first sync with fewer than 100 files left, or less than
+  a tenth of all, goes on as any other sync. The other way round, a profile that
+  was in sync says "First sync" one time when so many new files came before its
+  first whole scan: 100 new files next to 900 synced ones are enough.
+- Nobody can change the answer about the speed after the start. A pause stops the
+  sync.
+- A no goes too when the first sync begins again with no other choice of the
+  user: another device made the same cloud folder at the same moment, or the
+  local folder moved to another path. The rest runs at full speed then.
+- A no can stay for one later first sync. It needs an old profile that somebody
+  took out of `vapor.json` in the middle of its first sync, a new one with the
+  same id and folders, and another folder before that first sync ends.
 - The reads and writes of the disk have no ceiling of their own. With a cloud
   folder on a disk, the link that Vapor measures is that disk. A person at the
-  device can notice a first sync there. `fastFirstSync` off ends it.
+  device can notice a first sync there.
 - The files of a local folder that Vapor could not read during the first scan
   come at the usual pace, and so do the ones in a folder with an ignore file
   that it could not read. A cloud folder that it could not list keeps the

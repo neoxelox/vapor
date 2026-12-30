@@ -55,5 +55,6 @@ struct ActionFailureText: View {
         .accessibilityIdentifier(AccessibilityID.Notice.actionFailure)
     }
     .font(Design.Font.note)
+    .fontWeight(.regular)
   }
 }

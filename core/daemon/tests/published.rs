@@ -16,6 +16,7 @@ use rusqlite::Connection;
 use rusqlite::types::Value as Cell;
 use serde_json::Value;
 use tempfile::TempDir;
+use vapor_daemon::event_intents::PendingIntentKind;
 use vapor_daemon::profile_removal::{RemovalOrder, read_order, write_order};
 use vapor_daemon::profiles::resolve_profile_set;
 use vapor_daemon::state_db::DurableStateDb;
@@ -352,10 +353,11 @@ fn a_start_joins_the_two_rows_of_a_file_that_cannot_be_read() {
     }
 }
 
-/// A profile that synced before the update is not in its first sync, however
-/// much still waits in its queue. One with no synced file is.
+/// A profile that synced before the update is not in its first sync when few
+/// files are left. One with no synced file is, and so is one with many files
+/// that never synced.
 #[test]
-fn a_profile_that_synced_does_not_begin_a_first_sync_with_the_update() {
+fn a_profile_that_synced_goes_on_with_its_first_sync_only_with_many_files_left() {
     for published in Published::all() {
         for (profile, goes_on) in [("home", false), ("camera", false), ("inbox", true)] {
             let database = &published.databases()[profile];
@@ -369,7 +371,34 @@ fn a_profile_that_synced_does_not_begin_a_first_sync_with_the_update() {
                 let answer = opened.first_sync_goes_on(an_hour_later()).expect("a read");
                 assert_eq!(answer, goes_on, "{case}");
             }
+            opened
+                .a_whole_scan_ended(an_hour_later())
+                .expect("the scan of the start");
+            let answer = opened.first_sync_goes_on(an_hour_later()).expect("a read");
+            assert_eq!(answer, goes_on, "{case}: after the scan of the start");
+            assert!(opened.first_sync_takes_full_speed().expect("a read"));
         }
+    }
+
+    // As many files as this version synced, and 200 more, were never sent.
+    for published in Published::all() {
+        let database = &published.databases()["home"];
+        let mut opened = DurableStateDb::open_with_corruption_recovery(database, an_hour_later())
+            .expect("the database");
+        let left = opened.sync_index_count().expect("the index") + 200;
+        for number in 0..left {
+            let path = PathBuf::from(format!("/never-sent/{number}.txt"));
+            opened
+                .enqueue_intent(&path, PendingIntentKind::Upload, an_hour_later())
+                .expect("a file that waits");
+        }
+        assert!(!opened.first_sync_goes_on(an_hour_later()).expect("a read"));
+        assert!(
+            opened
+                .look_at_an_older_first_sync(an_hour_later())
+                .expect("a look")
+        );
+        assert!(opened.first_sync_goes_on(an_hour_later()).expect("a read"));
     }
 }
 

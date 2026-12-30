@@ -6,14 +6,19 @@ use std::time::Duration;
 
 use vapor_e2e::wait::{hold_for, wait_until};
 use vapor_e2e::{Failure, ensure};
+use vapor_shared::constants::config::{KEY_IDLE_BOOST, KEY_RESOURCE_LIMITS};
+use vapor_shared::constants::decision;
 use vapor_shared::constants::profile::DEFAULT_PROFILE_ID;
 
 use crate::scenario::{
     CLOUD_ROOT, Ctx, GuestKind, LOCAL_ROOT, MAIN_WINDOW, MENU, MENU_QUIT, MENU_STATE_ACTION,
-    MENU_STATUS, OVERVIEW_ACTION, OVERVIEW_STATUS, PAGE_TITLE, PROCESS_TIMEOUT, READ_TIMEOUT,
-    STATUS_TIMEOUT, Scenario, Start,
+    MENU_STATUS, OVERVIEW_ACTION, OVERVIEW_PAUSE, OVERVIEW_STATUS, OVERVIEW_STATUS_DETAIL,
+    PAGE_TITLE, PROCESS_TIMEOUT, READ_TIMEOUT, STATUS_TIMEOUT, Scenario, Start,
 };
-use crate::scenarios::decisions::{make_conflicts, resize_and_save, window_size};
+use crate::scenarios::decisions::{make_conflicts, resize_and_save, wait_question, window_size};
+use crate::scenarios::places::wait_theme;
+use crate::scenarios::window::wait_profile_state;
+use crate::ui;
 
 const PROGRESS: &str = "id=overview.progress";
 const WAITING: &str = "id=overview.waiting";
@@ -32,6 +37,13 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "while 80 files sync and two questions wait, Home and the window of the menu bar item say how many files are done and of how many, with a bar, and next to it that there are 2 questions, with a button that opens Review; all of it is inside the smallest window too; with the files there, the question has the large words again",
             guest: GuestKind::Shared(Start::Profile),
             run: a_question_next_to_a_sync,
+        },
+        Scenario {
+            id: "V197",
+            name: "a-first-sync-at-full-speed",
+            proves: "while a first sync runs, Home and the window of the menu bar item say that it runs at full speed, also in the smallest window, in both themes, and with a question open; the status counts the bytes of all files that wait; a paused profile and one whose first sync is over do not say it",
+            guest: GuestKind::Shared(Start::Profile),
+            run: a_first_sync,
         },
         Scenario {
             id: "V205",
@@ -60,9 +72,13 @@ fn start_a_long_sync(ctx: &Ctx) -> Result<(), Failure> {
 }
 
 fn synced(ctx: &Ctx) -> usize {
+    synced_to(ctx, CLOUD_ROOT)
+}
+
+fn synced_to(ctx: &Ctx, cloud: &str) -> usize {
     ctx.guest
         .sh_ok(&format!(
-            "ls ~/{CLOUD_ROOT}/photos 2>/dev/null | grep -c '^photo-.*jpg$' || true"
+            "ls ~/{cloud}/photos 2>/dev/null | grep -c '^photo-.*jpg$' || true"
         ))
         .ok()
         .and_then(|count| count.trim().parse().ok())
@@ -194,6 +210,127 @@ fn a_question_next_to_a_sync(ctx: &mut Ctx) -> Result<(), Failure> {
         ctx.app().lacks(WAITING, window),
         "the line under the numbers stayed"
     );
+    ctx.shot("after-the-sync")
+}
+
+/// A cloud folder that is not there yet: with it the profile begins a first
+/// sync again.
+const NEW_CLOUD_ROOT: &str = "VaporTest/new-cloud";
+
+/// Waits until the line under the numbers says that the first sync runs at
+/// full speed, or until it does not say so.
+fn wait_full_speed(ctx: &Ctx, runs: bool) -> Result<(), Failure> {
+    let words = ctx.copy.get("round_full_speed")?;
+    let what = format!(
+        "Home {} \"{words}\"",
+        if runs { "to say" } else { "to stop saying" }
+    );
+    wait_until(READ_TIMEOUT, &what, || {
+        let line = ctx.app().find(OVERVIEW_STATUS_DETAIL, Some(MAIN_WINDOW));
+        line.is_ok_and(|line| line.is_some_and(|line| line.text().starts_with(words)) == runs)
+    })
+}
+
+fn a_first_sync(ctx: &mut Ctx) -> Result<(), Failure> {
+    let result = a_first_sync_steps(ctx);
+    result.and(ui::set_dark(ctx.guest, false))
+}
+
+fn a_first_sync_steps(ctx: &mut Ctx) -> Result<(), Failure> {
+    let window = Some(MAIN_WINDOW);
+    wait_profile_state(ctx, DEFAULT_PROFILE_ID, "running")?;
+    ctx.restart_daemon_on_neutral_inputs()?;
+    // Full speed takes the ceiling of the idle boost. This one leaves
+    // time to look.
+    for (key, percent) in [(KEY_RESOURCE_LIMITS, 5), (KEY_IDLE_BOOST, 15)] {
+        ctx.vapor_ok(&format!(
+            "config set {key} '{{\"bandwidthPercent\": {percent}}}'"
+        ))?;
+    }
+    ctx.vapor_ok("pause")?;
+    wait_profile_state(ctx, DEFAULT_PROFILE_ID, "paused")?;
+    start_a_long_sync(ctx)?;
+    ctx.guest
+        .sh_ok(&format!("echo 'first draft' > ~/{LOCAL_ROOT}/budget.txt"))?;
+    ctx.vapor_ok(&format!(
+        "profiles set {DEFAULT_PROFILE_ID} --cloud \"$HOME/{NEW_CLOUD_ROOT}\" --json"
+    ))?;
+    ctx.open_main_window()?;
+    ctx.vapor_ok("resume")?;
+
+    wait_full_speed(ctx, true)?;
+    wait_numbers(ctx, 0)?;
+    ctx.shot("home")?;
+    ui::set_dark(ctx.guest, true)?;
+    wait_theme(ctx, true)?;
+    ctx.shot("home-dark")?;
+    ui::set_dark(ctx.guest, false)?;
+    wait_theme(ctx, false)?;
+    ctx.open_menu()?;
+    ctx.app().wait(
+        MENU_STATUS,
+        Some(MENU),
+        READ_TIMEOUT,
+        "the menu to say that the first sync runs at full speed",
+        |node| node.label().to_lowercase().contains("full speed"),
+    )?;
+    ctx.shot("menu")?;
+    ctx.close_menu()?;
+
+    wait_until(PROCESS_TIMEOUT, "the small file to be there", || {
+        ctx.guest
+            .succeeds(&format!("test -f ~/{NEW_CLOUD_ROOT}/budget.txt"))
+    })?;
+    ctx.vapor_ok("pause")?;
+    wait_profile_state(ctx, DEFAULT_PROFILE_ID, "paused")?;
+    wait_full_speed(ctx, false)?;
+    ctx.guest.sh_ok(&format!(
+        "echo 'changed on this Mac' > ~/{LOCAL_ROOT}/budget.txt \
+         && echo 'changed in the cloud folder' > ~/{NEW_CLOUD_ROOT}/budget.txt"
+    ))?;
+    ctx.vapor_ok("resume")?;
+    ctx.vapor_ok("reconcile")?;
+    wait_question(ctx, DEFAULT_PROFILE_ID, decision::KIND_CONFLICT)?;
+    ctx.app().wait_for(WAITING, window)?;
+    wait_full_speed(ctx, true)?;
+    ctx.shot("with-a-question")?;
+
+    let size = window_size(ctx)?;
+    let shown = ctx.app().resize_window(MAIN_WINDOW, [1, 1]).and_then(|_| {
+        [
+            OVERVIEW_STATUS,
+            OVERVIEW_STATUS_DETAIL,
+            PROGRESS,
+            OVERVIEW_PAUSE,
+        ]
+        .iter()
+        .try_for_each(|part| is_inside(ctx, part))
+    });
+    let shot = ctx.shot("the-smallest-window");
+    shown.and(shot).and(resize_and_save(ctx, size))?;
+
+    // Files in the middle of their upload count with what they have left.
+    let said = ctx
+        .status()
+        .and_then(|status| status["profiles"][0]["round"]["bytesLeft"].as_u64())
+        .unwrap_or(0);
+    let left = (FILES - synced_to(ctx, NEW_CLOUD_ROOT)) * FILE_MEGABYTES * 1_000_000;
+    ensure!(
+        said * 2 > left as u64,
+        "the status says that {said} bytes are left, and the files that wait have {left}"
+    );
+    ensure!(
+        synced_to(ctx, NEW_CLOUD_ROOT) < FILES,
+        "all files were there before the end of the look, so nothing is proved"
+    );
+
+    ctx.vapor_ok(&format!(
+        "config set {KEY_IDLE_BOOST} '{{\"bandwidthPercent\": 100}}'"
+    ))?;
+    wait_until(STATUS_TIMEOUT * 3, "all files to be there", || {
+        synced_to(ctx, NEW_CLOUD_ROOT) == FILES
+    })?;
+    wait_full_speed(ctx, false)?;
     ctx.shot("after-the-sync")
 }
 
