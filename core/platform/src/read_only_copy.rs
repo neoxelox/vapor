@@ -582,7 +582,7 @@ mod tests {
     fn a_file_with_attributes_goes_with_its_copy_and_one_of_a_person_stays() {
         for (text, goes) in [
             (&b"\x00\x05\x16\x07 and more"[..], true),
-            (&b"my words"[..], false),
+            (&b"words of a person"[..], false),
         ] {
             let fixture = Fixture::new();
             let (_, was) = fixture.copy();

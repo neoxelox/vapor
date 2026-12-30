@@ -1184,8 +1184,8 @@ pub fn copy(
         return refuse(
             codes::REFUSED_KIND,
             format!(
-                "trash entry {id} is a folder, a link, or something that starts when it is \
-                 opened; look at it in its place: {}",
+                "trash entry {id} is a folder, a link, something that starts when it is opened, \
+                 or a file with a name that an OS uses for its own; look at it in its place: {}",
                 found.stored.display()
             ),
         );
