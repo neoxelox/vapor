@@ -559,8 +559,8 @@ and the repository enforces `sha_pinning_required`:
 - `actions/cache` v5.1.0 for Rust (`cargo`) and SwiftPM caches. Each
   of `lint.yml`, `test.yml`, and `build.yml` has its own word in the
   Rust key (`cargo-lint-`, and the same for `test` and `build`), the job
-  `daemon (macos-latest)` has `cargo-daemon-and-crates-`, `daemon
-  (windows-latest)` has `cargo-daemon-`, and the last two workflows
+  `daemon (macos-latest)` has `cargo-daemon-and-crates-`, the two
+  of Windows have `cargo-daemon-` and `cargo-others-`, and the last two workflows
   have one in the SwiftPM key (`spm-test-`, `spm-build-`), so they do not
   overwrite each other inside one release run. `lint` builds
   no Swift. The lint key also carries the cargo-deny version,

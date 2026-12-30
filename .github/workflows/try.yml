@@ -100,6 +100,7 @@ jobs:
           key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-cargo-test-
+            ${{ runner.os }}-cargo-others-
 
       # What clippy left on `main`, next to it: the names of the files differ.
       - name: Restore what clippy made

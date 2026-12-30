@@ -1464,9 +1464,9 @@ case_the_list_of_the_caches() {
       asked="$(sed -n "/VAPOR_SCOPE_CACHES: |/,/GH_TOKEN/s/^            $system-/-/p" "$file" | sort)"
       written="$(sed -n 's/^          key: \${{ runner.os }}//p' "$file" | sort -u)"
       case "$system" in
-        macOS) written="$(grep -vE '^-cargo-daemon-\$' <<<"$written")" ;;
-        Linux) written="$(grep -vE '^-(spm|cargo-daemon)-' <<<"$written")" ;;
-        Windows) written="$(grep -vE '^-(spm|cargo-daemon-and-crates)-' <<<"$written" | sed 's/\${{ hashFiles.*//')" ;;
+        macOS) written="$(grep -vE '^-cargo-(others-|daemon-\$)' <<<"$written")" ;;
+        Linux) written="$(grep -vE '^-(spm|cargo-daemon|cargo-others)-' <<<"$written")" ;;
+        Windows) written="$(grep -vE '^-(spm|cargo-test|cargo-daemon-and-crates)-' <<<"$written" | sed 's/\${{ hashFiles.*//')" ;;
       esac
       [[ -n "$asked" && "$asked" == "$written" ]] ||
         fail "$workflow.yml asks for other caches of $system than it writes: [$asked] and [$written]"
