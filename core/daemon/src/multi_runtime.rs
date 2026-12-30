@@ -1885,6 +1885,8 @@ impl MultiProfileRuntime {
             return;
         }
         let waker = self.tick_waker.clone();
+        #[cfg(test)]
+        let at_work = crate::runtime::WorkerAtWork::begins(&waker);
         let ended = std::thread::Builder::new()
             .name("vapor-profile-retire".to_string())
             .spawn(move || {
@@ -1897,6 +1899,8 @@ impl MultiProfileRuntime {
                 }
                 drop(slot);
                 waker.notify();
+                #[cfg(test)]
+                drop(at_work);
             });
         match ended {
             Ok(handle) => self.retiring.push((profile, handle)),
@@ -3284,11 +3288,15 @@ fn suspend_profile(slot: &mut ProfileSlot, reason: String, waker: &Arc<TickWaker
         ],
     );
     let waker = waker.clone();
+    #[cfg(test)]
+    let at_work = crate::runtime::WorkerAtWork::begins(&waker);
     let ended = std::thread::Builder::new()
         .name("vapor-profile-suspended".to_string())
         .spawn(move || {
             workers.end(&profile_id);
             waker.notify();
+            #[cfg(test)]
+            drop(at_work);
         });
     match ended {
         Ok(handle) => slot.workers_end = Some(handle),
@@ -7191,10 +7199,7 @@ mod tests {
                 200,
                 |fixture| {
                     fixture.tick(1_000);
-                    fixture
-                        .multi
-                        .tick_waker
-                        .wait_timeout(Duration::from_millis(5));
+                    fixture.multi.tick_waker.wait_for_the_workers();
                 },
                 |fixture| {
                     local.join("other").join("new.txt").is_file() && tries(fixture).is_some()
@@ -7216,10 +7221,7 @@ mod tests {
                     break;
                 }
                 fixture.tick(60_000);
-                fixture
-                    .multi
-                    .tick_waker
-                    .wait_timeout(Duration::from_millis(5));
+                fixture.multi.tick_waker.wait_for_the_workers();
             }
             assert_eq!(tries(&mut fixture), Some(try_number));
             let (status, profile) = profile_status(&fixture);
@@ -7266,6 +7268,7 @@ mod tests {
         uploads_released: std::sync::Condvar,
         /// How many uploads wait now.
         uploads_waiting: std::sync::atomic::AtomicUsize,
+        waiting: Mutex<crate::runtime::HeldWorkers>,
     }
 
     impl RootGate {
@@ -7277,6 +7280,7 @@ mod tests {
             *self.shut.lock().expect("gate") = false;
             self.opened.notify_all();
             *self.uploads_held.lock().expect("gate") = false;
+            self.waiting.lock().expect("workers").lets_all_go();
             self.uploads_released.notify_all();
         }
 
@@ -7289,6 +7293,7 @@ mod tests {
             self.uploads_waiting
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             while *held {
+                self.waiting.lock().expect("workers").holds_this_one();
                 held = self.uploads_released.wait(held).expect("gate");
             }
             self.uploads_waiting
@@ -7303,6 +7308,7 @@ mod tests {
         fn pass(&self) -> Result<(), vapor_providers::ProviderError> {
             let mut shut = self.shut.lock().expect("gate");
             while *shut {
+                self.waiting.lock().expect("workers").holds_this_one();
                 shut = self.opened.wait(shut).expect("gate");
             }
             if self.signed_out.load(std::sync::atomic::Ordering::SeqCst) {
@@ -7712,12 +7718,12 @@ mod tests {
         done(state)
     }
 
-    /// `ticks` ticks with the provider calls on workers, as in the daemon,
-    /// and a moment for the workers between two ticks.
+    /// `ticks` ticks with the provider calls on workers, as in the daemon.
+    /// The workers end between two ticks.
     fn tick_on_workers(multi: &mut MultiProfileRuntime, clock: &ManualClock, ticks: usize) {
         for _ in 0..ticks {
             multi.tick_all(clock.now_system());
-            multi.tick_waker.wait_timeout(Duration::from_millis(5));
+            multi.tick_waker.wait_for_the_workers();
         }
     }
 
@@ -13944,10 +13950,7 @@ mod tests {
                             } else {
                                 profile.multi.tick_all(profile.clock.now_system());
                             }
-                            profile
-                                .multi
-                                .tick_waker
-                                .wait_timeout(Duration::from_millis(5));
+                            profile.multi.tick_waker.wait_for_the_workers();
                         },
                         |profile| done(profile),
                     )
@@ -14302,6 +14305,7 @@ mod tests {
     #[derive(Default)]
     struct WorkGate {
         held: Mutex<bool>,
+        waiting: Mutex<crate::runtime::HeldWorkers>,
         opened: std::sync::Condvar,
         passes: Mutex<usize>,
     }
@@ -14312,7 +14316,9 @@ mod tests {
         }
 
         fn release(&self) {
-            *self.held.lock().expect("lock") = false;
+            let mut held = self.held.lock().expect("lock");
+            *held = false;
+            self.waiting.lock().expect("workers").lets_all_go();
             self.opened.notify_all();
         }
 
@@ -14320,6 +14326,7 @@ mod tests {
             *self.passes.lock().expect("lock") += 1;
             let mut held = self.held.lock().expect("lock");
             while *held {
+                self.waiting.lock().expect("workers").holds_this_one();
                 held = self.opened.wait(held).expect("lock");
             }
         }
@@ -14734,9 +14741,7 @@ mod tests {
 
         fn tick_and_wait(&mut self) {
             self.multi.tick_all(self.clock.now_system());
-            self.multi
-                .tick_waker
-                .wait_timeout(Duration::from_millis(20));
+            self.multi.tick_waker.wait_for_the_workers();
         }
 
         /// Waits with no tick until `done`, 30 seconds at most: a

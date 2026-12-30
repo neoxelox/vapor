@@ -209,7 +209,7 @@ fn the_user_works_on(
     if why == Why::AnUploadRuns && first != Heard::AfterAStart {
         for _ in 0..10 {
             device.tick(5_000);
-            waker.wait_timeout(Duration::from_millis(1));
+            waker.wait_for_the_workers();
         }
         uploads.release();
     }

@@ -5414,7 +5414,7 @@ fn tick_with_workers_until(
         if done(device) {
             return;
         }
-        waker.wait_for_a_worker(Duration::from_millis(100));
+        waker.wait_for_the_workers();
     }
     panic!("the device did not get there");
 }
@@ -5475,7 +5475,7 @@ fn rest_with_workers(device: &mut Device, waker: &TickWaker, what: &str) {
             (true, true) => quiet_ticks,
         };
         if waits || !quiet {
-            waker.wait_for_a_worker(Duration::from_millis(100));
+            waker.wait_for_the_workers();
         }
         quiet_ticks >= 10
     });
@@ -13173,7 +13173,7 @@ fn two_moves_and_a_lost_answer(after_the_second: bool) {
         crate::test_wait::until(what, || {
             let step = if moves(device).is_empty() { 250 } else { 0 };
             device.tick(step);
-            waker.wait_for_a_worker(Duration::from_millis(100));
+            waker.wait_for_the_workers();
             done(device)
         });
     };
@@ -13192,7 +13192,7 @@ fn two_moves_and_a_lost_answer(after_the_second: bool) {
             writes.release();
             crate::test_wait::until("the answer of the second move", || {
                 device.tick(0);
-                waker.wait_for_a_worker(Duration::from_millis(100));
+                waker.wait_for_the_workers();
                 device.has_row("two.txt")
             });
             "two.txt"
@@ -13901,7 +13901,7 @@ fn what_the_user_does_while_the_move_is_out_stands(moves: &[(bool, &str, bool)])
                 let goes_on = |device: &mut Device, ms: u64| {
                     for _ in 0..ms / 250 {
                         device.tick(250);
-                        waker.wait_for_a_worker(Duration::from_millis(2));
+                        waker.wait_for_the_workers();
                     }
                 };
                 goes_on(&mut device, before_ms);
@@ -13989,7 +13989,7 @@ fn a_scan_while_the_answer_of_a_folder_move_is_on_its_way_forgets_no_row() {
                     ticks += 1;
                     assert!(ticks < 2_000, "{case}: the move does not start");
                     device.tick(50);
-                    waker.wait_for_a_worker(Duration::from_millis(2));
+                    waker.wait_for_the_workers();
                 }
 
                 let mut wanted = vec![
@@ -14026,7 +14026,7 @@ fn a_scan_while_the_answer_of_a_folder_move_is_on_its_way_forgets_no_row() {
                     ticks += 1;
                     assert!(ticks < 2_000, "{case}: the scan does not end");
                     device.tick(5);
-                    waker.wait_for_a_worker(Duration::from_millis(2));
+                    waker.wait_for_the_workers();
                 }
                 let forgotten = rows_before - rows(&device);
                 println!("ORDER {case}: rows {rows_before}, forgotten by the scan {forgotten}");
