@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use vapor_e2e::wait::wait_until;
+use vapor_e2e::wait::{hold_for, wait_until};
 use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::service::{
     DAEMON_LABEL, HEALTH_TICK_INTERVAL_SECONDS, SUPERVISOR_LABEL,
@@ -20,7 +20,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V174",
             name: "supervisor-has-a-name",
-            proves: "a list of processes shows the supervisor as `vapors` and no process `vapor`, also after a restart of the Mac, and it starts a killed daemon again; `vapors` by hand says what it is, ends with status 2, and changes nothing; the uninstall ends it and leaves nothing, also after a person moved the app to the trash and installed again",
+            proves: "a list of processes shows the supervisor as `vapors` and no process `vapor`, also after a restart of the Mac, and it starts a killed daemon again, also next to one that a person started by hand and left; while one by hand has the lock of the job, it counts no crash, and it starts the job after that one; `vapors` by hand says what it is, ends with status 2, and changes nothing; the uninstall ends it and leaves nothing, also after a person moved the app to the trash and installed again",
             guest: GuestKind::Fresh,
             run: has_a_name,
         },
@@ -114,6 +114,56 @@ fn starts_a_killed_daemon(ctx: &Ctx, when: &str) -> Result<(), Failure> {
     ctx.vapor_ok("service acknowledge").map(drop)
 }
 
+/// A `vapord` that a person started in a terminal and left has launchd as its parent, as the
+/// one of the job. The supervisor must not take it for that one.
+fn starts_it_next_to_one_by_hand(ctx: &Ctx, when: &str) -> Result<(), Failure> {
+    starts_one_by_hand(ctx, "by-hand")?;
+    starts_a_killed_daemon(ctx, &format!("{when}, with a daemon started by hand"))?;
+    ctx.guest.sh_ok(END_THE_ONE_BY_HAND).map(drop)
+}
+
+const END_THE_ONE_BY_HAND: &str = "kill \"$(cat ~/by-hand.pid)\"";
+
+/// Starts a `vapord` with a runtime directory of the home directory, and leaves it.
+fn starts_one_by_hand(ctx: &Ctx, directory: &str) -> Result<(), Failure> {
+    ctx.guest.sh_ok(&format!(
+        "export VAPOR_DIR=\"$HOME/{directory}\"; mkdir -p \"$VAPOR_DIR\"; \
+         nohup {APP_PATH}/Contents/MacOS/vapord </dev/null >/dev/null 2>&1 & \
+         echo $! > ~/by-hand.pid"
+    ))?;
+    wait_until(PROCESS_TIMEOUT, "launchd to be its parent", || {
+        ctx.guest
+            .succeeds("test \"$(ps -o ppid= -p \"$(cat ~/by-hand.pid)\" | tr -d ' ')\" = 1")
+    })
+}
+
+/// One by hand that serves the runtime directory of the job has its lock. Each daemon of the
+/// job would end at once, and after some of these ends the supervisor would start none.
+fn waits_for_one_by_hand_with_the_lock(ctx: &Ctx) -> Result<(), Failure> {
+    ctx.vapor_ok("service stop")?;
+    starts_one_by_hand(ctx, ".vapor")?;
+    wait_until(PROCESS_TIMEOUT, "the daemon by hand to answer", || {
+        ctx.status().is_some()
+    })?;
+    ctx.vapor_ok("service start")?;
+    hold_for(
+        Duration::from_secs(2 * HEALTH_TICK_INTERVAL_SECONDS + 5),
+        "the supervisor counts no crash while the daemon by hand works",
+        || {
+            let status = ctx.vapor_ok("service status --json").unwrap_or_default();
+            let status: serde_json::Value = serde_json::from_str(&status).unwrap_or_default();
+            status["crashLoop"]["consecutiveCrashes"] == 0 && ctx.status().is_some()
+        },
+    )?;
+    ctx.guest.sh_ok(END_THE_ONE_BY_HAND)?;
+    wait_until(
+        STARTS_AGAIN_WITHIN,
+        "the job to run after the daemon by hand",
+        || job_process(ctx, DAEMON_LABEL).is_some(),
+    )?;
+    ctx.vapor_ok("service acknowledge").map(drop)
+}
+
 fn vapor_runs(ctx: &Ctx) -> Result<(), Failure> {
     ctx.set_profile()?;
     ctx.launch_app()?;
@@ -130,6 +180,7 @@ fn has_a_name(ctx: &mut Ctx) -> Result<(), Failure> {
             "{when}, a process has the name of the CLI"
         );
         starts_a_killed_daemon(ctx, when)?;
+        starts_it_next_to_one_by_hand(ctx, when)?;
 
         let by_hand = ctx.guest.sh(&format!("'{HELPERS}/vapors' --now"))?;
         let said = String::from_utf8_lossy(&by_hand.stderr).into_owned();
@@ -144,6 +195,7 @@ fn has_a_name(ctx: &mut Ctx) -> Result<(), Failure> {
             "{when}, the supervisor is another process after `vapors` by hand"
         );
         if when == "after the install" {
+            waits_for_one_by_hand_with_the_lock(ctx)?;
             wait_until(
                 PROCESS_TIMEOUT,
                 "macOS to save the login item of the app",

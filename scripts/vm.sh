@@ -47,7 +47,7 @@
 #
 # Run options (see `vapor-vm run --help`): --only V01,V10  --look  --keep
 # --video  --skip-build  --json <path>  --wait <seconds>
-# --previous <installer>
+# --previous <installer>  --seed <number>
 #
 # `--look` runs the few scenarios that show each page, the menu, the setup,
 # and the questions. It is for a change of the look and of nothing else:
@@ -58,6 +58,7 @@
 # that the build itself has. With no installer or no other version left,
 # they are a skip.
 # `--previous` gives another older build to the scenarios of a rollback.
+# `--seed` repeats the steps of a scenario that draws them.
 #
 # `--drive` reads the OAuth client and the sign-in of the test account
 # from the environment or from the gitignored `.env`, as Google Drive mode

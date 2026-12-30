@@ -191,6 +191,18 @@ impl NativeServiceInstaller {
             .is_ok_and(|output| output.status.success())
     }
 
+    /// Whether launchd names a process for the job, or `None` when it does not say.
+    fn job_has_a_process(&self) -> Option<bool> {
+        let label = &self.descriptor.label;
+        let output = Command::new("/bin/launchctl")
+            .args(["list", label])
+            .output()
+            .ok()?;
+        (output.status.success())
+            .then(|| names_a_process(&String::from_utf8_lossy(&output.stdout), label))
+            .flatten()
+    }
+
     /// Loads the job from its file. The caller saw that launchd does not have
     /// the job. The supervisor and a command can load it at one moment, and
     /// launchd refuses the second one. The job that is there then is of this
@@ -379,13 +391,22 @@ impl ServiceInstaller for NativeServiceInstaller {
         if !self.plist_path.exists() {
             return Ok(ServiceStatus::NotInstalled);
         }
-        // Loaded: the exit status of `launchctl print`. Running: a
-        // process of launchd with the job's executable. The text that
-        // `launchctl print` writes is for people, and Apple changes it
-        // between releases, so nothing here reads it.
+        // Loaded: the exit status of `launchctl print`. The text that it
+        // writes is for people, and Apple changes it between releases, so
+        // nothing here reads it.
         if !self.is_loaded() {
             return Ok(ServiceStatus::Stopped);
         }
+        // Running: launchd names a process for the job.
+        if let Some(runs) = self.job_has_a_process() {
+            return Ok(match runs {
+                true => ServiceStatus::Running,
+                false => ServiceStatus::Stopped,
+            });
+        }
+        // Outside of the login session, as over SSH, `launchctl list` does not
+        // know the job. There it is a process of launchd with the job's
+        // executable, and a daemon that a person started and left looks the same.
         // The processes of this user only: launchd is the parent of the
         // jobs of every user, and another user of this Mac may run the
         // same app from the same path.
@@ -444,6 +465,18 @@ fn supervisor_next_to(executable: &str) -> Option<String> {
     directory
         .ends_with('/')
         .then(|| format!("{directory}{}", constants::runtime::SUPERVISOR_BINARY_NAME))
+}
+
+/// Whether the answer of `launchctl list <label>` has the number of a process. `None`
+/// when it is not the description of the job.
+fn names_a_process(answer: &str, label: &str) -> Option<bool> {
+    let value = |key: &str| {
+        let key = format!("\"{key}\" = ");
+        (answer.lines())
+            .find_map(|line| line.trim_start().strip_prefix(&key))
+            .map(|value| value.trim_end_matches(';').trim_matches('"'))
+    };
+    (value("Label")? == label).then(|| value("PID").is_some_and(|pid| pid.parse::<u32>().is_ok()))
 }
 
 /// Whether `listing` (one `ppid command` line for each process) holds
@@ -560,6 +593,22 @@ fn push_string_array_item(buf: &mut String, value: &str) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn launchd_names_a_process_only_for_a_job_that_runs() {
+        let answer = |process: &str| {
+            format!(
+                "{{\n\t\"LimitLoadToSessionType\" = \"Aqua\";\n\t\"Label\" = \"sh.arn.vapor.daemon\";\n\t\"OnDemand\" = true;\n\t\"LastExitStatus\" = 9;\n{process}\t\"Program\" = \"/Apps/vapord\";\n}};\n"
+            )
+        };
+        let label = "sh.arn.vapor.daemon";
+        let runs = answer("\t\"PID\" = 635;\n");
+        assert_eq!(names_a_process(&runs, label), Some(true));
+        assert_eq!(names_a_process(&answer(""), label), Some(false));
+        // An answer in another form, or of another job, says nothing.
+        assert_eq!(names_a_process("pid 635 running", label), None);
+        assert_eq!(names_a_process(&runs, "sh.arn.vapor.supervisor"), None);
+    }
 
     #[test]
     fn the_job_runs_when_launchd_has_a_process_of_its_executable() {

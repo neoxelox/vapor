@@ -107,7 +107,7 @@ pub fn scenarios() -> Vec<Scenario> {
 
 // -- The account ------------------------------------------------------
 
-fn account<'a>(ctx: &Ctx<'a>) -> Result<&'a TestAccount, Failure> {
+pub(super) fn account<'a>(ctx: &Ctx<'a>) -> Result<&'a TestAccount, Failure> {
     ctx.account
         .ok_or_else(|| Failure::new("this scenario needs a run with --drive"))
 }

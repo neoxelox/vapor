@@ -1581,10 +1581,7 @@ pub fn check_loop(
             std::thread::sleep(Duration::from_millis(250).min(watch));
             continue;
         }
-        let outcome = match dispatch(ServiceCommand::Check, manager, installer, Instant::now())? {
-            ServiceCommandOutcome::Health(outcome) => outcome,
-            _ => unreachable!("check yields a health outcome"),
-        };
+        let outcome = manager.check_daemon_health_unless_served(Instant::now(), answers)?;
         drop(turn);
         if last.as_ref() != Some(&outcome) {
             let rendered = ServiceCommandOutcome::Health(outcome.clone());
@@ -2527,6 +2524,11 @@ mod tests {
         assert_eq!(installer.operations(), vec!["stop", "start"]);
     }
 
+    /// The daemon of the job answers while its process is there.
+    fn job_runs(installer: &InMemoryServiceInstaller) -> bool {
+        matches!(installer.status(), Ok(ServiceStatus::Running))
+    }
+
     #[test]
     fn the_check_loop_restarts_a_crashed_daemon_and_stops_on_signal() {
         let installer = fake_installer();
@@ -2563,7 +2565,7 @@ mod tests {
             &stop,
             &SupervisorLooks {
                 updated: &|| false,
-                answers: &|| true,
+                answers: &|| job_runs(&installer),
                 change: &own_lock().1,
             },
         )
@@ -2582,6 +2584,49 @@ mod tests {
             ),
             "{last:?}"
         );
+    }
+
+    /// A daemon that a person started in a terminal has the lock of the
+    /// runtime directory. The job would end at once, again and again.
+    #[test]
+    fn the_check_loop_starts_the_job_only_when_a_daemon_by_hand_is_gone() {
+        let installer = fake_installer();
+        installer.set_status_for_testing(ServiceStatus::Running);
+        let settings = Arc::new(InMemoryAutoLaunchSettingStore::seeded(Some(true)));
+        let manager = DaemonLifecycleManager::new(installer.clone(), settings);
+        let now = Instant::now();
+        dispatch(ServiceCommand::Check, &manager, installer.as_ref(), now).expect("it ran");
+        installer.set_status_for_testing(ServiceStatus::Stopped);
+
+        let started = || installer.operations().contains(&"start");
+        let ticks = std::cell::Cell::new(0);
+        let by_hand = std::cell::Cell::new(true);
+        let until = Instant::now() + Duration::from_secs(10);
+        check_loop(
+            &manager,
+            installer.as_ref(),
+            SupervisorWatch {
+                look: Duration::from_millis(1),
+                ..SupervisorWatch::every(Duration::from_millis(1))
+            },
+            false,
+            &std::sync::atomic::AtomicBool::new(false),
+            &SupervisorLooks {
+                updated: &|| {
+                    ticks.set(ticks.get() + 1);
+                    if ticks.get() == 10 {
+                        assert!(!started(), "the job had no chance");
+                        assert_eq!(manager.crash_loop_state(now).consecutive_crashes, 0);
+                        by_hand.set(false);
+                    }
+                    started() || Instant::now() >= until
+                },
+                answers: &|| by_hand.get(),
+                change: &own_lock().1,
+            },
+        )
+        .expect("loop");
+        assert!(ticks.get() > 10 && started(), "after {} ticks", ticks.get());
     }
 
     /// Runs the loop on its own thread until `done` says so (or ten
@@ -2917,7 +2962,7 @@ mod tests {
                 &std::sync::atomic::AtomicBool::new(false),
                 &SupervisorLooks {
                     updated: &|| looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 5,
-                    answers: &|| true,
+                    answers: &|| job_runs(&installer),
                     change: &change,
                 },
             )
@@ -3021,7 +3066,7 @@ mod tests {
             &go_on,
             &SupervisorLooks {
                 updated: &|| starts() == 4 || Instant::now() >= until,
-                answers: &|| true,
+                answers: &|| job_runs(&daemon),
                 change: &change,
             },
         )

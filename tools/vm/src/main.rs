@@ -5,6 +5,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use vapor_e2e::Failure;
+use vapor_e2e::git_work::Order;
+use vapor_e2e::runner::default_seed_for;
 use vapor_vm::e2e::{self, E2eOptions};
 use vapor_vm::places::DEFAULT_WAIT;
 use vapor_vm::runner::{self, RunOptions};
@@ -66,6 +69,11 @@ enum Cmd {
         /// guest.
         #[arg(long, conflicts_with_all = ["keep", "previous"])]
         drive: bool,
+        /// For the scenarios that draw their steps (default: the same steps
+        /// each time for the whole suite, and other ones in each run that
+        /// names its scenarios). Such a scenario says its seed.
+        #[arg(long)]
+        seed: Option<u64>,
         /// Run the scenarios on this machine and not in a guest. Only
         /// for a GitHub-hosted runner, a virtual Mac that is thrown away
         /// after its job: the run replaces the installed Vapor. The
@@ -73,6 +81,13 @@ enum Cmd {
         /// Google Drive, cannot run.
         #[arg(long, conflicts_with_all = ["keep", "previous", "drive"])]
         here: bool,
+    },
+    /// What the harness runs in a guest next to the product: work of git,
+    /// or a check of what it left. Not for a person.
+    #[command(hide = true)]
+    Git {
+        /// An order of `vapor_e2e::git_work`, as JSON.
+        order: String,
     },
     /// Run scenarios of Tier E2E in a guest. With no `--only`: each one
     /// that attaches a disk image, which no Mac of a contributor runs.
@@ -125,10 +140,27 @@ enum Cmd {
     Clean,
 }
 
+fn git(order: &str) -> Result<serde_json::Value, Failure> {
+    serde_json::from_str::<Order>(order)?.run()
+}
+
 fn main() -> ExitCode {
     let args = Args::parse();
     if args.check_options {
         return ExitCode::SUCCESS;
+    }
+    // Needs no repository: a guest has none.
+    if let Cmd::Git { order } = &args.command {
+        return match git(order) {
+            Ok(answer) => {
+                println!("{answer}");
+                ExitCode::SUCCESS
+            }
+            Err(failure) => {
+                eprintln!("{failure}");
+                ExitCode::FAILURE
+            }
+        };
     }
     let repo_root = match args
         .repo_root
@@ -152,9 +184,11 @@ fn main() -> ExitCode {
             wait,
             previous,
             drive,
+            seed,
             here,
         } => runner::run(&RunOptions {
             repo_root,
+            seed: seed.unwrap_or_else(|| default_seed_for(&only)),
             only: if look {
                 scenarios::LOOK.map(str::to_string).to_vec()
             } else {
@@ -168,6 +202,7 @@ fn main() -> ExitCode {
             drive,
             here,
         }),
+        Cmd::Git { .. } => unreachable!("answered before the repository was looked for"),
         Cmd::E2e { only, wait } => e2e::run(&E2eOptions {
             repo_root,
             only,

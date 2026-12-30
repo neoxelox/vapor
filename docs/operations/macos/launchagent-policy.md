@@ -185,6 +185,24 @@ printing an outcome only when it changes. A crashed daemon so comes
 back within about a second, with the app open, with the app closed,
 and on a device that never opens the app.
 
+The daemon runs when launchd names a process for its job
+(`launchctl list sh.arn.vapor.daemon`). So a `vapord` that a person
+started in a terminal and left does not count, although launchd is its
+parent too. Over SSH that command does not know the job. There
+`vapor service status` looks for a process of launchd with the path of
+the daemon, and takes one that was started by hand for the job. The
+supervisor always runs in the login session.
+
+A daemon started by hand, or `vapor run`, can also serve the runtime
+directory of the job. It has the lock, so a daemon of the job would end at
+once. The supervisor asks the socket: while the job has no process and a
+daemon answers, it starts nothing and counts no crash. When that one goes,
+it starts the job if the job is meant to run, and counts that end as one
+crash. `vapor service status` says "stopped" meanwhile, because it is about
+the job. A daemon that has the lock and does not answer yet is not seen: when
+its start takes longer than about 25 seconds, the supervisor can pause, and
+`vapor service acknowledge` ends that.
+
 A daemon that answered and then gives no answer on its socket for 30
 seconds hangs. The supervisor ends that process (`SIGKILL`), which the
 next tick counts as a crash and restarts under the same budget. A

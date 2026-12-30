@@ -21,6 +21,7 @@ pub mod diskimage;
 pub mod drive;
 pub mod drive_quota;
 pub mod failure;
+pub mod git_work;
 pub mod host;
 pub mod logs;
 pub mod oracle;

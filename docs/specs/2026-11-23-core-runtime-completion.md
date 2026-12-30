@@ -261,7 +261,11 @@ option of each is what is built.
     of the daemon gives its workers 5 seconds.
 13. **The state of the launchd job** comes from the exit status of
     `launchctl print` and from the process table, because the text of
-    `launchctl print` is not stable.
+    `launchctl print` is not stable. *Changed on 2026-12-30: whether the
+    job runs comes from the process that `launchctl list <label>` names.
+    The process table also has a daemon that a person started by hand and
+    left. It stays the way where that command does not know the job, as
+    over SSH.*
 14. **The sign-in message** no longer says "again": the daemon cannot
     tell a profile that never signed in from one whose sign-in
     expired.

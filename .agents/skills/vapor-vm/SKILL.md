@@ -87,6 +87,7 @@ Full process doc: `docs/development/vm-verification.md`. Policy:
 ./scripts/vm.sh --wait 1800        # wait 30 minutes behind a manual guest, not 10
 ./scripts/vm.sh --setup --installers    # get the published installers, for the update scenarios
 ./scripts/vm.sh --previous <installer>  # another older build, for V143, V153, and V154
+./scripts/vm.sh --only V214 --seed 7      # the steps of git that seed 7 draws
 ./scripts/vm.sh --drive            # the app against Google Drive, with the test account
 ./scripts/vm.sh --e2e              # each scenario of Tier E2E with a disk image, in one guest
 ./scripts/vm.sh --e2e --only S95   # one of them; it builds no installer
