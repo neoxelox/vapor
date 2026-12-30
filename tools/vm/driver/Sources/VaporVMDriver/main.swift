@@ -249,6 +249,18 @@ func locate(_ arguments: [String]) -> AXUIElement {
 /// How long a click holds the button, with no `--hold`.
 let clickHoldMilliseconds: UInt32 = 60
 
+/// Moves the pointer to `point`, from a place next to it, so that the view
+/// hears a move also when the pointer was there before.
+func movePointer(to point: CGPoint) {
+  for step in [3.0, 1, 0] {
+    CGEvent(
+      mouseEventSource: nil, mouseType: .mouseMoved,
+      mouseCursorPosition: CGPoint(x: point.x, y: point.y + step), mouseButton: .left)?
+      .post(tap: .cghidEventTap)
+    usleep(clickHoldMilliseconds * 1000)
+  }
+}
+
 /// How long `open-menu` waits for the answer to its press. An app does
 /// not answer the press that opens its menu, so that press always ends
 /// here. It does answer a read of the open menu. An app that is busy
@@ -603,19 +615,11 @@ case "resize":
   printJSON(describe(window, depth: 0))
 
 case "point":
-  // Moves the pointer there and presses nothing. It comes from a place next
-  // to the point, so that the view hears a move also when the pointer was
-  // there before.
+  // Moves the pointer there and presses nothing.
   guard rest.count == 2, let x = Double(rest[0]), let y = Double(rest[1]) else {
     fail(.usage, "point expects a place on the screen")
   }
-  for step in [3.0, 1, 0] {
-    CGEvent(
-      mouseEventSource: nil, mouseType: .mouseMoved,
-      mouseCursorPosition: CGPoint(x: x, y: y + step), mouseButton: .left)?
-      .post(tap: .cghidEventTap)
-    usleep(clickHoldMilliseconds * 1000)
-  }
+  movePointer(to: CGPoint(x: x, y: y))
   printJSON(["at": [Int(x), Int(y)]])
 
 case "click":
@@ -636,7 +640,15 @@ case "click":
     until = Selector(rest[flag + 1])
   }
   var closed: [String] = []
-  let point = freePoint(of: element, limit: limit, closed: &closed)
+  var point = freePoint(of: element, limit: limit, closed: &closed)
+  // In a menu that the accessibility press opened, macOS 26 chooses nothing
+  // at a click before the pointer moved over the item, in any app. The
+  // pointer of a person always moves there first. The move takes a moment,
+  // in which something can cover the item.
+  if text(element, kAXRoleAttribute) == kAXMenuItemRole {
+    movePointer(to: point)
+    point = freePoint(of: element, limit: limit, closed: &closed)
+  }
   // The watch starts after the wait for the point, so a text that the
   // app wrote during that wait does not stop it.
   var stopWatch: StopWatch?

@@ -106,6 +106,12 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   to be the end of a branch of this repository, because its code runs with the
   rights of `main` to the caches. The workflow reads the Rust caches of
   `test.yml` and `lint.yml` and writes none, and it has no secret.
+- `vm.yml`: a few scenarios of Tier VM on a runner with macOS 26, the minimum
+  that Vapor supports, or with macOS 27. A runner cannot hold a guest, so the
+  harness installs and drives the build on the runner itself. By hand only
+  (`workflow_dispatch`) and no gate: it takes one Mac for about 20 minutes. It has
+  no secret and no Google Drive, and its evidence is public for 7 days
+  (`docs/development/vm-verification.md`, "On a Mac of GitHub").
 - `prove.yml`: every test of a release that GitHub runs: `lint.yml`,
   `test.yml`, `perf.yml`, and `soak.yml`, with no cache. A person starts it
   on the release branch, and `release.yml` calls it at a tag whose tree no

@@ -15,6 +15,7 @@ pub mod account;
 pub mod app_contract;
 pub mod e2e;
 pub mod guest;
+pub mod here;
 pub mod host;
 pub mod inspecting_proxy;
 pub mod places;

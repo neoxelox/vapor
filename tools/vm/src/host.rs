@@ -84,6 +84,12 @@ pub trait Host: Clock {
     /// else. Tart prints the same error for that as for other failed
     /// starts. An error says why the log cannot be read.
     fn refused_disk(&self, time: Duration) -> Result<Option<String>, String>;
+
+    /// Whether the machine of the harness is the guest too
+    /// ([`crate::here`]). Its directories and its clock are right then.
+    fn is_the_guest(&self) -> bool {
+        false
+    }
 }
 
 /// Where the output of a program goes.
@@ -294,7 +300,7 @@ pub fn output_within(
 
 /// [`output_within`] for a command that reads `input` from its standard
 /// input. With none, the input of the command is empty.
-fn output_with_input(
+pub fn output_with_input(
     command: &mut Command,
     input: Option<&str>,
     printed: Printed,

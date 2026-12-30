@@ -328,8 +328,8 @@ The release procedure itself is the `vapor-release` skill and
   release tags must equal `v$(cat VERSION)`.
 - Build provenance must keep semantic version and git commit SHA separate.
 - AI contributors must never open a packaged app on their host (for
-  example `open dist/Vapor.app`). A packaged app starts only inside a
-  guest of Tier VM (§9.9), where an agent verifies how it behaves; the
+  example `open dist/Vapor.app`). A packaged app starts only where §9.9
+  permits it, in a guest of Tier VM, where an agent verifies how it behaves; the
   project owner judges how it looks (owner, 2026-11-21).
 
 ### 7.2) macOS distribution
@@ -931,7 +931,10 @@ If a test's failure mode is "I typo'd a default value", skip it.
   and a leg of `./scripts/release.sh`. The installer of the build,
   installed in a macOS virtual machine, with the app driven as a user
   does. Never a PR gate: a GitHub-hosted runner cannot run a macOS
-  guest. Contract in §9.9; procedure in the `vapor-vm` skill.
+  guest. `vm.yml` runs a few of its scenarios on the runner itself, for
+  the macOS 26 that no guest has, by hand and never as a gate
+  (coordinator, 2026-12-30). Contract in §9.9; procedure in the
+  `vapor-vm` skill.
 
 A CI job runs only what a change touches (owner, 2026-11-26). A change
 to documents runs the text checks of lint. A change to the app of one
@@ -1061,7 +1064,9 @@ invariants:
   through the accessibility API of macOS and the installed `vapor`
   CLI. The app carries no test hook (owner, 2026-11-21).
 - Isolation is absolute (owner, 2026-11-21). The packaged app and the
-  installer start only inside a guest. A guest sees two host
+  installer start only inside a guest. The one exception is a
+  GitHub-hosted runner, a virtual Mac that is thrown away after its job
+  (`vm.yml`; coordinator, 2026-12-30). A guest sees two host
   directories (the staged build, read-only, and the run's directory),
   and has no window, no sound, and no shared clipboard. A manual guest
   shows a window only when a person asked to use it by hand

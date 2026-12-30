@@ -77,17 +77,18 @@ says "design first" has more than one good answer: it goes through the
       tests in a guest take 75 minutes, and one of the two guest places is empty for 50 of them.
       Decided: each version is tested one time, the tag comes last, a small repair repeats only
       what it can touch, and no run changes, loads, or litters the Mac of a contributor. Decided
-      on 2026-12-29: the app tests run on throwaway Macs of GitHub after a trial, a commit runs no
-      test on the Mac, the daemon tells the app what changed, and the large random search is a
-      fixed step between releases. The Google Drive tests stay off GitHub, because its logs are
-      public, and a check looks for private words before each upload. The decisions and what is
-      built are in `docs/specs/2026-12-27-fast-tests.md`: a commit runs no test, and no full local
-      run comes before a pull request. A pull request needed 29.7 minutes of work before
-      2026-12-29, and about 14 after it, without the wait for a free Mac. The app tests use both guest
-      places to the end, and take 41 minutes and not 72. Left for a pull request: the wait for a
-      Mac, and the compile. Left for the app tests: the trial on throwaway Macs. Done when a pull
-      request is green in about 12 minutes, a release takes about 95 minutes, and the list of all
-      tests is the same before and after. 2026-12-29.
+      on 2026-12-29: a trial of the app tests on throwaway Macs of GitHub (it is over, and the
+      owner decides if the suite moves there), a commit runs no test on the Mac, the daemon
+      tells the app what changed, and the large random search is a fixed step between
+      releases. The Google Drive tests stay off GitHub, because its logs are public, and a
+      check looks for private words before each upload. The decisions and what is built are in
+      `docs/specs/2026-12-27-fast-tests.md`: a commit runs no test, and no full local run
+      comes before a pull request. A pull request needed 29.7 minutes of work before
+      2026-12-29, and about 14 after it, without the wait for a free Mac. The app tests use
+      both guest places to the end, and take 41 minutes and not 72. Left for a pull request:
+      the wait for a Mac, and the compile. Left for the app tests: the owner's word on the
+      throwaway Macs. Done when a pull request is green in about 12 minutes, a release takes
+      about 95 minutes, and the list of all tests is the same before and after. 2026-12-29.
 - [ ] P-345 (improvement) Design with the owner, and build, updates from inside Vapor (owner,
       2026-12-26). It comes in `1.0.0-alpha.4`, after the repairs and the faster releases of
       `1.0.0-alpha.3` (owner, 2026-12-29). A button in the app finds the newest version,

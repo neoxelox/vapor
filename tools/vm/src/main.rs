@@ -66,6 +66,13 @@ enum Cmd {
         /// guest.
         #[arg(long, conflicts_with_all = ["keep", "previous"])]
         drive: bool,
+        /// Run the scenarios on this machine and not in a guest. Only
+        /// for a GitHub-hosted runner, a virtual Mac that is thrown away
+        /// after its job: the run replaces the installed Vapor. The
+        /// scenarios that need a fresh guest, and those with a sign-in to
+        /// Google Drive, cannot run.
+        #[arg(long, conflicts_with_all = ["keep", "previous", "drive"])]
+        here: bool,
     },
     /// Run scenarios of Tier E2E in a guest. With no `--only`: each one
     /// that attaches a disk image, which no Mac of a contributor runs.
@@ -145,6 +152,7 @@ fn main() -> ExitCode {
             wait,
             previous,
             drive,
+            here,
         } => runner::run(&RunOptions {
             repo_root,
             only: if look {
@@ -158,6 +166,7 @@ fn main() -> ExitCode {
             wait: Duration::from_secs(wait),
             previous,
             drive,
+            here,
         }),
         Cmd::E2e { only, wait } => e2e::run(&E2eOptions {
             repo_root,

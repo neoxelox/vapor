@@ -933,8 +933,9 @@ its log before you change the test. These differences come back:
   host-mutating by design, so it is opt-in: contributors run the
   default (host-safe) suite; only disposable CI runners pass `--full`.
   The JSON report is uploaded as a workflow artifact.
-- **Tier VM**: `scripts/vm.sh`, not in CI. A GitHub-hosted macOS
-  runner is a virtual machine and cannot run a macOS guest. It runs on
+- **Tier VM**: `scripts/vm.sh`, no gate in CI. A GitHub-hosted macOS
+  runner is a virtual machine and cannot run a macOS guest. `vm.yml`
+  runs a few scenarios on the runner itself, by hand. The tier runs on
   a contributor's Mac: required for a change to the Mac app or its
   install, and a leg of `./scripts/release.sh`. Tier 1 still
   compiles the harness and its driver on every pull request that
