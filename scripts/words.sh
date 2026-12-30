@@ -11,7 +11,9 @@
 #            gives it the list of the push on stdin.
 #          words.sh file <file>...
 #            A text or any other file, such as the text of a pull request.
-#            `-` is stdin.
+#            `-` is stdin. Words about the usage of a model count too, with
+#            no line of the list: such a text names the model that reviewed,
+#            and not why (the skill vapor-pr).
 #
 # The list of the words is a file outside the repository, one word or
 # phrase on a line, and a line with `#` at its start is a comment. The
@@ -163,6 +165,23 @@ def look_at_push():
         look_at_commit(commit)
     return f"new commits: {len(commits)}"
 
+# Whether a sentence says that a model has no usage left. Google Drive and a disk
+# have a quota too, and a text about them can name its reviewer in the same sentence.
+SENTENCE = re.compile(r"(?:(?![.?!]\s|\||\n\s*(?:\n|[-*#]|\d+\.\s)).)+", re.S)
+MODEL = r"\b(?:gemini|claude|opus|fable|sonnet|neon|codex|gpt|reviewers?|other\s+(?:one|model|family|provider))\b"
+NONE_LEFT = re.compile(MODEL + r"(?:(?!\b(?:drive|disk|volume|cloud)\b).){0,60}?\b(?:(?:ha[ds]|have)\s+no\s+(?:usage|quota)"
+                       r"|(?:out\s+of|reached|hit)\s+(?:its\s+|the\s+|a\s+)?(?:usage|quota|rate\s+limit)(?!\s+of\s+)|usage\s+(?:limit|left))\b", re.S)
+USED_UP = re.compile(r"\bquotas?\b.{0,40}?\b(?:error|ended|empty|out|back|used\s+up|exhausted|exceeded)\b"
+                     r"|\b(?:stopped|failed|had)\b.{0,20}\bquota\b|\bno\b.{0,60}\bha[ds]\s+quota\b"
+                     r"|\bno\s+(?:usage|quota)\s+left\b|\busage\s+(?:was|is)\s+used\s+up\b", re.S)
+OF_VAPOR = re.compile(r"\b(?:drive|disk|volume|cloud|cpu|memory)\b")
+
+def names_the_usage(sentence):
+    named = re.search(MODEL + r"|\bfamily\b", sentence) and USED_UP.search(sentence)
+    return NONE_LEFT.search(sentence) or named and not OF_VAPOR.search(sentence)
+
+usage = []
+
 def look_at_files():
     for path in arguments:
         try:
@@ -173,14 +192,22 @@ def look_at_files():
                     data = file.read()
         except OSError as error:
             stop(f"{name_of(path)} cannot be read ({type(error).__name__})")
-        look_at_lines(text_of(data), name_of(path))
+        text = plain(text_of(data))
+        look_at_lines(text, name_of(path))
+        for sentence in SENTENCE.finditer(text):
+            words_of_it = sentence[0].lstrip()
+            if names_the_usage(words_of_it):
+                line = text.count("\n", 0, sentence.end() - len(words_of_it)) + 1
+                usage.append(f"{name_of(path)}, line {line}")
     return f"files: {len(arguments)}"
 
 looked_at = look_at_push() if mode == "push" else look_at_files()
 for place, numbers in found.items():
     lines_of_the_list = ", ".join(numbers)
     print(f"[words] a private word is in {place} (line {lines_of_the_list} of the list)", file=sys.stderr)
-if found:
+for place in usage:
+    print(f"[words] the usage of a model is named in {place}: name only the model that reviewed", file=sys.stderr)
+if found or usage:
     sys.exit("[words] Take each one out, of an older commit too, before it becomes public.")
 print(f"[words] no private word ({looked_at})", file=sys.stderr)
 ' "$LIST" "$@"

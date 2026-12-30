@@ -299,6 +299,36 @@ case_a_file_is_looked_at_before_it_goes_up() {
   ! scripts/words.sh file >"$out" 2>&1 || fail "no file passes"
 }
 
+case_a_text_names_no_usage_of_a_model() {
+  local text
+  prepare usage
+  for text in 'Claude Opus 5.6 reviewed, because the other one had no usage left.' 'Claude Opus 5.6 had no quota.' \
+    'The quota for Gemini was used up.' 'one review (the quota of the Opus reviewer was empty)' \
+    'Both reviewers had no\nquota left.' 'Fable hit its usage limit.' 'Neon answered with a quota error.' \
+    'The review stopped, because no reviewer of another family has quota now.' 'Gemini stopped at its quota.' \
+    'Gemini ran out of quota.' 'Codex hit a rate limit.' 'The Gemini usage was used up.' \
+    'Claude reviewed the Drive fix, because Gemini had no quota.'; do
+    printf 'fine\n\n%b\n' "$text" >"$here.text"
+    ! scripts/words.sh file "$here.text" >"$out" 2>&1 || fail "it passes: $text"
+    grep -qF "the usage of a model is named in $here.text, line 3:" "$out" || fail "$(cat "$out")"
+  done
+  for text in 'One review by Claude Opus 5.6, the model family of the author.' \
+    'Gemini found that the Drive quota was used up.' 'The upload of the reviewer waits: the quota of the disk is empty.' \
+    'Claude Opus 5.6 reviewed. The quota is used up then.' '| Gemini 4 Neon | a used-up quota |' \
+    '- Reviewer: Claude\n- The quota is used up' '1. Gemini\n2. No quota error' 'Gemini\n\nThe quota was used up.' \
+    'Claude\n## Checks\nThe quota was used up.' 'Did Claude read it? The quota was used up.' \
+    'The reviewer sees the quota warning.' 'The reviewer asked if the CPU usage went back down.' \
+    'The reviewer asked what a disk does that has no quota.' 'Lower the quota of the model.' \
+    'The reviewer asked what a sync does after it hit the quota of Google Drive.'; do
+    printf '%b\n' "$text" >"$here.text"
+    scripts/words.sh file "$here.text" >"$out" 2>&1 || fail "refused: $text: $(cat "$out")"
+  done
+  # A skill and a document may name the rule.
+  echo 'A worker stops when Claude has no usage left.' >rule.md
+  commit 'Gemini had no usage left.'
+  is_pushed
+}
+
 case_with_no_list_the_push_goes_and_says_so() {
   prepare no-list
   mv "$here.list" "$here.kept"
@@ -388,6 +418,7 @@ cases=(
   case_only_the_commits_of_this_remote_are_public
   case_a_merge_counts_for_what_it_wrote
   case_a_file_is_looked_at_before_it_goes_up
+  case_a_text_names_no_usage_of_a_model
   case_with_no_list_the_push_goes_and_says_so
   case_a_list_that_cannot_be_read_stops_the_push
   case_the_hooks_are_installed_and_removed

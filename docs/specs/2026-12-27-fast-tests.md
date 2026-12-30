@@ -79,6 +79,7 @@ without losing any quality, robustness or confidence on our changes".
 | D15 | In a coordinated build the coordinator removes the finished tasks from `docs/tasks/`, one time a day. A pull request names the ones that it closes. |
 | D16 | An agent that may push a branch may also push `<branch>-try`, only for a run of `./scripts/try.sh`. The agent removes it after the run. |
 | D17 | The limit of 300 s stays, and no test goes to meet it (coordinator, 2026-12-29). A system whose tests come near it gets two jobs at the same time, as macOS has. |
+| D18 | The tree of several pull requests together is tested on machines of GitHub, which make it themselves and get it from no branch (coordinator, 2026-12-30). It has no Mac, so the report names what is left for one. |
 
 ### Facts of round 2
 

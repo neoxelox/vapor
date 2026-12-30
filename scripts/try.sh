@@ -7,6 +7,7 @@
 #   ./scripts/try.sh --tests all --crates vapor-providers
 #   ./scripts/try.sh --scenarios S137,S208 --rounds 5 [<branch>]
 #   ./scripts/try.sh --all
+#   ./scripts/try.sh --all --merge <commit>,<commit>
 #
 #   --changed            clippy, and every test of the crates and scripts that
 #                        the branch changes, on both systems. A crate that uses
@@ -16,6 +17,13 @@
 #                        that no pull request tests, such as one of two branches
 #                        together. It is not all that a pull request runs
 #                        (docs/ci/overview.md)
+#   --merge <commits>    with --all, and with no branch: the tree that `main` has
+#                        after the merge of these pull requests, in this order. A
+#                        commit has all 40 digits, and it is the head of an open
+#                        pull request from a branch of this repository, into `main`
+#                        or into one before it. The machine merges them, so no such
+#                        tree goes to GitHub. The report has the id of the tree, and
+#                        what is left for a Mac
 #   --tests <names>      parts of the names of tests, or `all`
 #   --crates <names>     the crates of these tests (vapor-daemon), or `all`
 #   --scenarios <ids>    scenarios of Tier E2E, or `all`. They run on Linux only
@@ -30,7 +38,7 @@
 # The logs are public. So no run has a secret or the account of Google Drive,
 # and a private word in the names stops the script (scripts/words.sh).
 #
-# try.yml runs `try.sh job`, which reads the TRY_* variables.
+# try.yml runs `try.sh merge` and `try.sh job`, which read the TRY_* variables.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -66,7 +74,135 @@ check_what_runs() {
   done
 }
 
+# The commits of `merge`, in `merges`. All digits, so that each one names one
+# state of the code, also after a push. It asks for the whole text, because
+# `read` drops what comes after the first line.
+read_merges() {
+  local id
+  merges=()
+  [[ -n "$merge" ]] || return 0
+  [[ "$merge" =~ ^[0-9a-f]{40}([,\ ]+[0-9a-f]{40})*$ ]] ||
+    stop "--merge takes commits with all 40 digits, with a comma or a space between them"
+  read -r -a merges <<<"${merge//,/ }"
+  for id in "${merges[@]}"; do
+    [[ "$(printf '%s\n' "${merges[@]}" | grep -cx "$id")" == 1 ]] || stop "a commit is there two times: $id"
+  done
+}
+
 # -- On the machine of GitHub ---------------------------------------------
+
+# Puts the pull requests of TRY_MERGE onto `main`, each one as the one commit
+# that GitHub makes of it at the merge. The checkout is `main`.
+merge_them() {
+  local merge="${TRY_MERGE:-}" merges=() refs id number said status
+  read_merges
+  [[ -n "${merges[*]-}" ]] || stop "--merge names no commit"
+  refs="$(git ls-remote origin)"
+  grep -qx "$(git rev-parse HEAD)"$'\trefs/heads/main' <<<"$refs" || stop "\`main\` moved: start it again" 1
+  for id in "${merges[@]}"; do
+    # A fork has no branch here, but its commit is the head of a pull request.
+    grep -q "^$id"$'\trefs/heads/' <<<"$refs" || stop "no branch of this repository ends at $id" 1
+    # An open pull request has a merge of its own, and GitHub removes it at the end.
+    # One with a conflict from its start has none.
+    number="$(sed -n "s#^$id"$'\t''refs/pull/\([0-9]*\)/head$#\1#p' <<<"$refs" | while read -r number; do
+      ! grep -q $'\t'"refs/pull/$number/merge$" <<<"$refs" || echo "$number"
+    done)"
+    [[ -n "$number" ]] || stop "no open pull request has the head $id, or it had a conflict from its start" 1
+  done
+  git fetch --quiet --filter=blob:none origin "${merges[@]}"
+  export GIT_AUTHOR_NAME=try GIT_AUTHOR_EMAIL=try@localhost GIT_COMMITTER_NAME=try GIT_COMMITTER_EMAIL=try@localhost
+  for id in "${merges[@]}"; do
+    status=0
+    said="$(git merge-tree --write-tree --name-only --no-messages HEAD "$id")" || status=$?
+    case "$status" in
+      0) ;;
+      1) stop "$id has a conflict with \`main\` or with the ones before it: $(tail -n +2 <<<"$said" | tr '\n' ' ')" 1 ;;
+      *) stop "git cannot merge $id" 1 ;;
+    esac
+    git checkout --quiet --detach "$(git commit-tree "$said" -p HEAD -m "try: $id")"
+    echo "[try] with $id: tree $said"
+  done
+}
+
+# What the commits after `$1` change and only a Mac compiles: the app with what it
+# bundles, the scripts for Swift, the files for macOS, and in the others the lines
+# under a condition for macOS.
+left_for_a_mac() {
+  local status file
+  # shellcheck source=scripts/parts.sh
+  source "$ROOT_DIR/scripts/parts.sh" || return
+  # A failure must not look like an empty list, and `set -e` is off in here.
+  git -c core.quotePath=false diff --name-status --no-renames "$1" HEAD | while IFS=$'\t' read -r status file; do
+    # For CI, a file of the app that comes or goes is one of every system.
+    case "$(vapor_class_of M "$file"):$file" in
+      macos:* | apps:* | *macos*.rs | *:scripts/swift/* | *:scripts/cards.sh | *:Cargo.lock) echo "$file" ;;
+    esac
+  done || return
+  python3 -I -X utf8 -c "$UNDER_A_CONDITION" "$1"
+}
+
+# `rustfmt` ends each item at the depth of its start, so the depth says how far a
+# condition goes: over a function, an `impl`, or a whole module.
+UNDER_A_CONDITION='
+import re, subprocess, sys
+
+def git(*command):
+    done = subprocess.run(["git", "-c", "core.quotePath=false", *command], stdout=subprocess.PIPE, check=True)
+    return done.stdout.decode("utf-8", "replace")
+
+def is_for_a_mac(line):
+    # Next to Linux, only a Mac is left of the systems that compile such code.
+    if re.search(r"not\((any\()?target_os = \"linux\"", line):
+        return True
+    return "target_os = \"macos\"" in line.replace("not(target_os = \"macos\")", "") and "\"linux\"" not in line
+
+def depth(line):
+    return len(line) - len(line.lstrip())
+
+def lines_for_a_mac(path, lines):
+    if not path.endswith((".rs", ".toml")):
+        return set(range(len(lines))) if any("__APPLE__" in line for line in lines) else set()
+    found = set()
+    for at, line in enumerate(lines):
+        if not is_for_a_mac(line):
+            continue
+        first, start = at, line.lstrip()
+        if path.endswith(".toml"):
+            last = next((n for n in range(at + 1, len(lines)) if lines[n].startswith("[")), len(lines)) - 1
+            found.update(range(at, last + 1))
+            continue
+        if start.startswith("#!["):
+            return set(range(len(lines)))
+        if not start.startswith("#"):
+            # The later lines of a long attribute, or a condition in the code of a function.
+            above = range(at - 1, -1, -1)
+            first = next((n for n in above[:8] if lines[n].lstrip().startswith("#[") and not lines[n].rstrip().endswith("]")), None)
+            if first is None:
+                first = next((n for n in above if depth(lines[n]) < depth(line) and re.search(r"\bfn \w", lines[n])), at)
+        last = first
+        for last in range(first, len(lines)):
+            text = lines[last].strip()
+            if last < at or not text or depth(lines[last]) != depth(lines[first]) or text.startswith(("#", "//", ")]")):
+                continue
+            if text[0] == "}" and not text.startswith("} else") or text[0] != "}" and text[-1] in ";},":
+                break
+        found.update(range(first, last + 1))
+    return found
+
+base = sys.argv[1]
+changed, path = {}, ""
+for row in git("diff", "--unified=0", "--no-renames", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/",
+               base, "HEAD", "--", "*.rs", "*Cargo.toml", "*.c", "*.h", "*.m").splitlines():
+    if row.startswith("diff --git "):
+        path = row.rsplit(" b/", 1)[1]
+    elif hunk := re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", row):
+        for side, start, count in ((base, hunk[1], hunk[2]), ("HEAD", hunk[3], hunk[4])):
+            lines = range(int(start) - 1, int(start) - 1 + int(count if count is not None else 1))
+            changed.setdefault((path, side), set()).update(lines)
+for (path, side), lines in changed.items():
+    if lines and lines & lines_for_a_mac(path, git("show", f"{side}:{path}").splitlines()):
+        print(path)
+'
 
 # The job ends after 60 minutes, and the report has to come before that.
 MOST_SECONDS=3000
@@ -91,9 +227,19 @@ part() { # <round> <kind> <command>...
 job() {
   tests="${TRY_TESTS:-}" crates="${TRY_CRATES:-vapor-daemon}"
   scenarios="${TRY_SCENARIOS:-}" rounds="${TRY_ROUNDS:-1}" changed="${TRY_CHANGED:-false}"
+  local merge="${TRY_MERGE:-}" merges=() base tree="" for_a_mac=""
   check_what_runs
+  read_merges
   logs="$(mktemp -d)"
   : >"$logs/ended"
+  if [[ -n "${merges[*]-}" ]]; then
+    base="$(git rev-parse "HEAD~${#merges[@]}")"
+    tree="\`main\` at ${base:0:9}"
+    for ((round = 0; round < ${#merges[@]}; round++)); do
+      tree+=$'\n'"with ${merges[round]:0:9}: tree $(git rev-parse "HEAD~$((${#merges[@]} - round - 1))^{tree}")"
+    done
+    for_a_mac="$(left_for_a_mac "$base" | sort -u)" || stop "it is not known what is left for a Mac" 1
+  fi
   local round name known names=() which=() everything=false
   # `run <crate>` runs nothing and is green for a crate that is not there.
   # The files of a Windows checkout have other line ends.
@@ -113,6 +259,11 @@ job() {
   elif [[ -n "${tests_list[*]-}" ]]; then
     [[ "${tests_list[*]} $crates" != "all all" ]] || everything=true
     [[ "$everything" == false ]] || part 0 clippy ./scripts/rust/lint.sh clippy
+    # One system is enough for the checks that read texts.
+    if [[ -n "$tree" && "$(uname -s)" == Linux ]]; then
+      part 0 texts ./scripts/lint.sh docs
+      part 0 format ./scripts/rust/format.sh check
+    fi
     part 0 compile ./scripts/rust/test.sh build
   fi
   [[ "${scenarios_list[*]-}" == ALL ]] || which=(--only "$(IFS=,; echo "${scenarios_list[*]-}")")
@@ -131,18 +282,18 @@ job() {
   # From standard input: Git for Windows changes what looks like a path in the
   # arguments of a program, and here only the first one is a path.
   python3 -I -X utf8 - "$logs" "$rounds" "$REPORT_BEGINS" "$REPORT_ENDS" \
-    "${tests_list[*]-}" "${scenarios_list[*]-}" "$changed" "$everything" <<<"$REPORT"
+    "${tests_list[*]-}" "${scenarios_list[*]-}" "$changed" "$everything" "$tree" "$for_a_mac" <<<"$REPORT"
 }
 
 REPORT='
 import collections, pathlib, re, sys
-logs, rounds, begins, ends, tests, scenarios, changed, everything = sys.argv[1:]
+logs, rounds, begins, ends, tests, scenarios, changed, everything, tree, for_a_mac = sys.argv[1:]
 logs, tests, scenarios = pathlib.Path(logs), tests.split(), scenarios.split()
 changed, everything = changed == "true", everything == "true"
 MOST = 60
 red, told, seconds, ran = collections.Counter(), set(), collections.defaultdict(list), {}
 skipped = 0
-out = [begins]
+out = [begins] + tree.splitlines()
 
 def tell(name, lines):
     """The message of a name one time, however often it is red."""
@@ -247,6 +398,13 @@ for kind, asked in (("tests", tests), ("scripts", everything), ("scenarios", sce
         red[f"the rounds of the {kind}"] = int(rounds) - len(seconds[kind])
 for name, count in red.most_common():
     out.append(f"red: {name}" if name in ("clippy", "the compiler") else f"red {count} of {rounds}: {name}")
+if tree:
+    out.append("no Mac compiled or ran any of this. Also not run here: the Swift tests, the release build, the check of the")
+    out.append("  dependencies, and the contract of the service"
+               + ("" if scenarios else ". Every scenario, the texts, and the format run on Linux only"))
+if for_a_mac:
+    files = for_a_mac.splitlines()
+    out += [f"A MAC HAS TO TEST THIS TOO: {len(files)} changed files have code that only a Mac compiles"] + ["  " + file for file in files]
 out.append("RED" if red else "GREEN" if sum(ran.values()) else "NOTHING RAN")
 print("\n".join(out + [ends]))
 sys.exit(1 if red else 0)
@@ -257,13 +415,15 @@ sys.exit(1 if red else 0)
 start() {
   tests="" crates="vapor-daemon" scenarios="" rounds=1 changed=false
   local all=false on="" systems system list="" named=false branch="" commit mark run="" try_again look answer="" log said status
+  local merge="" merges=() id number heads=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --all) all=true; shift ;;
       --changed) changed=true; shift ;;
-      --tests | --crates | --scenarios | --rounds | --on)
+      --tests | --crates | --scenarios | --rounds | --on | --merge)
         [[ $# -gt 1 ]] || stop "$1 needs a value"
         case "$1" in --tests | --crates) named=true ;; esac
+        [[ "$1" != --merge || -n "$2" ]] || stop "--merge names no commit"
         printf -v "${1#--}" '%s' "$2"
         shift 2
         ;;
@@ -282,6 +442,11 @@ start() {
     [[ "$on" == windows ]] || scenarios=all
   fi
   check_what_runs
+  read_merges
+  if [[ -n "$merge" ]]; then
+    [[ "$all:$branch" == true: ]] || stop "--merge goes with --all, and with no branch"
+    branch=main
+  fi
   [[ "$changed" == false || "$named" == false ]] || stop "--changed finds the tests by itself"
   case "${on:-$changed $all}" in
     linux | "false false") systems=(ubuntu-latest) ;;
@@ -302,7 +467,22 @@ start() {
   commit="$(git ls-remote origin "refs/heads/$branch" | cut -f1)"
   [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || stop "GitHub has no branch $branch: push it first" 1
   echo "[try] $branch as it is on GitHub, ${commit:0:9}"
-  if [[ "$(git rev-parse HEAD)" != "$commit" ]]; then
+  for id in ${merges[@]+"${merges[@]}"}; do
+    said="$(gh api "repos/{owner}/{repo}/commits/$id/pulls" --jq ".[] | select(.state == \"open\" and
+      .head.sha == \"$id\" and .head.repo.full_name == .base.repo.full_name) | \"\(.number) \(.base.ref) \(.head.ref)\"")" || said=""
+    said="${said%$'\r'}"
+    [[ "$said" =~ ^([0-9]+)\ ([^[:space:]]+)\ ([^[:space:]]+)$ ]] ||
+      stop "$id is not the head of one open pull request from a branch of this repository" 1
+    number="${BASH_REMATCH[1]}"
+    # One of a stack goes into the branch of the one before it, until that is merged.
+    [[ " main$heads " == *" ${BASH_REMATCH[2]} "* ]] ||
+      stop "#$number goes into ${BASH_REMATCH[2]}: put the pull request of that branch before it" 1
+    heads+=" ${BASH_REMATCH[3]}"
+    echo "[try] with #$number at ${id:0:9}"
+  done
+  if [[ -n "$merge" ]]; then
+    :
+  elif [[ "$(git rev-parse HEAD)" != "$commit" ]]; then
     echo "[try] this checkout is at another commit"
   elif [[ -n "$(git status --porcelain)" ]]; then
     echo "[try] this checkout has changes that are not on GitHub"
@@ -310,7 +490,8 @@ start() {
 
   mark="$(date +%s)-$RANDOM"
   gh workflow run try.yml --ref main -f commit="$commit" -f tests="$tests" -f crates="$crates" \
-    -f scenarios="$scenarios" -f rounds="$rounds" -f changed="$changed" -f systems="[$list]" -f mark="$mark" >/dev/null
+    -f scenarios="$scenarios" -f rounds="$rounds" -f changed="$changed" -f systems="[$list]" \
+    -f merge="$(IFS=,; echo "${merges[*]-}")" -f mark="$mark" >/dev/null
   for try_again in 1 2 3 4 5 6; do
     sleep 5
     run="$(gh run list --workflow try.yml --limit 30 --json databaseId,displayTitle \
@@ -371,4 +552,8 @@ for system in systems:
 sys.exit(3 if missing else 4 if set(last) == {"NOTHING RAN"} else 0)
 '
 
-if [[ "${1:-}" == job ]]; then job; else start "$@"; fi
+case "${1:-}" in
+  job) job ;;
+  merge) merge_them ;;
+  *) start "$@" ;;
+esac

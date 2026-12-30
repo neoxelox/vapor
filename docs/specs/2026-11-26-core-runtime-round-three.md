@@ -664,8 +664,7 @@ the tests. Each finding was checked against the code before it was
 acted on, and two against a real disk image. The third reviewer read
 the commit before the remote side of the quick check. A fourth
 reviewer (Claude Opus 5.5, at its highest effort) read the fixes of
-the third review: the Gemini quota was used up, and the model that
-wrote the change is Claude Fable.
+the third review. The model that wrote the change is Claude Fable.
 
 | Area | Finding | Verdict |
 |---|---|---|
