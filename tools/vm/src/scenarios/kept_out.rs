@@ -17,6 +17,7 @@ use super::window::wait_profile_state;
 use crate::scenario::{
     APP_PATH, CLOUD_ROOT, Ctx, GuestKind, MAIN_WINDOW, MENU, MENU_STATE_ACTION, OVERVIEW_ACTION,
     OVERVIEW_STATUS, OVERVIEW_STATUS_DETAIL, PROCESS_TIMEOUT, STATUS_TIMEOUT, Scenario,
+    as_paragraph,
 };
 
 pub fn scenarios() -> Vec<Scenario> {
@@ -175,12 +176,8 @@ fn holds(ctx: &mut Ctx, cause: &str, why: &str, waits: &str) -> Result<(), Failu
     let name = if is_macos { "macos" } else { "permissions" };
     ctx.shot(&format!("home-{name}"))?;
     ctx.open_menu()?;
-    let title = ctx.copy.get("headline_cannot_read")?.to_string();
+    menu_says(ctx, why)?;
     let menu = Some(MENU);
-    ensure!(
-        ctx.app().says(&title, menu) && ctx.app().says(why, menu),
-        "the menu does not say \"{title}\" and \"{why}\""
-    );
     ensure!(
         ctx.app().lacks(MENU_STATE_ACTION, menu) != is_macos,
         "the menu has a button to System Settings: {}",
@@ -188,6 +185,13 @@ fn holds(ctx: &mut Ctx, cause: &str, why: &str, waits: &str) -> Result<(), Failu
     );
     ctx.shot(&format!("menu-{name}"))?;
     ctx.close_menu()
+}
+
+/// The menu, which is open, gives the title and `why` as one text.
+fn menu_says(ctx: &Ctx, why: &str) -> Result<(), Failure> {
+    let title = ctx.copy.get("headline_cannot_read")?;
+    ctx.app()
+        .wait_says(&as_paragraph(&[title, why], " "), Some(MENU))
 }
 
 /// Home, the menu, `vapor status`, and the doctor name the cloud folder that
@@ -214,10 +218,8 @@ fn names_the_cloud_folder(ctx: &mut Ctx, step: &str) -> Result<(), Failure> {
     .map_err(|failure| Failure::new(format!("{failure}; Home says \"{said}\"")))?;
     ctx.shot(step)?;
     ctx.open_menu()?;
-    ensure!(
-        ctx.app().says(&why, Some(MENU)) && !ctx.app().lacks(MENU_STATE_ACTION, Some(MENU)),
-        "the menu does not say \"{why}\" with a button"
-    );
+    menu_says(ctx, &why)?;
+    ctx.app().wait_for(MENU_STATE_ACTION, Some(MENU))?;
     ctx.close_menu()?;
 
     let home = ctx.guest.sh_ok("printf %s \"$HOME\"")?;
