@@ -61,7 +61,9 @@ is shown to the owner before its pull request merges.
       `docs/specs/2026-12-26-mac-app-redesign.md` and the steps of D9 of
       `docs/specs/2026-11-21-vapor-init.md`. The core does the work (the key `fastFirstSync`), and
       `vapor init` gets the same step in the same change. Done when the switch is there, Home says that
-      the first sync runs at full speed, and a person can end it there. 2026-12-28.
+      the first sync runs at full speed, and a person can end it there. Then measure a first sync
+      with Google Drive with a person at the device and without one: the two have to be about as
+      fast. 2026-12-28.
 
 - [ ] M3-44 (improvement) Say what the switch "Sync this folder" in the settings of a profile
       does. The owner could not tell what it is for (owner, 2026-12-28). It turns the whole

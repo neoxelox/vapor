@@ -36,7 +36,10 @@ says "design first" has more than one good answer: it goes through the
       arrive before the objects that it names, and a stop in between leaves it so. A second device
       gets that state. (3) Two devices work in one repository: a mix of `HEAD`, `index`, and
       `packed-refs` from two sides must not happen. One question for the repository, and none for
-      each of its files. It goes with P-337. (4) `git gc`, `repack`, and `pack-refs` replace many
+      each of its files. At a first contact the newer version keeps the name, but not in a `.git`:
+      no time of one file can decide there, and the version of the cloud stays. So a branch can go
+      back to an older commit when an update shows parts of a `.git` that a rule hid before. S327
+      of Tier E2E is the known gap for it, and it holds `1.0.0-alpha.3`. (4) `git gc`, `repack`, and `pack-refs` replace many
       files at once, and an old pack must not leave the cloud before the new one is there. An
       empty folder that git needs is missing in the copy (P-343). (5) Linked worktrees,
       submodules, and a `.git` that is a file. (6) A bare repository (`project.git/`): the ignore
@@ -93,9 +96,9 @@ says "design first" has more than one good answer: it goes through the
       platform and processor counts, and a setting offers experimental versions. Open: who signs
       an update and where the key lives, whether that setting starts on for a prerelease, how the
       app says that a version is there, the password of macOS at each update, and a switch for
-      the look. It changes "no automatic update and no update check" in `AGENTS.md` §7.5. It
-      needs P-341 first, so that an update never makes Vapor forget what it synced. Done when a
-      Tier VM guest updates from the prerelease before with one button, keeps its folders,
+      the look. It changes "no automatic update and no update check" in `AGENTS.md` §7.5. An
+      update by hand keeps everything but the sign-in of Google Drive, which a version with no
+      signature asks for again, and the scenarios V169 to V172 prove it. Done when a Tier VM guest updates from the prerelease before with one button, keeps its folders,
       settings, and sync index, and installs nothing when the signature is wrong. 2026-12-29.
 - [ ] P-348 (improvement) Give the supervisor a process name of its own, `vapors` (owner,
       2026-12-29), next to the app `Vapor`, the CLI `vapor`, and the daemon `vapord`. Today it is
@@ -111,53 +114,6 @@ says "design first" has more than one good answer: it goes through the
       supervisor at each moment, shows `vapors` after the next start of the app, restarts a
       killed daemon before and after it, and goes back to the older build with a supervisor that
       runs. 2026-12-29.
-- [ ] P-351 (fault) Find the stored sign-in whatever the spelling of the runtime directory. The
-      name of a stored secret has a tag for a runtime directory that is not the default one
-      (`secrets_scope` in `core/shared/src/runtime_paths.rs`), and it compares two spellings of a
-      path. When the home folder is reached through a link, the daemon gets the resolved spelling
-      and a shell the other one. The two then look for the sign-in under two names, and Vapor
-      asks for it for ever. Done when both spellings find the secret, and a secret that an older
-      version stored under its old name still works. 2026-12-29.
-- [ ] P-331 (speed) Ask Google Drive less often where a folder is. Small files moved at 1 to 2 a
-      second, with the link and the processor almost idle. 97 % of the files were 256 KiB or
-      smaller. After the full scan was over, each upload cost 9 to 13 list requests with the Mac
-      idle and 4 with the Mac in use, and the files a second were the same. The measure of
-      2026-12-07 had 2.9. So more places at one time only asked more there. But in the night,
-      with the device idle and no scan waiting any more, up to 31 000 files an hour were done, at
-      4 lists for each file. Waiting scans no longer take the turns of uploads, so measure again
-      before a build.
-      Suspected and not proved: a write trusts a folder for 5 s (`FOLDER_WRITE_TRUST` in
-      `core/providers/src/gdrive/mod.rs`), then each upload walks the path again from the root,
-      and uploads that run together each ask for themselves. The folders were five and more
-      levels deep. First force it: a deep tree, all the lanes, and the count of lists for each
-      file. Done when a burst of small files in deep folders costs 3 lists for each file or fewer
-      with every lane in use, more lanes give more files a second, and a file sent into a folder
-      that just went to the trash still lands right. 2026-12-28.
-- [ ] P-362 (speed) Make the folders of a first sync at the same time. Vapor makes one folder at a
-      time in Google Drive (`ensure_folders` in `core/providers/src/gdrive/mod.rs` holds one lock
-      for the whole way). On the test account, 600 files in 165 new folders took 183 seconds, and
-      the folders 152 of them. One request took 0.42 seconds, 77 seconds went between two requests,
-      45 of these for the look before each folder, and 27 workers waited for the lock on average.
-      With a user at the device, 85 folders took 85 of 90 seconds (2026-12-29). So siblings and
-      different branches of the tree at the same time, and a child when its parent has its id.
-      There are never two requests for one name, because Google Drive takes two folders of one
-      name. A lost answer keeps the look before the second try. And a small file gives its lane
-      away while another upload makes its folder: with a user at the device, the files of one
-      folder fill every lane. Count the refusals with more requests at once. It comes before P-334,
-      because more lanes help little until then. Done when the three cases are measured again (all
-      lanes, a user at the device, one lane), more lanes give clearly more files a second in new
-      folders, no order of the requests, no lost answer, and no stop in the middle leaves a second
-      folder of a name, and a file sent into a folder that just went to the trash still lands
-      right. 2026-12-29.
-- [ ] P-334 (improvement) Give the first sync of a profile much higher limits, so that it ends as
-      soon as possible, and later changes are few (owner, 2026-12-28). Today one upload place is
-      open while the user is at the device, with up to five more for small files, also in a first
-      sync. Design first: which limits (CPU, memory, network, files at one time, the throttle
-      state for a user at the device), when it ends, and what still slows it down: heat, battery,
-      Low Power Mode. It needs P-331 first, because more places gave no more files. The switch in
-      the setup is `macos.md` M3-43, and `vapor init` asks the same (`AGENTS.md` §2). Done when a
-      first sync with the user at the device is about as fast as with the device idle, and the
-      usual limits hold after it. 2026-12-28.
 - [ ] P-335 (improvement) Offer to fix a name that cannot sync. A file in Google Drive with a `/`
       in its name gets a question with one answer, "Skip This Name". The owner wants an answer
       that gives the file a name that works, with common replacements, such as `plan 3-4.pdf` for
@@ -166,49 +122,19 @@ says "design first" has more than one good answer: it goes through the
       name is taken. It never replaces a file. Done when one answer renames all such files of a
       folder in the cloud, they come down, and the question shows each old and new name before
       the answer. 2026-12-28.
-- [ ] P-336 (improvement) Make the question about two cloud files of one name useful. "X is in
-      Google Drive twice" does not show the folder, and gives no way to remove one of the two.
-      The owner wants both, and wants Vapor to compare them: two files with the same content need
-      no question, and one of them goes by itself (owner, 2026-12-28). An older sync program can
-      leave many such pairs in one folder. Two names that differ only in the Unicode form of an
-      accent are the same case: one file came down as a `~conflict-` copy with a question,
-      although the content was equal. Design first: which one stays, two folders of one name, a
-      new decision in place of D94 of `docs/specs/2026-11-29-core-cli-round-four.md`, which keeps
-      both files in most cases, and the rule that Vapor deletes nothing that it did not compare
-      (`AGENTS.md` §4). What goes, goes to the trash of Google Drive. It takes P-295 with it.
-      Done when an equal pair ends as one file with no question and one line in the activity, and
-      a pair that differs shows the full path, the size, and the date of each, with an answer
-      that removes one. 2026-12-28.
-- [ ] P-337 (decision) Which version keeps the name at a first contact? When both sides are full
-      and a file differs, the cloud's version takes the name, also when it is a year older, and
-      this device's becomes a `~conflict-` copy. For a git repository on both sides that puts an
-      old `HEAD`, `index`, and branch in place: the branch goes back, and no commit is lost.
-      Recommended: at a first contact the newer version keeps the name, both stay as today, and a
-      git repository on both sides gets one question for the whole folder. No time decides about a
-      deletion. It holds `1.0.0-alpha.3`: that update sends the parts of `.git` that a rule such as
-      `build/` hid before, and an older version of one in the cloud takes its name here. S327 of
-      Tier E2E is a known gap for it. The same goes for a folder `vendor`, which that update no
-      longer hides. 2026-12-29.
-- [ ] P-341 (gap) Prove that the install of an update keeps everything. The state has its proof:
-      the recorded state of `1.0.0-alpha.2`, the frame of the migrations, and scenario S329
-      (`docs/architecture/state-schema-migrations.md`). What is left is the installer, in Tier VM:
-      this build over each published version since `1.0.0-alpha.2`, in the middle of a sync with
-      some thousand files, at rest, and with a restart of the Mac between. It counts conflict
-      copies, deletions, files sent two times, and the questions, and it looks at the settings and
-      the trash. A Google Drive profile whose build asks for a new sign-in keeps its index, its
-      queue, and its questions, and goes on from the same place. V143
-      (`tools/vm/src/scenarios/update.rs`) still expects that an update with another schema sets
-      the database aside. Done when these scenarios run in the gate of a release for each
-      published version, and a release is refused while the state of the last published version is
-      not recorded. It comes before the next release. 2026-12-29.
 - [ ] P-342 (fault) Offer another name, and not a removal, for two files whose names differ only
       in capitals. Google Drive held `start.S` and `start.s`, a source and what a compiler made
       of it. A Mac cannot hold both names, so one came down as a `~conflict-` copy. The question
       says that the names differ only in case or accents, but its one answer is "Keep Only",
       which sends the other file to the trash and deletes it in the cloud (`question` in
       `core/daemon/src/conflict.rs`). Done when the first answer gives one of the two another
-      name, both files stay, and the answer that removes one says that it is another file.
+      name, both files stay, and the answer that removes one says that it is another file. Two
+      equal files whose names differ only in the form of an accent belong here too.
       2026-12-28.
+- [ ] P-383 (gap) Say in Activity that one of two equal files of one name went. Google Drive lets
+      two files have one name, and Vapor puts the later one of two equal files into the trash
+      there with no question. Only the log says so. Done when Activity and `vapor` show the file
+      and the reason one time. 2026-12-30.
 - [ ] P-343 (gap) A git repository in the cloud can miss a folder that git needs. After `git gc`
       put each branch into `packed-refs`, `.git/refs` holds no file, and Vapor syncs no empty
       folder. Whoever gets the copy reads "not a git repository" until the folder is made again.
@@ -2751,24 +2677,6 @@ Vapor's trash off, such a file is gone at once.
       one has a test or a measured budget, and the numbers of a week of a
       real user set the limits of the rules `slower-than-needed` and
       `slow-bytes`, or remove them. 2026-12-25.
-- [ ] P-295 (improvement) Say in the question about two cloud files of one name when
-      they hold the same. Google Drive only. Two files in one folder of Google Drive
-      can have one name. Vapor syncs one of them and asks about the name.
-      What a user sees: "main.rs in the cloud folder cannot be synced: a second file in
-      that folder has this name, and a device holds one file for each name; Vapor syncs
-      the other one." With two equal files that sounds like a loss, and nothing is
-      missing. The one answer, "Skip This Name; Stop Asking", changes no file.
-      Two parts:
-      - The words say that the second file holds the same. The listing has the hash
-        of both at that place (`UnsyncableRemoteName` in
-        `core/providers/src/gdrive/mod.rs`). The words are for the user to decide one
-        thing: remove one of the two in Google Drive, or leave both.
-      - Nothing waits for the answer. So it can be a line in the list, and no "Vapor
-        Needs You".
-      The question comes more often since a new file is no double of an older one any
-      more: both stay then, and it opens 10 minutes later.
-      Done when a test with two equal files and one with two different ones show the
-      two texts, and the equal pair raises no notification. 2026-12-26.
 - [ ] P-308 (fault) Say what is wrong when a folder in the cloud has the name of a file
       that Vapor sends or fetches. Google Drive only. Google Drive can hold a file and a
       folder of one name.
