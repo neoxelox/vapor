@@ -27,9 +27,17 @@ profile, and losing it loses numbers and nothing else.
   one. A damaged file, and one of a version that the build does not know,
   is renamed to `statistics.sqlite.old`, over an earlier one, with one
   INFO line, and the count begins again.
-- It uses a rollback journal and no write-ahead log: one write a minute at
-  most gains nothing from a log, and between two writes there is no file
-  next to it.
+- It uses a write-ahead log, so a write does not wait for the disk, also
+  not the last one of a daemon that ends. Two writes do: the first one into
+  a new log, and one that finds more than 1 MB in the log. That one first
+  moves the log into the file, on the thread of the statistics, and empties
+  it. Vapor does that itself: each write opens the file anew, and then
+  SQLite never begins the log again. The last write of a daemon moves
+  nothing. A loss of power can cost the last counts and never the file. The
+  log stays next to the file after each write. `1.0.0-alpha.2` used a
+  rollback journal. The first write of a run changes such a file, and that
+  version opens it afterwards too. A file that goes aside takes its log
+  along.
 - A full disk, a lock, or a permission error leaves the numbers in
   memory, within bounds, and the next write takes them. The log has one
   INFO line when that begins and one when it ends. The run state does not
@@ -131,12 +139,12 @@ outside its runtime. Before its first read the connection sets
 `query_only`, so SQLite refuses every statement that writes, and it
 never moves a log with content into the database. It takes no lock that
 a write waits for: it does not wait for the daemon and does not hold it
-up. After a daemon that was killed, it reads what the daemon committed
-last, from the write-ahead log. When the log is empty, the connection
+up. After a daemon that ended or was killed, it reads what the daemon
+committed last, from the write-ahead log. When the log is empty, the connection
 ends as any connection does, so a read leaves no file that a plain
 connection would not leave: SQLite removes an empty log at the last
-close, and the SQLite of macOS keeps it after every close. After a
-daemon that was killed, the read leaves the log as it is and can leave a
+close, and the SQLite of macOS keeps it after every close. When the log
+has content, the read leaves it as it is and can leave a
 `-shm` next to it. The daemon takes them over at its next start, and a
 profile removal and `vapor uninstall` remove them with the database. A
 rollback journal next to the database means that a write is in progress,

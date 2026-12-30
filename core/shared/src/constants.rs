@@ -1258,6 +1258,9 @@ pub mod statistics {
     pub const WRITE_SECONDS: u64 = 60;
     /// How long a write or a read waits for the other one.
     pub const FILE_WAIT_MILLIS: u64 = 2_000;
+    /// How long the log next to that file gets before a write moves it into
+    /// the file. Each write reads the whole log first.
+    pub const FILE_LOG_MOST_BYTES: u64 = 1_000_000;
 
     /// The upper ends of the steps that the times of files are counted
     /// in. One more step holds what took longer.

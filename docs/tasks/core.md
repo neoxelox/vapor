@@ -2567,6 +2567,17 @@ Vapor's trash off, such a file is gone at once.
       own with a few lines. The start cannot: the tick needs to know if the
       watch is there before it scans. Done when a daemon whose service gives
       no answer syncs its other profiles, with a test in a guest. 2026-12-29.
+- [ ] P-366 (system) Keep a tick from waiting for the disk when SQLite moves
+      the log of the state database into the database. The commit that finds
+      1,000 pages in the log (about 4 MB) does it, on the thread that writes,
+      and for this database that is the tick thread. It waits two times until
+      the disk has a file, and the next commit waits one time for the start of
+      the new log. On a busy disk the sync of every profile stands still for
+      that time. The first two waits were seen at the close of the database,
+      with a disk that was made slow on purpose. Nobody measured
+      such a wait of a tick on a normal Mac yet. Done when a worker moves the
+      log, the log keeps its bound, and a daemon with a slow disk
+      (`tools/e2e/src/slow_disk.rs`) goes on with its ticks. 2026-12-30.
 
 ### A question, the status, or an ignore rule is not right
 

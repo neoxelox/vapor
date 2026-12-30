@@ -21,6 +21,7 @@ use crate::scenario::{
 };
 use crate::scenarios::cli::{answer_with_its_mark, refusal_code, write_throttle_inputs};
 use crate::scenarios::sync::{set_mode, start_primary};
+use crate::slow_disk::SlowDisk;
 use crate::wait;
 use crate::{Failure, ensure};
 
@@ -121,6 +122,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
             expect: Expect::Pass,
             run: shutdown_flushes_debounce,
+        },
+        Scenario {
+            id: "S370",
+            name: "a-stop-waits-for-no-disk",
+            proves: "a daemon on a disk that takes 1.5 seconds for each write that somebody waits for ends with no such wait and inside its limit; the next daemon knows that the stop was in order, and an edit from right before it goes to the cloud",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: a_stop_waits_for_no_disk,
         },
         Scenario {
             id: "S34",
@@ -3424,6 +3433,64 @@ fn a_file_that_is_always_written_lets_the_device_sleep(ctx: &mut Ctx) -> Result<
 
     cli.config_set("resourceLimits", r#"{"bandwidthPercent": 80}"#)?;
     ctx.wait_same_content(&file, &home.cloud.join("database.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)
+}
+
+fn a_stop_waits_for_no_disk(ctx: &mut Ctx) -> Result<(), Failure> {
+    let mut home = ctx.primary.clone();
+    let disk = SlowDisk::for_home(&ctx.sandbox.root, &mut home)?;
+    ctx.primary = home.clone();
+    ctx.configure_scope(&home)?;
+    // A new state database waits for the disk, so this shows that it is slow.
+    disk.begin()?;
+    let first = ctx.start_daemon()?;
+    let waits = disk.end()?;
+    ensure!(
+        waits.iter().any(|wait| wait.contains("vapor.sqlite")),
+        "the disk of the daemon is not slow: {waits:?}"
+    );
+    write_file(&home.local.join("docs/a.txt"), "one\n")?;
+    ctx.wait_exists(&home.cloud.join("docs/a.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    // The first write of the statistics waits for the disk, on its own thread.
+    // It writes more than two pages, into the file or into its log.
+    let state = home.dir.join(constants::runtime::STATE_DIRECTORY_NAME);
+    let file = state.join(constants::runtime::STATISTICS_DATABASE_FILE_NAME);
+    let log = file.with_extension("sqlite-wal");
+    ctx.wait_until(CONVERGE_TIMEOUT, "the first statistics", || {
+        let size = |path: &Path| fs::metadata(path).map_or(0, |file| file.len());
+        size(&file) + size(&log) > 2 * 4096
+    })?;
+
+    let cloud = home.cloud.display().to_string();
+    let stop = |ctx: &mut Ctx, daemon: usize| -> Result<(), Failure> {
+        disk.begin()?;
+        ctx.stop_daemon(daemon)?;
+        let mut waits = disk.end()?;
+        // An upload that began before the stop waits for its own file.
+        waits.retain(|wait| !wait.contains(&cloud));
+        ensure!(waits.is_empty(), "the stop waited for the disk: {waits:?}");
+        Ok(())
+    };
+    stop(ctx, first)?;
+    let second = ctx.start_daemon()?;
+    let log = fs::read_to_string(home.daemon_log())?;
+    ensure!(
+        log.contains("The last stop was in order"),
+        "the next daemon does not know that the stop was in order"
+    );
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // The report of this edit can come at any point of the stop, so the next
+    // daemon can have to scan first, and nothing is said about that here.
+    write_file(&home.local.join("docs/a.txt"), "two\n")?;
+    stop(ctx, second)?;
+    ctx.start_daemon()?;
+    ctx.wait_same_content(
+        &home.local.join("docs/a.txt"),
+        &home.cloud.join("docs/a.txt"),
+        CONVERGE_TIMEOUT,
+    )?;
     ctx.settle(CONVERGE_TIMEOUT)
 }
 

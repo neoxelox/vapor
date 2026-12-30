@@ -584,7 +584,13 @@ fn statistics_over_restarts(ctx: &mut Ctx) -> Result<(), Failure> {
     let export = ctx.sandbox.root.join("numbers.json");
     let shown = export.to_string_lossy().into_owned();
     ctx.cli().ok(&["stats", "--export", &shown])?;
-    for path in [&export, &file] {
+    // The rows are in the log until it moves into the file.
+    let log = file.with_extension("sqlite-wal");
+    ensure!(
+        fs::metadata(&log)?.len() > 0,
+        "the log of the statistics is empty"
+    );
+    for path in [&export, &file, &log] {
         let bytes = fs::read(path)?;
         ensure!(
             !bytes.windows(WORD.len()).any(|at| at == WORD.as_bytes()),

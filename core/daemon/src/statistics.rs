@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rusqlite::config::DbConfig;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use vapor_providers::RequestCount;
@@ -1110,9 +1111,24 @@ impl From<rusqlite::Error> for StatisticsError {
 fn add_to_the_file(path: &Path, write: &Write) -> Result<u64, StatisticsError> {
     match try_to_add(path, write) {
         Err(error) if error.is_for_good() => {
-            let mut aside = path.as_os_str().to_owned();
-            aside.push(words::SET_ASIDE_SUFFIX);
-            std::fs::rename(path, &aside)?;
+            let named = |end: &str| {
+                let mut name = path.as_os_str().to_owned();
+                name.push(end);
+                PathBuf::from(name)
+            };
+            let aside = |part: &str| named(&format!("{}{part}", words::SET_ASIDE_SUFFIX));
+            // The log of a file that went aside before.
+            for part in ["-wal", "-shm"] {
+                let _ = std::fs::remove_file(aside(part));
+            }
+            // With its log, which can hold its last rows. The file goes first:
+            // SQLite removes a log that it finds next to an empty file.
+            for part in ["", "-wal", "-shm"] {
+                match std::fs::rename(named(part), aside(part)) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    moved => moved?,
+                }
+            }
             logging::info(
                 "Set the file of the statistics aside; the count begins again",
                 &[("reason", error.to_string())],
@@ -1127,6 +1143,20 @@ fn try_to_add(path: &Path, write: &Write) -> Result<u64, StatisticsError> {
     runtime_paths::ensure_private_file(path)?;
     let mut connection = Connection::open(path)?;
     connection.busy_timeout(Duration::from_millis(words::FILE_WAIT_MILLIS))?;
+    // A write goes into the log, and only the first one into an empty log waits
+    // for the disk. A loss of power can cost the last counts and never the file.
+    connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    // SQLite would move the log into the file at each write once it has 1,000
+    // pages, and never begin it again, because no connection stays open.
+    connection.execute_batch("PRAGMA wal_autocheckpoint = 0;")?;
+    // This waits for the disk, and so does the first write into the empty log.
+    // A daemon that ends leaves both to the next one.
+    let log = std::fs::metadata(log_of(path)).map_or(0, |log| log.len());
+    if !write.ends && log > words::FILE_LOG_MOST_BYTES {
+        // An error stops no write. The next one tries this again.
+        let _ = connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     match version_of(&transaction)? {
         words::FILE_VERSION => {}
@@ -1182,6 +1212,12 @@ fn try_to_add(path: &Path, write: &Write) -> Result<u64, StatisticsError> {
     set_mark(&transaction, MARK_WRITES, number)?;
     transaction.commit()?;
     Ok(number)
+}
+
+fn log_of(path: &Path) -> PathBuf {
+    let mut log = path.as_os_str().to_owned();
+    log.push("-wal");
+    PathBuf::from(log)
 }
 
 /// The daemon runs: only an end in order clears it.
@@ -1310,6 +1346,8 @@ pub fn forget_in_the_file(state_directory: &Path, profile_id: &str) -> Result<()
     };
     if version_of(&connection)? == words::FILE_VERSION {
         connection.execute("DELETE FROM history WHERE profile = ?", [profile_id])?;
+        // What is removed leaves the file now, and not with a later write.
+        let _ = connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
     Ok(())
 }
@@ -1323,6 +1361,9 @@ fn open_existing(path: &Path) -> Result<Option<Connection>, StatisticsError> {
     let flags = OpenFlags::default().difference(OpenFlags::SQLITE_OPEN_CREATE);
     let connection = Connection::open_with_flags(path, flags)?;
     connection.busy_timeout(Duration::from_millis(words::FILE_WAIT_MILLIS))?;
+    // The daemon has the file open for its writes only, so a reader is mostly
+    // the last one to close it. That close would move the log and wait.
+    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     Ok(Some(connection))
 }
 
