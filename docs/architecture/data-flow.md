@@ -4666,7 +4666,20 @@ say which reading is right. The rules:
   deletion stays, and the question opens again at once. A file that
   the look did not list, as one past the 10 000 entries that a look
   lists at most, has no row: its deletion is refused, and the
-  question opens again for it. A row of a look that read no hash and
+  question opens again for it. The question names a place in the cloud
+  only. Another device can have moved a file there that this device
+  still has at its old place, because the new one is taken here. The row
+  of the old place holds the id of the object that goes. In the same
+  write that row goes too, and the file at the old place goes up again
+  as a new one (`send_again_what_lost_its_object`), unless a rule hides
+  it by now. The id decides, so this counts also for a file whose
+  content the index vouches for. An edit that waited there for its name
+  in the cloud is due at once. When the deletion is refused after that,
+  the user has the file two times. One case is left: a file with the
+  content of the one that the index knows at the name, which comes there
+  between the look and the deletion, or which the look did not list. The
+  deletion takes it, and the file at its old place goes to the trash
+  here too. A row of a look that read no hash and
   no tag holds the size and the time only. Its deletion compares
   those, and the id where both have one, and reads no content: a
   write between the look and the deletion that keeps the size and the

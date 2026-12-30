@@ -11442,6 +11442,247 @@ fn somebody_gives_the_path(run: &mut Run, id: &str, to: &str) {
     book.note(id);
 }
 
+/// When the user edits a file whose object an answer about another name removes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Edited {
+    Never,
+    /// The edit waits for its name in the cloud, each time longer. At the answer the next look is
+    /// 20 minutes away.
+    LongBeforeTheAnswer,
+    BeforeTheAnswer,
+    RightAfterIt,
+    SomeSecondsLater,
+}
+
+/// Somebody gives `notes.txt` in the cloud the name of the folder `lib/b`, and removes that folder
+/// there. The user has a new file in it here, so `notes.txt` has no room at its new name, and stays at
+/// its old one here. The user is asked about `lib/b`, and answers `choice`. Gives the text of
+/// `notes.txt` too, and what the cloud holds three minutes after the answer, before the scan that
+/// the test asks for.
+fn an_answer_about_a_file_that_moved(edited: Edited, choice: &str) -> (Run, String, Files) {
+    let mut run = Run::in_sync();
+    let ids = ["notes.txt", "lib/b"].map(|path| run.drive.book().at(path));
+    let [file, folder] = ids.map(|id| id.expect("an object"));
+    let mut text = run.cloud_text("notes.txt");
+    grow_old(&mut run);
+    somebody_removes(&mut run, &folder);
+    somebody_gives_the_path(&mut run, &file, "lib/b");
+    run.step(Who::Here, &write("lib/b/new.txt", "own h00001"));
+    run.run_for(60_000);
+    let edit = |run: &mut Run, text: &mut String| {
+        *text = "own h00002".to_string();
+        run.step(Who::Here, &write("notes.txt", text));
+    };
+    match edited {
+        Edited::LongBeforeTheAnswer => {
+            edit(&mut run, &mut text);
+            run.run_for(2_400_000);
+        }
+        Edited::BeforeTheAnswer => {
+            edit(&mut run, &mut text);
+            run.run_for(30_000);
+        }
+        _ => {}
+    }
+    let asked = the_question_about_the_folder(&run);
+    let asked = asked.unwrap_or_else(|| panic!("{edited:?}: no question: {:#?}", run.told));
+    run.told.lock().expect("lines").clear();
+    let now = run.now();
+    let database = run.device.running().runtime.state_db_mut();
+    (database.resolve_decision(asked, choice, now)).expect("the answer");
+    match edited {
+        Edited::RightAfterIt => edit(&mut run, &mut text),
+        Edited::SomeSecondsLater => {
+            run.run_for(20_000);
+            edit(&mut run, &mut text);
+        }
+        _ => {}
+    }
+    run.run_for(180_000);
+    let (_, soon) = run.both_sides();
+    run.asks_for_a_scan();
+    run.run_for(60_000);
+    run.rest("after the answer");
+    (run, text, soon)
+}
+
+/// The answer that keeps the folder removes the file in the cloud. The question did not name the old
+/// place, so the file stays there, on both sides, and it goes up one time.
+#[test]
+fn a_file_stays_at_its_old_place_when_an_answer_removes_its_object() {
+    let mut wrong = String::new();
+    for edited in [
+        Edited::Never,
+        Edited::LongBeforeTheAnswer,
+        Edited::BeforeTheAnswer,
+        Edited::RightAfterIt,
+        Edited::SomeSecondsLater,
+    ] {
+        let keeps = crate::type_mismatch::OPTION_PREFER_LOCAL;
+        let (run, text, soon) = an_answer_about_a_file_that_moved(edited, keeps);
+        let (here, there) = run.both_sides();
+        let new = ("lib/b/new.txt".to_string(), "own h00001".to_string());
+        for kept in [("notes.txt".to_string(), text.clone()), new] {
+            if !here.contains(&kept) || !there.contains(&kept) {
+                wrong += &format!("\n{edited:?}, {kept:?}: here {here:?}, there {there:?}");
+            }
+            if !soon.contains(&kept) {
+                wrong += &format!(
+                    "\n{edited:?}, {kept:?}: not in the cloud after three minutes: {soon:?}"
+                );
+            }
+        }
+        if here != there {
+            wrong += &format!("\n{edited:?}: here {here:?}, there {there:?}");
+        }
+        // The text of the file goes up one time, and so does the one of a later save.
+        let told = run.told.lock().expect("lines");
+        let count = |request: &str| told.iter().filter(|line| line.contains(request)).count();
+        let made = count("POST files name notes.txt");
+        let object = run.drive.book().at("notes.txt").unwrap_or_default();
+        let saves = count(&format!("PATCH files/{object}"));
+        let later = usize::from(edited == Edited::SomeSecondsLater);
+        if (made, saves) != (1, later) {
+            wrong += &format!("\n{edited:?}: made {made} times, saved {saves} times");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The other way round: somebody gives the folder `lib/b` the name of `notes.txt`, which the user saves
+/// here. The answer that keeps the file removes the folder in the cloud, and its files stay here. The
+/// first question does not name the files in the folder, so Vapor asks a second time.
+#[test]
+fn a_folder_stays_at_its_old_place_when_an_answer_removes_its_objects() {
+    let mut run = Run::in_sync();
+    let ids = ["notes.txt", "lib/b"].map(|path| run.drive.book().at(path));
+    let [file, folder] = ids.map(|id| id.expect("an object"));
+    let (mut kept, _) = run.both_sides();
+    let saved = "own h00001".to_string();
+    kept.retain(|(name, _)| name != "notes.txt");
+    kept.push(("notes.txt".to_string(), saved.clone()));
+    kept.sort();
+    grow_old(&mut run);
+    somebody_removes(&mut run, &file);
+    somebody_gives_the_path(&mut run, &folder, "notes.txt");
+    run.step(Who::Here, &write("notes.txt", &saved));
+    run.run_for(60_000);
+    let mut answers = 0;
+    while let Some(asked) = the_question_about_the_folder(&run) {
+        let (now, keeps) = (run.now(), crate::type_mismatch::OPTION_PREFER_LOCAL);
+        let database = run.device.running().runtime.state_db_mut();
+        (database.resolve_decision(asked, keeps, now)).expect("the answer");
+        answers += 1;
+        run.run_for(60_000);
+    }
+    assert_eq!(answers, 2, "{:#?}", run.told);
+    run.run_for(180_000);
+    run.asks_for_a_scan();
+    run.run_for(60_000);
+    run.rest("after the answer");
+    let (here, there) = run.both_sides();
+    assert_eq!(here, kept, "this device");
+    assert_eq!(there, kept, "the cloud");
+}
+
+/// The user puts a file in the place of the folder `lib/b`. In the cloud somebody removes the file
+/// `LICENSE` of that folder and moves `src/same.rs` there, which has the same content, and adds a
+/// file. The index vouches for the content, so the question names the added file only. The answer
+/// removes the folder in the cloud, and `src/same.rs` stays at its old place.
+#[test]
+fn a_file_that_nobody_named_stays_when_an_answer_removes_its_folder() {
+    let mut run = Run::in_sync();
+    let ids = ["lib/b/LICENSE", "src/same.rs", "lib/b"].map(|path| run.drive.book().at(path));
+    let [before, moved, folder] = ids.map(|id| id.expect("an object"));
+    let (mut kept, _) = run.both_sides();
+    kept.retain(|(name, _)| !name.starts_with("lib/b/"));
+    kept.push(("lib/b".to_string(), "own h00001".to_string()));
+    kept.sort();
+    grow_old(&mut run);
+    run.step(Who::Here, &Step::Remove("lib/b".to_string()));
+    run.step(Who::Here, &write("lib/b", "own h00001"));
+    somebody_removes(&mut run, &before);
+    somebody_gives_the_path(&mut run, &moved, "lib/b/LICENSE");
+    an_older_file(&mut run, &folder, "added.txt");
+    run.run_for(60_000);
+    let mut answers = 0;
+    while let Some(asked) = the_question_about_the_folder(&run) {
+        let questions = open_questions(&run.device);
+        let names = |name: &str| questions.iter().any(|one| one.question.contains(name));
+        assert!(names("added.txt") && !names("LICENSE"), "{questions:#?}");
+        let (now, keeps) = (run.now(), crate::type_mismatch::OPTION_PREFER_LOCAL);
+        let database = run.device.running().runtime.state_db_mut();
+        (database.resolve_decision(asked, keeps, now)).expect("the answer");
+        answers += 1;
+        run.run_for(60_000);
+    }
+    assert_ne!(answers, 0, "{:#?}", run.told);
+    run.run_for(180_000);
+    run.asks_for_a_scan();
+    run.run_for(60_000);
+    run.rest("after the answer");
+    let (here, there) = run.both_sides();
+    assert_eq!(here, kept, "this device: {:#?}", run.told);
+    assert_eq!(there, kept, "the cloud");
+}
+
+/// The user puts a file in the place of the folder `lib`. In the cloud two files in it with one content
+/// trade their places, and somebody adds a file. The rows of the two are under the name of the
+/// question, so they stay for the removal: one answer is enough, and nothing of the folder is left.
+#[test]
+fn one_answer_removes_a_folder_in_which_two_equal_files_traded_places() {
+    let mut run = Run::in_sync();
+    let ids = ["lib/a/LICENSE", "lib/b/LICENSE", "lib"].map(|path| run.drive.book().at(path));
+    let [first, second, folder] = ids.map(|id| id.expect("an object"));
+    let (mut kept, _) = run.both_sides();
+    kept.retain(|(name, _)| !name.starts_with("lib/"));
+    kept.push(("lib".to_string(), "own h00001".to_string()));
+    kept.sort();
+    grow_old(&mut run);
+    run.step(Who::Here, &Step::Remove("lib".to_string()));
+    run.step(Who::Here, &write("lib", "own h00001"));
+    somebody_gives_the_path(&mut run, &first, "lib/b/LICENSE");
+    somebody_gives_the_path(&mut run, &second, "lib/a/LICENSE");
+    an_older_file(&mut run, &folder, "added.txt");
+    run.run_for(60_000);
+    let asked = the_question_about_the_folder(&run);
+    let asked = asked.unwrap_or_else(|| panic!("no question: {:#?}", run.told));
+    let (now, keeps) = (run.now(), crate::type_mismatch::OPTION_PREFER_LOCAL);
+    let database = run.device.running().runtime.state_db_mut();
+    (database.resolve_decision(asked, keeps, now)).expect("the answer");
+    run.run_for(180_000);
+    assert_eq!(the_question_about_the_folder(&run), None, "{:#?}", run.told);
+    run.rest("after the answer");
+    let (here, there) = run.both_sides();
+    assert_eq!(here, kept, "this device");
+    assert_eq!(there, kept, "the cloud");
+}
+
+/// The other two answers keep the file in the cloud, and nothing goes up again.
+#[test]
+fn the_other_answers_about_a_file_that_moved_send_nothing_again() {
+    use crate::type_mismatch::{OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD};
+    for choice in [OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD] {
+        let (run, text, _) = an_answer_about_a_file_that_moved(Edited::Never, choice);
+        let (here, there) = run.both_sides();
+        assert_eq!(here, there, "{choice}");
+        let held = here.iter().filter(|(_, body)| *body == text).count();
+        assert_eq!(held, 1, "{choice}: {here:?}");
+        let told = run.told.lock().expect("lines");
+        let sent = told.iter().any(|line| {
+            line.ends_with("POST files name notes.txt") || line.ends_with("POST files name b")
+        });
+        assert!(!sent, "{choice}: the file went up again: {told:#?}");
+        let object = run.drive.book().at("lib/b");
+        let first = object.map(|id| run.drive.book().objects[&id].versions.len());
+        assert_eq!(
+            first,
+            Some(1),
+            "{choice}: another object, or one more version"
+        );
+    }
+}
+
 /// Ten minutes and more go by: from then on, two folders of one name are a question.
 fn grow_old(run: &mut Run) {
     for _ in 0..11 {
