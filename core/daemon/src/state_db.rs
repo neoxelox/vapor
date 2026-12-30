@@ -7814,6 +7814,21 @@ const FOLDER_WAIT_REASONS: [&str; 3] = [
     constants::engine::FOLDER_RENAME_WAITS_FOR_WORK_REASON,
 ];
 
+/// An earlier version put this one on rows, which an update keeps.
+const WAITS_FOR_THE_FIRST_SCAN: &str = "waiting for startup reconstruction reconcile";
+pub(crate) const WAITS_FOR_ITS_PATH: &str = "waiting for in-flight work on the same path";
+pub(crate) const WAITS_FOR_A_PLACE: &str = "waiting for planner permit";
+pub(crate) const WAITS_AFTER_ITS_BATCH: &str =
+    "requeued unprocessed remainder of an interrupted lease batch";
+/// What a row can wait for before it starts. A row has one of these only when
+/// no failure is left on it, so its tries say nothing about the next one.
+pub(crate) const ADMISSION_WAITS: [&str; 4] = [
+    WAITS_FOR_THE_FIRST_SCAN,
+    WAITS_FOR_ITS_PATH,
+    WAITS_FOR_A_PLACE,
+    WAITS_AFTER_ITS_BATCH,
+];
+
 /// The stored reasons of the waits that end by themselves: the one for
 /// the look at the cloud root, those of a
 /// deletion, the wait of work for the capitals of its folder, the
@@ -7917,16 +7932,20 @@ fn cannot_sync() -> String {
     // blocked: nothing stops it but the program that writes the file.
     // Nor is a deletion that waits for the cloud to stop removing, for
     // a transfer of its size, or for a walk, nor work that waits for
-    // its folder: each wait ends by itself.
+    // its folder: each wait ends by itself. A row that waits for its turn has
+    // no failure any more: what ended a wait, or another cloud folder, took it
+    // away.
     format!(
         "last_error IS NOT NULL
          AND ({} OR (attempt_count + wait_count >= {tries}
                      AND (attempt_count >= {tries}
                           OR available_at_ms - enqueued_at_ms >= {})
-                     AND {}))",
+                     AND {}
+                     AND last_error NOT IN ('{}')))",
         waits_for_unknown_rules(),
         constants::state::BLOCKED_AFTER_WAIT_SECONDS * 1_000,
         is_no_wait(),
+        ADMISSION_WAITS.join("', '"),
         tries = constants::state::BLOCKED_AFTER_ATTEMPTS,
     )
 }
@@ -12751,6 +12770,61 @@ mod tests {
         assert_eq!((cut.files.len(), cut.blocked, cut.failed), (1, 1, 2));
         let none = database.files_that_cannot_sync(0).expect("list");
         assert_eq!((none.files.len(), none.blocked, none.failed), (0, 1, 2));
+    }
+
+    /// Five tries in a folder with a fault, then a full cloud, and then another
+    /// cloud folder: nothing says that the file cannot sync there.
+    #[test]
+    fn a_file_that_waits_for_its_turn_in_another_cloud_folder_is_not_blocked() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut database =
+            DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
+        let file = PathBuf::from("/tmp/vapor-root/film.bin");
+        database
+            .enqueue_intent(&file, PendingIntentKind::Upload, timestamp_ms(0))
+            .expect("enqueue");
+        let tries = u64::from(constants::state::BLOCKED_AFTER_ATTEMPTS);
+        let last_try_ms = fail_repeatedly(&mut database, tries);
+        assert_eq!(database.blocked_depth().expect("depth"), 1);
+
+        let hour = 3_600_000;
+        let full = format!("{}no room", constants::engine::CLOUD_FULL_WAIT_PREFIX);
+        let requeue = |database: &mut DurableStateDb, at_ms: u64, reason: &str| {
+            let leased = database
+                .lease_next_ready(timestamp_ms(at_ms))
+                .expect("lease")
+                .expect("due");
+            database
+                .requeue_leased(leased.id, timestamp_ms(at_ms + 1), Some(reason))
+                .expect("requeue");
+        };
+        requeue(&mut database, last_try_ms + hour, &full);
+        assert_eq!(database.blocked_depth().expect("depth"), 0);
+
+        let changed = last_try_ms + 2 * hour;
+        database
+            .end_the_waits_for_the_cloud_before(timestamp_ms(changed))
+            .expect("another folder");
+        // As they are on the rows of each version since 1.0.0-alpha.2.
+        let turns = [
+            "waiting for startup reconstruction reconcile",
+            "waiting for in-flight work on the same path",
+            "waiting for planner permit",
+            "requeued unprocessed remainder of an interrupted lease batch",
+        ];
+        for (turn, reason) in (1..).zip(turns) {
+            requeue(&mut database, changed + turn * hour, reason);
+            let list = database.files_that_cannot_sync(10).expect("list");
+            assert_eq!((list.blocked, list.files.len()), (0, 0), "{reason}");
+        }
+
+        // A failure in the new folder counts again, with the tries of before.
+        let at = timestamp_ms(changed + 10 * hour);
+        let leased = database.lease_next_ready(at).expect("lease").expect("due");
+        database
+            .schedule_retry(leased.id, RetryFailureKind::Transient, "no answer", at)
+            .expect("a failed try");
+        assert_eq!(database.blocked_depth().expect("depth"), 1);
     }
 
     #[test]
