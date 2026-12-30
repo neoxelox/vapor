@@ -1408,6 +1408,15 @@ impl Device {
         device
     }
 
+    /// A program saves its file at `name` once more. The watcher of these tests sees a save
+    /// by the size and the time of the file, and two saves can come in one tick of its
+    /// clock. So this one has another size than the one before.
+    fn a_program_saves(&self, name: &str) {
+        let file = self.local(name);
+        let before = std::fs::metadata(&file).expect("the file").len() as usize;
+        std::fs::write(file, "x".repeat(1 + before % 7)).expect("save");
+    }
+
     fn start(&mut self) {
         let state_db = DurableStateDb::open(self.temp.path().join("state/vapor.sqlite"))
             .expect("open durable state db");
@@ -14273,15 +14282,10 @@ fn a_name_that_left_both_sides_stays_when_one_side_has_it_again() {
             state_db
                 .enqueue_intents_coalesced(&[scan], source)
                 .expect("ask for the scan");
-            let mut saves = 0;
             // A save before each tick, so a change waits in each of them.
-            let mut work = |device: &mut Device, seconds: u64| {
+            let work = |device: &mut Device, seconds: u64| {
                 for _ in 0..seconds {
-                    saves += 1;
-                    // The watcher of these tests sees a save by its size and its time,
-                    // and two saves can come in one tick of the clock of a file.
-                    let text = "x".repeat(1 + saves % 7);
-                    std::fs::write(device.local("mine/w.txt"), text).expect("save");
+                    device.a_program_saves("mine/w.txt");
                     device.tick(1_000);
                 }
             };
@@ -14344,8 +14348,8 @@ fn after_a_scan_found_a_name_on_neither_side(gone: impl Fn(&Device)) -> (Device,
     let kept = device.temp.path().join("kept");
     std::fs::rename(device.local("in/x.raw"), &kept).expect("it leaves");
     scan_of_a_folder_that_the_watcher_misses(&mut device, "in");
-    for work in 0..40 {
-        std::fs::write(device.local("mine/w.txt"), format!("save {work}")).expect("save");
+    for _ in 0..40 {
+        device.a_program_saves("mine/w.txt");
         device.tick(250);
         if !device.runtime().names_that_left.is_empty() {
             return (device, kept);
@@ -14495,8 +14499,8 @@ fn a_file_that_comes_back_after_a_move_with_no_pair_stays() {
                 .rename_with_no_feed_entry("in/x.raw", "pics/x.raw");
         });
         let work = |device: &mut Device| {
-            for save in 0..8 {
-                std::fs::write(device.local("mine/w.txt"), format!("more {save}")).expect("save");
+            for _ in 0..8 {
+                device.a_program_saves("mine/w.txt");
                 device.tick(250);
             }
         };
@@ -14545,10 +14549,8 @@ fn a_file_in_the_cloud_at_the_name_of_a_folder_that_left_both_sides_asks() {
     let folder = device.local("top/in");
     std::fs::remove_dir_all(&folder).expect("it leaves this device");
     scan_of_a_folder_that_the_watcher_misses(&mut device, "top");
-    let mut saves = 0;
-    let mut work = |device: &mut Device| {
-        saves += 1;
-        std::fs::write(device.local("mine/w.txt"), format!("save {saves}")).expect("save");
+    let work = |device: &mut Device| {
+        device.a_program_saves("mine/w.txt");
         device.tick(250);
     };
     for _ in 0..40 {
@@ -14588,8 +14590,8 @@ fn the_row_of_a_name_that_left_both_sides_stays_through_a_second_scan() {
             .rename_with_no_feed_entry("in/x.raw", "pics/x.raw");
     });
     scan_of_a_folder_that_the_watcher_misses(&mut device, "in");
-    for save in 0..12 {
-        std::fs::write(device.local("mine/w.txt"), format!("more {save}")).expect("save");
+    for _ in 0..12 {
+        device.a_program_saves("mine/w.txt");
         device.tick(250);
     }
     assert!(left_both_sides(&device, "in/x.raw"));
@@ -14718,8 +14720,7 @@ fn new_files_of_the_cloud_wait_for_no_change_of_other_files() {
         ticks += 1;
         assert!(ticks < 60, "the files do not come");
         // One more save, so a change is in its quiet window all the time.
-        let text = format!("save {ticks}");
-        std::fs::write(device.local("mine/a.txt"), text).expect("save");
+        device.a_program_saves("mine/a.txt");
         device.tick(250);
         let state_db = device.runtime().state_db();
         for intent in state_db.list_queue_intents(200).expect("queue") {
