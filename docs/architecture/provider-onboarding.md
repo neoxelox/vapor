@@ -82,7 +82,11 @@ waits with no attempt spent and comes down when the volume has room
 (`data-flow.md` §Room on this device); uploads continue. `SourceChanged` means the file of a transfer changed while it
 was read, a program still writes it, or an upload read other bytes
 than the engine planned to send: the transfer waits with no attempt
-spent, and the next event of the file starts it again.
+spent, and the next event of the file starts it again. An upload whose
+local file is not there says it too, through
+`ProviderError::upload_source`, and never `NotFound`: that one is about
+the cloud. The engine looks at the path then. With a file there again
+the upload waits as above, and with none it ends with nothing to do.
 `StoreUnavailable` means the secret store cannot be asked for the
 sign-in now (a locked keychain): the sign-in may be there, so the
 engine asks for no new one and tries again. A backend keeps the tokens

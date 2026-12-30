@@ -6493,6 +6493,9 @@ impl Provider for GoogleDriveProvider {
         }
 
         // The folder and the name of a file that this upload makes.
+        // Before the folders: with no file there is nothing to make them for.
+        let source = std::fs::File::open(&request.local_source)
+            .map_err(|error| ProviderError::upload_source(&request.local_source, &error))?;
         let new_in = match &existing {
             Some(_) => None,
             None => {
@@ -6520,16 +6523,6 @@ impl Provider for GoogleDriveProvider {
                 "appProperties": { OP_ID_PROPERTY: request.op_id },
             }),
         };
-        let source = std::fs::File::open(&request.local_source).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                ProviderError::not_found(format!(
-                    "upload source {} disappeared",
-                    request.local_source.display()
-                ))
-            } else {
-                ProviderError::transient(format!("cannot open upload source: {error}"))
-            }
-        })?;
         let began_with = source.metadata().map_err(|error| {
             ProviderError::transient(format!(
                 "cannot read the size of the upload source: {error}"

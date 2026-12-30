@@ -556,6 +556,34 @@ fn enumerate_maps_files_with_op_ids_and_hashes() {
     assert_eq!(folder.id.as_deref(), Some("d1"));
 }
 
+/// Drive says `NotFound` about its own objects. A local file that is gone has
+/// another answer, and no request makes a folder for it or sends anything.
+#[test]
+fn an_upload_whose_file_is_gone_says_that_the_file_changed() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let before = transport.recorded_requests().len();
+    transport.push_response(200, r#"{"files":[]}"#);
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let source = scratch.path().join("gone.txt");
+    std::fs::write(&source, b"planned").expect("the file");
+    let planned_hash = planned_hash(&source);
+    std::fs::remove_file(&source).expect("the file leaves");
+
+    let refused = provider.begin_upload(UploadRequest {
+        folder_known: None,
+        planned_hash,
+        local_source: source,
+        remote_path: RemotePath::new("new/gone.txt").expect("path"),
+        op_id: "dev-op1".to_string(),
+        precondition: RemotePrecondition::Absent,
+    });
+    let error = refused.err().expect("nothing to send");
+    assert_eq!(error.kind, vapor_shared::ProviderErrorKind::SourceChanged);
+    let after = transport.recorded_requests().split_off(before);
+    assert!(after.iter().all(|request| request.method == "GET"));
+}
+
 #[test]
 fn small_upload_goes_multipart_and_reports_the_drive_md5() {
     let transport = Arc::new(ScriptedHttpTransport::new());

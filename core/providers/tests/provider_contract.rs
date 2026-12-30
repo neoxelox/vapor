@@ -1027,6 +1027,38 @@ fn contract_an_upload_lands_only_the_bytes_that_were_planned() {
     }
 }
 
+/// Only this answer tells the engine that the local file was gone. `NotFound`
+/// is about the cloud.
+#[test]
+fn contract_an_upload_whose_file_is_gone_says_so_and_lands_nothing() {
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let source = scratch.path().join("gone.txt");
+    std::fs::write(&source, b"planned").expect("the file");
+    let planned_hash = planned_hash(&source);
+    std::fs::remove_file(&source).expect("the file leaves");
+    for case in providers_under_test() {
+        let provider = case.provider.as_ref();
+        let path = RemotePath::new("gone.txt").expect("remote path");
+        let refused = provider.begin_upload(UploadRequest {
+            folder_known: None,
+            planned_hash: planned_hash.clone(),
+            local_source: source.clone(),
+            remote_path: path.clone(),
+            op_id: "op-gone".to_string(),
+            precondition: RemotePrecondition::Absent,
+        });
+        let error = refused.err().expect("nothing to send");
+        assert_eq!(
+            error.kind,
+            ProviderErrorKind::SourceChanged,
+            "{}",
+            case.name
+        );
+        let there = provider.stat(&path).expect("a look");
+        assert!(there.is_none(), "{}", case.name);
+    }
+}
+
 /// The hash of a completed upload is the hash of what the backend
 /// holds. The engine compares it with the hash that it planned, because
 /// the engine holds the record of the upload. So a backend does not
@@ -1948,7 +1980,7 @@ impl Provider for MockObjectStoreProvider {
         request: UploadRequest,
     ) -> Result<Box<dyn TransferSession>, ProviderError> {
         let content = std::fs::read(&request.local_source)
-            .map_err(|error| ProviderError::transient(format!("cannot read source: {error}")))?;
+            .map_err(|error| ProviderError::upload_source(&request.local_source, &error))?;
         let mut objects = self.lock();
         // A folder is there for as long as an object is under it.
         if let Some(known) = &request.folder_known {
@@ -2311,7 +2343,7 @@ impl Provider for MockIdStoreProvider {
         request: UploadRequest,
     ) -> Result<Box<dyn TransferSession>, ProviderError> {
         let content = std::fs::read(&request.local_source)
-            .map_err(|error| ProviderError::transient(format!("cannot read source: {error}")))?;
+            .map_err(|error| ProviderError::upload_source(&request.local_source, &error))?;
         {
             let store = self.lock();
             store.holds_the_known_folder(request.folder_known.as_ref(), &request.remote_path)?;
