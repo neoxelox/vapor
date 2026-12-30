@@ -259,17 +259,18 @@ tests is the tree that merges, and the tag step checks it.
    - Keep `main` quiet from here to the merge of the release pull
      request: nothing else merges in between. A merge in between puts
      a tree on `main` that the gate did not test.
-   - Search for lost files on this `main`: start the workflow
-     `search.yml` by hand with at least 1 000 000 new seeds of the usual
-     share (`faults` 0) and 500 000 with many faults (`faults` 4), from a
-     first seed that no search had. On 18 machines that takes about two
-     and a half hours. Somebody reads each red run
+   - Look that the large search for lost files ran on `main` since the
+     last release (owner, 2026-12-29). It is a step between two releases,
+     and it may have run on an older commit: the search in `prove.yml` is
+     shorter and names a rare fault in about one release of three. Start the
+     workflow `search.yml` by hand with at least 1 000 000 new seeds of
+     the usual share (`faults` 0) and 500 000 with many faults (`faults`
+     4), from a first seed that no search had. On 18 machines that takes
+     about two and a half hours. Somebody reads each red run
      (`docs/development/runbook.md`, "A red run of the random work on
-     Google Drive"). Most of them are an act of a person that the test
-     cannot tell from a loss, so no script can judge the search. A loss,
-     or a file with a wrong text and no word about it, holds the release
-     when it comes more often than 1 time in 500 000 seeds (owner,
-     2026-12-25).
+     Google Drive"). A loss, or a file with a wrong text and no word about
+     it, holds the release when it comes more often than 1 time in 500 000
+     seeds (owner, 2026-12-25).
    - Choose the target version. `./scripts/version.sh current` prints
      the current one.
    - Update `CHANGELOG.md`:
@@ -439,7 +440,13 @@ tests is the tree that merges, and the tag step checks it.
      out before this run is green.** `perf`, the fuzz targets, and the soak
      cells of GitHub run nowhere else before a tag, and a pushed tag does
      not move: `v1.0.0-alpha.1` has no release, because its `perf` was red
-     after the tag. A red job stops the release as a red gate does. When the
+     after the tag. A red job stops the release as a red gate does.
+     The job `search / verdict` can be green and name programs to "read":
+     each one was red here in a few orders and never on the last release.
+     They do not stop the release, and somebody reads their traces before
+     the publish (owner, 2026-12-29). When the job is red by chance, the
+     runbook says how to go on (`docs/development/runbook.md`, "A red run of
+     the random work on Google Drive"). When the
      tag comes within a day of the start of the run, it builds the package
      with no second test (`docs/ci/overview.md`, "A tag of a tree that was
      tested"). The first release with this only writes the answer down, and
@@ -486,7 +493,7 @@ tests is the tree that merges, and the tag step checks it.
 
 6. Workflow execution (`.github/workflows/release.yml`)
      - Triggered on `push.tags: ["v*"]`.
-     - Preflight looks for a run of `prove.yml` on the tree of the tag (`./scripts/proof.sh`). With none, and for now with one too (`COUNTS` is `false`), the workflow calls `prove.yml`, which runs `lint.yml`, `test.yml`, `perf.yml`, and `soak.yml`, a little over an hour. The summary of the job says which one it is, and why.
+     - Preflight looks for a run of `prove.yml` on the tree of the tag (`./scripts/proof.sh`). With none, and for now with one too (`COUNTS` is `false`), the workflow calls `prove.yml`, which runs `lint.yml`, `test.yml`, `perf.yml`, `soak.yml`, and `search.yml`, a little over an hour. The summary of the job says which one it is, and why.
      - Preflight verifies the tag ref is valid, exactly matches `VERSION`, the tag commit is reachable from `origin/main`, the tag commit is the release commit (`./scripts/version.sh check-release`: its subject is `release: v<version>`, with or without ` (#N)`; a later commit of `main` holds the same `VERSION` and fails here), `CHANGELOG.md` holds the tag's section, no file is left under `.changelogs/`, and every published release still holds its installers (`./scripts/rollback.sh`, see "Rollback and corrective release policy").
      - `package (<platform>)` runs once per shipping platform (`macos` on `macos-latest` under the `release-macos` environment today; Windows and Linux entries join the matrix when those surfaces ship, each under its own environment) and declares `needs: [preflight, prove]`, so packaging does not begin unless ref validation and every test pass, here or in the run that preflight found.
      - The macOS entry imports the Developer ID certificate into a temporary keychain and creates the `notarytool` profile on-runner when signing/notarization is configured, verifies the imported keychain actually contains `VAPOR_SIGN_IDENTITY` and `VAPOR_INSTALLER_SIGN_IDENTITY` before packaging begins, and passes the temporary keychain path into packaging so `notarytool submit` resolves the stored profile explicitly.
@@ -620,7 +627,7 @@ see a release that a person deleted. So the rules are:
 
 ## Release checklist
 
-- [ ] The search for lost files ran on the `main` of the release (`search.yml`), and each red run is read.
+- [ ] The large search for lost files ran on `main` since the last release (`search.yml` by hand), and each red run is read.
 - [ ] `CHANGELOG.md` has the section of the target version, somebody read it, and `.changelogs/` holds only its `README.md`.
 - [ ] Worktree is clean except for `CHANGELOG.md` and the removed files of `.changelogs/` before running `./scripts/version.sh`, on a `main` that equals `origin/main`.
 - [ ] `./scripts/version.sh ...` created commit `release: v$(cat VERSION)` on the branch `release/v$(cat VERSION)`.
@@ -628,7 +635,7 @@ see a release that a person deleted. So the rules are:
 - [ ] No fix was committed on `main` for this release; every gate fix went through a pull request.
 - [ ] Nothing else merged into `main` between the gate and the merge of the release pull request.
 - [ ] The release pull request merged with its nine checks green.
-- [ ] `prove.yml` is green on the release branch.
+- [ ] `prove.yml` is green on the release branch, and each program that its job `search / verdict` names to "read" is read.
 - [ ] `./scripts/version.sh tag` tagged the merged commit, and `./scripts/proof.sh v$(cat VERSION)` printed the id of that run.
 - [ ] The tag alone was pushed: `git push origin refs/tags/v$(cat VERSION)`.
 - [ ] Every test passed at the tag too (the job `prove` of the release run), while `COUNTS` in `release.yml` is `false`.

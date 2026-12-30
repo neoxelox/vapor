@@ -47,3 +47,8 @@ jobs:
     uses: ./.github/workflows/soak.yml
     with:
       fresh: true
+
+  # Its size is in scripts/search.sh. With its 18 Linux machines the jobs here
+  # are 37 of the 40 that GitHub runs at one time.
+  search:
+    uses: ./.github/workflows/search.yml

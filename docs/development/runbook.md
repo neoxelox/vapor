@@ -405,6 +405,30 @@ Drive"). When it is red, somebody has to read it. Do not start it again to get a
 green one: the same seed can be green the next time, because real threads take
 part. A run of `search.yml` gives each red one as a file of its own.
 
+In a release, `prove.yml` starts the search, and the job `search / verdict` compares
+each red program with the last published release. Its table has one line for each:
+
+- `NEW` and `FAULT` make the job red. Read the trace as below.
+- `read it`: red here in a few orders and never on the last release, or a little more
+  often here than there. That can be chance. It does not stop the release. Somebody
+  reads the trace before the publish.
+- `in the last release too`: red about as often there. Alone, such a program brings
+  nothing new. When all of them together are red more often than is usual, the first
+  line says so. Somebody then reads the traces of the programs with the largest
+  difference between the two shares, red runs of all its runs, before the publish.
+- `not judged`: the machine that had to run it again did not end, and the job is red. When
+  the job of that machine is red too, "Re-run failed jobs" runs it again. When only
+  `search / verdict` is red, a part of its result is missing: search again (below).
+
+About one search of 70 is red by chance, with a program that is no new fault. When
+somebody read the trace of each `NEW` program and of each `read it`, and names the reason
+in the pull request of the release, the way on is another search. Repeat the job
+`search / plan` alone: its own arrow on the page of the run, or `gh run rerun <run> --job
+<the id of that job>`. GitHub then repeats every job that needs it, which is the search and
+no other test. The second and the third try have seeds of their own, so they do not name
+these programs again. "Re-run failed jobs" judges the same numbers again, and "Re-run all
+jobs" repeats every test of the release.
+
 1. **Find the red run in the log.** It begins with `RED <words>` and ends with
    `END <words>`. The words are the seed, the order, the delay of the feed,
    whether requests fail (`true4`: one in four writes gets no answer) and uploads go in
@@ -440,7 +464,7 @@ part. A run of `search.yml` gives each red one as a file of its own.
    `GET`, `POST`, and `PATCH` are the requests, in the order in which Google Drive
    did them, with the fault that a request had. `log:` is the log of the daemon,
    and `in work:` is what it had in hand.
-4. **Each red run is a new fault.** Keep the trace, and force its order in a test
+4. **Keep the trace of a new fault**, and force its order in a test
    of its own in `core/daemon/src/runtime_drive_model_tests.rs`. The tests there
    show how: a request is held at the gate while the other steps happen.
    `./scripts/perf.sh --replay "<words>"` runs the same steps 100 times in other
@@ -460,7 +484,7 @@ it out before the trace goes into an issue or a pull request.
 ## Release build policy
 
 - A single release mode is used and tuned for performance with safe optimizations.
-- The GitHub release pipeline validates the tag ref first, then runs `prove.yml` (`lint.yml`, `test.yml`, `perf.yml`, and `soak.yml` in parallel), unless a run by hand of it tested the same tree; one `package (<platform>)` job per shipping platform proceeds only with `needs: [preflight, prove]`, and `publish` assembles the release from their assets.
+- The GitHub release pipeline validates the tag ref first, then runs `prove.yml` (`lint.yml`, `test.yml`, `perf.yml`, `soak.yml`, and `search.yml` in parallel), unless a run by hand of it tested the same tree; one `package (<platform>)` job per shipping platform proceeds only with `needs: [preflight, prove]`, and `publish` assembles the release from their assets.
 - Stable tag releases provision signing and notarization material on the runner before packaging.
 - Rust release profile uses `opt-level=3`, `lto=fat`, `codegen-units=1`, `panic=unwind`, and `strip=symbols`. A panic unwinds so that the daemon can suspend one profile and keep the others running.
 - Debug and test builds do not optimize, except the crates that compile the ignore rules, the one that hashes files, and SQLite (`[profile.dev.package]` in `Cargo.toml`): each fixture of a daemon test makes those rules and a state database. A release build does not read that section.

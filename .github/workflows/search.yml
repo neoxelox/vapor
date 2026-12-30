@@ -1,12 +1,16 @@
 name: search
 
 # Hours of random work of real tools against a Google Drive in memory, on
-# many seeds: a search for an order in which Vapor loses a file. It runs by
-# hand only, never on a schedule. A release needs one run of it
-# (docs/operations/release-process.md), but it is no gate: a red run is a trace
-# to read (docs/development/runbook.md, "A red run of the random work on Google
-# Drive").
+# many seeds: a search for an order in which Vapor loses a file. It never runs on
+# a schedule.
+#
+# By hand it is no gate: a red run is a trace to read
+# (docs/development/runbook.md, "A red run of the random work on Google Drive").
+# prove.yml calls it for each release. Its size is fixed then
+# (scripts/search.sh), each red program runs again here and on the last release,
+# and the job `verdict` is red when a fault came since then.
 on:
+  workflow_call:
   workflow_dispatch:
     inputs:
       minutes:
@@ -53,10 +57,18 @@ on:
 permissions:
   contents: read
 
-# One search at a time, so that pull requests still get their runners.
+# One search by hand at a time, so that pull requests still get their runners.
+# Each release has a group of its own: a group keeps one run that waits, and
+# cancels the others.
 concurrency:
-  group: search
+  group: search-${{ inputs.minutes != '' && 'by-hand' || github.run_id }}
   cancel-in-progress: false
+
+# The full optimization over all crates takes five minutes of each machine, and the
+# programs run as fast without it.
+env:
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
 
 jobs:
   plan:
@@ -64,10 +76,35 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      machines: ${{ steps.plan.outputs.machines }}
+      machines: ${{ steps.plan.outputs.machines || steps.release.outputs.machines }}
+      seed: ${{ steps.release.outputs.seed }}
+      minutes: ${{ steps.release.outputs.minutes }}
+      last: ${{ steps.release.outputs.last }}
+      orders: ${{ steps.release.outputs.orders }}
     steps:
+      # A called workflow has no inputs.
+      - name: Checkout
+        if: inputs.minutes == ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Plan the search of a release
+        id: release
+        if: inputs.minutes == ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # A search by hand with no minutes is none of a release.
+          IS_BY_HAND: ${{ github.workflow == 'search' }}
+        run: |
+          set -euo pipefail
+          [[ "$IS_BY_HAND" == "false" ]] || { echo "minutes is no number" >&2; exit 1; }
+          ./scripts/search.sh plan | tee -a "$GITHUB_OUTPUT"
+
       - name: Check the numbers
         id: plan
+        if: inputs.minutes != ''
         shell: bash
         env:
           MINUTES: ${{ inputs.minutes }}
@@ -96,8 +133,8 @@ jobs:
     name: search (${{ matrix.machine }})
     needs: plan
     runs-on: ubuntu-latest
-    # The search and its build.
-    timeout-minutes: 345
+    # The search and its build. A release searches for 25 minutes.
+    timeout-minutes: ${{ inputs.minutes != '' && 345 || 60 }}
 
     strategy:
       fail-fast: false
@@ -118,17 +155,19 @@ jobs:
       - name: Search
         shell: bash
         env:
-          MINUTES: ${{ inputs.minutes }}
-          SEED: ${{ inputs.seed }}
-          FAULTS: ${{ inputs.faults }}
-          AWAY: ${{ inputs.away }}
-          PARTS: ${{ inputs.parts }}
-          AGAIN: ${{ inputs.again }}
-          STRICT: ${{ inputs.strict }}
+          # After `||` stands the usual share, for a release.
+          MINUTES: ${{ inputs.minutes || needs.plan.outputs.minutes }}
+          SEED: ${{ inputs.seed || needs.plan.outputs.seed }}
+          FAULTS: ${{ inputs.faults || '0' }}
+          AWAY: ${{ inputs.away || '2' }}
+          PARTS: ${{ inputs.parts || '4' }}
+          AGAIN: ${{ inputs.again || '4' }}
+          STRICT: ${{ inputs.minutes == '' || inputs.strict }}
           MACHINE: ${{ matrix.machine }}
-          MACHINES: ${{ inputs.machines }}
+          MACHINES: ${{ strategy.job-total }}
           RED_AGAIN: ${{ inputs.red_again }}
-          VAPOR_DRIVE_MODEL_ORDERS: ${{ inputs.orders }}
+          VAPOR_DRIVE_MODEL_ORDERS: ${{ inputs.orders || '1' }}
+          IS_JUDGED: ${{ inputs.minutes == '' }}
         run: |
           set -euo pipefail
           export VAPOR_PERF_DRIVE_MODEL_SECONDS="$((MINUTES * 60))"
@@ -154,7 +193,14 @@ jobs:
           if [[ "$STRICT" == "true" ]]; then
             export VAPOR_DRIVE_MODEL_STRICT=1
           fi
-          ./scripts/perf.sh --search
+          status=0
+          ./scripts/perf.sh --search || status=$?
+          # In a release the job `verdict` judges the red programs. A machine that did
+          # not end is red here too, so that "Re-run failed jobs" repeats it.
+          if [[ "$IS_JUDGED" == "true" ]] && grep -qE '^## [0-9]+ seeds from ' .vapor/search/summary.md; then
+            exit 0
+          fi
+          exit "$status"
 
       - name: Write the summary
         if: always()
@@ -171,3 +217,121 @@ jobs:
           name: search-${{ matrix.machine }}
           path: .vapor/search/
           if-no-files-found: ignore
+
+  words:
+    name: words
+    needs: search
+    if: ${{ inputs.minutes == '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      machines: ${{ steps.words.outputs.machines }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download the red runs
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: search-*
+          path: found
+
+      - name: Collect the red programs
+        id: words
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/search.sh words found red-programs.txt | tee -a "$GITHUB_OUTPUT"
+
+      - name: Upload the red programs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: red-programs-of-the-search
+          path: red-programs.txt
+
+  # The same programs in other orders, on this tree and on the last release.
+  again:
+    name: again (${{ matrix.side }}, ${{ matrix.machine }})
+    needs: [plan, words]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [here, last]
+        machine: ${{ fromJSON(needs.words.outputs.machines) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.side == 'last' && needs.plan.outputs.last || github.sha }}
+
+      # The last release stays as it is, and a newer Rust can warn about its code.
+      - name: Set up Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with:
+          cache: false
+          rustflags: ""
+
+      - name: Download the red programs
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: red-programs-of-the-search
+          path: .context
+
+      - name: Run the red programs again
+        shell: bash
+        env:
+          PART: ${{ matrix.machine }}/${{ strategy.job-total }}
+          VAPOR_DRIVE_MODEL_ORDERS: ${{ needs.plan.outputs.orders }}
+          VAPOR_DRIVE_MODEL_STRICT: "1"
+          # The programs end the job before this. Three of them took 16 minutes.
+          VAPOR_PERF_DRIVE_MODEL_SECONDS: "2100"
+        run: |
+          set -euo pipefail
+          export VAPOR_DRIVE_MODEL_LIST="$PWD/.context/red-programs.txt"
+          # Both sides are in one matrix, so half of its jobs is one side.
+          export VAPOR_DRIVE_MODEL_LIST_PART="${PART%/*}/$((${PART#*/} / 2))"
+          VAPOR_DRIVE_MODEL_THREADS="$(nproc)"
+          export VAPOR_DRIVE_MODEL_THREADS
+          status=0
+          ./scripts/perf.sh --search || status=$?
+          if grep -qE '^## [0-9]+ runs of ' .vapor/search/summary.md; then
+            echo "the job \`verdict\` judges the red programs"
+            exit 0
+          fi
+          exit "$status"
+
+      - name: Upload the red runs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: search-${{ matrix.side }}-${{ matrix.machine }}
+          path: .vapor/search/
+          if-no-files-found: ignore
+
+  verdict:
+    name: verdict
+    needs: again
+    # Also when a machine before it failed: it says which one, and why it matters.
+    if: ${{ !cancelled() && inputs.minutes == '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download the red runs
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: search-*
+          path: found
+
+      - name: Judge the search
+        shell: bash
+        run: |
+          set -euo pipefail
+          status=0
+          ./scripts/search.sh verdict found verdict.md || status=$?
+          cat verdict.md >>"$GITHUB_STEP_SUMMARY"
+          exit "$status"

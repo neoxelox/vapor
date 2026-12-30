@@ -89,12 +89,15 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   memory (`./scripts/perf.sh --search`), on up to 18 `ubuntu-latest` machines
   with other seeds each. With `red_again` they share the list of all programs that
   were ever red (`core/daemon/tests/drive_model_red_runs.txt`) and run each one in
-  many orders. It starts by hand only (`workflow_dispatch`) and is no
-  gate, but a release needs one run of it that somebody has read
-  (`docs/operations/release-process.md`). A red run goes on. Each red one comes out as a file of the
+  many orders. A red run goes on. Each red one comes out as a file of the
   `search-<machine>` artifact, with a line in the summary of the job. How to read
-  one: `docs/development/runbook.md`. It has no build cache, which would push out
-  the ones of the pull requests.
+  one: `docs/development/runbook.md`. By hand (`workflow_dispatch`) it is no gate:
+  the large search between two releases starts this way. `prove.yml` calls it as a
+  gate, and `./scripts/search.sh` has its size: 18 machines for 25 minutes, about
+  300 000 programs with new seeds. Each red program then runs 2 000 times more, here
+  and on the last published release, and the job `verdict` is red when a fault came
+  since then. It has no build cache, which would push out the ones of the pull
+  requests.
 - `try.yml`: tests or scenarios of a branch on an `ubuntu-latest` machine, a
   `windows-latest` one, or both, 1 to 20 times. With `--changed` it runs clippy
   and the tests of what the branch changes (`scripts/parts.sh`), so a fault that
@@ -125,7 +128,7 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   no secret and no Google Drive, and its evidence is public for 7 days
   (`docs/development/vm-verification.md`, "On a Mac of GitHub").
 - `prove.yml`: every test of a release that GitHub runs: `lint.yml`,
-  `test.yml`, `perf.yml`, and `soak.yml`, with no cache. A person starts it
+  `test.yml`, `perf.yml`, `soak.yml`, and `search.yml`, with no cache. A person starts it
   on the release branch, and `release.yml` calls it at a tag whose tree no
   such run tested ("A tag of a tree that was tested"). It has six
   macOS jobs, and GitHub runs five at one time. So one of them waits for the

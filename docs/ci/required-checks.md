@@ -63,8 +63,8 @@ reports any more blocks every merge until an admin bypasses it.
 
 Release-only gates:
 
-- `lint`, `test`, `perf`, and `soak` are reusable workflows that `prove.yml` calls for a release, and `release.yml` calls `prove.yml`.
-- `perf` and `soak` are not pull-request required status checks.
+- `lint`, `test`, `perf`, `soak`, and `search` are reusable workflows that `prove.yml` calls for a release, and `release.yml` calls `prove.yml`.
+- `perf`, `soak`, and `search` are not pull-request required status checks.
 
 ### Ruleset configuration
 
@@ -221,10 +221,10 @@ to scripts.
   - runner matrix, from the job `plan`: on `macos-latest` one long machine and one short one, on `ubuntu-latest` one long and eight short ones (the `mixed` cell without the disk-full fault, which needs a disk image); a run by hand can choose one system with the input `systems`, one cell with `cell`, and the number of short machines
   - `./scripts/soak.sh --cells <list>`, the cells of one machine side by side
 - Search workflow (`.github/workflows/search.yml`)
-  - trigger: `workflow_dispatch` only; no gate
+  - triggers: `workflow_call` from `.github/workflows/prove.yml`, `workflow_dispatch` (no gate then)
   - up to 18 `ubuntu-latest` machines at the same time, up to 300 minutes each
   - inputs: `minutes`, `machines`, `seed`, `orders` (for each seed), `red_again` (each program that was ever red, and no new seeds), `faults` (one in this many writes gets no answer), `strict`
-  - `./scripts/perf.sh --search`
+  - `./scripts/perf.sh --search`; in a release `./scripts/search.sh` gives the size, 18 more machines run each red program again on this tree and on the last published release, and the job `verdict` judges them
 - VM workflow (`.github/workflows/vm.yml`)
   - trigger: `workflow_dispatch` only; no gate
   - one Mac at a time: `macos-latest` for the build, then `macos-26` or `xcode-27` for the scenarios
@@ -232,7 +232,7 @@ to scripts.
   - `./scripts/vm.sh --build-only`, then `vapor-vm run --here`
 - Prove workflow (`.github/workflows/prove.yml`)
   - triggers: `workflow_dispatch` with no inputs, `workflow_call` from `.github/workflows/release.yml`
-  - calls `lint`, `test`, `perf`, and `soak` in parallel, each with `fresh`: no cache
+  - calls `lint`, `test`, `perf`, `soak`, and `search` in parallel, with no cache
 - Release workflow (`.github/workflows/release.yml`)
   - trigger: pushed `v*` tags
   - `preflight` validates tag format, `VERSION` match, tag ancestry on `main`, that the tag commit is the release commit (`./scripts/version.sh check-release`), the changelog section, that no file is left under `.changelogs/`, and the assets of every published release (`./scripts/rollback.sh`), and looks for a run of `prove.yml` on this tree (`./scripts/proof.sh`)

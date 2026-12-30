@@ -64,6 +64,9 @@ case_each_file_has_its_parts() {
   expect_parts A .changelogs/a-change.md docs
   expect_parts M scripts/soak.sh "script heavy" "script soak"
   expect_parts M .github/workflows/soak.yml "reader vapor-e2e" "script proof" "script scope" "script soak"
+  expect_parts M .github/workflows/search.yml "reader vapor-e2e" "script proof" "script scope" "script search"
+  expect_parts M core/daemon/src/runtime_drive_model_tests.rs "crate vapor-daemon" "script parts" "script search"
+  expect_parts M scripts/search.sh "script heavy" "script search"
   expect_parts M .github/workflows/perf.yml "reader vapor-e2e" "script proof" "script scope"
   expect_parts M scripts/fuzz.sh "script heavy" "reader vapor-fuzz"
   expect_parts M scripts/tests/version.sh "script heavy" "script parts" "script version"
