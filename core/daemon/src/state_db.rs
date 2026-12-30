@@ -1453,15 +1453,16 @@ impl DurableStateDb {
         let now_ms = system_time_to_millis(now)?;
         let raw_kind = self
             .connection
-            .query_row(
+            .prepare_cached(
                 "SELECT kind
              FROM queue_intents
              WHERE state = ? AND available_at_ms <= ?
              ORDER BY priority_rank ASC, available_at_ms ASC, id ASC
              LIMIT 1",
-                params![STATE_PENDING, now_ms],
-                |row| row.get::<_, String>(0),
-            )
+            )?
+            .query_row(params![STATE_PENDING, now_ms], |row| {
+                row.get::<_, String>(0)
+            })
             .optional()?;
 
         raw_kind
@@ -2400,18 +2401,19 @@ impl DurableStateDb {
     ) -> Result<bool, StateDbError> {
         let available_at_ms = system_time_to_millis(available_at)?;
         let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
-        let changed = transaction.execute(
-            "UPDATE queue_intents
+        let changed = transaction
+            .prepare_cached(
+                "UPDATE queue_intents
              SET state = ?, available_at_ms = ?, leased_at_ms = NULL, last_error = ?
              WHERE id = ? AND state = ?",
-            params![
+            )?
+            .execute(params![
                 STATE_PENDING,
                 available_at_ms,
                 last_error.map(sanitize_persisted_error),
                 id,
                 STATE_LEASED
-            ],
-        )?;
+            ])?;
         let taken_in = take_in_what_was_asked_meanwhile(&transaction, id, None)?;
         transaction.commit()?;
         self.tally.all_went(taken_in);
@@ -2766,17 +2768,14 @@ impl DurableStateDb {
     pub fn state(&self, key: &str) -> Result<Option<StateEntry>, StateDbError> {
         let raw_entry = self
             .connection
-            .query_row(
-                "SELECT key, value, updated_at_ms FROM state_entries WHERE key = ?",
-                params![key],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                },
-            )
+            .prepare_cached("SELECT key, value, updated_at_ms FROM state_entries WHERE key = ?")?
+            .query_row(params![key], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
             .optional()?;
 
         raw_entry
@@ -3668,11 +3667,15 @@ impl DurableStateDb {
     }
 
     fn any_on_record<R: Request>(&self) -> Result<bool, StateDbError> {
-        Ok(self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM state_entries WHERE key >= ?1 AND key < ?2)",
-            params![R::KEY_PREFIX, key_after_prefix(R::KEY_PREFIX)],
-            |row| row.get(0),
-        )?)
+        Ok(self
+            .connection
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM state_entries WHERE key >= ?1 AND key < ?2)",
+            )?
+            .query_row(
+                params![R::KEY_PREFIX, key_after_prefix(R::KEY_PREFIX)],
+                |row| row.get(0),
+            )?)
     }
 
     /// The entries of a kind, or those that were written before `before`: the key, and the
@@ -6403,15 +6406,13 @@ impl DurableStateDb {
     ) -> Result<(), StateDbError> {
         let path_text = path_to_text(path)?;
         let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
-        transaction.execute(
-            "DELETE FROM sync_index WHERE path_text = ?",
-            params![path_text],
-        )?;
+        transaction
+            .prepare_cached("DELETE FROM sync_index WHERE path_text = ?")?
+            .execute(params![path_text])?;
         if with_folder {
-            transaction.execute(
-                "DELETE FROM sync_folders WHERE path_text = ?",
-                params![path_text],
-            )?;
+            transaction
+                .prepare_cached("DELETE FROM sync_folders WHERE path_text = ?")?
+                .execute(params![path_text])?;
         }
         let record = upload_record_of(&transaction, &path_text)?;
         delete_upload_records(&transaction, record.as_slice())?;
@@ -8604,7 +8605,7 @@ impl DurableStateDb {
         clause: &str,
         parameters: impl rusqlite::Params,
     ) -> Result<Vec<DecisionRecord>, StateDbError> {
-        let mut statement = self.connection.prepare(&format!(
+        let mut statement = self.connection.prepare_cached(&format!(
             "SELECT d.id, d.kind, d.scope, d.path_text, d.question, d.options_json,
                     {evidence}, d.created_at_ms, d.resolved_at_ms, d.choice, d.applied_at_ms
              FROM pending_decisions d
@@ -9317,10 +9318,10 @@ fn configure_every_connection(connection: &mut Connection) -> Result<(), StateDb
     // again, after a crash or when the last connection to it ended.
     connection.busy_handler(Some(wait_for_the_lock))?;
     connection.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
-    // Without this, SQLite compiles a cached statement again at each new
-    // value that its plan could depend on. An index of a part of the queue,
-    // such as `WHERE kind = 'delete'`, makes that every query with a
-    // `kind = ?`, for every intent.
+    // Without this, SQLite compiles a cached statement again at each use when
+    // its plan could depend on a value. An index of a part of the queue, such
+    // as `WHERE kind = 'delete'`, makes that each query of the queue with a
+    // `kind = ?`, for every intent, and a `LIMIT ?` does the same.
     connection.set_db_config(
         rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,
         true,
@@ -9733,16 +9734,14 @@ fn read_schema_version(connection: &Connection) -> Result<Option<i64>, StateDbEr
 /// leased) when `state` is `None`.
 fn count_intents(connection: &Connection, state: Option<&str>) -> Result<usize, StateDbError> {
     let count = match state {
-        Some(state) => connection.query_row(
-            "SELECT COUNT(*) FROM queue_intents WHERE state = ?",
-            params![state],
-            |row| row.get::<_, i64>(0),
-        )?,
-        None => connection.query_row(
-            "SELECT COUNT(*) FROM queue_intents WHERE state IN (?, ?)",
-            params![STATE_PENDING, STATE_LEASED],
-            |row| row.get::<_, i64>(0),
-        )?,
+        Some(state) => connection
+            .prepare_cached("SELECT COUNT(*) FROM queue_intents WHERE state = ?")?
+            .query_row(params![state], |row| row.get::<_, i64>(0))?,
+        None => connection
+            .prepare_cached("SELECT COUNT(*) FROM queue_intents WHERE state IN (?, ?)")?
+            .query_row(params![STATE_PENDING, STATE_LEASED], |row| {
+                row.get::<_, i64>(0)
+            })?,
     };
     Ok(count as usize)
 }
@@ -16683,21 +16682,26 @@ mod tests {
             .expect("open to read")
             .expect("a database");
         for (who, database) in [("the daemon", &daemon), ("a command", &command)] {
-            for query in [
-                // The queue has an index of its deletions alone.
-                "SELECT 1 FROM queue_intents WHERE path_text = ?1 AND kind = ?2",
-                "SELECT path_text FROM sync_index WHERE path_text > ?1 AND path_text < ?2",
-            ] {
+            let compiled_again = |query: &str, values: [&dyn rusqlite::ToSql; 3]| {
                 let mut statement = database.connection.prepare_cached(query).expect("prepare");
-                for value in ["upload", "delete", "rename"] {
-                    assert!(!statement.exists([value, value]).expect("read"));
+                for value in values {
+                    assert!(!statement.exists([value]).expect("read"));
                 }
-                assert_eq!(
-                    statement.get_status(rusqlite::StatementStatus::RePrepare),
-                    0,
-                    "{who} compiled `{query}` again"
-                );
-            }
+                statement.get_status(rusqlite::StatementStatus::RePrepare)
+            };
+            // The queue has an index of its deletions alone.
+            let of_a_kind = "SELECT 1 FROM queue_intents WHERE path_text = 'a.txt' AND kind = ?1";
+            let the_first = "SELECT path_text FROM sync_index ORDER BY updated_at_ms LIMIT ?1";
+            assert_eq!(
+                compiled_again(of_a_kind, [&"upload", &"delete", &"rename"]),
+                0,
+                "{who} compiled `{of_a_kind}` again"
+            );
+            assert_eq!(
+                compiled_again(the_first, [&1, &2, &3]),
+                0,
+                "{who} compiled `{the_first}` again"
+            );
         }
     }
 
