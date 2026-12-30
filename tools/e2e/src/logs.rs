@@ -143,6 +143,15 @@ pub fn contains(path: &Path, needle: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// `true` when one line of the file contains each of `parts`.
+pub fn has_line(path: &Path, parts: &[&str]) -> bool {
+    fs::read_to_string(path).is_ok_and(|contents| {
+        contents
+            .lines()
+            .any(|line| parts.iter().all(|part| line.contains(part)))
+    })
+}
+
 /// The last line containing `needle`, if any.
 pub fn last_line_containing(path: &Path, needle: &str) -> Option<String> {
     let contents = fs::read_to_string(path).ok()?;

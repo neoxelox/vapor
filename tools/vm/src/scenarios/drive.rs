@@ -111,7 +111,7 @@ fn store_sign_in() -> String {
 /// and gives the other device for that folder. The daemon runs at the
 /// pace of an idle Mac, which looks at the changes of Google Drive every
 /// few seconds.
-fn drive_profile(ctx: &Ctx, scenario: &str) -> Result<CloudSide, Failure> {
+pub(super) fn drive_profile(ctx: &Ctx, scenario: &str) -> Result<CloudSide, Failure> {
     let account = account(ctx)?;
     let root = account.cloud_root(scenario);
     let cloud = other_device(ctx, &root)?;
@@ -137,12 +137,12 @@ fn other_device(ctx: &Ctx, root: &str) -> Result<CloudSide, Failure> {
 /// Writes `file` in the local folder and waits until Google Drive has
 /// it. The timeline of the daemon says when, so the account is asked one
 /// time.
-fn reaches_drive(ctx: &Ctx, cloud: &CloudSide, file: &str) -> Result<Value, Failure> {
+pub(super) fn reaches_drive(ctx: &Ctx, cloud: &CloudSide, file: &str) -> Result<Value, Failure> {
     write_here(ctx, file)?;
     is_in_drive(ctx, cloud, file)
 }
 
-fn write_here(ctx: &Ctx, file: &str) -> Result<(), Failure> {
+pub(super) fn write_here(ctx: &Ctx, file: &str) -> Result<(), Failure> {
     ctx.guest
         .sh_ok(&format!("printf %s '{file}' > ~/{LOCAL_ROOT}/{file}"))
         .map(drop)
@@ -150,7 +150,7 @@ fn write_here(ctx: &Ctx, file: &str) -> Result<(), Failure> {
 
 /// Waits for the row of the upload of `file`, and reads the file in
 /// Google Drive. Each file of a scenario holds its own name.
-fn is_in_drive(ctx: &Ctx, cloud: &CloudSide, file: &str) -> Result<Value, Failure> {
+pub(super) fn is_in_drive(ctx: &Ctx, cloud: &CloudSide, file: &str) -> Result<Value, Failure> {
     let row = wait_file_within(ctx, DRIVE_TIMEOUT, DEFAULT, file, ACTION_ADDED)?;
     ensure!(
         row["direction"] == DIRECTION_UP,
@@ -166,7 +166,7 @@ fn is_in_drive(ctx: &Ctx, cloud: &CloudSide, file: &str) -> Result<Value, Failur
 
 /// Waits until `file`, which another device put in Google Drive, is in
 /// the local folder.
-fn reaches_this_mac(ctx: &Ctx, file: &str) -> Result<(), Failure> {
+pub(super) fn reaches_this_mac(ctx: &Ctx, file: &str) -> Result<(), Failure> {
     wait_until(
         DRIVE_TIMEOUT,
         &format!("{file} to come from Google Drive"),
@@ -192,7 +192,7 @@ fn is_on_both_sides(ctx: &Ctx, cloud: &CloudSide, file: &str) -> Result<(), Fail
     Ok(())
 }
 
-fn asks_for_a_sign_in(ctx: &Ctx) -> bool {
+pub(super) fn asks_for_a_sign_in(ctx: &Ctx) -> bool {
     ctx.status()
         .is_some_and(|status| status["profiles"][0]["signInRequired"] == true)
 }
@@ -200,7 +200,7 @@ fn asks_for_a_sign_in(ctx: &Ctx) -> bool {
 /// Stores the sign-in of the account and waits until the daemon, which
 /// runs on, takes it. The daemon has to get a new access token first, so
 /// Google still takes the refresh token.
-fn signs_in_again(ctx: &Ctx) -> Result<(), Failure> {
+pub(super) fn signs_in_again(ctx: &Ctx) -> Result<(), Failure> {
     account(ctx)?.sign_in_that_needs_a_refresh(ctx.guest, &store_sign_in())?;
     wait_until(DRIVE_TIMEOUT, "the daemon to take the new sign-in", || {
         ctx.status()
@@ -210,7 +210,7 @@ fn signs_in_again(ctx: &Ctx) -> Result<(), Failure> {
 
 /// Writes a file while the profile has no sign-in, and proves that it
 /// waits: Google Drive does not have it.
-fn waits_here(ctx: &Ctx, cloud: &CloudSide, file: &str) -> Result<(), Failure> {
+pub(super) fn waits_here(ctx: &Ctx, cloud: &CloudSide, file: &str) -> Result<(), Failure> {
     write_here(ctx, file)?;
     hold_for(
         Duration::from_secs(10),
@@ -225,7 +225,7 @@ fn waits_here(ctx: &Ctx, cloud: &CloudSide, file: &str) -> Result<(), Failure> {
 }
 
 /// Notes what the daemon asked of Google Drive since its last start.
-fn note_requests(ctx: &mut Ctx) {
+pub(super) fn note_requests(ctx: &mut Ctx) {
     let Some(status) = ctx.status() else {
         return;
     };

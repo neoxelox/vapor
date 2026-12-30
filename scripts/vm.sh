@@ -21,7 +21,11 @@
 #                                   account. The sign-in of that account
 #                                   ends after 7 days: with none, or with
 #                                   one that is over, no guest starts
-#   ./scripts/vm.sh --setup         pull the guest image (one time, 36 GB)
+#   ./scripts/vm.sh --setup         download the installers of the published
+#                                   versions and pull the guest image (one
+#                                   time, 36 GB)
+#   ./scripts/vm.sh --setup --installers  the installers only, for the
+#                                   scenarios of an update
 #   ./scripts/vm.sh --guest         start a guest for manual work
 #   ./scripts/vm.sh --guest --window  the same, with its screen in a
 #                                   window, for a person to use by hand
@@ -49,8 +53,11 @@
 # and the questions. It is for a change of the look and of nothing else:
 # the whole suite runs before a release.
 #
-# `--previous` gives the installer of an older build, for the scenarios
-# of an update and its rollback. Without it those scenarios are a skip.
+# The scenarios of an update start from the published versions, whose
+# installers `--setup --installers` downloads. None updates from the version
+# that the build itself has. With no installer or no other version left,
+# they are a skip.
+# `--previous` gives another older build to the scenarios of a rollback.
 #
 # `--drive` reads the OAuth client and the sign-in of the test account
 # from the environment or from the gitignored `.env`, as Google Drive mode
@@ -91,6 +98,7 @@ args=()
 skip_build=0
 build_only=0
 drive=0
+installers=0
 for arg in "$@"; do
   case "$arg" in
     --setup) subcommand="setup" ;;
@@ -103,6 +111,10 @@ for arg in "$@"; do
     --build-only) build_only=1 ;;
     --drive)
       drive=1
+      args+=("$arg")
+      ;;
+    --installers)
+      installers=1
       args+=("$arg")
       ;;
     *) args+=("$arg") ;;
@@ -127,7 +139,8 @@ drive_environment() {
 source "$ROOT_DIR/scripts/heavy.sh"
 case "$subcommand" in
   run | e2e | guest | setup)
-    if [[ "$build_only" -eq 0 ]]; then
+    # A download of installers starts no guest.
+    if [[ "$build_only" -eq 0 && "$installers" -eq 0 ]]; then
       # Two jobs, one after the other: every build, then the run. So no
       # guest run waits for a build while it keeps the lane of the guests.
       # A manual guest stays up after its command ended.
@@ -175,7 +188,9 @@ build_e2e() {
 
 case "$subcommand" in
   setup)
-    build_driver
+    if [[ "$installers" -eq 0 ]]; then
+      build_driver
+    fi
     ;;
   e2e)
     if [[ "$skip_build" -eq 0 ]]; then

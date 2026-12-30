@@ -313,7 +313,7 @@ fn swap_cards(
     ctx.allow_warning("Local root is missing");
     ctx.allow_warning("Sync root replaced");
     ctx.allow_warning("Sync root changed while its question was open");
-    card.disconnect();
+    card.disconnect()?;
     other.mount_point = card.mount_point.clone();
     connect(other)?;
     let cli = ctx.cli();
@@ -338,7 +338,7 @@ fn swap_cards(
         "a root marker went into a card that the profile did not adopt"
     );
 
-    other.disconnect();
+    other.disconnect()?;
     connect(card)?;
     wait_no_open_question(&cli, "the question to go when the first card is back")?;
     cli.wait_run_state("running", CONVERGE_TIMEOUT)
@@ -490,7 +490,7 @@ fn other_card(ctx: &Ctx, fs: ImageFs) -> Result<DiskImage, Failure> {
         &other.mount_point.join("only-in-other.txt"),
         "another card\n",
     )?;
-    other.disconnect();
+    other.disconnect()?;
     Ok(other)
 }
 
@@ -506,7 +506,7 @@ fn local_root_on_a_read_only_card(ctx: &mut Ctx) -> Result<(), Failure> {
         write_file(&home.local.join(name), format!("{name}\n"))?;
     }
     let mut other = other_card(ctx, ImageFs::ExFat)?;
-    card.disconnect();
+    card.disconnect()?;
     card.connect_read_only()?;
     ensure!(
         fs::write(home.local.join("probe.txt"), "probe\n").is_err(),
@@ -689,8 +689,8 @@ fn sync_folder_copied_to_a_disk_that_joins_capitals(ctx: &mut Ctx) -> Result<(),
             .arg(format!("{}/", before.mount_point.display()))
             .arg(&joined.mount_point)
             .output_in_turn()?;
-        joined.disconnect();
-        before.disconnect();
+        joined.disconnect()?;
+        before.disconnect()?;
         joined.mount_point = before.mount_point.clone();
         joined.connect()?;
         let folder = if copied == "local" {
@@ -1283,7 +1283,7 @@ fn read_only_local_root_holds(ctx: &mut Ctx) -> Result<(), Failure> {
     // FAT32 keeps no mode: each file on the card reads as executable.
     crate::scenarios::sync::set_mode(&only_in_cloud, 0o755)?;
     let mut other = other_card(ctx, ImageFs::Fat32NoSerial)?;
-    card.disconnect();
+    card.disconnect()?;
     card.connect_read_only()?;
     ctx.register_home(home.clone());
     ctx.allow_warning("Nothing tells the local root from another folder");
@@ -1301,7 +1301,7 @@ fn read_only_local_root_holds(ctx: &mut Ctx) -> Result<(), Failure> {
 
     // The user turns the write protection off for one connection.
     let marker = home.local.join(constants::provider::ROOT_MARKER_FILE_NAME);
-    card.disconnect();
+    card.disconnect()?;
     card.connect()?;
     ctx.wait_exists(&marker, CONVERGE_TIMEOUT)?;
     for name in names.iter().chain(&["only-in-cloud.txt"]) {
@@ -1320,7 +1320,7 @@ fn read_only_local_root_holds(ctx: &mut Ctx) -> Result<(), Failure> {
     // keeps it off the cloud until then.
     cli.ok(&["pause"])?;
     write_file(&home.local.join("later.txt"), "later\n")?;
-    card.disconnect();
+    card.disconnect()?;
     card.connect_read_only()?;
     cli.ok(&["resume"])?;
     ctx.wait_same_content(
@@ -1383,7 +1383,7 @@ fn held_local_root_ejected(ctx: &mut Ctx) -> Result<(), Failure> {
 
     // The card is ejected. An empty folder in its place would be the
     // source of the mirror.
-    card.disconnect();
+    card.disconnect()?;
     wait::hold_for(
         PAST_A_ROOT_CHECK,
         "the cloud keeps its file, and no folder comes in place of the card",
@@ -1457,7 +1457,7 @@ fn local_root_on_a_full_disk(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.allow_warning("Local root is missing");
     ctx.allow_warning("Sync root replaced");
     ctx.allow_warning("Sync root changed while its question was open");
-    image.disconnect();
+    image.disconnect()?;
     write_file(&home.local.join("only-in-second.txt"), "another folder\n")?;
     let cli = ctx.cli();
     crate::scenarios::resilience::wait_open_decision(
@@ -1536,7 +1536,7 @@ fn local_disk_leaves(ctx: &mut Ctx) -> Result<(), Failure> {
     );
 
     // The disk leaves. Nobody asks for a scan.
-    image.detach();
+    image.detach()?;
     ctx.wait_same_content(&edited, &cloud_edited, Duration::from_secs(60))?;
     ctx.settle(CONVERGE_TIMEOUT)?;
 
@@ -1585,7 +1585,7 @@ fn disk_there_before_the_daemon(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.settle(CONVERGE_TIMEOUT)?;
 
     // The disk leaves. Nobody asks for a scan.
-    image.detach();
+    image.detach()?;
     ctx.wait_same_content(
         &docs.join("edited.txt"),
         &cloud_docs.join("edited.txt"),
@@ -1739,7 +1739,7 @@ fn cloud_disk_leaves(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.settle(CONVERGE_TIMEOUT)?;
 
     // The disk leaves. Nobody asks for a scan.
-    image.detach();
+    image.detach()?;
     ctx.wait_same_content(&local, &cloud, Duration::from_secs(60))?;
     ctx.settle(CONVERGE_TIMEOUT)?;
     Ok(())
@@ -1756,7 +1756,7 @@ fn upload_under_a_new_disk(ctx: &mut Ctx) -> Result<(), Failure> {
     cli.slow_link(r#"{"bandwidthPercent": 2}"#)?;
     // To make a disk can take even longer.
     let mut image = DiskImage::create(&ctx.sandbox.root, "over-docs", 16, ImageFs::Plain)?;
-    image.disconnect();
+    image.disconnect()?;
     ctx.start_daemon()?;
     let cloud_docs = home.cloud.join("docs");
     ctx.wait_exists(&cloud_docs.join("keep.txt"), CONVERGE_TIMEOUT)?;
@@ -1804,7 +1804,7 @@ fn upload_under_a_new_disk(ctx: &mut Ctx) -> Result<(), Failure> {
     // leaves.
     cli.pause()?;
     cli.wait_run_state("paused", CONVERGE_TIMEOUT)?;
-    image.detach();
+    image.detach()?;
     ensure!(
         !staged_file_in(&cloud_docs),
         "a staged file is left in the cloud folder after the disk left"
@@ -2140,14 +2140,20 @@ fn purge_reaches_the_trash_on_a_disk(ctx: &mut Ctx) -> Result<(), Failure> {
             "the trash of {whose} lost its entry"
         );
     }
-    let log = fs::read_to_string(home.daemon_log()).unwrap_or_default();
-    ensure!(
-        log.lines().any(|line| {
-            line.contains("Purged expired trash entries of profiles that do not run")
-                && line.contains("purged=2")
-        }),
-        "the daemon log must say that the purge removed two entries"
-    );
+    // The line comes after the last removal.
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the daemon log to say that the purge removed two entries",
+        || {
+            crate::logs::has_line(
+                &home.daemon_log(),
+                &[
+                    "Purged expired trash entries of profiles that do not run",
+                    "purged=2",
+                ],
+            )
+        },
+    )?;
     ctx.keep_alive(Box::new(image));
     Ok(())
 }

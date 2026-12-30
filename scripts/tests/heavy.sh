@@ -1073,10 +1073,11 @@ STAND_IN
   [[ "$said" == "[cards] "*"virtual Mac only"* && "$said" != *job* ]] || fail "cards.sh on the Mac of a person: $said"
   entry scripts/fuzz.sh --stable --cases 5; is_a_job build "<--stable><--cases><5>"
   entry scripts/perf.sh --rounds 2 --only changes; is_a_job "guest build" "<--rounds><2><--only><changes>"
-  entry scripts/release.sh --previous "$here/the last.pkg"
-  is_a_job "guest build" "<--previous><$here/the last.pkg>"
+  entry scripts/release.sh --resume; is_a_job "guest build" "<--resume>"
   # The whole suite runs alone, and up to ten scenarios by name do not.
   entry scripts/e2e.sh; is_a_job "guest build" ""
+  entry scripts/e2e.sh --json "$here/the last.json"
+  is_a_job "guest build" "<--json><$here/the last.json>"
   entry scripts/e2e.sh --only S01 --keep; is_a_job build "<--only><S01><--keep>"
   entry scripts/e2e.sh --keep --only=S1,S2,S3,S4,S5,S6,S7,S8,S9,S10
   is_a_job build "<--keep><--only=S1,S2,S3,S4,S5,S6,S7,S8,S9,S10>"

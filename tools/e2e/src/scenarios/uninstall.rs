@@ -416,7 +416,7 @@ fn empties_the_trash(ctx: &mut Ctx) -> Result<(), Failure> {
     write_file(&theirs.join("default/an-entry/theirs.txt"), "theirs\n")?;
 
     let cli = ctx.cli();
-    disk.disconnect();
+    disk.disconnect()?;
     let (code, away) = uninstall(&cli, &["--dry-run", "--empty-trash"])?;
     let named = away["kept"]
         .as_array()

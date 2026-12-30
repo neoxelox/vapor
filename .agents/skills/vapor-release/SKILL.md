@@ -45,14 +45,11 @@ form; the runbook wins on any disagreement.
    repair is another tree. Run both by hand on the release commit first.
    The setting comes first and needs the `gh` sign-in of an admin. When
    it is off, stop and tell the owner: only the owner asks for a change
-   of a setting. When a published release holds an installer, the gate
-   needs it for the update scenarios of Tier VM
-   (`./scripts/release.sh --previous <installer>`). The app in that
-   installer has to start itself again after an update, so one from
-   before the app could do that fails them. Without the file the gate
-   stops and prints the commands that download it and start the gate
-   again. While no published release holds one, the last line of the
-   gate names the skip of those scenarios. Tier VM is the last leg. It,
+   of a setting. The gate then downloads the installers of the published
+   versions, which the update scenarios of Tier VM start from
+   (`tools/vm/published.json`). It stops when the last published version
+   is not in that list: record its state first (Post-run verification,
+   below). Tier VM is the last leg. It,
    the app against Google Drive (`./scripts/vm.sh --drive`), and the e2e
    scenarios with a disk image (`./scripts/vm.sh --e2e`) need Tart
    and the guest image on this Mac: check `tart --version` and
@@ -192,6 +189,12 @@ corrects them after it (the runbook, "Immutable releases").
   `true` (for `false`, see step 7 of the runbook). An agent never deletes a published release: it is what a user
   goes back to. A wrong file in one is scenario 8 of the incident
   playbook, and the way out is a new version.
+- After the publish, record the state of the published version in a pull
+  request of its own: `tools/vm/published.json` and
+  `core/daemon/tests/published/<version>/`
+  (`docs/development/vm-verification.md`, "The state of a published
+  version"). The tests of an update start from there, and the gate of the
+  next release refuses without it.
 - Release notes match the `CHANGELOG.md` section for the tag.
 - Never open the packaged app on the host. Tier VM starts it in a
   guest, and the owner judges the look.

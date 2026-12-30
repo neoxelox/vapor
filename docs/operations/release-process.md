@@ -309,11 +309,14 @@ tests is the tree that merges, and the tag step checks it.
      It reads the immutable releases setting first, with the `gh`
      sign-in of the maintainer, and stops when the setting is off or
      cannot be read ("Immutable releases", above).
-     Without `--previous` it then looks for the last published release
-     that holds `Vapor-macos-arm64.pkg`, a prerelease included
-     (`./scripts/rollback.sh --last`). When there is one, the gate stops
-     and prints the two commands that get the installer and start the
-     gate with it. It stops too when GitHub does not answer.
+     It then looks for the last published release that holds
+     `Vapor-macos-arm64.pkg`, a prerelease included
+     (`./scripts/rollback.sh --last`), and stops when
+     `tools/vm/published.json` does not name it: no test would update from
+     it (`docs/development/vm-verification.md`, "The state of a published
+     version"). It stops too when GitHub does not answer. Then it
+     downloads the installers of the list (`./scripts/vm.sh --setup
+     --installers`).
      It then asks Google whether the sign-in of the dedicated test
      account is good (`./scripts/e2e.sh --drive-check`).
      The first leg is the latency cases against a folder of that account
@@ -389,18 +392,12 @@ tests is the tree that merges, and the tag step checks it.
      one of the disk images need Tart and the guest image on the
      maintainer's Mac (`docs/development/vm-verification.md`), and a
      missing leg fails the gate here too.
-     Its scenarios of an update install this release over the last
-     one and roll back, so they need the installer of the last release:
-     `./scripts/release.sh --previous <that file>`. Keep that file out
-     of `dist/`, where this leg builds the installer of this release
-     under the same name. The app of the last release has to start
-     itself again after an update, so a release from before the app
-     could do that fails them. While no published release holds an
-     installer, the scenarios are a skip, and the last line of the gate
-     names them. No release has shipped an installer yet.
+     Its scenarios of an update install this release over each published
+     version since `1.0.0-alpha.2`, in the middle of a sync, at rest, and
+     with a restart of the Mac, and compare what the user has. They also
+     go back to the last version.
    - A gate that stopped for a cause outside Vapor goes on with
-     `./scripts/release.sh --resume` (add `--previous` again when the
-     first call had it). Such a cause is a network that was away, a busy
+     `./scripts/release.sh --resume`. Such a cause is a network that was away, a busy
      test account, or a session that ended. The gate writes down each leg
      that passed, in `.vapor/release/passed`: the tree that the leg
      tested, the versions of the tools, and the time. With `--resume` a
@@ -626,7 +623,7 @@ see a release that a person deleted. So the rules are:
 - [ ] `CHANGELOG.md` has the section of the target version, somebody read it, and `.changelogs/` holds only its `README.md`.
 - [ ] Worktree is clean except for `CHANGELOG.md` and the removed files of `.changelogs/` before running `./scripts/version.sh`, on a `main` that equals `origin/main`.
 - [ ] `./scripts/version.sh ...` created commit `release: v$(cat VERSION)` on the branch `release/v$(cat VERSION)`.
-- [ ] `./scripts/release.sh` passed on that commit (the immutable releases setting, the installer of the last release, the Google Drive latency cases, `format`, `lint`, `test`, e2e for every provider, the app against Google Drive in a guest, the e2e scenarios with a disk image in a guest, the Google Drive soak cell, the stories of a person on Google Drive, Tier VM).
+- [ ] `./scripts/release.sh` passed on that commit (the immutable releases setting, the published versions that an update starts from, the Google Drive latency cases, `format`, `lint`, `test`, e2e for every provider, the app against Google Drive in a guest, the e2e scenarios with a disk image in a guest, the Google Drive soak cell, the stories of a person on Google Drive, Tier VM).
 - [ ] No fix was committed on `main` for this release; every gate fix went through a pull request.
 - [ ] Nothing else merged into `main` between the gate and the merge of the release pull request.
 - [ ] The release pull request merged with its nine checks green.

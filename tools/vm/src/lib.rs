@@ -18,6 +18,7 @@ pub mod guest;
 pub mod host;
 pub mod inspecting_proxy;
 pub mod places;
+pub mod published;
 pub mod runner;
 pub mod scenario;
 pub mod scenarios;

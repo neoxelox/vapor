@@ -4,7 +4,8 @@
 # made, before its branch is pushed, so the tree that it tests is the
 # tree that merges. The immutable releases setting of the repository
 # and the last release with an installer (both read with the
-# maintainer's gh). Then the legs that need a good link: the latency
+# maintainer's gh), and the installers of the published versions, which the
+# update scenarios of Tier VM start from. Then the legs that need a good link: the latency
 # cases against Google Drive, the e2e suite there, the app against it in
 # a macOS guest, one soak cell of 30 minutes, and 15 minutes of what a
 # person does with files. Then the legs that need none: format, lint,
@@ -21,7 +22,7 @@
 # A missing leg fails the gate: a release is not good to go until every
 # provider and the installed app have run.
 #
-# Usage: ./scripts/release.sh [--resume] [--previous <installer>]
+# Usage: ./scripts/release.sh [--resume]
 #
 # `--resume` goes on where a gate stopped. The gate writes down each leg
 # that passed, with the tree that it tested, the versions of the tools,
@@ -31,11 +32,8 @@
 # and so does a gate without --resume. The checks before the first leg
 # always run. The last line names each leg that did not run.
 #
-# `--previous` gives the installer of the last release to Tier VM, for
-# its scenarios of an update and a rollback. Without it the gate stops
-# when a published release holds an installer, and says how to get it.
-# While none does, those scenarios are a skip, and the last line of the
-# gate names the skip.
+# The gate stops when the last published version is not in
+# tools/vm/published.json: no test would update from it.
 # Process: docs/operations/release-process.md.
 set -euo pipefail
 
@@ -44,20 +42,9 @@ export VAPOR_ENV="dev"
 
 # The loop below uses the arguments up, and the job gets them again.
 arguments=("$@")
-previous=()
 resume=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --previous)
-      # Checked here and not at the Tier VM leg, which runs last: a
-      # value such as --help would end that leg with its usage text.
-      if [[ $# -lt 2 || ! -f "$2" || "$2" != *.pkg ]]; then
-        echo "[release] --previous needs an installer: a file whose name ends with .pkg"
-        exit 2
-      fi
-      previous=(--previous "$2")
-      shift 2
-      ;;
     --resume)
       resume=1
       shift
@@ -144,9 +131,9 @@ look_for_every_record() {
 # leg <name> <command> [<argument>...]: runs one leg, or says that it
 # passed already.
 leg() {
-  local name="$1" what="${of_the_leg:-}" before
+  local name="$1" what before
   shift
-  what="$*$what"
+  what="$*"
   so_far+=("$what")
   look_for_a_record "$what"
   if [[ -n "$passed_at" ]]; then
@@ -190,24 +177,25 @@ echo "[release] immutable releases is on"
 
 # Asked here and not at the Tier VM leg, which runs last, so a missing
 # file does not cost the legs before it.
-if [[ ${#previous[@]} -eq 0 ]]; then
-  step "the installer of the last release"
-  installer="Vapor-macos-arm64.pkg"
-  if ! last="$("$ROOT_DIR/scripts/rollback.sh" --last "$installer")"; then
-    echo "[release] cannot read whether a published release holds an installer, so the gate stops. The line above says why."
-    exit 1
-  fi
-  if [[ -n "$last" ]]; then
-    echo "[release] the gate has no installer of the last release, so it stops. The update tests of Tier VM install this build over that installer, and $last is published with one. Download it, and give it to the gate:"
-    # Not in dist/: the Tier VM leg builds the installer of this version
-    # there, under the same name.
-    echo "  gh release download $last --pattern $installer --dir .context/previous --clobber"
-    [[ "$resume" -eq 0 ]] || again=" --resume"
-    echo "  ./scripts/release.sh${again:-} --previous .context/previous/$installer"
-    exit 1
-  fi
-  echo "[release] no published release holds an installer yet"
+step "the published versions that an update starts from"
+installer="Vapor-macos-arm64.pkg"
+if ! last="$("$ROOT_DIR/scripts/rollback.sh" --last "$installer")"; then
+  echo "[release] cannot read whether a published release holds an installer, so the gate stops. The line above says why."
+  exit 1
 fi
+if [[ -n "$last" ]] && { ! grep -qF "\"${last#v}\"" "$ROOT_DIR/tools/vm/published.json" ||
+  [[ ! -d "$ROOT_DIR/core/daemon/tests/published/${last#v}" ]]; }; then
+  echo "[release] $last is published, and tools/vm/published.json does not name it or core/daemon/tests/published/ has no state of it, so no test would update from it, and the gate stops. In a pull request, add the version with the SHA-256 that Checksums.txt of the release gives for $installer, and record what the version stores:"
+  echo "  ./scripts/vm.sh --setup --installers"
+  echo "  ./scripts/vm.sh --only V173"
+  echo "[release] docs/development/vm-verification.md says where the recording goes (\"The state of a published version\")"
+  exit 1
+fi
+if grep -qF "\"$(<"$ROOT_DIR/VERSION")\"" "$ROOT_DIR/tools/vm/published.json"; then
+  echo "[release] the version $(<"$ROOT_DIR/VERSION") is published already. An install of it updates no daemon, so no test would update from it, and the gate stops. Give this release the next version (./scripts/version.sh)"
+  exit 1
+fi
+"$ROOT_DIR/scripts/vm.sh" --setup --installers
 
 # The sign-in of the test account ends after 7 days. The gate asks
 # Google first, so a sign-in that is missing or over stops the gate
@@ -295,17 +283,10 @@ done
 # the gate.
 leg "e2e in a guest (each scenario that no contributor's Mac runs)" "$ROOT_DIR/scripts/vm.sh" --e2e
 
-# Another installer under the same path is another test.
-if [[ ${#previous[@]} -gt 0 ]]; then
-  of_the_leg=" $(git hash-object --no-filters -- "${previous[1]}")"
-fi
-leg "vm (Tier VM)" "$ROOT_DIR/scripts/vm.sh" ${previous[@]+"${previous[@]}"}
+leg "vm (Tier VM)" "$ROOT_DIR/scripts/vm.sh"
 
 echo
 echo "[release] every gate passed for providers: $(echo $providers | tr '\n' ' '), the Google Drive latency cases, the app against Google Drive in a guest, the e2e scenarios with a disk image in a guest, the Google Drive soak cell, the stories of a person on Google Drive, and Tier VM"
-if [[ ${#previous[@]} -eq 0 ]]; then
-  echo "[release] Tier VM skipped its scenarios of an update: no published release holds an installer yet"
-fi
 if [[ ${#not_run[@]} -gt 0 ]]; then
   echo "[release] not run in this call, because each one passed on this tree before:$(printf ' %s;' "${not_run[@]}")"
 fi

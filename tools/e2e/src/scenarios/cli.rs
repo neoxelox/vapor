@@ -1716,8 +1716,8 @@ fn folders_on_another_disk_are_named(ctx: &mut Ctx) -> Result<(), Failure> {
         "the startup scan to count the two folders on another disk",
         || counted(&both),
     )?;
-    local_image.detach();
-    cloud_image.detach();
+    local_image.detach()?;
+    cloud_image.detach()?;
     ctx.wait_until(
         CONVERGE_TIMEOUT,
         "vapor status to count no folder on another disk, with no scan",
@@ -2344,7 +2344,7 @@ fn trash_list_names_a_disk_that_is_away(ctx: &mut Ctx) -> Result<(), Failure> {
         connected["unread"].as_array().is_some_and(Vec::is_empty),
         "every place is there to read: {connected}"
     );
-    disk.disconnect();
+    disk.disconnect()?;
     let away = listed()?;
     let rows: Vec<(&str, &str)> = away["unread"]
         .as_array()

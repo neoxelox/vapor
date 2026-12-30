@@ -1098,7 +1098,7 @@ fn mirror_keeps_a_folder_that_holds_a_disk(ctx: &mut Ctx) -> Result<(), Failure>
     )?;
 
     // The disk leaves, and the folder goes.
-    image.detach();
+    image.detach()?;
     cli.ok(&["reconcile"])?;
     ctx.wait_absent(&home.local.join("photos"), Duration::from_secs(90))?;
     ctx.settle(CONVERGE_TIMEOUT)?;

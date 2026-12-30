@@ -85,7 +85,10 @@ those of any other text as its value: `ctx.app().says()` looks for both.
    `--drive` (see "Google Drive"). A run of the suite never does.
 5. **A run never downloads.** With no image in Tart's store it stops
    and names `./scripts/vm.sh --setup`, the one command that uses the
-   network.
+   network. That command also gets the installers of the published
+   versions, from the releases on GitHub, and keeps them under
+   `.vapor/vm/published/`. A run compares each with the SHA-256 in
+   `tools/vm/published.json` before a guest sees it.
 6. **The harness changes only its own VMs.** Every VM it makes is
    named `vapor-vm-*`, and it stops or deletes no other name. A VM of
    the contributor is never touched.
@@ -169,7 +172,8 @@ sees what changed.
 ./scripts/vm.sh --keep             # leave the guest of a failed scenario running
 ./scripts/vm.sh --only V11 --video # also record a video of each scenario
 ./scripts/vm.sh --wait 1800        # wait 30 minutes behind a manual guest, not 10
-./scripts/vm.sh --previous <installer>  # the installer of an older build, for V143, V153, and V154
+./scripts/vm.sh --setup --installers    # download the installers of the published versions
+./scripts/vm.sh --previous <installer>  # another older build, for V143, V153, and V154
 ./scripts/vm.sh --drive            # the scenarios against Google Drive, and no other
 ./scripts/vm.sh --e2e              # the scenarios of Tier E2E that no contributor's Mac runs
 ./scripts/vm.sh --guest-stop       # delete every guest of this checkout
@@ -332,12 +336,17 @@ can write a WARNING line.
   the first start, or the start at login gets one, because a second
   install proves nothing about the first.
 - **An update guest** is a fresh guest whose stage also holds the
-  installer of an older build, which `--previous <installer>` gives.
-  The harness checks that the file exists and that its name ends with
-  `.pkg`, before the build, and copies it into the stage. It never
-  opens it on the host. A run without `--previous` skips the scenarios
-  of an update, and its last line names them. With `--only` that names
-  one of them, a run without the file fails.
+  installer of an older build: the last published version, or the file
+  that `--previous <installer>` gives. The harness never opens it on the
+  host.
+- **A guest for each published version.** The scenarios of what an update
+  keeps run one time from each version in `tools/vm/published.json`, each
+  time in a fresh guest. The report names the version after the scenario.
+  None starts from the version that the build itself has, and the run says
+  so: a daemon of the same version is not replaced. Without the installers,
+  or with no other version left, these scenarios and those of an update
+  guest are a skip, and the last line of the run names them. With `--only`
+  that names one of them, such a run fails.
 - **A shared guest** has the build installed. The scenarios that
   test the screens and the states of the installed app run in it, one
   after the other. Before each of them the harness removes what the
@@ -564,7 +573,7 @@ says what the load was:
 
 `./scripts/vm.sh --drive` runs the installed app against the real
 Google Drive, with the dedicated test account (`AGENTS.md` §9.8). It
-runs `V160` to `V163` and `V188`, and no other scenario, in one guest with a route
+runs `V160` to `V163`, `V172`, and `V188`, and no other, in one guest with a route
 to the Internet. A run with no `--drive` never uses the account, and
 `--only V160` without it stops with a sentence that says so. They prove
 what needs Google. The other scenarios of the setup, the sign-in, and
@@ -795,6 +804,7 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V161 `drive-both-ways` | drive | A file of this Mac reaches Google Drive, a file that another device puts there reaches this Mac, each with its bytes, Activity names both, one as added to Google Drive and one as added to this Mac, and Help gives the speed of the link. |
 | V162 `drive-sign-out` | drive | Settings names the account that Google gives, and Cancel of Sign Out… keeps it. Sign Out holds the profile at once, the list of profiles says Needs you and the menu Sign in to Google Drive, a new file waits, and no file goes on either side. The same sign-in, stored again with an access token that is over, sends the file, so a sign-out ends nothing at Google. |
 | V163 `drive-sign-in-refused` | drive | A sign-in that Google refuses comes as a banner and shows as Sign in to Google Drive in the menu and with the button for it in the window, with no file gone on either side. A good sign-in ends all of that with no restart, and sends the file that waited. |
+| V172 `drive-update` | drive | With Google Drive, an install of this build over each published version, whose sign-in macOS can keep from the new build, keeps the sync index with the ids of the files, the place in the feed of changes, and the open question. A file that is saved while the profile waits for the sign-in waits here. After the sign-in it goes up, and no file from before is sent again, gets another id, or gets a conflict copy. |
 | V188 `drive-open-in-browser` | drive | A click on the Google Drive card of Home opens a page in the browser, and `vapor profiles link` gives the page of the folder that the profile syncs, by its id. |
 | V28 `service-contract` | fresh | The native `ServiceInstaller` keeps every point of its contract against the real launchd. |
 | V97 `app-install-contract` | fresh | The native `AppInstall` keeps every point of its contract against the real app, the real installer, and the package database. |
@@ -808,6 +818,10 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V143 `update-and-rollback` | update | An install of this build over an older one, and of the older one over this one, each make the app that runs start itself again as the installed build, with no quit, no open, and no window, and leave the two jobs of Vapor from their two files and no other, running the installed build, one login item, the command linked to the CLI of the app, the settings, and the synced files, with a new file still syncing. The same holds after Quit and an open. |
 | V153 `update-waits-for-window` | update | With the main window open, at Home or at a page of Settings, or with the setup of a profile open alone, an install leaves the app and its window as they are, and the app starts itself again as the installed build when the window closes. |
 | V154 `update-keeps-sync-stopped` | update | After `vapor service stop`, an install makes the app start itself again and starts no daemon, and Turn On Sync then runs the installed build. An app that is moved away and back stays the process that it was. |
+| V169 `update-in-a-sync` | published | An install of this build over a published version in the middle of a sync, with transfers in hand when its daemon starts, ends that sync with both folders the same, no new conflict copy, no deletion, no file that was synced sent or fetched again, and no database set aside. The settings, the open questions with their numbers, and the trash are as before. An answer then does what it says, and a file of the trash comes back. |
+| V170 `update-at-rest` | published | An install of this build over a published version with nothing to do changes no file on either side, and keeps the same things. |
+| V171 `update-and-restart` | published | An install of this build over a published version in the middle of a sync, with a restart of the Mac right after it, ends that sync with the same things kept. |
+| V173 `record-a-version` | published | A published version whose daemon is killed in the middle of its work leaves a state with transfers in hand, a failed one, five open questions, a trash, and a removal that is not over. The evidence holds it as `recorded`. |
 | V30 `provider-after-the-move` | shared | After the installed CLI moves a Google Drive profile from the top level of `vapor.json` into the `profiles` list, the app that starts with no daemon names the provider from the file: Google Drive, not the default. |
 | V31 `auto-launch-follows-the-key` | fresh | `vapor config set autoLaunch` removes and registers the daemon job and the supervisor job, the next start of the app removes or registers its login item to match, and after a refused toggle the switch shows the key and Settings says why under it. |
 | V45 `first-start-writes-no-default` | fresh | After the first start with a profile from a terminal `vapor.json` holds that profile and the identity of the device and no default, `~/.vapor` and its logs are private to the user, and a setting changed in Settings adds its own key only. |
@@ -1003,13 +1017,13 @@ After Quit and an open, the settings, a new file, and the folders get
 the same checks.
 
 The scenario reads the schema version of the state database before and
-after each install, and counts the databases set aside, for another
-schema version or for damage. When the version changed, exactly one
-more is set aside, the one of the old version, with its line in the
-log of the daemon. When it did not change, and after each open of the
-app, nothing more is set aside. That is the rule from before users had a
-state to lose. With the first migration (`docs/tasks/core.md`), an update
-sets nothing aside, and only the way back to the older build does.
+after each install, and counts the databases next to it, set aside or as
+a copy. When the update changed the version, there is one more, the copy
+of the old one, and the log of the daemon says nothing of a database that
+was set aside. When the way back changed it, there is one more, and the
+log says that it was set aside: an older build does not know the database
+of a newer one. When the version did not change, and after each open of
+the app, there is no other file.
 
 `V153` and `V154` have the cases in which the app does not start itself
 again at once, or in which something must not start with it: an open
@@ -1021,29 +1035,64 @@ The app that runs at the install is the older one, so the older build
 has to know how to start itself again. One from before that exists
 fails the three scenarios.
 
-`1.0.0-alpha.2` is the first release with an installer that syncs, and
-the one to update from. For a build from before a release, a stand-in
-serves: this tree, packaged with a lower
-`VERSION` in a worktree of its own. The change to `VERSION` is never
-committed.
+### What an update keeps
+
+`V169` to `V172` start from the published installers and look at what a
+person has. `tools/vm/src/scenarios/update_state.py` makes it in the
+guest: 4 profiles on the filesystem provider, about 2 000 synced files,
+files in the trash of the device and of the cloud folder, a file that a
+rule hides, and one open question of each of five kinds. Then it writes
+down the state, and compares it after the update: the settings, the
+questions by their numbers and words, the trash, the rows of the sync
+index, and each file on both sides: its number, its bytes, its times, its
+mode, and the operation id that the daemon wrote on it. A file that was
+sent or fetched again differs there. The transfers that the statistics
+count are no more than the new files, and no count went back.
+
+`V169` and `V171` write 2 000 more files and 24 of 12 MB first, and each of
+them has to be whole on both sides at the end. The daemon moves 3.1 MB a
+second on fixed inputs, and an install reaches it within about 35 seconds,
+so the sync cannot be over by then. A scenario fails when the new daemon has
+no transfer in hand within two minutes. A scan does not count as one.
+
+`V172` does the same with one profile on Google Drive, in a run with
+`--drive`. macOS can keep the sign-in of the old build from the new one
+while the builds have no Developer ID. The profile then waits and asks for
+a sign-in, and the note of the scenario says whether it did. A failure names
+an id of Google Drive by a short tag of it only.
+
+A build has the version of the last release until the next one is prepared,
+and the supervisor does not replace a daemon of its own version. So no
+scenario updates from the last release then. To test that on a branch, give
+the build the next version for the time of the build. The change to
+`VERSION` is never committed.
 
 ```sh
-git worktree add --detach /tmp/vapor-older HEAD
-cd /tmp/vapor-older
-printf '0.2.0-alpha.2\n' > VERSION   # lower than the VERSION of the build
+./scripts/vm.sh --setup --installers
+printf '1.0.0-alpha.3\n' > VERSION      # the version after the last release
 CARGO_NET_OFFLINE=true ./scripts/version.sh sync
-./scripts/build.sh package
-cp dist/Vapor-macos-arm64.pkg ~/vapor/.context/Vapor-older.pkg
-cd ~/vapor && git worktree remove --force /tmp/vapor-older
-./scripts/vm.sh --previous .context/Vapor-older.pkg --only V143,V153,V154
+./scripts/vm.sh --build-only
+git checkout -- VERSION Cargo.toml Cargo.lock
+./scripts/vm.sh --skip-build --only V169,V170,V171
 ```
 
-The worktree path and the clone at `~/vapor` are examples. The stand-in
-has the job files, the login item, and the schema of the build under
-test, so it proves how an update and a rollback work between two builds,
-not what changed between two releases. The release gate takes the
-installer of the last release, and stops without it when a published
-release holds one (`docs/operations/release-process.md`).
+### The state of a published version
+
+`core/daemon/tests/published/` holds what each published version stored,
+for the tests of an update in Tier 1 and Tier E2E. After each release:
+
+1. Add the version to `tools/vm/published.json`, with the SHA-256 that
+   `Checksums.txt` of the release gives.
+2. Run `./scripts/vm.sh --setup --installers`, and then
+   `./scripts/vm.sh --only V173`. It never installs this build, so the
+   version of the build does not matter.
+3. Read what it recorded: `recorded/` in the evidence of `V173` for that
+   version. It is public from the commit on, and holds only what the guest
+   made up.
+4. Copy the folder to `core/daemon/tests/published/<version>/`.
+
+Until then a test of the harness is red, and the release gate refuses the
+next release.
 
 ### The contracts of `ServiceInstaller` and `AppInstall`
 
@@ -1268,10 +1317,9 @@ pace that the daemon reports.
   What it asks on a Mac with that protection on for Documents, Desktop,
   and Downloads, and what Vapor shows after a "no", is a part of the
   same test by hand.
-- **An update between two releases.** `V143` updates and rolls back
-  between two builds. Each build since `1.0.0-alpha.2`
-  has the same schema, so the branch for a changed schema version has
-  not run yet.
+- **A changed schema.** Each version since `1.0.0-alpha.2` has the same
+  schema of the state database, so no run has carried one over yet. Tier 1
+  tests the way with made-up versions.
 - **The idle pace on real inputs.** A daemon that reads the guest
   itself gives `throttled` for causes that no scenario controls, so
   the scenario of the idle pace gives it neutral inputs (see "The pace

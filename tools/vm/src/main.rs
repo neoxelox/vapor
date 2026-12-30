@@ -55,8 +55,8 @@ enum Cmd {
         #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_WAIT.as_secs())]
         wait: u64,
         /// The installer of an older build, for the scenarios of an
-        /// update: they install this one over it, and it again over
-        /// this one. Without it those scenarios are a skip.
+        /// update and its rollback, in place of the one of the last
+        /// published version.
         #[arg(long, value_name = "INSTALLER", value_parser = runner::previous_installer)]
         previous: Option<PathBuf>,
         /// Run the scenarios against Google Drive, and no other. The
@@ -81,9 +81,14 @@ enum Cmd {
     },
     /// List the scenarios with the guest each one needs.
     List,
-    /// Pull the guest image when it is missing and make the prepared
-    /// guest. The one command that uses the network.
-    Setup,
+    /// Download the installers of the published versions, pull the guest
+    /// image when it is missing, and make the prepared guest. The one
+    /// command that uses the network.
+    Setup {
+        /// Only the installers, for the scenarios of an update.
+        #[arg(long)]
+        installers: bool,
+    },
     /// Start a guest with the build installed, for manual work.
     Guest {
         /// Show the guest's screen in a window on this Mac, to use the
@@ -164,17 +169,18 @@ fn main() -> ExitCode {
                 let guest = match scenario.guest {
                     GuestKind::Fresh => "fresh",
                     GuestKind::Update => "update",
+                    GuestKind::Published | GuestKind::Recorded => "published",
                     GuestKind::Shared(_) => "shared",
-                    GuestKind::Drive => "drive",
+                    GuestKind::Drive | GuestKind::DrivePublished => "drive",
                 };
                 println!(
-                    "{}  {:<24} {:<7} {}",
+                    "{}  {:<24} {:<9} {}",
                     scenario.id, scenario.name, guest, scenario.proves
                 );
             }
             Ok(true)
         }
-        Cmd::Setup => runner::setup(&repo_root).map(|()| true),
+        Cmd::Setup { installers } => runner::setup(&repo_root, installers).map(|()| true),
         Cmd::Guest {
             window,
             second,

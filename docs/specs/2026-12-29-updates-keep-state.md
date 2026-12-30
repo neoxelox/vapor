@@ -1,8 +1,8 @@
 # An update keeps what a user has
 
-Status: decided, and built for the state: the migrations of the state
-database, and the tests against what `1.0.0-alpha.2` stored. The proof of
-the install, in Tier VM, is `docs/tasks/core.md` P-341.
+Status: decided and built: the migrations of the state database, the
+tests against what `1.0.0-alpha.2` stored, and the proof of the install in
+Tier VM, which the gate of each release runs.
 
 ## Goal
 

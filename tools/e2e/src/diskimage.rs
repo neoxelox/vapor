@@ -79,6 +79,8 @@ pub struct DiskImage {
     pub image_path: PathBuf,
     pub mount_point: PathBuf,
     attached: bool,
+    /// The number that the system gives the volume at the mount point.
+    volume: Option<u64>,
 }
 
 impl DiskImage {
@@ -220,6 +222,7 @@ impl DiskImage {
             image_path,
             mount_point,
             attached: false,
+            volume: None,
         };
         if let Err(failure) = image.connect() {
             let _ = std::fs::remove_file(&image.image_path);
@@ -244,6 +247,7 @@ impl DiskImage {
             image_path: vapor_shared::paths::canonicalize(&image_path)?,
             mount_point,
             attached: false,
+            volume: None,
         };
         let made = (|| -> Result<(), Failure> {
             run(Command::new(mkfs).arg("-q").arg(&image.image_path))?;
@@ -293,6 +297,7 @@ impl DiskImage {
                 &self.mount_point.display().to_string(),
             ])?;
             self.attached = true;
+            self.volume = volume_at(&self.mount_point);
             return Ok(());
         }
         let attach = Command::new("hdiutil")
@@ -303,12 +308,15 @@ impl DiskImage {
             .arg(&self.image_path)
             .output_in_turn()?;
         if !attach.status.success() {
+            // The disk can be there with no volume that mounts.
+            Self::take_away(&self.image_path);
             return Err(Failure::new(format!(
                 "hdiutil attach failed: {}",
                 String::from_utf8_lossy(&attach.stderr)
             )));
         }
         self.attached = true;
+        self.volume = volume_at(&self.mount_point);
         // A detach looks the image up by its path. With the image under
         // another spelling there, it would find no device, say nothing,
         // and leave the disk attached. The mount point is still the one
@@ -327,29 +335,100 @@ impl DiskImage {
     }
 
     /// Detaches the image and deletes it.
-    pub fn detach(&mut self) {
-        self.disconnect();
+    pub fn detach(&mut self) -> Result<(), Failure> {
+        self.disconnect()?;
         let _ = std::fs::remove_file(&self.image_path);
+        Ok(())
     }
 
     /// Detaches the image and keeps it, so that [`Self::connect`] mounts
-    /// the same disk again.
-    pub fn disconnect(&mut self) {
+    /// the same disk again. An error when its volume is still at the mount
+    /// point: a scenario that goes on would wait for a folder that the disk
+    /// covers.
+    pub fn disconnect(&mut self) -> Result<(), Failure> {
         if !self.attached {
-            return;
+            return Ok(());
         }
-        Self::take_away(&self.image_path);
-        self.attached = false;
+        let is_gone = Self::take_away(&self.image_path);
+        if let Some(volume) = self.volume {
+            let covers = || volume_at(&self.mount_point) == Some(volume);
+            // The system can list no disk for the image and still have it at
+            // the mount point. A forced detach can take the volume away and
+            // fail for its disk, which is busy for a moment. The disk keeps its
+            // number until a detach works, so the next try goes by that.
+            let mut disk = None;
+            for _ in 0..10 {
+                if covers() {
+                    disk = self.disk_at_the_mount_point();
+                } else if disk.is_none() {
+                    break;
+                }
+                if self.take_by_force(disk.as_deref()) {
+                    disk = None;
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+            }
+            if covers() || disk.is_some() {
+                return Err(Failure::new(format!(
+                    "the disk of {} did not leave {}: the system lists no disk for that image or \
+                     refuses to detach it",
+                    self.image_path.display(),
+                    self.mount_point.display()
+                )));
+            }
+        }
+        // What took the mount away can have taken the disk with it.
+        if !is_gone && Self::device(&self.image_path)?.is_some() {
+            return Err(Failure::new(format!(
+                "the disk of {} is still attached: the system refuses to detach it",
+                self.image_path.display()
+            )));
+        }
+        (self.attached, self.volume) = (false, None);
         let _ = vapor_platform::fs_ops::remove_empty_folder(&self.mount_point);
+        Ok(())
     }
 
-    /// Detaches each disk that has the image `image`.
-    fn take_away(image: &Path) {
+    /// The disk of the volume at the mount point, as `/dev/disk4s1`, from the
+    /// table of mounts of macOS. It has the disk also when `hdiutil` lists none
+    /// for the image.
+    fn disk_at_the_mount_point(&self) -> Option<String> {
+        if cfg!(target_os = "linux") {
+            return None;
+        }
+        let mut df = Command::new("df");
+        let table = df.arg("-P").arg(&self.mount_point).output_in_turn().ok()?;
+        let table = String::from_utf8_lossy(&table.stdout).into_owned();
+        let disk = table.lines().nth(1)?.split_whitespace().next()?;
+        disk.starts_with("/dev/disk").then(|| disk.to_string())
+    }
+
+    /// Takes `disk` away, or what is at the mount point, and says whether that
+    /// worked.
+    fn take_by_force(&self, disk: Option<&str>) -> bool {
+        let _turn = one_at_a_time();
+        let mount_point = self.mount_point.display().to_string();
+        let done = if cfg!(target_os = "linux") {
+            sudo(&["umount", "--lazy", &mount_point]).map(drop)
+        } else {
+            let disk = disk.unwrap_or(&mount_point);
+            run(Command::new("hdiutil").args(["detach", "-quiet", "-force", disk])).map(drop)
+        };
+        if let Err(error) = &done {
+            println!("[e2e]   {error}");
+        }
+        done.is_ok()
+    }
+
+    /// Detaches each disk that has the image `image`, and says whether none
+    /// is left.
+    fn take_away(image: &Path) -> bool {
         // A daemon may still hold a file open for a moment; retry.
         for attempt in 0..=10 {
             let force = attempt == 10;
             match Self::try_detach(image, force) {
-                Ok(true) => break,
+                Ok(true) => return true,
                 Ok(false) => {}
                 Err(error) => println!("[e2e]   {error}"),
             }
@@ -357,6 +436,7 @@ impl DiskImage {
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
         }
+        false
     }
 
     /// Detaches one disk of the image, and says whether none is left.
@@ -470,7 +550,23 @@ fn clear_fat32_serial(image_path: &Path) -> Result<(), Failure> {
 
 impl Drop for DiskImage {
     fn drop(&mut self) {
-        self.detach();
+        if let Err(error) = self.detach() {
+            println!("[e2e]   {error}");
+        }
+    }
+}
+
+/// The volume that `path` is on. Only Unix has disk images here.
+fn volume_at(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|found| found.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
     }
 }
 
@@ -594,7 +690,7 @@ image-alias     : /sandbox/S96/disk.dmg
         let (mut first, second, number) = (0..5)
             .find_map(pair)
             .expect("a disk with the number of the one before it");
-        first.disconnect();
+        first.disconnect().expect("the disk leaves");
         assert_eq!(device(&second), number);
     }
 
@@ -612,7 +708,7 @@ image-alias     : /sandbox/S96/disk.dmg
             DiskImage::create(directory.path(), "card", 16, ImageFs::ExFat).expect("a disk image")
         };
         let mut refused = make();
-        refused.disconnect();
+        refused.disconnect().expect("the disk leaves");
         let left = Command::new("hdiutil")
             .args(["attach", "-nomount", "-quiet"])
             .arg(&refused.image_path)
@@ -623,7 +719,54 @@ image-alias     : /sandbox/S96/disk.dmg
         assert!(device(&refused).is_some(), "its disk stays");
 
         let mut image = make();
-        image.disconnect();
+        image.disconnect().expect("the disk leaves");
+        assert_eq!(device(&image), None);
+    }
+
+    #[test]
+    fn a_disk_that_the_system_does_not_list_leaves_by_its_mount_point() {
+        if DiskImage::blocker().is_some() {
+            return;
+        }
+        let program = std::env::current_exe().expect("this program");
+        let on_a_disk = program.parent().expect("its folder");
+        let directory = tempfile::tempdir_in(on_a_disk).expect("a temporary directory");
+        let mut image =
+            DiskImage::create(directory.path(), "card", 16, ImageFs::ExFat).expect("a disk image");
+        // Under a path that the system has no disk for, as when it does not
+        // list the one that is there.
+        let path = std::mem::replace(&mut image.image_path, directory.path().join("other.dmg"));
+        let volume = volume_at(&image.mount_point);
+        image.disconnect().expect("the disk leaves");
+        assert_ne!(volume_at(&image.mount_point), volume);
+        image.image_path = path;
+        assert_eq!(device(&image), None);
+    }
+
+    /// A program that reads the disk itself keeps it busy, also when its volume
+    /// is gone.
+    #[test]
+    fn a_disk_that_is_busy_after_its_volume_went_leaves_when_it_is_free() {
+        if DiskImage::blocker().is_some() || cfg!(target_os = "linux") {
+            return;
+        }
+        let program = std::env::current_exe().expect("this program");
+        let on_a_disk = program.parent().expect("its folder");
+        let directory = tempfile::tempdir_in(on_a_disk).expect("a temporary directory");
+        let mut image =
+            DiskImage::create(directory.path(), "card", 16, ImageFs::ExFat).expect("a disk image");
+        let disk = image.disk_at_the_mount_point().expect("its disk");
+        // macOS opens a disk with a mounted volume only by its raw name.
+        let raw = disk.replacen("/dev/disk", "/dev/rdisk", 1);
+        let reader = std::fs::File::open(raw).expect("the disk opens");
+        let ends = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            drop(reader);
+        });
+        let path = std::mem::replace(&mut image.image_path, directory.path().join("other.dmg"));
+        image.disconnect().expect("the disk leaves");
+        ends.join().expect("the reader");
+        image.image_path = path;
         assert_eq!(device(&image), None);
     }
 

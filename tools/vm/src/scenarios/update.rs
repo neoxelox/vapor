@@ -156,18 +156,25 @@ fn update_and_rollback(ctx: &mut Ctx) -> Result<(), Failure> {
         } else {
             ensure!(
                 set_aside_after == set_aside_before + 1,
-                "the {step} changed the schema version from {schema} to {after}, and the databases set aside went from {set_aside_before} to {set_aside_after}, expected one more"
+                "the {step} changed the schema version from {schema} to {after}, and the databases next to it went from {set_aside_before} to {set_aside_after}, expected one more"
             );
             ensure!(
                 set_aside(ctx, Some(schema))? == set_aside_of_schema + 1,
-                "the {step} changed the schema version from {schema} to {after}, and the database set aside is not the one of version {schema}"
+                "the {step} changed the schema version from {schema} to {after}, and the database next to it is not the one of version {schema}"
             );
+            // An older build does not know the database of a newer one. This
+            // build carries an older one over, and the file is the copy of it.
             ensure!(
-                set_aside_lines(ctx)? > set_aside_lines_before,
-                "the {step} set the database aside with no line in the log of the daemon"
+                (set_aside_lines(ctx)? > set_aside_lines_before) == back,
+                "the {step} changed the schema version from {schema} to {after}, and the log of the daemon says something else about the database than that it {}",
+                if back {
+                    "was set aside"
+                } else {
+                    "was carried over"
+                }
             );
             ctx.note(format!(
-                "the {step} changed the schema version from {schema} to {after}, and the daemon set the database aside"
+                "the {step} changed the schema version from {schema} to {after}"
             ));
             schema = after;
         }
@@ -601,7 +608,7 @@ fn names_build(text: &str, version: &str) -> bool {
 }
 
 /// Waits until the daemon that answers is the build `version`.
-fn wait_daemon_build(ctx: &Ctx, version: &str) -> Result<(), Failure> {
+pub(super) fn wait_daemon_build(ctx: &Ctx, version: &str) -> Result<(), Failure> {
     let expected = format!("vapord/{version}");
     wait_until(
         UPDATE_TIMEOUT,
@@ -747,7 +754,7 @@ fn files_kept(ctx: &Ctx, step: &str, files: &[String]) -> Result<(), Failure> {
 // -- The state database -------------------------------------------------
 
 /// The folder of the state database of the profile.
-fn state_dir(ctx: &Ctx) -> Result<String, Failure> {
+pub(super) fn state_dir(ctx: &Ctx) -> Result<String, Failure> {
     let found = ctx.guest.sh_ok(&format!(
         "find ~/.vapor/state -name {SQLITE_DATABASE_FILE_NAME} -type f"
     ))?;
@@ -776,7 +783,7 @@ fn schema_version(ctx: &Ctx) -> Result<u32, Failure> {
 
 /// How many lines of the logs of the daemon say that it set a database
 /// aside.
-fn set_aside_lines(ctx: &Ctx) -> Result<usize, Failure> {
+pub(super) fn set_aside_lines(ctx: &Ctx) -> Result<usize, Failure> {
     // `grep -c` prints 0 and fails when no line matches.
     let count = ctx.guest.sh_ok(&format!(
         "cat ~/.vapor/logs/{DAEMON_LOG_FILE_NAME}* 2>/dev/null | grep -c '{SET_ASIDE_LINE}' || true"
@@ -787,10 +794,10 @@ fn set_aside_lines(ctx: &Ctx) -> Result<usize, Failure> {
         .map_err(|_| Failure::new(format!("cannot count the lines of the log: `{count}`")))
 }
 
-/// How many databases were set aside next to the state database: of
-/// the schema version `schema`, or, with `None`, for either reason, a
-/// schema version or damage.
-fn set_aside(ctx: &Ctx, schema: Option<u32>) -> Result<usize, Failure> {
+/// How many databases are next to the state database, set aside or as the
+/// copy of one that was carried over: of the schema version `schema`, or,
+/// with `None`, of any version and also damaged ones.
+pub(super) fn set_aside(ctx: &Ctx, schema: Option<u32>) -> Result<usize, Failure> {
     let dir = state_dir(ctx)?;
     let db = SQLITE_DATABASE_FILE_NAME;
     let names = match schema {
