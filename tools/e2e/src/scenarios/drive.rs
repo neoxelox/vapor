@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -427,6 +427,22 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: NEEDS,
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(names_that_no_device_can_hold(ctx)),
+        },
+        Scenario {
+            id: "S359",
+            name: "drive-answers-about-two-objects-of-one-name",
+            proves: "with Google Drive, two files of one name with two texts are a question that lists both; keep-both gives the second one a number by its id and brings it down, keep-1 and keep-2 keep the one that they name on both sides, and the other one is in the trash of Google Drive",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(answers_about_two_objects_of_one_name(ctx)),
+        },
+        Scenario {
+            id: "S360",
+            name: "drive-two-equal-files-become-one",
+            proves: "with Google Drive, a second file with the name and the text of a synced one stands for ten minutes and then goes to the trash of Google Drive with no question; the first one stays, and so does the file here",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(two_equal_files_become_one(ctx)),
         },
         Scenario {
             id: "S310",
@@ -923,7 +939,7 @@ fn folder_takes_the_name_of_a_synced_file(ctx: &mut Ctx) -> Result<(), Failure> 
     ctx.settle(TO_THE_CLOUD)?;
 
     ctx.allow_warning("Two files in the cloud folder share one name");
-    ctx.allow_warning("has a name that cannot be synced");
+    ctx.allow_warning("has names that more than one object has");
     ctx.allow_warning("type mismatch");
     let drive = ctx.drive()?;
     let cloud_root = home.cloud.to_string_lossy().into_owned();
@@ -938,14 +954,8 @@ fn folder_takes_the_name_of_a_synced_file(ctx: &mut Ctx) -> Result<(), Failure> 
     cli.reconcile()?;
     wait_for_the_cloud(
         FROM_THE_CLOUD,
-        "a question about each name that two objects have",
-        || {
-            Ok(open_decisions(&cli)?
-                .iter()
-                .filter(|decision| decision["kind"] == constants::decision::KIND_UNSYNCABLE_NAME)
-                .count()
-                == names.len())
-        },
+        "a question with each name that two objects have",
+        || Ok(asked_twins(&open_decisions(&cli)?).len() == names.len()),
     )?;
     ctx.settle(FROM_THE_CLOUD)?;
     wait::hold_for(
@@ -957,8 +967,8 @@ fn folder_takes_the_name_of_a_synced_file(ctx: &mut Ctx) -> Result<(), Failure> 
         trash_entries(ctx, &home)? == 0,
         "a file that is still in the cloud went to the trash of this device"
     );
-    // The folder `build` is hidden: that is the reason that the user
-    // hears, and an edit of the file ends with it.
+    // The folder `build` is hidden: the user hears that, and an edit of
+    // the file ends with the question.
     write_file(
         &home.local.join("build"),
         document("build, while the folder is there"),
@@ -966,12 +976,9 @@ fn folder_takes_the_name_of_a_synced_file(ctx: &mut Ctx) -> Result<(), Failure> 
     ctx.settle(TO_THE_CLOUD)?;
     ensure!(
         open_decisions(&cli)?.iter().any(|decision| {
-            decision["path"]
-                .as_str()
-                .is_some_and(|path| path.ends_with("build"))
-                && decision["question"]
-                    .as_str()
-                    .is_some_and(|question| question.contains("which an ignore rule hides"))
+            decision["question"].as_str().is_some_and(|question| {
+                question.contains("\"build\" (an ignore rule hides one of them)")
+            })
         }),
         "the question does not name the hidden folder"
     );
@@ -999,6 +1006,168 @@ fn folder_takes_the_name_of_a_synced_file(ctx: &mut Ctx) -> Result<(), Failure> 
         local_change_reaches_the_cloud(ctx, &cloud, &mark, name, Some(&content), "an edit")?;
     }
     ctx.settle(TO_THE_CLOUD)
+}
+
+/// One name of the open questions about names that more than one object has.
+struct AskedTwins {
+    path: PathBuf,
+    name: String,
+    /// "two files", "two folders", or "a folder and a file".
+    what: String,
+    ids: Vec<String>,
+}
+
+fn asked_twins(open: &[serde_json::Value]) -> Vec<AskedTwins> {
+    let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_string();
+    let mut asked = Vec::new();
+    for question in open {
+        if question["kind"] != constants::decision::KIND_FOLDER_TWINS {
+            continue;
+        }
+        for twins in question["evidence"]["twins"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let objects = twins["objects"].as_array().cloned().unwrap_or_default();
+            let folders = objects.iter().filter(|one| one["folder"] == true).count();
+            let what = match folders {
+                0 => "two files",
+                1 => "a folder and a file",
+                _ => "two folders",
+            };
+            let name = text(&twins["name"]);
+            asked.push(AskedTwins {
+                path: Path::new(&text(&question["path"])).join(&name),
+                name,
+                what: what.to_string(),
+                ids: objects.iter().map(|one| text(&one["id"])).collect(),
+            });
+        }
+    }
+    asked
+}
+
+/// The three answers about two objects of one name, each in a folder of its own.
+fn answers_about_two_objects_of_one_name(ctx: &mut Ctx) -> Result<(), Failure> {
+    use crate::scenarios::cli::answer_with_its_mark;
+    use crate::scenarios::modes::open_decisions;
+
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    ctx.allow_warning("share one name");
+    ctx.allow_warning("has names that more than one object has");
+    let drive = ctx.drive()?;
+    let (one, two) = (document("the first text"), document("the second text"));
+    let answers = [
+        ("Both", "keep-both"),
+        ("First", "keep-1"),
+        ("Second", "keep-2"),
+    ];
+    let mut ids = Vec::new();
+    for (folder, _) in answers {
+        let path = format!("{}/{folder}", home.cloud.to_string_lossy());
+        drive.make_folder(&path)?;
+        let folder_id = drive
+            .folder_id(&path)?
+            .ok_or_else(|| Failure::new("a new folder has no id"))?;
+        let first = drive.make_file(&folder_id, "notes.txt", &one)?;
+        let second = drive.make_file(&folder_id, "notes.txt", &two)?;
+        ids.push([first, second]);
+    }
+    let cli = ctx.cli_for(&home);
+    cli.reconcile()?;
+    let mut open = Vec::new();
+    wait_for_the_cloud(FROM_THE_CLOUD, "a question for each folder", || {
+        open = open_decisions(&cli)?;
+        let asked = asked_twins(&open);
+        Ok(asked.len() == ids.len()
+            && ids
+                .iter()
+                .all(|ids| asked.iter().any(|one| one.ids == ids[..])))
+    })?;
+    for (folder, choice) in answers {
+        let path = home.local.join(folder);
+        let question = open
+            .iter()
+            .find(|one| one["path"].as_str().map(Path::new) == Some(&path))
+            .ok_or_else(|| Failure::new(format!("no question is about {folder}")))?;
+        answer_with_its_mark(&cli, question, choice)?;
+    }
+    let holds = |path: &str, text: &[u8]| file_holds(&home.local.join(path), text);
+    wait_for_the_cloud(FROM_THE_CLOUD, "what each answer says", || {
+        Ok(holds("Both/notes.txt", &one)
+            && holds("Both/notes (2).txt", &two)
+            && holds("First/notes.txt", &one)
+            && holds("Second/notes.txt", &two)
+            && open_decisions(&cli)?.is_empty())
+    })?;
+    ctx.settle(FROM_THE_CLOUD)?;
+    let is_trashed = |id: &str| -> Result<bool, Failure> {
+        Ok(drive.object_state(id)?.is_none_or(|state| state.trashed))
+    };
+    let expected = [[false, false], [false, true], [true, false]];
+    for ((folder, choice), (ids, expected)) in answers.iter().zip(ids.iter().zip(expected)) {
+        let now = [is_trashed(&ids[0])?, is_trashed(&ids[1])?];
+        ensure!(
+            now == expected,
+            "{choice} in {folder}: in the trash: {now:?}"
+        );
+    }
+    ensure!(
+        cloud.id_of("Both/notes (2).txt")?.as_ref() == Some(&ids[0][1]),
+        "the second file got a new object in place of a new name"
+    );
+    Ok(())
+}
+
+/// Google Drive gives what the wait of ten minutes and the removal need.
+fn two_equal_files_become_one(ctx: &mut Ctx) -> Result<(), Failure> {
+    use crate::scenarios::modes::open_decisions;
+
+    /// The wait of a pair, two polls at the slowest, and the look after the removal.
+    const GONE: Duration = Duration::from_secs(16 * 60);
+
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let drive = ctx.drive()?;
+    let text = document("the same text");
+    let mark = ctx.mark();
+    write_file(&home.local.join("notes.txt"), &text)?;
+    local_change_reaches_the_cloud(ctx, &cloud, &mark, "notes.txt", Some(&text), "a file")?;
+    let first = cloud
+        .id_of("notes.txt")?
+        .ok_or_else(|| Failure::new("the file has no id in the cloud"))?;
+    let top = drive
+        .folder_id(&home.cloud.to_string_lossy())?
+        .ok_or_else(|| Failure::new("the cloud folder has no id"))?;
+    let later = drive.make_file(&top, "notes.txt", &text)?;
+    ensure!(
+        later != first,
+        "Google Drive made a version and no second file"
+    );
+    let cli = ctx.cli_for(&home);
+    cli.reconcile()?;
+    let started = Instant::now();
+    let is_trashed = |id: &str| -> Result<bool, Failure> {
+        Ok(drive.object_state(id)?.is_none_or(|state| state.trashed))
+    };
+    wait::hold_for(Duration::from_secs(60), "both files stand", || {
+        !is_trashed(&later).unwrap_or(false) && !is_trashed(&first).unwrap_or(false)
+    })?;
+    wait_for_the_cloud(GONE, "the later file in the trash", || is_trashed(&later))?;
+    measured(ctx, "the later of two equal files is gone", started);
+    ctx.settle(FROM_THE_CLOUD)?;
+    ensure!(!is_trashed(&first)?, "the first file went too");
+    ensure!(
+        cloud.id_of("notes.txt")?.as_ref() == Some(&first)
+            && file_holds(&home.local.join("notes.txt"), &text),
+        "the file is not the same on both sides"
+    );
+    let open = open_decisions(&cli)?;
+    ensure!(
+        open.is_empty(),
+        "somebody is asked about equal files: {open:?}"
+    );
+    Ok(())
 }
 
 fn names_that_no_device_can_hold(ctx: &mut Ctx) -> Result<(), Failure> {
@@ -1093,7 +1262,7 @@ fn older_file_takes_the_name_of_a_new_one(ctx: &mut Ctx) -> Result<(), Failure> 
         .id_of("first.txt")?
         .ok_or_else(|| Failure::new("first.txt has no id in the cloud"))?;
     ctx.allow_warning("Two files in the cloud folder share one name");
-    ctx.allow_warning("has a name that cannot be synced");
+    ctx.allow_warning("has names that more than one object has");
     // The time and the first name of the one tell that nobody made it for
     // that name. The young one has only its first name.
     for (age, created_time) in [("old", Some(LONG_AGO)), ("young", None)] {
@@ -1555,6 +1724,8 @@ fn folder_renamed_in_the_cloud(ctx: &mut Ctx) -> Result<(), Failure> {
 }
 
 fn one_name_for_two(ctx: &mut Ctx) -> Result<(), Failure> {
+    use crate::scenarios::modes::open_decisions;
+
     // Of two folders that Vapor made within ten minutes, the question comes
     // later. These have a time long ago.
     const FIRST: &str = "2026-03-01T10:00:00.000Z";
@@ -1631,7 +1802,7 @@ fn one_name_for_two(ctx: &mut Ctx) -> Result<(), Failure> {
     })?;
 
     ctx.allow_warning("share one name");
-    ctx.allow_warning("has a name that cannot be synced");
+    ctx.allow_warning("has names that more than one object has");
     ctx.allow_warning("Kept both versions");
     ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
     let second = cloud
@@ -1651,23 +1822,12 @@ fn one_name_for_two(ctx: &mut Ctx) -> Result<(), Failure> {
 
     let pairs = ["bills", "docs", "first.txt", "plans-2", "trips"];
     let asked = || -> Vec<(String, String)> {
-        let listed = cli.json(&["decisions", "list", "--json"]);
-        let listed = listed.unwrap_or_default();
-        let of_a_name = |decision: &&serde_json::Value| {
-            decision["kind"] == constants::decision::KIND_UNSYNCABLE_NAME
-                && decision["choice"].is_null()
-        };
-        let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_string();
-        let place = |path: String| match Path::new(&path).strip_prefix(&home.local) {
-            Ok(inside) => inside.to_string_lossy().into_owned(),
-            Err(_) => path,
-        };
-        let mut open: Vec<_> = (listed["decisions"].as_array().into_iter().flatten())
-            .filter(of_a_name)
-            .map(|decision| (place(text(&decision["path"])), text(&decision["question"])))
+        let open = open_decisions(&cli).unwrap_or_default();
+        let mut asked: Vec<_> = (asked_twins(&open).into_iter())
+            .map(|twins| (twins.name, twins.what))
             .collect();
-        open.sort();
-        open
+        asked.sort();
+        asked
     };
     // The older `plans` comes under its new name. Its `note.txt` finds the name
     // in use there, so it comes down, and the copy at the old place goes.
@@ -1723,18 +1883,14 @@ fn one_name_for_two(ctx: &mut Ctx) -> Result<(), Failure> {
     nothing_left_this_device("with one name for two")?;
     cli.reconcile()?;
     ctx.wait_until(FROM_THE_CLOUD, "a question about each of the names", || {
-        asked().iter().map(|(path, _)| path.as_str()).eq(pairs)
+        asked().iter().map(|(name, _)| name.as_str()).eq(pairs)
     })?;
-    for (path, question) in asked() {
-        let kind = if path == "first.txt" {
-            "two files"
-        } else {
-            "two folders"
+    for (name, what) in asked() {
+        let expected = match name.as_str() {
+            "first.txt" => "two files",
+            _ => "two folders",
         };
-        ensure!(
-            question.contains(kind),
-            "the question about {path} does not say {kind}: {question}"
-        );
+        ensure!(what == expected, "the question says that {name} is {what}");
     }
     ctx.settle(FROM_THE_CLOUD)?;
     nothing_left_this_device("after a whole scan")?;
@@ -1919,7 +2075,7 @@ fn a_shared_name_ends(ctx: &mut Ctx) -> Result<(), Failure> {
     })?;
     ctx.settle(TO_THE_CLOUD)?;
     ctx.allow_warning("share one name");
-    ctx.allow_warning("has a name that cannot be synced");
+    ctx.allow_warning("has names that more than one object has");
     ctx.allow_warning("Kept both versions");
     ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
 
@@ -1990,10 +2146,8 @@ fn a_shared_name_ends(ctx: &mut Ctx) -> Result<(), Failure> {
     cli.reconcile()?;
     let asked = || -> Result<bool, Failure> {
         let path = home.local.join(names[2]);
-        Ok(open_decisions(&cli)?.iter().any(|decision| {
-            decision["kind"] == constants::decision::KIND_UNSYNCABLE_NAME
-                && decision["path"].as_str().map(Path::new) == Some(&path)
-        }))
+        let asked = asked_twins(&open_decisions(&cli)?);
+        Ok(asked.iter().any(|twins| twins.path == path))
     };
     ctx.wait_until(FROM_THE_CLOUD, "the question about the name", || {
         asked().unwrap_or(false)

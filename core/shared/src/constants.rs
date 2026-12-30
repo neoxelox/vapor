@@ -1079,6 +1079,9 @@ pub mod decision {
     /// The names in one folder that one of the two sides cannot hold, each
     /// with a name that both can.
     pub const KIND_FOLDER_NAMES: &str = "folder-names";
+    /// The names in one cloud folder that more than one object has, each with
+    /// its objects.
+    pub const KIND_FOLDER_TWINS: &str = "folder-twins";
     /// A file changed in more than one place before the changes synced;
     /// Vapor kept every version, and one has to stay.
     pub const KIND_CONFLICT: &str = "conflict";
@@ -1116,11 +1119,17 @@ pub mod decision {
     /// without propagating any delete.
     pub const OPTION_REATTACH: &str = "reattach";
     /// `type-mismatch`: keep both under different names, or let one side
-    /// win.
+    /// win. `folder-twins`: each object after the first gets a number.
     pub const OPTION_KEEP_BOTH: &str = "keep-both";
+    /// `folder-twins`: `keep-1` keeps the first object of the one name that the
+    /// question lists, and so on. The others go to the trash of the cloud.
+    pub const OPTION_KEEP_ONE_PREFIX: &str = "keep-";
+    /// `folder-twins`: of each name the newest file stays.
+    pub const OPTION_KEEP_NEWEST: &str = "keep-newest";
     pub const OPTION_PREFER_LOCAL: &str = "prefer-local";
     pub const OPTION_PREFER_CLOUD: &str = "prefer-cloud";
-    /// `unsyncable-name` and `folder-names`: leave them out of sync.
+    /// `unsyncable-name`, `folder-names`, and `folder-twins`: leave them out of
+    /// sync.
     pub const OPTION_SKIP: &str = "skip";
     /// `folder-names`: give each name the new one that the question shows.
     pub const OPTION_RENAME: &str = "rename";
@@ -2036,6 +2045,17 @@ pub mod filtering {
 }
 
 pub mod engine {
+    /// How long two or more equal files of one name stand in the cloud before the
+    /// later ones go. A program that puts a backup under a name for a moment makes
+    /// such a pair too.
+    pub const EQUAL_TWINS_WAIT_SECONDS: u64 = 10 * 60;
+    /// The wait before the next look at a pair that is not ready to go, and the
+    /// number of looks after which the user is asked.
+    pub const EQUAL_TWINS_LOOK_SECONDS: u64 = 60;
+    pub const EQUAL_TWINS_LOOKS: u32 = 30;
+    /// How often a pair that the user is asked about is looked at again: its file can be
+    /// shared no more, or belong to somebody else.
+    pub const EQUAL_TWINS_ASK_AGAIN_SECONDS: u64 = 24 * 60 * 60;
     pub const MAX_IN_MEMORY_PENDING_PATHS: usize = 20_000;
     pub const MAX_IN_MEMORY_PENDING_PATHS_PER_SUBTREE: usize = 5_000;
     pub const DEBOUNCE_TICK_MILLIS: u64 = 250;

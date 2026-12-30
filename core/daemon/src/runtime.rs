@@ -19,7 +19,7 @@ use crate::event_intents::{BoundedFsEventRecorder, NewContent};
 use crate::executor::{ExecutionEnv, StagedExecutor, StagedExecutorSnapshot};
 use crate::fs_events::{
     FsEventErrorRecord, FsEventKind, FsEventRecord, FsEventRecording, FsEventsWatcher,
-    FsEventsWatcherError, normalize_watch_root,
+    FsEventsWatcherError, SharedEventPathFilter, normalize_watch_root,
 };
 use crate::ipc_service::{DaemonStatusSnapshot, StatusPublisher};
 use crate::logging;
@@ -1091,11 +1091,86 @@ struct RemovalWorker {
     stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// The worker of a `rename` answer, which gives what it did, or why it did not reach the
-/// last name. `stop` ends the work before the next name.
+/// The worker of an answer about names, which says what it did, or why it did not reach
+/// the last name. `stop` ends the work before the next name.
 struct NameWorker {
-    call: crate::provider_jobs::ProviderCall<Result<crate::folder_names::Done, String>>,
+    call: crate::provider_jobs::ProviderCall<Result<Option<String>, String>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The work of a [`NameWorker`]. It asks before each name whether it goes on. `None` when
+/// the provider reported what it owes: the next tick begins the work again, after this one
+/// stored that.
+type NameWork = Box<dyn FnOnce(&dyn Fn() -> bool) -> Result<Option<String>, String> + Send>;
+
+/// What became of the names of one answer ([`DaemonRuntime::twins_done`]).
+type TwinsDone = Arc<Mutex<std::collections::BTreeMap<String, vapor_providers::KeptOne>>>;
+
+/// Why a [`NameWork`] ended before its last name.
+fn the_renames_stopped() -> String {
+    "the work stopped before the last name".to_string()
+}
+
+/// The call that asks the provider to take equal files out.
+struct EqualTwinsCall {
+    folder: PathBuf,
+    twins: Vec<vapor_providers::RemoteTwins>,
+    call: crate::provider_jobs::ProviderCall<
+        Result<Vec<vapor_providers::EqualTwins>, vapor_providers::ProviderError>,
+    >,
+}
+
+/// Gives the objects of the cloud that `names` lists their new names, and counts them.
+fn rename_there(
+    provider: &dyn Provider,
+    folder: Option<&vapor_providers::RemotePath>,
+    names: &[vapor_providers::NewName],
+    go_on: &dyn Fn() -> bool,
+    done: &mut crate::folder_names::Done,
+) -> Result<(), String> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let folder = folder.ok_or_else(|| "the folder has no path in the cloud".to_string())?;
+    let renamed = (provider.rename_objects(folder, names, go_on))
+        .map_err(|error| format!("cannot rename in the cloud folder: {}", error.message))?;
+    for outcome in &renamed {
+        if *outcome == vapor_providers::Renamed::NotReached {
+            return Err(the_renames_stopped());
+        }
+        done.count(outcome);
+    }
+    Ok(())
+}
+
+/// Whether the later ones of the equal files `twins` can go: the rules let Vapor touch the
+/// name, this device counts the first one as the file at `path`, and it has nothing to send,
+/// to fetch, to move, or to remove there.
+fn is_ready_to_be_one(
+    state_db: &DurableStateDb,
+    filter: Option<&SharedEventPathFilter>,
+    path: &Path,
+    twins: &vapor_providers::RemoteTwins,
+) -> Result<crate::folder_twins::Ready, StateDbError> {
+    use crate::folder_twins::Ready;
+    if let (Some(filter), Some(folder)) = (filter, path.parent()) {
+        if filter.unknown_rules_at_or_above(folder).is_some() || filter.rebuild_pending() {
+            return Ok(Ready::NotNow);
+        }
+        if filter.should_ignore_kind(path, false) {
+            return Ok(Ready::Hidden);
+        }
+    }
+    if !state_db.queued_kinds_at(path)?.is_empty() {
+        return Ok(Ready::NotNow);
+    }
+    let first = twins.objects.first().map(|first| first.id.as_str());
+    let known = state_db.sync_index(path)?.and_then(|row| row.remote_id);
+    let is_the_first = known.is_none_or(|known| Some(known.as_str()) == first);
+    Ok(match is_the_first && !state_db.is_displaced(path)? {
+        true => Ready::Yes,
+        false => Ready::AnotherFile,
+    })
 }
 
 /// Forgets each stopped worker of a `remove` answer that ended. The
@@ -1548,7 +1623,18 @@ pub struct DaemonRuntime {
     unsyncable_seen_by_walk: Vec<crate::unsyncable::UnsyncableName>,
     /// The folders whose names the whole-scope walk under way told of.
     folder_names_seen_by_walk: std::collections::HashSet<PathBuf>,
-    /// The workers of the `rename` answers, by the id of the question.
+    /// The folders whose names with several objects it told of.
+    twins_seen_by_walk: std::collections::HashSet<PathBuf>,
+    /// The equal files of one name in the cloud that wait to go.
+    equal_twins: crate::folder_twins::EqualTwins,
+    equal_twins_call: Option<EqualTwinsCall>,
+    /// The names of which the cloud kept a file that the user chose to remove, with the ids
+    /// of the objects that had the name. The next question about them says so.
+    twins_kept_by_the_cloud: Arc<Mutex<std::collections::BTreeMap<PathBuf, Vec<String>>>>,
+    /// What became of each name of an answer that is not done with all of them. The work of
+    /// an answer begins again until each name has its end, and an end counts one time.
+    twins_done: std::collections::HashMap<i64, TwinsDone>,
+    /// The workers of the answers about names, by the id of the question.
     name_workers: std::collections::HashMap<i64, NameWorker>,
     /// What told the folder at the local root from another one when a
     /// slice of the walk in memory ended in a root that nothing vouched
@@ -2327,6 +2413,7 @@ impl DaemonRuntime {
         self.look_at_device_room(now)?;
         self.check_roots_if_due(now)?;
         self.apply_resolved_decisions(now)?;
+        self.settle_equal_twins(now)?;
         self.sync_conflict_decisions(now)?;
         if let Some(side) = self.one_way_question_owed {
             self.ask_for_the_mirror_again(side, now);
@@ -2704,6 +2791,7 @@ impl DaemonRuntime {
                         let questions_gone = walker.take_questions_gone();
                         let unsyncable = walker.take_unsyncable_names();
                         let folder_names = walker.take_folder_names();
+                        let twins = walker.take_twins();
                         let name_verdicts = walker.take_name_verdicts();
                         self.stale_temp_folders
                             .extend(walker.take_stale_temp_folders());
@@ -2841,6 +2929,7 @@ impl DaemonRuntime {
                         // when the whole scope was walked: a slice saw a
                         // part of the tree, and a name it did not see
                         // is not a name that is gone.
+                        self.take_twins(twins, whole_scope, now)?;
                         self.reconcile_unsyncable_names(&unsyncable, false, now)?;
                         self.ask_about_folder_names(folder_names, whole_scope, now)?;
                         if whole_scope {
@@ -4546,6 +4635,14 @@ impl DaemonRuntime {
         }
         // The provider of this run starts with nothing in memory: it
         // gets the work that the last run stored and did not end.
+        let left_alone = match sync_scope.sync_mode {
+            vapor_shared::SyncMode::TwoWay => None,
+            vapor_shared::SyncMode::PushOnly => Some(vapor_providers::TwinsLeftAlone::Chosen),
+            vapor_shared::SyncMode::PullOnly => Some(vapor_providers::TwinsLeftAlone::All),
+        };
+        if let Some(which) = left_alone {
+            app.provider().leave_twins_alone(which);
+        }
         crate::follow_ups::resume(&mut state_db, app.provider())?;
         // The mark of a stop in order is good for one start: this run
         // may end in any way.
@@ -4920,6 +5017,11 @@ impl DaemonRuntime {
             old_work_seen: None,
             unsyncable_seen_by_walk: Vec::new(),
             folder_names_seen_by_walk: std::collections::HashSet::new(),
+            twins_seen_by_walk: std::collections::HashSet::new(),
+            equal_twins: Default::default(),
+            equal_twins_call: None,
+            twins_kept_by_the_cloud: Arc::default(),
+            twins_done: Default::default(),
             name_workers: std::collections::HashMap::new(),
             walk_in_doubt: None,
             names_taken: std::collections::BTreeMap::new(),
@@ -10626,6 +10728,10 @@ impl DaemonRuntime {
         use crate::unsyncable::{DECISION_KIND, OPTION_SKIP, asked};
         let sync_mode = self.sync_scope.sync_mode;
         for name in found {
+            // The question about the folder lists the name with both of its objects.
+            if crate::folder_twins::asks_about(&self.state_db, &name.shown_path)? {
+                continue;
+            }
             if let Some(open) = self
                 .state_db
                 .open_decision(DECISION_KIND, Some(&name.shown_path))?
@@ -10657,11 +10763,7 @@ impl DaemonRuntime {
                 now,
             )?;
             logging::warning(
-                if name.in_the_cloud {
-                    "A file in the cloud folder has a name that cannot be synced; asking once"
-                } else {
-                    "A local file has a name that cannot be synced; asking once"
-                },
+                "A local file has a name that cannot be synced; asking once",
                 &[
                     ("path", name.shown_path.display().to_string()),
                     ("reason", name.reason.clone()),
@@ -10716,70 +10818,259 @@ impl DaemonRuntime {
     ) -> Result<(), DaemonRuntimeError> {
         use crate::folder_names::{DECISION_KIND, evidence, options, question};
         for crate::folder_names::NamesOfAFolder { folder, names } in found {
-            // Until 1.0.0-alpha.2 each of these files had a question of its own.
-            for bad in &names {
-                let of_one_file = crate::unsyncable::shown_in(&folder, &bad.name);
-                let kind = crate::unsyncable::DECISION_KIND;
-                if let Some(old) = self.state_db.open_decision(kind, Some(&of_one_file))? {
-                    self.withdraw_decision(old.id, now)?;
-                }
-            }
+            self.end_old_questions_about(&folder, names.iter().map(|bad| bad.name.as_str()), now)?;
             let names = crate::folder_names::without_the_skipped(&self.state_db, &folder, names)?;
             let names = self.without_those_that_only_the_cloud_has(&folder, names)?;
-            let known = self
-                .state_db
-                .open_decision_question(DECISION_KIND, &folder)?;
             if whole_scope {
                 self.folder_names_seen_by_walk.insert(folder.clone());
             }
-            match known {
-                Some(known) if known.answered => {}
-                Some(known) if names.is_empty() => {
-                    self.withdraw_decision(known.id, now)?;
-                    logging::info(
-                        "Closed a question about the names in a folder: none is left to ask about",
-                        &[("folder", folder.display().to_string())],
-                    );
+            let asks = (!names.is_empty())
+                .then(|| (question(&folder, &names), options(&names), evidence(&names)));
+            self.set_the_question_of_a_folder(DECISION_KIND, &folder, asks, now)?;
+        }
+        Ok(())
+    }
+
+    /// Takes the names of each folder that more than one object of the cloud has. Equal
+    /// files wait to go by themselves, and the user is asked about the others. A mirror
+    /// that only pulls changes nothing in the cloud, and two equal files there harm nobody.
+    fn take_twins(
+        &mut self,
+        found: Vec<crate::folder_twins::TwinsOfAFolder>,
+        whole_scope: bool,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        use crate::folder_twins::{
+            DECISION_KIND, Twins, TwinsOfAFolder, evidence, from_evidence, options, question,
+            with_new_names, without_the_skipped,
+        };
+        let sync_mode = self.sync_scope.sync_mode;
+        for TwinsOfAFolder {
+            folder,
+            twins,
+            hidden,
+            others,
+        } in found
+        {
+            self.end_old_questions_about(&folder, twins.iter().map(|one| one.name.as_str()), now)?;
+            let asked = self.state_db.open_decision(DECISION_KIND, Some(&folder))?;
+            let asked = asked.map(|asked| from_evidence(&asked.evidence));
+            let asked = asked.unwrap_or_default();
+            // What waited for a name that one object has now goes on.
+            for name in asked.iter().map(|asked| &asked.name) {
+                if twins.iter().all(|twins| twins.name != *name) {
+                    let path = folder.join(name);
+                    (self.state_db).wake_what_waits_for_a_name_under(&path, now)?;
                 }
-                Some(known) => {
-                    let (text, lists) = (question(&folder, &names), evidence(&names));
-                    let is_the_same = (self.state_db.decision(known.id)?)
-                        .is_some_and(|asked| asked.question == text && asked.evidence == lists);
-                    if !is_the_same {
-                        self.state_db.update_open_decision(
-                            known.id,
-                            &text,
-                            &options(&names),
-                            &lists,
-                            now,
-                        )?;
-                        self.decision_changes += 1;
-                    }
-                }
-                None if names.is_empty() => {}
-                None => {
-                    let id = self.state_db.create_decision(
-                        DECISION_KIND,
-                        crate::state_db::DecisionScope::Path,
-                        Some(&folder),
-                        &question(&folder, &names),
-                        &options(&names),
-                        &evidence(&names),
-                        now,
-                    )?;
-                    logging::warning(
-                        "A folder has names that one side cannot hold; asking once",
-                        &[
-                            ("folder", folder.display().to_string()),
-                            ("names", names.len().to_string()),
-                            ("decision_id", id.to_string()),
-                        ],
-                    );
-                    self.announce_decisions(&[id], now);
-                }
+            }
+            let (equal, different): (Vec<_>, Vec<_>) =
+                twins.into_iter().partition(|twins| twins.are_equal());
+            let mut twins = match sync_mode {
+                vapor_shared::SyncMode::PullOnly => Vec::new(),
+                _ => self.equal_twins.found(&folder, equal, &asked, now),
+            };
+            let kept = self.twins_kept_by_the_cloud.clone();
+            let kept = kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            twins.extend(different.iter().map(|different| {
+                let refused = crate::folder_twins::WhyTheyStay::Refused;
+                let ids = kept.get(&folder.join(&different.name));
+                let is_kept = ids
+                    .is_some_and(|ids| different.objects.iter().all(|one| ids.contains(&one.id)));
+                // The open question can be of an earlier run, and it says why then.
+                let was_kept = (asked.iter()).any(|asked| {
+                    asked.why == Some(refused) && asked.for_the_provider() == *different
+                });
+                let why = (is_kept || was_kept).then_some(refused);
+                Twins::new(different, why).with_hidden(&hidden)
+            }));
+            drop(kept);
+            twins.sort_by(|a, b| a.name.cmp(&b.name));
+            if sync_mode == vapor_shared::SyncMode::TwoWay {
+                with_new_names(&mut twins, &others);
+            }
+            let twins = without_the_skipped(&self.state_db, &folder, twins)?;
+            if whole_scope {
+                self.twins_seen_by_walk.insert(folder.clone());
+            }
+            let asks = (!twins.is_empty()).then(|| {
+                (
+                    question(&folder, &twins, sync_mode),
+                    options(&twins, sync_mode),
+                    evidence(&twins),
+                )
+            });
+            self.set_the_question_of_a_folder(DECISION_KIND, &folder, asks, now)?;
+        }
+        Ok(())
+    }
+
+    /// Ends the questions that `1.0.0-alpha.2` asked, one for each name: the folder has
+    /// one question now.
+    fn end_old_questions_about<'a>(
+        &mut self,
+        folder: &Path,
+        names: impl Iterator<Item = &'a str>,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        for name in names {
+            let of_one_name = crate::unsyncable::shown_in(folder, name);
+            let kind = crate::unsyncable::DECISION_KIND;
+            if let Some(old) = self.state_db.open_decision(kind, Some(&of_one_name))? {
+                self.withdraw_decision(old.id, now)?;
             }
         }
         Ok(())
+    }
+
+    /// Opens the question of `kind` about `folder`, or brings the open one up to date, or
+    /// ends it when `asks` is `None`. An answer that still has to act keeps its question
+    /// as it is.
+    fn set_the_question_of_a_folder(
+        &mut self,
+        kind: &str,
+        folder: &Path,
+        asks: Option<(
+            String,
+            Vec<crate::state_db::DecisionOption>,
+            serde_json::Value,
+        )>,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        let known = self.state_db.open_decision_question(kind, folder)?;
+        match (known, asks) {
+            (Some(known), _) if known.answered => {}
+            (None, None) => {}
+            (Some(known), None) => {
+                self.withdraw_decision(known.id, now)?;
+                logging::info(
+                    "Closed a question about the names in a folder: nothing is in their way now",
+                    &[
+                        ("folder", folder.display().to_string()),
+                        ("kind", kind.to_string()),
+                    ],
+                );
+            }
+            (Some(known), Some((text, options, lists))) => {
+                let is_the_same = (self.state_db.decision(known.id)?)
+                    .is_some_and(|asked| asked.question == text && asked.evidence == lists);
+                if !is_the_same {
+                    let db = &mut self.state_db;
+                    db.update_open_decision(known.id, &text, &options, &lists, now)?;
+                    self.decision_changes += 1;
+                }
+            }
+            (None, Some((text, options, lists))) => {
+                let id = self.state_db.create_decision(
+                    kind,
+                    crate::state_db::DecisionScope::Path,
+                    Some(folder),
+                    &text,
+                    &options,
+                    &lists,
+                    now,
+                )?;
+                logging::warning(
+                    match kind {
+                        crate::folder_twins::DECISION_KIND => {
+                            "A cloud folder has names that more than one object has; asking once"
+                        }
+                        _ => "A folder has names that one side cannot hold; asking once",
+                    },
+                    &[
+                        ("folder", folder.display().to_string()),
+                        ("decision_id", id.to_string()),
+                    ],
+                );
+                self.announce_decisions(&[id], now);
+            }
+        }
+        Ok(())
+    }
+
+    /// Asks the provider to take out the equal files whose wait is over, one folder at a
+    /// time. Before that the row of the path has to be the one of the file that stays, and
+    /// nothing of this device may be under way there.
+    fn settle_equal_twins(&mut self, now: SystemTime) -> Result<(), DaemonRuntimeError> {
+        if let Some(mut asked) = self.equal_twins_call.take() {
+            let Some(answer) = asked.call.take() else {
+                self.equal_twins_call = Some(asked);
+                return Ok(());
+            };
+            let (folder, twins) = (&asked.folder, &asked.twins);
+            let error = match answer {
+                Ok(Ok(answers)) => {
+                    if self.equal_twins.answered(folder, twins, &answers, now) {
+                        self.look_at_the_names_of(folder, now)?;
+                    }
+                    None
+                }
+                Ok(Err(error)) => Some(error.message),
+                Err(panic) => Some(panic),
+            };
+            if let Some(error) = error {
+                logging::debug(
+                    "Could not compare equal files of one name in the cloud; trying again",
+                    &[("error", error)],
+                );
+            }
+        }
+        if self.equal_twins.is_empty()
+            || self.admits_no_work()
+            || self.app.snapshot().throttle_state == vapor_shared::ThrottleState::Suspended
+        {
+            return Ok(());
+        }
+        let (state_db, filter) = (&self.state_db, self.path_filter.as_deref());
+        let ready = |folder: &Path, twins: &vapor_providers::RemoteTwins| {
+            // An index that cannot be read says nothing.
+            is_ready_to_be_one(state_db, filter, &folder.join(&twins.name), twins)
+                .unwrap_or(crate::folder_twins::Ready::NotNow)
+        };
+        let Some((folder, twins, is_over)) = self.equal_twins.due(now, ready) else {
+            return Ok(());
+        };
+        if is_over {
+            self.look_at_the_names_of(&folder, now)?;
+        }
+        let remote = self.cloud_path_of(&folder);
+        if let (Some(remote), false) = (remote, twins.is_empty()) {
+            let provider = self.app.provider_handle();
+            let asked = twins.clone();
+            let call = crate::provider_jobs::ProviderCall::start(
+                &self.provider_call_mode,
+                "equal-twins",
+                move || provider.take_equal_twins_out(&remote, &asked),
+            );
+            self.equal_twins_call = Some(EqualTwinsCall {
+                folder,
+                twins,
+                call,
+            });
+        }
+        Ok(())
+    }
+
+    /// Queues a look at the names of `folder`, which walks nothing under it.
+    fn look_at_the_names_of(
+        &mut self,
+        folder: &Path,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        let look = folder.join(vapor_shared::new_name::NAME_OF_NOTHING);
+        self.give_a_holder_pass(&look);
+        let walk = [(look, PendingIntentKind::ReconcileSubtree, now)];
+        self.state_db
+            .enqueue_intents_coalesced(&walk, crate::safeguards::IntentSource::Fresh)?;
+        Ok(())
+    }
+
+    /// The path of the cloud that `folder`, a folder of the scope, syncs with.
+    fn cloud_path_of(&self, folder: &Path) -> Option<vapor_providers::RemotePath> {
+        let root = self.sync_scope.local_root.as_deref()?;
+        match folder == root {
+            true => Some(vapor_providers::RemotePath::root()),
+            false => vapor_providers::RemotePath::from_local(root, folder),
+        }
     }
 
     /// The whole-scope walk ended. A folder that it did not meet is gone, and so is the
@@ -10789,13 +11080,18 @@ impl DaemonRuntime {
         &mut self,
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
-        let seen = std::mem::take(&mut self.folder_names_seen_by_walk);
+        let names_seen = std::mem::take(&mut self.folder_names_seen_by_walk);
+        let twins_seen = std::mem::take(&mut self.twins_seen_by_walk);
         let Some(began) = self.whole_scan_began else {
             return Ok(());
         };
         for decision in self.state_db.decisions(false)? {
-            let is_gone = decision.kind == crate::folder_names::DECISION_KIND
-                && decision.created_at < began
+            let seen = match decision.kind.as_str() {
+                crate::folder_names::DECISION_KIND => &names_seen,
+                crate::folder_twins::DECISION_KIND => &twins_seen,
+                _ => continue,
+            };
+            let is_gone = decision.created_at < began
                 && decision.path.as_ref().is_some_and(|folder| {
                     !seen.contains(folder)
                         && !(self.dirs_not_compared_by_walk.iter())
@@ -10843,7 +11139,142 @@ impl DaemonRuntime {
         now: SystemTime,
     ) -> Result<Option<String>, String> {
         use crate::folder_names::{Side, may_rename, rename_here};
-        let mut worker = match self.name_workers.remove(&decision.id) {
+        if self.name_worker_runs(decision.id) {
+            return Ok(None);
+        }
+        let Some(root) = self.sync_scope.local_root.clone() else {
+            return Err("the profile has no local folder".to_string());
+        };
+        let (folder, names) = Self::names_of_the_answer(decision)?;
+        let sync_mode = self.sync_scope.sync_mode;
+        let names: Vec<_> = (names.into_iter())
+            .filter(|bad| may_rename(sync_mode, bad.side))
+            .collect();
+        let there: Vec<_> = (names.iter())
+            .filter(|bad| bad.side == Side::Cloud)
+            .filter_map(|bad| {
+                Some(vapor_providers::NewName {
+                    id: bad.id.clone(),
+                    name: bad.name.clone(),
+                    new_name: bad.new_name.clone()?,
+                })
+            })
+            .collect();
+        let provider = self.app.provider_handle();
+        let (here, remote) = (folder.clone(), self.cloud_path_of(&folder));
+        let work: NameWork = Box::new(move |go_on| {
+            let mut done =
+                rename_here(&root, &here, &names, go_on).ok_or_else(the_renames_stopped)?;
+            rename_there(provider.as_ref(), remote.as_ref(), &there, go_on, &mut done)?;
+            Ok(Some(done.summary()))
+        });
+        self.on_a_name_worker(decision.id, folder, work, now)
+    }
+
+    /// Carries out an answer about objects of the cloud that have one name. Only
+    /// `two-way` changes a name there or removes a file for it, whatever the mode was when
+    /// the question came.
+    fn settle_twins_as_answered(
+        &mut self,
+        decision: &crate::state_db::DecisionRecord,
+        option: &str,
+        now: SystemTime,
+    ) -> Result<Option<String>, String> {
+        use crate::folder_twins::{Act, act, from_evidence};
+        if self.name_worker_runs(decision.id) {
+            return Ok(None);
+        }
+        let Some(folder) = decision.path.clone() else {
+            return Err("the question names no folder".to_string());
+        };
+        let act = act(option, &from_evidence(&decision.evidence))
+            .ok_or_else(|| format!("`{option}` is no answer to this question"))?;
+        let is_two_way = self.sync_scope.sync_mode == vapor_shared::SyncMode::TwoWay;
+        let provider = self.app.provider_handle();
+        let remote = self.cloud_path_of(&folder);
+        let (kept, here) = (self.twins_kept_by_the_cloud.clone(), folder.clone());
+        let ended = self.twins_done.entry(decision.id).or_default().clone();
+        let work: NameWork = Box::new(move |go_on| {
+            let twins = match act {
+                _ if !is_two_way => {
+                    let why = "nothing changed: the profile is a mirror now";
+                    return Ok(Some(why.to_string()));
+                }
+                Act::GiveNumbers(names) => {
+                    let mut done = crate::folder_names::Done::default();
+                    rename_there(provider.as_ref(), remote.as_ref(), &names, go_on, &mut done)?;
+                    return Ok(Some(done.summary()));
+                }
+                Act::KeepOne(twins) => twins,
+            };
+            let remote = remote.ok_or_else(|| "the folder has no path in the cloud".to_string())?;
+            let (mut owed, mut settled, mut changed, mut refused) = (false, 0, 0, 0);
+            for (twins, keep) in &twins {
+                if !go_on() {
+                    return Err(the_renames_stopped());
+                }
+                let mut ended = ended
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let end = match ended.get(&twins.name) {
+                    Some(end) => *end,
+                    None => provider
+                        .keep_one_twin(&remote, twins, keep)
+                        .map_err(|error| {
+                            format!("cannot remove a file there: {}", error.message)
+                        })?,
+                };
+                match end {
+                    vapor_providers::KeptOne::Owed => {
+                        owed = true;
+                        continue;
+                    }
+                    vapor_providers::KeptOne::Done => settled += 1,
+                    vapor_providers::KeptOne::Changed => changed += 1,
+                    vapor_providers::KeptOne::Refused => {
+                        let ids = twins.objects.iter().map(|one| one.id.clone()).collect();
+                        let mut kept = kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        kept.insert(here.join(&twins.name), ids);
+                        refused += 1;
+                    }
+                }
+                ended.insert(twins.name.clone(), end);
+            }
+            if owed {
+                return Ok(None);
+            }
+            let mut summary = format!("one file of a name stays: {settled} settled");
+            if changed > 0 {
+                summary += &format!(", {changed} changed since the question");
+            }
+            if refused > 0 {
+                summary += &format!(", {refused} with a file that the cloud keeps");
+            }
+            Ok(Some(summary))
+        });
+        let done = self.on_a_name_worker(decision.id, folder, work, now);
+        if matches!(done, Ok(Some(_))) {
+            self.twins_done.remove(&decision.id);
+        }
+        done
+    }
+
+    /// Whether the worker of the answer `id` has no result yet.
+    fn name_worker_runs(&mut self, id: i64) -> bool {
+        (self.name_workers.get_mut(&id))
+            .is_some_and(|worker| !worker.call.wait_until(std::time::Instant::now()))
+    }
+
+    /// Runs `work` for the answer `id` about names in `folder`, on a worker. `None` while the
+    /// answer waits, the worker runs, or the work begins again. The folder is walked after it.
+    fn on_a_name_worker(
+        &mut self,
+        id: i64,
+        folder: PathBuf,
+        work: NameWork,
+        now: SystemTime,
+    ) -> Result<Option<String>, String> {
+        let mut worker = match self.name_workers.remove(&id) {
             Some(worker) => worker,
             None if self.admits_no_work()
                 || self.app.snapshot().throttle_state == vapor_shared::ThrottleState::Suspended =>
@@ -10851,70 +11282,28 @@ impl DaemonRuntime {
                 return Ok(None);
             }
             None => {
-                let Some(root) = self.sync_scope.local_root.clone() else {
-                    return Err("the profile has no local folder".to_string());
-                };
-                let (folder, names) = Self::names_of_the_answer(decision)?;
-                let sync_mode = self.sync_scope.sync_mode;
-                let names: Vec<_> = (names.into_iter())
-                    .filter(|bad| may_rename(sync_mode, bad.side))
-                    .collect();
-                let there: Vec<_> = (names.iter())
-                    .filter(|bad| bad.side == Side::Cloud)
-                    .filter_map(|bad| {
-                        Some(vapor_providers::NewName {
-                            id: bad.id.clone(),
-                            name: bad.name.clone(),
-                            new_name: bad.new_name.clone()?,
-                        })
-                    })
-                    .collect();
-                let remote = match folder == root {
-                    true => vapor_providers::RemotePath::root(),
-                    false => vapor_providers::RemotePath::from_local(&root, &folder)
-                        .ok_or_else(|| "the folder has no path in the cloud".to_string())?,
-                };
-                let provider = self.app.provider_handle();
                 let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let stopped = stop.clone();
                 let call = crate::provider_jobs::ProviderCall::start(
                     &self.provider_call_mode,
-                    "rename-names",
-                    move || {
-                        let go_on = || !stopped.load(std::sync::atomic::Ordering::SeqCst);
-                        let has_stopped = || "the renames stopped before the last one".to_string();
-                        let mut done =
-                            rename_here(&root, &folder, &names, &go_on).ok_or_else(has_stopped)?;
-                        if there.is_empty() {
-                            return Ok(done);
-                        }
-                        let renamed = provider.rename_objects(&remote, &there, &go_on);
-                        let renamed = renamed.map_err(|error| {
-                            format!("cannot rename in the cloud folder: {}", error.message)
-                        })?;
-                        for outcome in &renamed {
-                            if *outcome == vapor_providers::Renamed::NotReached {
-                                return Err(has_stopped());
-                            }
-                            done.count(outcome);
-                        }
-                        Ok(done)
-                    },
+                    "names",
+                    move || work(&|| !stopped.load(std::sync::atomic::Ordering::SeqCst)),
                 );
                 NameWorker { call, stop }
             }
         };
         let Some(done) = worker.call.take() else {
-            self.name_workers.insert(decision.id, worker);
+            self.name_workers.insert(id, worker);
             return Ok(None);
         };
-        let done = done??;
-        let (folder, _) = Self::names_of_the_answer(decision)?;
+        let Some(summary) = done?? else {
+            return Ok(None);
+        };
         let walk = [(folder, PendingIntentKind::ReconcileSubtree, now)];
         self.state_db
             .enqueue_intents_coalesced(&walk, crate::safeguards::IntentSource::Fresh)
             .map_err(|error| error.to_string())?;
-        Ok(Some(done.summary()))
+        Ok(Some(summary))
     }
 
     /// Tells of each question that a deletion from this device opened,
@@ -10986,7 +11375,7 @@ impl DaemonRuntime {
     /// Leaves out of `names` each entry that the question about the files that only the cloud
     /// has lists for `folder`: nobody is asked two times about one file. That question comes
     /// after a removal of the folder. It decides while it is open and while its answer acts,
-    /// and the next walk after it asks about the names that are left.
+    /// and a look at the names follows it.
     fn without_those_that_only_the_cloud_has(
         &self,
         folder: &Path,
@@ -11472,7 +11861,9 @@ impl DaemonRuntime {
             // cloud, and does not wait for one that is offline.
             let waits = match (decision.kind.as_str(), decision.choice.as_deref()) {
                 (
-                    crate::unsyncable::DECISION_KIND | crate::folder_names::DECISION_KIND,
+                    crate::unsyncable::DECISION_KIND
+                    | crate::folder_names::DECISION_KIND
+                    | crate::folder_twins::DECISION_KIND,
                     Some(crate::unsyncable::OPTION_SKIP),
                 )
                 | (
@@ -11599,8 +11990,20 @@ impl DaemonRuntime {
                 (crate::unsyncable::DECISION_KIND, crate::unsyncable::OPTION_SKIP) => {
                     "skipped: Vapor asks no more about this name".to_string()
                 }
-                (crate::folder_names::DECISION_KIND, crate::folder_names::OPTION_SKIP) => {
-                    "skipped: Vapor asks no more about these names".to_string()
+                (
+                    crate::folder_names::DECISION_KIND | crate::folder_twins::DECISION_KIND,
+                    crate::folder_names::OPTION_SKIP,
+                ) => "skipped: Vapor asks no more about these names".to_string(),
+                (crate::folder_twins::DECISION_KIND, option) => {
+                    match self.settle_twins_as_answered(&decision, option, now) {
+                        Ok(Some(summary)) => summary,
+                        // A worker acts in the cloud: a later tick takes its answer.
+                        Ok(None) => continue,
+                        Err(message) => {
+                            self.retry_decision_later(&decision, message, now);
+                            continue;
+                        }
+                    }
                 }
                 (
                     crate::folder_names::DECISION_KIND | crate::unsyncable::DECISION_KIND,
@@ -11694,6 +12097,13 @@ impl DaemonRuntime {
             };
             self.state_db.mark_decision_applied(decision.id, now)?;
             self.note_applied_decision(&decision, &summary, now);
+            // What it named is in no question any more. With a name that cannot sync, the
+            // question about the names of the folder takes it.
+            if decision.kind == crate::cloud_only_files::DECISION_KIND
+                && let Some(folder) = decision.path.as_deref().filter(|folder| folder.is_dir())
+            {
+                self.look_at_the_names_of(folder, now)?;
+            }
         }
         Ok(())
     }
@@ -13889,6 +14299,7 @@ impl DaemonRuntime {
             self.walk_in_doubt = None;
             self.unsyncable_seen_by_walk.clear();
             self.folder_names_seen_by_walk.clear();
+            self.twins_seen_by_walk.clear();
             self.other_volume_seen_by_walk.clear();
             self.dirs_not_compared_by_walk.clear();
             if running_root == scope_root {
@@ -13978,12 +14389,21 @@ impl DaemonRuntime {
         let asked_about = self
             .state_db
             .paths_not_applied(crate::folder_names::DECISION_KIND)?;
+        let mut with_twins: std::collections::HashMap<PathBuf, Vec<String>> = self
+            .state_db
+            .paths_not_applied(crate::folder_twins::DECISION_KIND)?
+            .into_iter()
+            .map(|folder| (folder, Vec::new()))
+            .collect();
+        with_twins
+            .extend((self.equal_twins.folders()).map(|(folder, names)| (folder.clone(), names)));
         let walker = self
             .reconcile_walker
             .as_mut()
             .expect("walker was just ensured");
         walker.set_listings_in_flight(listings);
         walker.note_folders_asked_about(asked_about);
+        walker.note_folders_with_twins(with_twins);
         walker.set_waiting_renames(self.folder_waits.places());
         walker.keep_the_rows_of(self.staged_executor.names_with_a_move_that_is_out());
         let done = walker.process(
@@ -40317,7 +40737,7 @@ mod tests {
     /// about the files that only the cloud has names that file, and no question about names does
     /// so next to it: not when a walk comes after it, and not when a walk came before the
     /// removal. A name that the first question does not list is asked about. After "keep" the
-    /// names may be asked about again.
+    /// names are asked about again, with no wait for a scan.
     #[cfg(unix)]
     #[test]
     fn nobody_is_asked_two_times_about_a_file_that_only_the_cloud_has() {
@@ -40343,10 +40763,12 @@ mod tests {
             std::fs::remove_dir_all(&plans).expect("removed here");
             fixture.record_local_event(&plans, FsEventKind::Removed, fixture.now_ms);
             fixture.converge(40);
-            walk_the_folder(&mut fixture, &plans);
             let case = format!("a walk comes first: {a_walk_comes_first}");
             let question = cloud_only_questions(&fixture.runtime, false);
             assert_eq!(question.len(), 1, "{case}");
+            let asked = names_asked_about(&fixture.runtime, &plans);
+            assert_eq!(asked, None, "{case}, with no walk");
+            walk_the_folder(&mut fixture, &plans);
             assert_eq!(names_asked_about(&fixture.runtime, &plans), None, "{case}");
 
             // One that came later is in no other question.
@@ -40359,7 +40781,6 @@ mod tests {
                 .resolve_decision(question[0].id, "keep", timestamp_ms(fixture.now_ms))
                 .expect("the answer");
             fixture.converge(12);
-            walk_the_folder(&mut fixture, &plans);
             let asked = names_asked_about(&fixture.runtime, &plans).map(|names| names.len());
             assert_eq!(asked, Some(2), "{case}");
         }

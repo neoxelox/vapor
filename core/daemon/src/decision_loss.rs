@@ -11,9 +11,9 @@ use serde_json::Value;
 use vapor_shared::config::VaporConfigLoadResult;
 use vapor_shared::constants::config::KEY_TRASH;
 use vapor_shared::constants::decision::{
-    KIND_CLOUD_ONLY_FILES, KIND_CONFLICT, KIND_FOLDER_NAMES, KIND_ONE_WAY_MODE, KIND_ROOT_MISSING,
-    KIND_ROOT_REPLACED, KIND_TYPE_MISMATCH, KIND_UNSYNCABLE_NAME, LOSS_NONE, LOSS_PERMANENT,
-    LOSS_TRASH, OPTION_ENABLE, OPTION_KEEP, OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD,
+    KIND_CLOUD_ONLY_FILES, KIND_CONFLICT, KIND_FOLDER_NAMES, KIND_FOLDER_TWINS, KIND_ONE_WAY_MODE,
+    KIND_ROOT_MISSING, KIND_ROOT_REPLACED, KIND_TYPE_MISMATCH, KIND_UNSYNCABLE_NAME, LOSS_NONE,
+    LOSS_PERMANENT, LOSS_TRASH, OPTION_ENABLE, OPTION_KEEP, OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD,
     OPTION_PREFER_LOCAL, OPTION_REATTACH, OPTION_RECREATE, OPTION_REMOVE, OPTION_RENAME,
     OPTION_SKIP,
 };
@@ -104,13 +104,17 @@ pub fn of_option(kind: &str, option: &str, evidence: &Value, trashes: Trashes) -
         // In a mirror these two end its confirmation: the profile asks
         // again before the mirror overwrites or removes anything.
         (KIND_ROOT_MISSING, OPTION_RECREATE) | (KIND_ROOT_REPLACED, OPTION_REATTACH) => Loss::None,
-        (KIND_UNSYNCABLE_NAME | KIND_FOLDER_NAMES, OPTION_SKIP)
+        (KIND_UNSYNCABLE_NAME | KIND_FOLDER_NAMES | KIND_FOLDER_TWINS, OPTION_SKIP)
+        | (KIND_FOLDER_TWINS, OPTION_KEEP_BOTH)
         | (KIND_UNSYNCABLE_NAME | KIND_FOLDER_NAMES, OPTION_RENAME)
         | (KIND_CLOUD_ONLY_FILES, OPTION_KEEP)
         | (KIND_TYPE_MISMATCH, OPTION_KEEP_BOTH) => Loss::None,
         (KIND_TYPE_MISMATCH, OPTION_PREFER_LOCAL) | (KIND_CLOUD_ONLY_FILES, OPTION_REMOVE) => {
             Loss::of_a_removal(trashes.cloud)
         }
+        // The files that do not stay go to the trash of the provider itself, which no
+        // setting of Vapor turns off.
+        (KIND_FOLDER_TWINS, option) if crate::folder_twins::keeps_one(option) => Loss::Trash,
         (KIND_TYPE_MISMATCH, OPTION_PREFER_CLOUD) => Loss::of_a_removal(trashes.device),
         (KIND_CONFLICT, kept) if holds_only(evidence, kept) => Loss::None,
         // The other versions leave this device, and then their cloud
@@ -236,6 +240,41 @@ mod tests {
                 nothing,
             ),
             row(
+                KIND_FOLDER_TWINS,
+                OPTION_SKIP,
+                none.clone(),
+                nothing,
+                nothing,
+            ),
+            row(
+                KIND_FOLDER_TWINS,
+                OPTION_KEEP_BOTH,
+                none.clone(),
+                nothing,
+                nothing,
+            ),
+            row(
+                KIND_FOLDER_TWINS,
+                "keep-1",
+                none.clone(),
+                [Loss::Trash; 2],
+                [Loss::Trash; 2],
+            ),
+            row(
+                KIND_FOLDER_TWINS,
+                "keep-2",
+                none.clone(),
+                [Loss::Trash; 2],
+                [Loss::Trash; 2],
+            ),
+            row(
+                KIND_FOLDER_TWINS,
+                crate::folder_twins::OPTION_KEEP_NEWEST,
+                none.clone(),
+                [Loss::Trash; 2],
+                [Loss::Trash; 2],
+            ),
+            row(
                 KIND_TYPE_MISMATCH,
                 OPTION_KEEP_BOTH,
                 none.clone(),
@@ -328,6 +367,30 @@ mod tests {
                 crate::folder_names::BadName::here(name, false, crate::folder_names::Why::Sign);
             bad.new_name = new_name;
             offered.push((KIND_FOLDER_NAMES, crate::folder_names::options(&[bad])));
+        }
+        let twin = |id: &str, folder: bool| vapor_providers::RemoteTwin {
+            id: id.to_string(),
+            folder,
+            size_bytes: 1,
+            modified_at: std::time::UNIX_EPOCH,
+            content_hash: None,
+        };
+        let twins = |name: &str, folder: bool| {
+            let found = vapor_providers::RemoteTwins {
+                name: name.to_string(),
+                objects: vec![twin("id-1", folder), twin("id-2", false)],
+            };
+            crate::folder_twins::Twins::new(&found, None)
+        };
+        for names in [
+            vec![twins("a.txt", false)],
+            vec![twins("a.txt", true)],
+            vec![twins("a.txt", false), twins("b.txt", false)],
+        ] {
+            for sync_mode in [SyncMode::TwoWay, SyncMode::PushOnly] {
+                let options = crate::folder_twins::options(&names, sync_mode);
+                offered.push((KIND_FOLDER_TWINS, options));
+            }
         }
         for side in [RootSide::Local, RootSide::Cloud] {
             offered.push((KIND_ROOT_MISSING, missing_options(side, SyncMode::TwoWay)));

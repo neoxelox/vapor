@@ -1534,7 +1534,6 @@ impl FilesystemProvider {
                     folder: dir_entry.file_type().is_ok_and(|kind| kind.is_dir()),
                     reason: "its name is not valid UTF-8, which the sync path model cannot carry"
                         .to_string(),
-                    shared_by: None,
                 });
                 continue;
             };
@@ -1577,7 +1576,6 @@ impl FilesystemProvider {
                     reason:
                         "its name has a backslash in it, which the sync path model cannot carry"
                             .to_string(),
-                    shared_by: None,
                 });
                 continue;
             };
@@ -1626,6 +1624,7 @@ impl FilesystemProvider {
             crate::RemoteListing {
                 entries,
                 unsyncable,
+                twins: Vec::new(),
             },
             LeftOut {
                 folds_names: !left_out.is_empty() && edge.mounts.names == NameRule::Folded,

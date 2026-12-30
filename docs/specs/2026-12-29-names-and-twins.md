@@ -1,7 +1,7 @@
 # Names that one side cannot hold, twins, and capitals
 
-Status: decided. Built: the names (D1 to D8). To build: the twins (D9 to D13)
-and the capitals (D14, D15).
+Status: decided. Built: the names (D1 to D8) and the twins (D9 to D13). To build:
+the capitals (D14, D15).
 
 ## Goal
 
@@ -66,3 +66,8 @@ and HFS+.
   cloud by the key of each object.
 - `core/daemon/src/folder_names.rs` holds the question and its answer. A scan
   finds the names (`core/daemon/src/reconcile_walk.rs`).
+- `core/daemon/src/folder_twins.rs` holds the wait of equal files, the question
+  about the others, and its answers.
+- `core/providers/src/gdrive/twins/equal.rs` looks at who the equal files belong
+  to and leaves a record for each that goes. The checks of
+  `core/providers/src/gdrive/twins.rs` do the removal.

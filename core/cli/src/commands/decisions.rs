@@ -668,6 +668,25 @@ pub fn render_show(decision: &DecisionJson) -> String {
         lines.push("Names:".to_string());
         let names = vapor_daemon::folder_names::from_evidence(&decision.evidence);
         lines.extend(names.iter().map(|bad| format!("  {bad}")));
+    } else if decision.kind == codes::KIND_FOLDER_TWINS {
+        for twins in vapor_daemon::folder_twins::from_evidence(&decision.evidence) {
+            lines.push(format!("{}:", twins.name));
+            for (at, object) in twins.objects.iter().enumerate() {
+                let size = match object.folder {
+                    true => "folder".to_string(),
+                    false => vapor_shared::size_text(object.size_bytes),
+                };
+                let changed = super::when::clock(object.modified_at_ms);
+                let number = at + 1;
+                lines.push(match &object.new_name {
+                    None if at == 0 => format!("  {number}. {size}, changed {changed}, syncs"),
+                    None => format!("  {number}. {size}, changed {changed}"),
+                    Some(new) => {
+                        format!("  {number}. {size}, changed {changed}, \"{new}\" with keep-both")
+                    }
+                });
+            }
+        }
     } else if !decision.evidence.is_null() {
         lines.push("Evidence:".to_string());
         for line in serde_json::to_string_pretty(&decision.evidence)
@@ -720,6 +739,48 @@ mod tests {
             );
         }
         assert!(shown.ends_with("\n  \"b\\u{a}/.txt\""), "{shown}");
+    }
+
+    #[test]
+    fn a_question_about_one_name_shows_the_size_and_the_date_of_each_file() {
+        let object = |id: &str, size: u64, new_name: Option<&str>| {
+            serde_json::json!({
+                "id": id, "folder": false, "sizeBytes": size, "modifiedAtMs": 1_750_000_000_000_u64,
+                "hash": "a hash", "newName": new_name,
+            })
+        };
+        let objects = [
+            object("id-1", 12_000, None),
+            object("id-2", 14_000, Some("notes (2).txt")),
+        ];
+        let twins = serde_json::json!({ "name": "notes.txt", "objects": objects, "why": null });
+        let decision = DecisionJson {
+            profile_id: "main".to_string(),
+            id: 7,
+            mark: "mark".to_string(),
+            kind: codes::KIND_FOLDER_TWINS.to_string(),
+            scope: codes::SCOPE_PATH.to_string(),
+            path: Some(PathBuf::from("/home/sam/Sync/Plans")),
+            question: "which?".to_string(),
+            options: Vec::new(),
+            evidence: serde_json::json!({ "twins": [twins] }),
+            created_at_ms: 0,
+            resolved_at_ms: None,
+            choice: Some("skip".to_string()),
+            applied_at_ms: None,
+        };
+        let shown = render_show(&decision);
+        let changed = crate::commands::when::clock(1_750_000_000_000);
+        let size = vapor_shared::size_text;
+        let expected = [
+            "notes.txt:".to_string(),
+            format!("  1. {}, changed {changed}, syncs", size(12_000)),
+            format!(
+                "  2. {}, changed {changed}, \"notes (2).txt\" with keep-both",
+                size(14_000)
+            ),
+        ];
+        assert!(shown.ends_with(&expected.join("\n")), "{shown}");
     }
 
     mod conflict_answers {

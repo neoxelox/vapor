@@ -955,6 +955,7 @@ impl RemotePoller {
                 // folder tells, also of the top one: nothing under it is walked for it.
                 let mut asked_about =
                     state_db.paths_not_applied(crate::folder_names::DECISION_KIND)?;
+                asked_about.extend(state_db.paths_not_applied(crate::folder_twins::DECISION_KIND)?);
                 while let Some(mut change) = changes.pop_front() {
                     if is_from_before_a_move(state_db, local_root, &change, self.page_asked) {
                         change = the_place_alone(&change);
@@ -1521,11 +1522,26 @@ fn folders_to_walk(
             .due_walks_above(&folder, local_root, now)?
             .iter()
             .any(|above| Some(above.as_path()) != under_way);
-        if queued_walk_lists_it || running_walk.is_some_and(|walk| walk.will_list(&folder, landed))
-        {
+        if queued_walk_lists_it {
             continue;
         }
-        let holder_pass = needs_holder_pass(state_db, &folder, id.as_deref())?;
+        // The walk under way can have listed the folder above before the change.
+        let is_listed_later = running_walk.is_some_and(|walk| walk.will_list(&folder, landed));
+        let holder_pass = !is_listed_later && needs_holder_pass(state_db, &folder, id.as_deref())?;
+        // A look at the names above compares nothing: the two folders can be on their way
+        // to become one.
+        if let (false, Some(id), Some(above)) = (holder_pass, &id, folder.parent())
+            && above.starts_with(local_root)
+            && can_share_its_name(state_db, &folder, id)?
+        {
+            let look = above.join(vapor_shared::new_name::NAME_OF_NOTHING);
+            if !walks.iter().any(|(walked, ..)| *walked == look) {
+                walks.push((look, event_time, true));
+            }
+        }
+        if is_listed_later {
+            continue;
+        }
         walks.push((folder, event_time, holder_pass));
     }
     Ok(walks)
@@ -1590,6 +1606,20 @@ fn needs_holder_pass(
         .path_of_remote_id(id)?
         .is_some_and(|(known_at, _)| known_at != folder);
     Ok(known_elsewhere || crate::name_collision::colliding_local_path(folder).is_some())
+}
+
+/// Whether the folder `id` came to a name in the cloud under which this device synced
+/// another folder. Two folders can have the name now, and only a listing of the folder
+/// above says so.
+fn can_share_its_name(
+    state_db: &DurableStateDb,
+    folder: &Path,
+    id: &str,
+) -> Result<bool, StateDbError> {
+    match state_db.synced_folder_id(folder)? {
+        Some(synced) => Ok(synced != id),
+        None => state_db.sync_index_has_unhidden_rows_under(folder),
+    }
 }
 
 /// Puts the changes of a page that were read so far into the queue,
@@ -2669,6 +2699,37 @@ mod tests {
         .expect("the walks");
         let walked: Vec<_> = walks.into_iter().map(|(folder, ..)| folder).collect();
         assert_eq!(walked, folders);
+    }
+
+    /// A folder that this device does not know by its id comes to a name that has files here,
+    /// while a walk has still to list it. That walk can have read the folder above before, so
+    /// the names there get a look, and the folder gets no walk of its own.
+    #[test]
+    fn a_folder_that_a_walk_still_lists_gets_only_a_look_at_the_names_above() {
+        let mut fixture = Fixture::new();
+        let root = fixture.local_root.clone();
+        let folder = root.join("Docs");
+        (fixture
+            .state_db
+            .record_synced_folder(&folder, "the-first", ts(0)))
+        .expect("its row");
+        let walk = crate::reconcile_walk::ReconcileWalker::new(&root, &root, None);
+        let moved = MovedFolder {
+            folder: folder.clone(),
+            event_time: ts(0),
+            id: Some("the-second".to_string()),
+        };
+        assert!(walk.will_list(&folder, 1));
+        let walks = folders_to_walk(
+            &fixture.state_db,
+            Some(&walk),
+            &root,
+            vec![moved],
+            (ts(0), 1),
+        )
+        .expect("the walks");
+        let look = root.join(vapor_shared::new_name::NAME_OF_NOTHING);
+        assert_eq!(walks, [(look, ts(0), true)]);
     }
 
     /// The cloud names a new file in a folder that this device stores under

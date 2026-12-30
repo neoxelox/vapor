@@ -1140,6 +1140,24 @@ impl Provider for IdProvider {
     ) -> Result<Vec<vapor_providers::Renamed>, ProviderError> {
         self.inner.rename_objects(folder, names, go_on)
     }
+    fn take_equal_twins_out(
+        &self,
+        folder: &RemotePath,
+        twins: &[vapor_providers::RemoteTwins],
+    ) -> Result<Vec<vapor_providers::EqualTwins>, ProviderError> {
+        self.inner.take_equal_twins_out(folder, twins)
+    }
+    fn keep_one_twin(
+        &self,
+        folder: &RemotePath,
+        twins: &vapor_providers::RemoteTwins,
+        keep: &str,
+    ) -> Result<vapor_providers::KeptOne, ProviderError> {
+        self.inner.keep_one_twin(folder, twins, keep)
+    }
+    fn leave_twins_alone(&self, which: vapor_providers::TwinsLeftAlone) {
+        self.inner.leave_twins_alone(which);
+    }
     fn move_object(
         &self,
         from: &RemotePath,

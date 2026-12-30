@@ -392,9 +392,88 @@ pub struct UnsyncableRemoteName {
     pub folder: bool,
     /// Why the sync path model cannot carry it, in words for the user.
     pub reason: String,
-    /// Two objects of the directory have this name, and only the first one syncs: what the
-    /// two are, in words for the user ("two folders").
-    pub shared_by: Option<&'static str>,
+}
+
+/// One of the objects of a remote directory that have one name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteTwin {
+    /// The backend's own key for the object, as in [`UnlistedObject::id`].
+    pub id: String,
+    pub folder: bool,
+    pub size_bytes: u64,
+    pub modified_at: SystemTime,
+    /// The hash of a file, as in [`RemoteEntry::content_hash`].
+    pub content_hash: Option<String>,
+}
+
+/// The objects of a remote directory that have one name, the one that has the
+/// path first. The others are on no path, and no entry of a listing shows them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteTwins {
+    pub name: String,
+    pub objects: Vec<RemoteTwin>,
+}
+
+impl RemoteTwins {
+    /// Whether all of them are files with one content.
+    pub fn are_equal(&self) -> bool {
+        let content = |object: &RemoteTwin| match &object.content_hash {
+            Some(hash) if !object.folder && !hash.is_empty() => {
+                Some((hash.clone(), object.size_bytes))
+            }
+            _ => None,
+        };
+        let mut contents = self.objects.iter().map(content);
+        let first = contents.next().flatten();
+        first.is_some() && contents.all(|other| other == first)
+    }
+
+    /// The one that has the path, and the others.
+    pub fn first_and_others(&self) -> Option<(&RemoteTwin, &[RemoteTwin])> {
+        self.objects.split_first()
+    }
+}
+
+/// What a backend says of a call to take the later ones of equal files out
+/// ([`Provider::take_equal_twins_out`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EqualTwins {
+    /// They go. The backend compares them one more time right before, and
+    /// takes one back out of its trash when the first file left in that moment.
+    Leave,
+    /// They are not what the caller names any more: nothing goes.
+    Changed,
+    /// One of the later ones belongs to somebody else.
+    OfSomebodyElse,
+    /// One of the later ones is shared, and the first file is not: its link
+    /// would die.
+    Shared,
+    /// The backend refused to take one of the later ones out not long ago.
+    Refused,
+}
+
+/// Which files stay under their names from now on ([`Provider::leave_twins_alone`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TwinsLeftAlone {
+    /// Those that the user chose to remove: no answer changes a name for a mirror.
+    Chosen,
+    /// All of them, equal files too: the profile only pulls.
+    All,
+}
+
+/// What became of the choice of the user ([`Provider::keep_one_twin`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeptOne {
+    /// The backend reported what it owes ([`Provider::take_follow_up_changes`]) and changed
+    /// nothing yet. The caller stores that and calls again.
+    Owed,
+    /// The object that the user chose has the name alone.
+    Done,
+    /// One of the objects was not as the user saw it, or the chosen one left. What was in
+    /// the trash by then for this choice is out of it again.
+    Changed,
+    /// The backend keeps one of the others where it is, such as a file of somebody else.
+    Refused,
 }
 
 /// What one listing of a remote directory gives.
@@ -402,6 +481,8 @@ pub struct UnsyncableRemoteName {
 pub struct RemoteListing {
     pub entries: Vec<RemoteEntry>,
     pub unsyncable: Vec<UnsyncableRemoteName>,
+    /// The names that more than one object has, with all of them.
+    pub twins: Vec<RemoteTwins>,
 }
 
 /// What a backend left out of one listing of a remote directory
@@ -1013,6 +1094,7 @@ pub trait Provider: Send + Sync {
         Ok(RemoteListing {
             entries: self.enumerate(directory)?,
             unsyncable: Vec::new(),
+            twins: Vec::new(),
         })
     }
 
@@ -1308,6 +1390,45 @@ pub trait Provider: Send + Sync {
         Err(ProviderError::permanent(format!(
             "this backend gives no object of {folder} another name"
         )))
+    }
+
+    /// Takes the later ones of equal files of `folder` out, so that each name of
+    /// `twins` has one object, the first of its list. They go to the trash of the
+    /// backend, after a look that finds all of them as `twins` has them. The
+    /// answer has one entry for each of `twins`, in their order.
+    fn take_equal_twins_out(
+        &self,
+        folder: &RemotePath,
+        twins: &[RemoteTwins],
+    ) -> Result<Vec<EqualTwins>, ProviderError> {
+        let _ = twins;
+        Err(ProviderError::permanent(format!(
+            "this backend holds one object for each name of {folder}"
+        )))
+    }
+
+    /// Keeps the object `keep` of `twins`, which are in `folder`, and puts the
+    /// others into the trash of the backend, only while all of them are as `twins`
+    /// has them. The first call says [`KeptOne::Owed`], so the removal survives a stop
+    /// at any moment. A call that failed can be made again.
+    fn keep_one_twin(
+        &self,
+        folder: &RemotePath,
+        twins: &RemoteTwins,
+        keep: &str,
+    ) -> Result<KeptOne, ProviderError> {
+        let _ = (twins, keep);
+        Err(ProviderError::permanent(format!(
+            "this backend holds one object for each name of {folder}"
+        )))
+    }
+
+    /// The profile is a mirror from now on. A removal that
+    /// [`Self::take_equal_twins_out`] or [`Self::keep_one_twin`] left to a later
+    /// poll, also one of an earlier run, does not start any more when it is one of
+    /// `which`.
+    fn leave_twins_alone(&self, which: TwinsLeftAlone) {
+        let _ = which;
     }
 
     /// The identities of the folders on the way to the cloud root, the

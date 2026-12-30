@@ -808,7 +808,7 @@ impl GoogleDriveProvider {
     /// and the file holds what this device sent.
     fn this_device_sent_the_file(&self, own: &str, child: &GdFile) -> bool {
         self.twin_state().made.values().any(|made| {
-            !made.record.is_a_folder()
+            made.record.is_a_new_file()
                 && made.record.parent_id() == own
                 && made.record.name() == child.name
                 && made.record.is_the_object(child)

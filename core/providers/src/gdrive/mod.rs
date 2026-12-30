@@ -764,6 +764,14 @@ struct GdFile {
     /// is. Asked for where it is needed.
     #[serde(default, rename = "originalFilename")]
     first_name: Option<String>,
+    /// The file belongs to the account of the sign-in. Asked for where it is
+    /// needed.
+    #[serde(default, rename = "ownedByMe")]
+    owned_by_me: Option<bool>,
+    /// More people than the owner can open it, or a link does. Asked for where
+    /// it is needed.
+    #[serde(default)]
+    shared: Option<bool>,
 }
 
 impl GdFile {
@@ -3992,7 +4000,10 @@ impl GoogleDriveProvider {
             Ok(Some(kept)) if kept.id != file.id => {
                 self.cache_mapping(path, &kept.id);
                 self.forget_file(&file.id);
-                if !twins::is_a_young_pair(&kept, file, crate::time::wall()) {
+                // Equal files become one by themselves, so there is nothing to say of them.
+                if !twins::is_a_young_pair(&kept, file, crate::time::wall())
+                    && !twins::equal::are_equal(&kept, file)
+                {
                     self.report_duplicate(path, file);
                 }
                 Binding::Another
@@ -4110,7 +4121,7 @@ impl GoogleDriveProvider {
             .insert(left.id.clone());
         if first_report {
             logging::warning(
-                "Two files in the cloud folder share one name; Vapor syncs the one that Google Drive made first. Rename one of them in Google Drive",
+                "Two files in the cloud folder share one name; Vapor syncs the one that Google Drive made first",
                 &[("path", path.to_string())],
             );
         }
@@ -4566,7 +4577,6 @@ impl GoogleDriveProvider {
                         reason: "its name cannot be a path on a device (a `/` or a `\\` in it, \
                              or a name that is `.` or `..`)"
                             .to_string(),
-                        shared_by: None,
                     });
                     continue;
                 };
@@ -4587,35 +4597,8 @@ impl GoogleDriveProvider {
                         // and the device of the later object still
                         // takes it out: nothing to ask about yet.
                         let young = twins::is_a_young_pair(&kept, &left, now);
-                        let left_is_a_folder = left.mime_type == FOLDER_MIME;
                         if !young {
                             left_out.push(left);
-                        }
-                        // The file that lost the name stays in the
-                        // cloud only. The user is asked about it, one
-                        // time for a name however many files share it.
-                        if !young
-                            && !unsyncable
-                                .iter()
-                                .any(|name: &crate::UnsyncableRemoteName| name.name == kept.name)
-                        {
-                            unsyncable.push(crate::UnsyncableRemoteName {
-                                id: kept.id.clone(),
-                                name: kept.name.clone(),
-                                folder: kept.mime_type == FOLDER_MIME,
-                                reason: format!(
-                                    "a second {} there has this name, and Vapor syncs the one that \
-                                     Google Drive made first",
-                                    if left_is_a_folder { "folder" } else { "file" }
-                                ),
-                                shared_by: Some(
-                                    match (kept.mime_type == FOLDER_MIME, left_is_a_folder) {
-                                        (true, true) => "two folders",
-                                        (false, false) => "two files",
-                                        _ => "a folder and a file",
-                                    },
-                                ),
-                            });
                         }
                         by_name.insert(kept.name.clone(), (path, kept));
                     }
@@ -4626,11 +4609,6 @@ impl GoogleDriveProvider {
                 Some(_) if !goes_on => return Ok(Default::default()),
                 Some(token) => page_token = Some(token),
                 None => break,
-            }
-        }
-        for left in &left_out {
-            if let Some((path, _)) = by_name.get(&left.name) {
-                self.report_duplicate(path.as_str(), left);
             }
         }
         let sharing = left_out.iter().flat_map(|left| {
@@ -4663,9 +4641,35 @@ impl GoogleDriveProvider {
         );
         entries.sort_by(|a, b| a.path.cmp(&b.path));
         unsyncable.sort_by(|a, b| a.name.cmp(&b.name));
+        left_out.sort_by(names_the_path_first);
+        let mut twins: BTreeMap<&str, Vec<crate::RemoteTwin>> = BTreeMap::new();
+        for left in &left_out {
+            if let Some((_, kept)) = by_name.get(&left.name) {
+                twins
+                    .entry(&left.name)
+                    .or_insert_with(|| vec![twins::equal::twin(kept)])
+                    .push(twins::equal::twin(left));
+            }
+        }
+        let twins: Vec<_> = twins
+            .into_iter()
+            .map(|(name, objects)| crate::RemoteTwins {
+                name: name.to_string(),
+                objects,
+            })
+            .collect();
+        // Equal files become one by themselves, so there is nothing to say of them.
+        for different in twins.iter().filter(|twins| !twins.are_equal()) {
+            if let Some((path, _)) = by_name.get(&different.name) {
+                for left in left_out.iter().filter(|left| left.name == different.name) {
+                    self.report_duplicate(path.as_str(), left);
+                }
+            }
+        }
         let listing = crate::RemoteListing {
             entries,
             unsyncable,
+            twins,
         };
         Ok((listing, true))
     }
@@ -6686,6 +6690,27 @@ impl Provider for GoogleDriveProvider {
         go_on: &dyn Fn() -> bool,
     ) -> Result<Vec<crate::Renamed>, ProviderError> {
         self.give_new_names(folder, names, go_on)
+    }
+
+    fn take_equal_twins_out(
+        &self,
+        folder: &RemotePath,
+        twins: &[crate::RemoteTwins],
+    ) -> Result<Vec<crate::EqualTwins>, ProviderError> {
+        self.owe_the_removal_of_equal_files(folder, twins)
+    }
+
+    fn keep_one_twin(
+        &self,
+        folder: &RemotePath,
+        twins: &crate::RemoteTwins,
+        keep: &str,
+    ) -> Result<crate::KeptOne, ProviderError> {
+        self.keep_one_of(folder, twins, keep)
+    }
+
+    fn leave_twins_alone(&self, which: crate::TwinsLeftAlone) {
+        self.leave_names_as_they_are(which);
     }
 
     fn remove_unlisted(

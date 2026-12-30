@@ -3974,7 +3974,19 @@ A move of this device tags the object too, and it writes no content. The provide
 
 ### Two objects of one name in the cloud
 
-Google Drive lets two folders, or two files, in one folder have one name. A person makes such a pair with a rename or a move in the browser. A path stands for one of the two, the one that Drive made first, and Vapor syncs that one. The other one, with everything in it, is on no path: no listing shows it, and it comes down on no device. The user is asked about the name (`unsyncable-name`).
+Google Drive lets two folders, or two files, in one folder have one name. A person makes such a pair with a rename or a move in the browser. A path stands for one of the two, the one that Drive made first, and Vapor syncs that one. The other one, with everything in it, is on no path: no listing shows it, and it comes down on no device.
+
+**Equal files become one.** Two files with one content (the same hash and size) need no question. The one that Drive made first stays, on every device, and the later one goes to the trash of Google Drive. A program that puts a backup under the name for a moment makes such a pair too, so a pair stands for 10 minutes first (`EQUAL_TWINS_WAIT_SECONDS`), counted in memory from the listing that showed it (`folder_twins.rs`). Then the engine asks each minute whether this device is ready:
+
+- Something is queued or under way at the path, or the ignore rules of the folder are not known: the pair waits, however long that takes.
+- The row of the path names another one of the files: after 30 such looks the user is asked.
+- An ignore rule hides the name: the pair is no business of Vapor any more.
+
+One listing of the folder then says who the files belong to and whether they are shared (`Provider::take_equal_twins_out`). A later file of somebody else, or one that is shared while the first one is not, stays, and the question says why. Such a pair is looked at again once a day, so the later file goes by itself when that reason is gone. For the others the provider stores a record, as for a create ("The check after a Google Drive create"), and the next polls take them out within their budget: a new read of both, which asks for the owner and the sharing again, the trash with the mark `vaporTwin`, a read after it, and the way back when the first one left in that moment. A stop between two steps loses nothing. When the new read calls the removal off, the provider asks for one listing of the folder, and the engine sees the pair as it is now. When Google Drive refuses a removal, the later file stays, the user is asked, and Vapor tries again once a day. A `pull-only` profile touches none of them and asks nothing about equal files.
+
+**The question.** All other pairs of a folder are one question (`folder-twins`), with the size and the date of each object. `keep-both` gives each later one a number, by its id (`Provider::rename_objects`). For one name of files, `keep-1` keeps the first of the list, and so on, and for several names `keep-newest` keeps the newest of each (`Provider::keep_one_twin`). What does not stay goes to the trash of Google Drive with the mark `vaporTwin`, so no device reads a removal of the path in it, and it goes only while each file is as the question showed it and the one that stays is still there. Each such file has a record too. It is stored before the first request, so a lost answer or a stop in the middle of a choice ends as the user said. A choice stands above a removal that waits for equal files of the same name. The record of such a file that is in the trash already stays: it is what brings the file back when it must not go. Google Drive refuses to put a file of somebody else into the trash: that file stays, and the question comes again. No answer removes or merges a folder. `skip` ends the asking while the same objects have the name. A mirror changes no name in the cloud, so it offers only `skip`. A profile that becomes a mirror drops the stored removals: `push-only` those of a choice, and `pull-only` all.
+
+An ignore rule can hide one of the objects and not the other, such as a rule about folders. The question says which one is hidden. The feed tells of a change in a folder with such a question, and one listing of the folder answers it. When a name has one object there, the same pass compares that name, and what waited for it goes on.
 
 **No text leaves this device for it.** An object of the pair that is on no path is alive. So "no object at the path" is no removal, and another file at the path is no new version. Vapor asks where the object is that the file here synced with, by its id. This is one look for each reader: a removal in the feed, a scan that misses a file, an upload of a synced file, and a download that finds another file at the path. The answers for a file that has nothing at its path (`Provider::look_for_removal`):
 
@@ -3993,7 +4005,7 @@ A scan and the feed give the row the id of the object that has the path. The row
 
 This holds in `two-way`. A `pull-only` profile removes no file for a name either, and a file that has the path replaces the one here, as each file of the cloud does there. In `push-only` nothing here goes on the word of the cloud: the names of this device hold, so a folder that got the name of another one gets its own name back.
 
-**What a user sees.** A folder `docs` syncs, and somebody gives an older folder the name `docs`. The older one comes down into `docs` here, and the files that were in `docs` stay next to its files. When the folder that got the name is the younger one, it stays here under its old name, and `docs` does not change. Until one of the two has another name:
+**What a user sees until one of the two has another name.** A folder `docs` syncs, and somebody gives an older folder the name `docs`. The older one comes down into `docs` here, and the files that were in `docs` stay next to its files. When the folder that got the name is the younger one, it stays here under its old name, and `docs` does not change. Until one of the two has another name:
 
 - An edit of a file that stays so waits, with a reason in the status (`CLOUD_NAME_WAIT_REASON`). By its path it would go up as a new file next to its own object. When the other entry is a folder that an ignore rule hides, the edit ends with the question about that folder, as each edit there does. The wait looks again after one minute, and then after longer times up to 30 minutes. It counts no try. When the folder of the file itself gets the free name, the edit and the new name meet: the edit goes up under the old path as a new file, and the older text comes down under the new name, as for each save that meets a new name.
 - A file that both folders have with one text is the one of the folder that has the path, as after a copy of a whole folder. An edit of it goes into that one at once.
@@ -4014,7 +4026,7 @@ Drive lets two objects in one folder have one name, and a create is a lookup of 
 
 **Which object a name stands for.** The one that Drive made first, by the time that Drive gives an object when it makes it (`createdTime`), and the one with the lower id when both carry one time. One function gives that order to the lookup, the listing, the changes feed, the cloud root, and the check below, on every device. So the later object reaches no device, and taking it out changes nothing that a device syncs. No request of Vapor sets that time, so the order of two objects that Vapor made never depends on the clock of a device.
 
-The program that makes an object can set that time itself, and a desktop client can send the time of the local file. The rule takes the time as the object carries it. An equal object that carries an earlier time has the name, and an object that carries a later time leaves it to the object of this device. With a time from more than 10 minutes before the upload nobody takes an object out, and the listing asks about the name: such a file can be a new one, or an old one that somebody just gave the name.
+The program that makes an object can set that time itself, and a desktop client can send the time of the local file. The rule takes the time as the object carries it. An equal object that carries an earlier time has the name, and an object that carries a later time leaves it to the object of this device. With a time from more than 10 minutes before the upload this check takes no object out: such a file can be a new one, or an old one that somebody just gave the name. The pair then waits as each pair of equal files does ("Two objects of one name in the cloud").
 
 **A file in the second folder of one name.** The changes feed builds the path of a file from the names above it, so a file in the folder that lost the name reads as a file of the path. It is not the object at that path, and a change or a removal of it is no change of the path. The provider compares the folder of the changed file with the folder that its maps hold for the path. When the two differ, a request says which folder the path names. When a request that settles a name fails for a path that has an object, the path keeps that object, and the provider reports the path for a walk of its folder.
 
@@ -4310,6 +4322,8 @@ say which reading is right. The rules:
   | `root-missing` | `recreate` | `none` |
   | `root-replaced` | `reattach` | `none` |
   | `folder-names` | `rename`, `skip` | `none` |
+  | `folder-twins` | `keep-both`, `skip` | `none` |
+  | `folder-twins` | `keep-1` and so on, `keep-newest` | `trash` (the one of the provider) |
   | `unsyncable-name` | `rename`, `skip` | `none` |
   | `type-mismatch` | `keep-both` | `none` |
   | `type-mismatch` | `prefer-local` | `trash`; `permanent` for a cloud folder on a disk with the trash off |
@@ -4487,8 +4501,8 @@ say which reading is right. The rules:
   `push-only` for a name in the cloud, because the mirror would remove the
   renamed file. Nobody is asked two times about one file: an entry that an
   open `cloud-only-files` question of the folder lists is not in this one,
-  whichever of the two came first, and the next walk after that question
-  asks about what is left. Nothing waits for the answer: each file stays on
+  whichever of the two came first, and a look at the names after the answer
+  to that question asks about what is left. Nothing waits for the answer: each file stays on
   its side.
   A walk that compared the folder and finds none of these names withdraws
   the question. A change in a folder with an open question reads the names
