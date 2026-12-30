@@ -443,6 +443,8 @@ impl RootIdentityReads {
 }
 
 pub(crate) use crate::bandwidth::TransferDirection;
+use crate::bandwidth::{Probe, StepReading};
+use vapor_shared::constants::engine::LINK_CAPACITY_SAMPLE_MIN_BYTES;
 
 /// Which phase of a transfer job an error came from. The executor's
 /// failure handling differs: a failed `begin_download` on an absent
@@ -2595,6 +2597,11 @@ fn list_subtree_pass(
 /// this share of one second of rate: four resumes a second at most.
 const USEFUL_GRANTS_PER_SECOND: u64 = 4;
 
+/// A step that moved far more than its grant leaves a debt, and at a low
+/// rate its bucket is dry for minutes. The transfers ask again after this
+/// time: the rate can be another one by then, or a probe is due.
+const LONGEST_HOLD: Duration = Duration::from_secs(5);
+
 /// Steps a transfer session until it completes, fails, is cancelled, or
 /// must hold (gate closed / bandwidth dry). The byte budget of a step
 /// is the session's own chunk size capped by the shared shaper, so one
@@ -2659,15 +2666,19 @@ fn step_transfer(
             .remaining_bytes()
             .map_or(step_bytes, |left| left.min(step_bytes));
         let now = context.clock.now();
-        // An old estimate of the link gets one step without the
-        // limiter: a short probe, so the ceiling follows the link. A
-        // step of a copy also uses the other half of the link, so its
-        // time reads neither half: it probes nothing.
-        let probing = also.is_none() && context.bandwidth.take_probe(direction, now);
+        // From time to time a step runs without the limiter: a short
+        // probe, so the ceiling follows the link. A step of a copy also
+        // uses the other half of the link, so its time reads neither
+        // half: it probes nothing.
+        let probe = match also {
+            Some(_) => None,
+            None => context.bandwidth.take_probe(direction, step_bytes, now),
+        };
+        let probing = probe.is_some();
         // A step with no limiter on it reads the link.
         let mut unlimited = probing;
-        let grant = if probing {
-            Ok(step_bytes.min(context.bandwidth.probe_bytes(direction, now)))
+        let grant = if let Some((_, may_move)) = probe {
+            Ok(may_move)
         } else {
             let mut shaper = context.bandwidth.shaper(direction);
             unlimited = shaper.rate().is_none();
@@ -2682,6 +2693,7 @@ fn step_transfer(
             // Bucket dry: hold at the checkpoint until a useful grant
             // has refilled.
             Err(wait) => {
+                let wait = wait.min(LONGEST_HOLD);
                 context.bandwidth.record_wait(direction, wait, now);
                 return ProviderJobOutcome::TransferHeld {
                     session,
@@ -2702,6 +2714,7 @@ fn step_transfer(
                     Ok(also_grant) => Some((also, also_grant)),
                     Err(wait) => {
                         drop(shaper);
+                        let wait = wait.min(LONGEST_HOLD);
                         if !probing {
                             refund(context, direction, grant);
                         }
@@ -2723,20 +2736,44 @@ fn step_transfer(
         // A step asks for no more than both buckets granted.
         let step_grant = also.map_or(grant, |(_, also_grant)| also_grant.min(grant));
         // What a step that ends the transfer moved: the session knows
-        // only before the step.
+        // only before the step. One that cannot say what is left does not
+        // move the file yet: it reads the copy in the cloud that the file
+        // replaces.
         let left_before = session.remaining_bytes();
+        let counts_together = |bytes: u64, done: Instant| {
+            if let Some((Probe::Together, _)) = probe {
+                context
+                    .bandwidth
+                    .record_together(direction, bytes, now, done);
+            }
+        };
+        // What the bucket still pays for. A probe that moved too little to
+        // measure the link, or read something else, was none: it pays for
+        // all, and the next step can have it.
+        let owed = |bytes: u64| {
+            let was_none = matches!(probe, Some((Probe::Alone, _)))
+                && (left_before.is_none() || bytes < LINK_CAPACITY_SAMPLE_MIN_BYTES);
+            if was_none {
+                let of_an_old_copy = left_before.map_or(bytes, |_| 0);
+                context.bandwidth.give_back_probe(direction, of_an_old_copy);
+                return bytes;
+            }
+            bytes.saturating_sub(grant)
+        };
         match session.step(step_grant) {
             Ok(TransferStep::Progressed { bytes_transferred }) => {
                 let done = context.clock.now();
+                counts_together(bytes_transferred, done);
                 context.bandwidth.record_step(
                     direction,
                     bytes_transferred,
                     done.saturating_duration_since(now),
                     done,
-                    if unlimited {
-                        crate::bandwidth::StepReading::Link
-                    } else {
-                        crate::bandwidth::StepReading::AtLeast
+                    match probe {
+                        _ if left_before.is_none() => StepReading::Nothing,
+                        Some((Probe::Alone, _)) => StepReading::Probe,
+                        _ if unlimited => StepReading::Link,
+                        _ => StepReading::AtLeast,
                     },
                 );
                 // Return the slack: a step routinely spends less than its
@@ -2745,11 +2782,10 @@ fn step_transfer(
                 // nothing from the bucket.
                 if !probing {
                     refund(context, direction, grant.saturating_sub(bytes_transferred));
-                    // A session that cannot send less than a whole chunk
-                    // moved more than its grant: the bucket pays for
-                    // those bytes too.
-                    charge(context, direction, bytes_transferred.saturating_sub(grant));
                 }
+                // A session that cannot send less than a whole chunk moved
+                // more than its grant: the bucket pays for those bytes too.
+                charge(context, direction, owed(bytes_transferred));
                 if let Some((also, also_grant)) = also {
                     refund(context, also, also_grant.saturating_sub(bytes_transferred));
                     charge(context, also, bytes_transferred.saturating_sub(also_grant));
@@ -2792,15 +2828,12 @@ fn step_transfer(
             }
             Ok(TransferStep::Completed(outcome)) => {
                 let done = context.clock.now();
-                if !probing {
-                    // What was left is what this step moved, at most
-                    // the whole object: a source that shrank during the
-                    // transfer moved less than was left.
-                    let moved = left_before.unwrap_or(0).min(outcome.bytes_total);
-                    charge(context, direction, moved.saturating_sub(grant));
-                }
+                // What was left is what this step moved, at most the whole
+                // object: a source that shrank during the transfer moved
+                // less than was left.
+                let moved = left_before.unwrap_or(0).min(outcome.bytes_total);
+                charge(context, direction, owed(moved));
                 if let Some((also, also_grant)) = also {
-                    let moved = left_before.unwrap_or(0).min(outcome.bytes_total);
                     refund(context, also, also_grant.saturating_sub(moved));
                     charge(context, also, moved.saturating_sub(also_grant));
                 }
@@ -2813,11 +2846,15 @@ fn step_transfer(
                     .stepped(context.intent_id, left_before.unwrap_or(0), None);
                 context.bandwidth.record_step(
                     direction,
-                    left_before.unwrap_or(0).min(grant),
+                    moved,
                     done.saturating_duration_since(now),
                     done,
-                    crate::bandwidth::StepReading::AtLeast,
+                    match probe {
+                        Some((Probe::Alone, _)) => StepReading::ProbeAtLeast,
+                        _ => StepReading::AtLeast,
+                    },
                 );
+                counts_together(moved, done);
                 return ProviderJobOutcome::TransferCompleted {
                     outcome,
                     displaced: Default::default(),
@@ -2859,7 +2896,7 @@ fn charge(context: &JobContext, direction: TransferDirection, extra: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clock::SystemClock;
+    use crate::clock::{Clock, ManualClock, SystemClock};
     use std::sync::atomic::AtomicUsize;
 
     /// "Not there" is an answer, also of the read of the hash: the object left between the
@@ -4099,6 +4136,323 @@ mod tests {
         );
     }
 
+    /// How a cloud takes a file.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Takes {
+        /// A folder on a disk: what the grant says. The step with the last
+        /// byte also ends the file.
+        Folder,
+        /// Google Drive: a small file in one request. Else a request that
+        /// opens the upload, and then whole chunks. Each one waits for its
+        /// answer.
+        Drive,
+    }
+
+    const IN_ONE_REQUEST: u64 = 5 * 1024 * 1024;
+    const ANSWER: Duration = Duration::from_millis(400);
+
+    /// The first step of this file does not end it, so it measures the link.
+    const FIRST_FILE: u64 = 8 * 1024 * 1024 + 1_000;
+
+    /// Files that go up one after another over a link of `rate` bytes a
+    /// second, under a ceiling of a quarter of the link.
+    struct OverALink {
+        context: JobContext,
+        clock: Arc<ManualClock>,
+        cloud: Takes,
+        rate: Arc<AtomicU64>,
+        moved: Arc<AtomicU64>,
+        began: Instant,
+        /// Each file replaces one of its size in the cloud, and the upload
+        /// reads that one first, at so many bytes a second.
+        old_copies: Option<u64>,
+    }
+
+    struct SessionOverALink {
+        clock: Arc<ManualClock>,
+        cloud: Takes,
+        rate: Arc<AtomicU64>,
+        moved: Arc<AtomicU64>,
+        size: u64,
+        left: u64,
+        is_open: bool,
+        old_copies: Option<u64>,
+        old_copy: u64,
+    }
+
+    impl TransferSession for SessionOverALink {
+        fn step(&mut self, max_bytes: u64) -> Result<TransferStep, ProviderError> {
+            let link = self.rate.load(Ordering::SeqCst);
+            if let (Some(rate), 1..) = (self.old_copies, self.old_copy) {
+                let bytes = self.old_copy.min(max_bytes);
+                self.old_copy -= bytes;
+                self.clock
+                    .advance(Duration::from_secs_f64(bytes as f64 / rate as f64));
+                if rate <= link {
+                    self.moved.fetch_add(bytes, Ordering::SeqCst);
+                }
+                return Ok(TransferStep::Progressed {
+                    bytes_transferred: bytes,
+                });
+            }
+            let bytes = match self.cloud {
+                Takes::Folder => self.left.min(max_bytes),
+                Takes::Drive if self.size <= IN_ONE_REQUEST => self.left,
+                Takes::Drive if !self.is_open => 0,
+                Takes::Drive => (max_bytes / CHUNK_BYTES).max(1) * CHUNK_BYTES,
+            }
+            .min(self.left);
+            let ends = bytes == self.left;
+            self.is_open = true;
+            if self.cloud == Takes::Drive {
+                self.clock.advance(ANSWER);
+            }
+            self.clock
+                .advance(Duration::from_secs_f64(bytes as f64 / link as f64));
+            self.left -= bytes;
+            self.moved.fetch_add(bytes, Ordering::SeqCst);
+            Ok(if ends {
+                TransferStep::Completed(TransferOutcome {
+                    bytes_total: self.size,
+                    content_hash: String::new(),
+                    remote_modified_at: None,
+                    remote_id: None,
+                    folder_ids: Vec::new(),
+                    left_its_name: false,
+                })
+            } else {
+                TransferStep::Progressed {
+                    bytes_transferred: bytes,
+                }
+            })
+        }
+        fn step_bytes(&self) -> u64 {
+            8 * 1024 * 1024
+        }
+        fn remaining_bytes(&self) -> Option<u64> {
+            (self.old_copy == 0).then_some(self.left.max(1))
+        }
+        fn abort(&mut self) {}
+    }
+
+    impl OverALink {
+        fn of(bytes_per_second: u64, cloud: Takes, os_reported_kbps: Option<u32>) -> Self {
+            let clock = Arc::new(ManualClock::at_now());
+            let mut context = context(Arc::new(StubProvider::new()));
+            context.clock = clock.clone();
+            context.bandwidth.set_os_reported_kbps(os_reported_kbps);
+            Self {
+                context,
+                began: clock.now(),
+                clock,
+                cloud,
+                rate: Arc::new(AtomicU64::new(bytes_per_second)),
+                moved: Arc::default(),
+                old_copies: None,
+            }
+        }
+
+        fn seconds(&self) -> f64 {
+            (self.clock.now() - self.began).as_secs_f64()
+        }
+
+        fn number(&self) -> Option<u64> {
+            self.context
+                .bandwidth
+                .capacity_bytes_per_second(TransferDirection::Upload, self.clock.now())
+        }
+
+        /// Sends files of `bytes` until `seconds` passed, and gives the share
+        /// of the link that they took.
+        fn sends_for(&self, seconds: f64, bytes: u64) -> f64 {
+            let (began, before) = (self.seconds(), self.moved.load(Ordering::SeqCst));
+            while self.seconds() < began + seconds {
+                self.sends(bytes);
+            }
+            let moved = self.moved.load(Ordering::SeqCst) - before;
+            let rate = self.rate.load(Ordering::SeqCst);
+            moved as f64 / (self.seconds() - began) / rate as f64
+        }
+
+        fn session(&self, bytes: u64) -> Box<dyn TransferSession> {
+            Box::new(SessionOverALink {
+                clock: self.clock.clone(),
+                cloud: self.cloud,
+                rate: self.rate.clone(),
+                moved: self.moved.clone(),
+                size: bytes,
+                left: bytes,
+                is_open: false,
+                old_copies: self.old_copies,
+                old_copy: self.old_copies.map_or(0, |_| bytes),
+            })
+        }
+
+        fn sends(&self, bytes: u64) {
+            let gates = TransferGates::new();
+            let mut session = self.session(bytes);
+            loop {
+                self.context.bandwidth.apply_ceiling(25, self.clock.now());
+                match run_transfer(
+                    &self.context,
+                    &gates,
+                    gates.generation.load(Ordering::SeqCst),
+                    session,
+                    TransferDirection::Upload,
+                    None,
+                ) {
+                    ProviderJobOutcome::TransferHeld {
+                        session: held,
+                        resume_after: Some(wait),
+                    } => {
+                        // A wait can round to nothing, and only this test moves
+                        // the clock.
+                        self.clock.advance(wait + Duration::from_millis(1));
+                        session = held;
+                    }
+                    ProviderJobOutcome::TransferCompleted { .. } => return,
+                    _ => panic!("the file goes up"),
+                }
+            }
+        }
+    }
+
+    const OS_FIGURES: [Option<u32>; 2] = [None, Some(1_000_000)];
+
+    #[test]
+    fn a_link_that_was_slow_for_one_moment_is_fast_again_within_a_minute() {
+        for os_reported in OS_FIGURES {
+            for (cloud, bytes, then) in [
+                (Takes::Folder, 7_000, 10_000_000),
+                (Takes::Folder, 700_000, 10_000_000),
+                (Takes::Folder, 700_000, 30_000_000),
+                (Takes::Folder, 20_000_000, 1_000_000_000),
+                (Takes::Drive, 700_000, 2_500_000),
+                (Takes::Drive, 3_000_000, 2_500_000),
+                (Takes::Drive, 20_000_000, 2_500_000),
+            ] {
+                // The link stands almost still for the first step that says
+                // something about it.
+                let link = OverALink::of(10_000, cloud, os_reported);
+                link.sends(FIRST_FILE);
+                assert!(link.number().expect("a number") <= 10_000);
+                link.rate.store(then, Ordering::SeqCst);
+                link.sends_for(60.0, bytes);
+                // A disk that is too fast to measure is as fast as the OS says.
+                let most = os_reported.map_or(then, |_| then.min(125_000_000));
+                let number = link.number().expect("a number") as f64 / most as f64;
+                assert!(
+                    (0.35..1.1).contains(&number),
+                    "{cloud:?}, files of {bytes}, {then} bytes a second: the number is \
+                     {number:.4} of the link after a minute"
+                );
+                let share = link.sends_for(300.0, bytes);
+                assert!(
+                    share < 0.33,
+                    "{cloud:?}, files of {bytes}, {then} bytes a second: {share:.3} of the link"
+                );
+            }
+        }
+    }
+
+    /// The read of the copy that an edit replaces is no transfer over the link.
+    /// Often the copy is still in memory.
+    #[test]
+    fn an_edit_that_reads_the_old_copy_first_keeps_the_ceiling() {
+        const LINK: u64 = 2_000_000;
+        for os_reported in OS_FIGURES {
+            for old_copies in [LINK, 100_000_000, 2_500_000_000] {
+                for bytes in [7_000, 100_000, 700_000, 3_000_000] {
+                    let mut link = OverALink::of(LINK, Takes::Folder, os_reported);
+                    link.sends(FIRST_FILE);
+                    link.old_copies = Some(old_copies);
+                    let share = link.sends_for(300.0, bytes);
+                    let number = link.number().expect("a number") as f64 / LINK as f64;
+                    assert!(
+                        share < 0.33 && (0.9..1.1).contains(&number),
+                        "files of {bytes} over copies that read at {old_copies} bytes a \
+                         second: {share:.3} of the link, and the number is {number:.2} of it"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Read to its end, it would leave a debt that stops every other transfer.
+    #[test]
+    fn a_large_old_copy_waits_for_the_bucket_after_some_megabytes() {
+        let mut link = OverALink::of(2_000_000, Takes::Folder, None);
+        link.sends(FIRST_FILE);
+        link.old_copies = Some(2_000_000);
+        // A probe is due.
+        link.clock.advance(Duration::from_secs(600));
+        link.context.bandwidth.apply_ceiling(25, link.clock.now());
+        let before = link.moved.load(Ordering::SeqCst);
+        let gates = TransferGates::new();
+        let outcome = run_transfer(
+            &link.context,
+            &gates,
+            gates.generation.load(Ordering::SeqCst),
+            link.session(100_000_000),
+            TransferDirection::Upload,
+            None,
+        );
+        assert!(matches!(outcome, ProviderJobOutcome::TransferHeld { .. }));
+        let read = link.moved.load(Ordering::SeqCst) - before;
+        assert!((8_000_000..11_000_000).contains(&read), "{read} bytes");
+    }
+
+    #[test]
+    fn files_that_go_in_one_request_do_not_lower_the_number() {
+        let link = OverALink::of(2_500_000, Takes::Drive, None);
+        link.sends(20_000_000);
+        // One such file takes 0.48 s, and 0.4 s of it is the answer: it goes
+        // at 0.4 MB a second. The readings of the large file are too old soon.
+        link.sends_for(1_200.0, 200_000);
+        assert!(link.number().expect("a number") > 1_500_000);
+    }
+
+    #[test]
+    fn a_bucket_in_debt_is_asked_again_after_five_seconds() {
+        for also in [None, Some(TransferDirection::Download)] {
+            let context = context(Arc::new(StubProvider::new()));
+            context.bandwidth.pin_capacity_kbps(1_000_000);
+            let dry = also.unwrap_or(TransferDirection::Upload);
+            *context.bandwidth.shaper(dry) = vapor_providers::BandwidthShaper::with_rate(2_500);
+            let gates = TransferGates::new();
+            let outcome = run_transfer(
+                &context,
+                &gates,
+                gates.generation.load(Ordering::SeqCst),
+                Box::new(WholeChunkSession {
+                    left: 4 * CHUNK_BYTES,
+                }),
+                TransferDirection::Upload,
+                also,
+            );
+            let ProviderJobOutcome::TransferHeld { resume_after, .. } = outcome else {
+                panic!("the transfer holds for the bucket");
+            };
+            assert_eq!(resume_after, Some(Duration::from_secs(5)));
+        }
+    }
+
+    #[test]
+    fn a_link_that_is_slow_for_good_keeps_its_ceiling() {
+        for cloud in [Takes::Folder, Takes::Drive] {
+            for bytes in [7_000, 700_000, 20_000_000] {
+                let link = OverALink::of(20_000, cloud, None);
+                link.sends(200_000);
+                let share = link.sends_for(1_800.0, bytes);
+                assert!(
+                    share < 0.33,
+                    "a quarter of the link and little more for files of {bytes} to {cloud:?}, \
+                     got {share:.3}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_copy_takes_no_probe_of_the_link() {
         let provider: Arc<dyn Provider> = Arc::new(StubProvider::new());
@@ -4130,7 +4484,8 @@ mod tests {
         assert!(
             context
                 .bandwidth
-                .take_probe(TransferDirection::Upload, context.clock.now()),
+                .take_probe(TransferDirection::Upload, CHUNK_BYTES, context.clock.now())
+                .is_some(),
             "the probe is left for an upload"
         );
     }
