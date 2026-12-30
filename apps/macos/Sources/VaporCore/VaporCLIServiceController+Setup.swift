@@ -56,14 +56,19 @@ extension VaporCLIServiceController {
 
   /// The address of the account that a sign-in is for, as the cloud
   /// says it. `nil` for a provider with no account.
-  public func account(profile: String?, provider: String?) throws -> String? {
+  public func account(profile: String?, provider: String?) throws -> SignedInAccount {
     let arguments =
       ["auth", "account"] + Self.profileOption(profile) + Self.providerOption(provider)
       + ["--json"]
     let response: AccountResponse = try decode(
       data: run(arguments, input: nil, timeoutSeconds: Self.lookBoundSeconds),
       arguments: arguments)
-    return response.email
+    return SignedInAccount(email: response.email, picture: response.picture)
+  }
+
+  /// The picture of the account, which the command keeps on this Mac.
+  public func picture(profile: String) throws -> String? {
+    try account(profile: profile, provider: nil).picture
   }
 
   public func check(_ request: ProfileCheckRequest) throws -> ProfileCheck {
@@ -214,6 +219,7 @@ extension VaporCLIServiceController {
 
   private struct AccountResponse: Decodable {
     let email: String?
+    let picture: String?
   }
 
   private struct CheckResponse: Decodable {

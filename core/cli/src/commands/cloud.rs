@@ -224,7 +224,8 @@ mod tests {
         assert_eq!(
             answer,
             CloudAnswer::Account {
-                email: Some("a@example.test".to_string())
+                email: Some("a@example.test".to_string()),
+                picture: None,
             }
         );
         assert_eq!(
@@ -289,7 +290,10 @@ mod tests {
         let (_open, waits) = mpsc::channel::<()>();
         let blocked = move || {
             let _ = waits.recv();
-            CloudAnswer::Account { email: None }
+            CloudAnswer::Account {
+                email: None,
+                picture: None,
+            }
         };
         let answer = within(&request(), Duration::from_millis(50), blocked);
         assert_eq!(code(&answer), codes::REFUSAL_NO_ANSWER, "{answer:?}");

@@ -43,23 +43,12 @@ struct HeroTile: View {
   }
 
   private func signIn(of state: AppShellState) -> SignInRequest? {
-    viewModel.headlineAction(of: state) == .state(.signIn) ? state.signInRequired.first : nil
+    viewModel.headlineAction(of: state) == .state(.signIn) ? state.neededSignIn : nil
   }
 
   /// With all in sync, the time of the last change says that Vapor works.
-  /// A sign-in that runs says how far it is.
   private func headline(of state: AppShellState) -> Headline {
     var headline = viewModel.headline(of: state)
-    if let signIn = signIn(of: state), let progress = state.signIns[signIn.profileId] {
-      switch progress {
-      case .waitsForBrowser:
-        headline.detail = viewModel.localized("sign_in_waiting_for_browser")
-      case .stored:
-        headline.detail = viewModel.localized("sign_in_stored")
-      case .failed:
-        break
-      }
-    }
     if state.syncState == .idle, headline.detail == nil {
       headline.detail = viewModel.lastChangeText
     }
@@ -209,9 +198,7 @@ struct SignInButton: View {
     let progress = viewModel.state.signIns[request.profileId]
     if progress != .stored {
       VStack(spacing: Design.Space.small) {
-        ProviderSignInButton(
-          kind: request.providerKind, localized: { viewModel.localized($0) }, height: height
-        ) {
+        ProviderSignInButton(viewModel: viewModel, kind: request.providerKind, height: height) {
           viewModel.signIn(profile: request.profileId)
         }
         .help(viewModel.localized("sign_in_hint"))

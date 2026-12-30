@@ -406,10 +406,12 @@ public protocol LaunchAgentControlling {
   /// of the provider. It stores the sign-in and blocks as
   /// `signIn(profile:cancellation:)` does.
   func signIn(provider: String, profile: String?, cancellation: VaporCLICancellation) throws
-  /// The address of the account of a sign-in, as the cloud says it
-  /// (`vapor auth account --json`); `nil` for a provider with no
-  /// account. With no `provider`, the one that the profile has.
-  func account(profile: String?, provider: String?) throws -> String?
+  /// The account of a sign-in, as the cloud says it (`vapor auth account
+  /// --json`), with no address for a provider with no account. With no `provider`, the one that the profile has.
+  func account(profile: String?, provider: String?) throws -> SignedInAccount
+  /// The picture of that account, a file of this Mac, as the same command
+  /// brings it. `nil` when there is none.
+  func picture(profile: String) throws -> String?
   /// Removes the sign-in of a profile to `provider`, or each one that it
   /// has with `nil`, also one that waits (`vapor auth logout --profile
   /// <profile> [--provider <provider>] --json`). Returns whether there
@@ -585,7 +587,11 @@ public struct NoopLaunchAgentController: LaunchAgentControlling {
     provider _: String, profile _: String?, cancellation _: VaporCLICancellation
   ) throws {}
 
-  public func account(profile _: String?, provider _: String?) throws -> String? { nil }
+  public func account(profile _: String?, provider _: String?) throws -> SignedInAccount {
+    SignedInAccount()
+  }
+
+  public func picture(profile _: String) throws -> String? { nil }
 
   public func signOut(profile _: String, provider _: String?) throws -> Bool { false }
 
@@ -954,8 +960,12 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
   }
 
   /// No log line here: the account is a person's address.
-  public func account(profile: String?, provider: String? = nil) throws -> String? {
+  public func account(profile: String?, provider: String? = nil) throws -> SignedInAccount {
     try launchAgentController.account(profile: profile, provider: provider)
+  }
+
+  public func picture(profile: String) throws -> String? {
+    try launchAgentController.picture(profile: profile)
   }
 
   /// The sign-in of a profile in Settings, or of one that the setup

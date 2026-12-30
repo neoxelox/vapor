@@ -1217,11 +1217,7 @@ fn profile_account(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.settings_page(SettingsPage::First)?;
     ctx.app().wait_for(&profile_row(id), None)?;
     select_profile(ctx, WORK)?;
-    let signed_out = format(
-        ctx,
-        "profiles_settings_signed_out_format",
-        &["Google Drive"],
-    )?;
+    let signed_out = ctx.copy.get("profiles_settings_signed_out")?.to_string();
     ctx.app().wait(
         ACCOUNT,
         None,

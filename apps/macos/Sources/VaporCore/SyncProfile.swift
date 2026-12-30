@@ -14,6 +14,9 @@ public struct SyncProfile: Equatable, Identifiable, Sendable {
   /// A disabled profile stays in the list, and the daemon does not run
   /// it.
   public var isEnabled: Bool
+  /// The picture of the account that the profile is signed in to, a file of
+  /// this Mac.
+  public var picture: String?
 
   public init(
     id: String,
@@ -22,7 +25,8 @@ public struct SyncProfile: Equatable, Identifiable, Sendable {
     localRoot: String? = nil,
     cloudRoot: String? = nil,
     syncMode: String = VaporConstants.SyncModes.twoWay,
-    isEnabled: Bool = true
+    isEnabled: Bool = true,
+    picture: String? = nil
   ) {
     self.id = id
     self.name = name
@@ -31,6 +35,19 @@ public struct SyncProfile: Equatable, Identifiable, Sendable {
     self.cloudRoot = cloudRoot
     self.syncMode = syncMode
     self.isEnabled = isEnabled
+    self.picture = picture
+  }
+}
+
+/// The account that a profile is signed in to, as far as the cloud says it.
+public struct SignedInAccount: Equatable, Sendable {
+  public var email: String?
+  /// Its picture, a file of this Mac.
+  public var picture: String?
+
+  public init(email: String? = nil, picture: String? = nil) {
+    self.email = email
+    self.picture = picture
   }
 }
 

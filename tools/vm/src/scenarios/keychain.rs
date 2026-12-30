@@ -15,13 +15,15 @@ use vapor_shared::constants::{
 };
 
 use crate::scenario::{
-    APP_PATH, CLI_PATH, Ctx, DIAGNOSTICS_STATUS_DETAIL, GuestKind, MAIN_WINDOW, MENU_STATE_ACTION,
-    NOTICE_ACTION_FAILURE, NOTICE_SIGN_IN_BUTTON, OVERVIEW_ACTION, PROCESS_TIMEOUT, STATUS_TIMEOUT,
-    Scenario, Start,
+    APP_PATH, CLI_PATH, Ctx, DIAGNOSTICS_STATUS_DETAIL, GuestKind, MAIN_WINDOW, MENU,
+    MENU_STATE_ACTION, NOTICE_ACTION_FAILURE, NOTICE_SIGN_IN_BUTTON, OVERVIEW_ACTION,
+    PROCESS_TIMEOUT, STATUS_TIMEOUT, Scenario, Start,
 };
 use crate::scenarios::activity::as_sentence;
 use crate::scenarios::app::CLOSE_BUTTON;
-use crate::scenarios::menu::{daemon_reason, expect_item, expect_reason, expect_state};
+use crate::scenarios::menu::{
+    MENU_FAILURE, daemon_reason, expect_item, expect_reason, expect_state,
+};
 use crate::ui::{self, Node, Ui};
 
 pub fn scenarios() -> Vec<Scenario> {
@@ -43,7 +45,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V44",
             name: "failed-sign-in-says-why",
-            proves: "a Sign In of the app that fails shows the reason of the CLI under its button, the menu says Sign in to Google Drive and leads to that button, and a sign-in that works takes the button and the reason away",
+            proves: "a Sign In of the app that fails shows the reason of the CLI under its button, the menu says Sign in to Google Drive, tries again with a button of its own, and shows the reason under it too, and a sign-in that works takes the button and the reason away",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: failed_sign_in_says_why,
         },
@@ -298,6 +300,17 @@ pub(super) fn add_drive_profile(ctx: &Ctx) -> Result<(), Failure> {
     .map(drop)
 }
 
+/// How many sign-ins of the app failed, as its log says.
+fn failed_sign_ins(ctx: &Ctx) -> Result<usize, Failure> {
+    let count = ctx
+        .guest
+        .sh_ok("grep -c 'A sign-in did not finish' ~/.vapor/logs/vapor.log; true")?;
+    count
+        .trim()
+        .parse()
+        .map_err(|error| Failure::new(format!("`{count}` is not a count: {error}")))
+}
+
 fn failed_sign_in_says_why(ctx: &mut Ctx) -> Result<(), Failure> {
     let result = sign_in_from_the_app_on_a_locked_keychain(ctx);
     let restored = restore_keychain(ctx);
@@ -351,8 +364,8 @@ fn sign_in_from_the_app_on_a_locked_keychain(ctx: &mut Ctx) -> Result<(), Failur
         Node::is_enabled,
     )?;
     shot_with_no_dialog(ctx, "sign-in-failed")?;
-    // A sign-in starts in the window, so the menu says what is missing
-    // and leads there.
+    // The menu says what is missing, starts the sign-in too, and says why it
+    // failed.
     let state = ctx
         .copy
         .get("headline_sign_in_format")?
@@ -362,20 +375,26 @@ fn sign_in_from_the_app_on_a_locked_keychain(ctx: &mut Ctx) -> Result<(), Failur
     expect_reason(ctx, &daemon_reason(ctx)?)?;
     ctx.app().click(CLOSE_BUTTON, Some(MAIN_WINDOW))?;
     ctx.app().wait_gone(MAIN_WINDOW, None)?;
-    let title = ctx
-        .copy
-        .get("menubar_sign_in_format")?
-        .replace("%@", "Google Drive");
+    let title = ctx.copy.get("sign_in_with_google")?.to_string();
     expect_item(ctx, MENU_STATE_ACTION, &title)?;
-    ctx.click_menu_item(MENU_STATE_ACTION)?;
-    ctx.app().wait(
-        NOTICE_SIGN_IN_BUTTON,
-        Some(MAIN_WINDOW),
+    let failed = failed_sign_ins(ctx)?;
+    // No browser comes, so the menu stays open and says why.
+    ctx.app().click(MENU_STATE_ACTION, Some(MENU))?;
+    wait_until(
         PROCESS_TIMEOUT,
-        "the action of the menu to open the window at the Sign In button",
-        |node| node.is_on_screen() && node.is_enabled(),
+        "the button of the menu to try the sign-in again",
+        || failed_sign_ins(ctx).is_ok_and(|now| now == failed + 1),
+    )?;
+    ctx.app().wait(
+        MENU_FAILURE,
+        Some(MENU),
+        PROCESS_TIMEOUT,
+        &format!("the open menu to say \"{expected}\""),
+        |node| node.text() == expected,
     )?;
     shot_with_no_dialog(ctx, "sign-in-from-the-menu")?;
+    ctx.close_menu()?;
+    ctx.open_main_window()?;
 
     // A sign-in from a terminal is as good as one from the app: the
     // daemon notices it, and then nothing is left to say.

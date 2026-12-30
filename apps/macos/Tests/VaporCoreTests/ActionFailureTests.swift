@@ -14,9 +14,9 @@ func theReasonIsTheLastMessageOfTheCLI() {
         Open this URL in your browser to authorize Vapor:
         https://accounts.example.test/consent?state=abc
         Waiting up to 30 minutes for the authorization redirect on http://127.0.0.1:1 ...
-        vapor: authorization was denied by the user: access_denied
+        vapor: you gave Vapor no access in the browser
 
-        """) == "authorization was denied by the user: access_denied")
+        """) == "you gave Vapor no access in the browser")
 
   #expect(
     reason(standardError: "vapor: the keychain is locked\nUnlock it, then sign in again\n")

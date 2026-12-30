@@ -76,8 +76,16 @@ pub enum Spelling {
 #[serde(tag = "answer", rename_all = "kebab-case")]
 pub enum CloudAnswer {
     Level(FolderLevel),
-    Folder { path: String, state: FolderState },
-    Account { email: Option<String> },
+    Folder {
+        path: String,
+        state: FolderState,
+    },
+    Account {
+        email: Option<String>,
+        /// The bytes of its picture.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        picture: Option<Vec<u8>>,
+    },
     Source(SourceLook),
     Refused(CloudRefusal),
 }
@@ -158,7 +166,12 @@ pub fn answer(request: &CloudRequest) -> CloudAnswer {
             Arc::new(FilesystemProvider::new()),
             &request.look,
             until,
-            || Ok(None),
+            || {
+                Ok(CloudAnswer::Account {
+                    email: None,
+                    picture: None,
+                })
+            },
         ),
         kinds::GDRIVE => match google_drive(&request.profile_id) {
             Ok(provider) => {
@@ -168,7 +181,7 @@ pub fn answer(request: &CloudRequest) -> CloudAnswer {
                     provider.clone(),
                     &request.look,
                     until,
-                    || provider.account_email(),
+                    || whose_account(&provider),
                 )
             }
             Err(refusal) => CloudAnswer::Refused(refusal),
@@ -185,7 +198,7 @@ fn look(
     provider: Arc<dyn Provider>,
     look: &CloudLook,
     until: Instant,
-    account: impl FnOnce() -> Result<Option<String>, ProviderError>,
+    account: impl FnOnce() -> Result<CloudAnswer, ProviderError>,
 ) -> CloudAnswer {
     let spelled = |path: &str, spelling| match spelling {
         Spelling::Exact => Ok(path.to_string()),
@@ -199,9 +212,7 @@ fn look(
             let state = browser.look_at(&path)?;
             Ok(CloudAnswer::Folder { path, state })
         }),
-        CloudLook::Account => account()
-            .map(|email| CloudAnswer::Account { email })
-            .map_err(FolderError::from),
+        CloudLook::Account => account().map_err(FolderError::from),
         CloudLook::Source {
             path,
             local_root,
@@ -209,6 +220,25 @@ fn look(
         } => source(provider, path, local_root, rules, until).map_err(FolderError::from),
     };
     answer.unwrap_or_else(|error| CloudAnswer::Refused(error.into()))
+}
+
+/// The address and the picture of the account. A server that keeps the picture
+/// back does not keep the address back for long.
+fn whose_account(provider: &Arc<GoogleDriveProvider>) -> Result<CloudAnswer, ProviderError> {
+    const PICTURE_WAIT: Duration = Duration::from_secs(5);
+    let account = provider.account()?;
+    let picture = account.picture_link.and_then(|link| {
+        let provider = provider.clone();
+        let (sender, picture) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(provider.account_picture(&link));
+        });
+        picture.recv_timeout(PICTURE_WAIT).ok().flatten()
+    });
+    Ok(CloudAnswer::Account {
+        email: account.email,
+        picture,
+    })
 }
 
 /// The look at a folder that a mirror copies from. At `until` it answers

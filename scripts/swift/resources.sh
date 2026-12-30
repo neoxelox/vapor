@@ -50,10 +50,10 @@ done
 echo "[swift-resources] Synced menu bar images to $RESOURCES_DIR"
 
 # The sculpture of the app icon, and what a provider asks an app to show:
-# its logo and the button of its sign-in.
+# its logo and the sign on the button of its sign-in.
 SCULPTURE_SOURCE="$ROOT_DIR/assets/macos/Vapor.icon/Assets/vapor-sculpted.png"
 PROVIDER_SOURCE_DIR="$ROOT_DIR/assets/providers/google"
-provider_images=(google-drive@2x.png sign-in-with-google-light@2x.png sign-in-with-google-dark@2x.png)
+provider_images=(google-drive@2x.png google-g@2x.png)
 for image in "$SCULPTURE_SOURCE" "${provider_images[@]/#/$PROVIDER_SOURCE_DIR/}"; do
   if [[ ! -f "$image" ]]; then
     echo "[swift-resources] Missing image at $image"

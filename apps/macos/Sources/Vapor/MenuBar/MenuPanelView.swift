@@ -30,6 +30,8 @@ struct MenuPanelView: View {
   static let width: CGFloat = 330
   static let radius: CGFloat = 24
   fileprivate static let mark: CGFloat = 62
+  /// The height of the button of a sign-in, as in the settings.
+  private static let signIn: CGFloat = 32
 
   var body: some View {
     let content = viewModel.menuContent
@@ -165,7 +167,8 @@ struct MenuPanelView: View {
         } label: {
           HStack(spacing: 7) {
             Orb(
-              colors: viewModel.orb(of: profile.id), size: 20,
+              colors: viewModel.orb(of: profile.id),
+              picture: viewModel.picture(of: profile.id), size: 20,
               needsUser: viewModel.state(of: profile)?.needsUser == true)
             if withNames {
               Text(profile.name)
@@ -206,15 +209,13 @@ struct MenuPanelView: View {
         headline(status) { $0.contentShape(Rectangle()) }
           .buttonStyle(.plain)
         VStack(alignment: .leading, spacing: 6) {
-          Button {
-            choose(.stateAction)
-          } label: {
-            Text(action.title).frame(maxWidth: .infinity)
-          }
-          .buttonStyle(.vaporProminent)
-          .disabled(!action.isEnabled)
-          .keyMark(marked == .item(.stateAction), radius: Design.Size.button / 2)
-          .accessibilityIdentifier(AccessibilityID.MenuItem.stateAction.rawValue)
+          stateButton(action, signInKind: content.signInKind)
+            .disabled(!action.isEnabled)
+            .keyMark(
+              marked == .item(.stateAction),
+              radius: (content.signInKind == nil ? Design.Size.button : Self.signIn) / 2
+            )
+            .accessibilityIdentifier(AccessibilityID.MenuItem.stateAction.rawValue)
           reason(action.detail)
         }
       }
@@ -223,6 +224,26 @@ struct MenuPanelView: View {
     } else {
       headline(status) { $0.padding(Design.Space.medium) }
         .buttonStyle(.card)
+    }
+  }
+
+  @ViewBuilder private func stateButton(
+    _ action: MenuContent.Item, signInKind: String?
+  ) -> some View {
+    if let signInKind {
+      ProviderSignInButton(
+        viewModel: viewModel, kind: signInKind, height: Self.signIn, fillsTheWidth: true
+      ) {
+        choose(.stateAction)
+      }
+      .help(viewModel.localized("sign_in_hint"))
+    } else {
+      Button {
+        choose(.stateAction)
+      } label: {
+        Text(action.title).frame(maxWidth: .infinity)
+      }
+      .buttonStyle(.vaporProminent)
     }
   }
 

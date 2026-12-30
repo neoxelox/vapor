@@ -56,6 +56,14 @@ public final class AppShellViewModel: ObservableObject {
   var waitingQuestions: Set<OpenQuestion.ID> = []
   /// What the app remembers between two starts. It is saved whole.
   @Published var memory: AppMemory
+  /// The picture of each account that this app asked for, or `nil` for one that
+  /// has none. It says more than the list of the profiles, which is as old as
+  /// `vapor.json`.
+  @Published var accountPictures: [SyncProfile.ID: String?] = [:]
+  /// The read of each picture that is on its way.
+  var pictureReads: [SyncProfile.ID: UUID] = [:]
+  /// The profiles that asked for a sign-in at the last answer of the daemon.
+  var asksForSignIn: Set<SyncProfile.ID> = []
   /// The notifications of macOS. The app sets it; with none, the app
   /// notifies nothing.
   public var notifier: (any UserNotifying)?

@@ -160,8 +160,8 @@ takes:
 
 | Changed files | Mode of each job |
 |---|---|
-| Any file of the core: `core/`, `tools/`, `scripts/`, `.github/`, the Cargo and toolchain files, and every path that the script does not name | `full` in all nine jobs |
-| The app of one system only. macOS: `apps/macos/`, `assets/macos/`, `tools/vm/driver/` (everything in the targets of the app counts, Markdown too: the build reads its resources). Windows: `apps/windows/`, `assets/windows/`. Linux: `apps/linux/`, `assets/linux/`. | `full` in the three jobs of that system; `docs` in `lint (ubuntu-latest)` when it does not run in full; `skip` in the others |
+| Any file of the core: `core/`, `tools/`, `scripts/`, `.github/`, the Cargo and toolchain files, every path that the script does not name, and `assets/windows/unplated/vapor-256.png`, which the CLI has in it | `full` in all nine jobs |
+| The app of one system only. macOS: `apps/macos/`, `assets/macos/`, `tools/vm/driver/` (everything in the targets of the app counts, Markdown too: the build reads its resources). Windows: `apps/windows/`, the rest of `assets/windows/`. Linux: `apps/linux/`, `assets/linux/`. | `full` in the three jobs of that system; `docs` in `lint (ubuntu-latest)` when it does not run in full; `skip` in the others |
 | What the apps share: every other file under `assets/`, the locale catalogs among them | `full` in the jobs of each system that has an app under `apps/`, which is macOS today |
 | Documents only: Markdown outside `.github/` and outside those targets, `docs/`, `.agents/`, `.claude/`, `LICENSE` (a test of the Rust workspace reads every file under `.github/`) | `docs` in `lint (ubuntu-latest)`; `skip` in the other eight |
 

@@ -53,6 +53,8 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     var removalWaits: [String: RemovalWait] = [:]
     var removedTrash: [RemovedTrashFolder] = []
     var accounts: [String: String] = [:]
+    var pictures: [String: String] = [:]
+    var pictureReads = 0
 
     /// One for each place that holds an item, as the CLI gives them.
     var marks: [TrashPlace: String] {
@@ -254,6 +256,14 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     get { lock.withLock { answers.pendingSignIns } }
     set { lock.withLock { answers.pendingSignIns = newValue } }
   }
+
+  /// The picture of the account of each profile that has one.
+  public var pictures: [String: String] {
+    get { lock.withLock { answers.pictures } }
+    set { lock.withLock { answers.pictures = newValue } }
+  }
+
+  public var pictureReads: Int { lock.withLock { answers.pictureReads } }
 
   /// The address of the account of each profile that is signed in. A
   /// profile with none is refused as the CLI refuses it.
@@ -550,7 +560,7 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
     return pendingSignInList
   }
 
-  public func account(profile: String?, provider: String?) throws -> String? {
+  public func account(profile: String?, provider: String?) throws -> SignedInAccount {
     try record("account(\(Self.words(profile ?? "first", provider)))")
     // With no profile the CLI answers for the first one.
     guard let account = accounts[profile ?? VaporConstants.Defaults.profileId] else {
@@ -558,7 +568,16 @@ public final class RecordingServiceController: LaunchAgentControlling, @unchecke
         arguments: [], code: VaporConstants.Profile.accountSignInRequired,
         reason: "nobody is signed in")
     }
-    return account
+    return SignedInAccount(
+      email: account, picture: pictures[profile ?? VaporConstants.Defaults.profileId])
+  }
+
+  /// No operation of the list: the app asks by itself when it starts.
+  public func picture(profile: String) throws -> String? {
+    lock.withLock {
+      answers.pictureReads += 1
+      return answers.pictures[profile]
+    }
   }
 
   public func signOut(profile: String, provider: String?) throws -> Bool {

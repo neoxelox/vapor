@@ -84,6 +84,12 @@ case_docs_and_the_app_of_one_system() {
     skip full skip \
     skip full skip
 
+  # The CLI has this one in it, on every system.
+  expect_all assets/windows/unplated/vapor-256.png \
+    full full full \
+    full full full \
+    full full full
+
   expect_all "$windows_only"$'\n'"$mac_only" \
     full docs full \
     full skip full \

@@ -45,7 +45,8 @@ set -euo pipefail
 #            Everything in the targets of the app and in the driver is
 #            of this class, Markdown too: the build reads its
 #            resources.
-#   windows  `apps/windows/`, `assets/windows/`.
+#   windows  `apps/windows/`, `assets/windows/`, but not the picture
+#            there that the CLI has in it, which is of the core.
 #   linux    `apps/linux/`, `assets/linux/`.
 #   apps     every other asset (`assets/locales/` and the rest): what
 #            the apps share. It counts for each system that has an app

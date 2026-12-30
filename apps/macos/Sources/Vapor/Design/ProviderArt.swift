@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import VaporCore
+import VaporShell
 
 /// How the app shows a provider. A new provider adds one case here, and
 /// its files under `assets/providers/`.
@@ -14,16 +15,9 @@ struct ProviderArt {
   }
 
   let icon: Icon
-  /// The button that the service asks for, with its words in the picture.
-  /// `nil` for a provider with no such button.
-  var signInButton: SignInArt?
-
-  struct SignInArt {
-    let light: NSImage
-    let dark: NSImage
-    /// What assistive tools read: the words in the picture.
-    let labelKey: String
-  }
+  /// The sign of the service on the button of its sign-in. `nil` for a
+  /// provider with a plain button.
+  var signIn: NSImage?
 
   static func of(_ kind: String) -> ProviderArt {
     arts[kind.trimmingCharacters(in: .whitespaces)] ?? ProviderArt(icon: .pictogram(.cloud))
@@ -36,16 +30,9 @@ struct ProviderArt {
       VaporConstants.Provider.filesystem: disk,
       VaporConstants.Provider.gdrive: ProviderArt(
         icon: image("google-drive").map(Icon.logo) ?? .pictogram(.cloud),
-        signInButton: signInArt("sign-in-with-google", labelKey: "sign_in_with_google")),
+        signIn: image("google-g")),
     ]
   }()
-
-  private static func signInArt(_ name: String, labelKey: String) -> SignInArt? {
-    guard let light = image("\(name)-light"), let dark = image("\(name)-dark") else {
-      return nil
-    }
-    return SignInArt(light: light, dark: dark, labelKey: labelKey)
-  }
 
   /// A picture at double resolution, which AppKit knows by its name.
   /// `scripts/swift/resources.sh` mirrors the files into the resource
@@ -93,31 +80,51 @@ struct ProviderIcon: View {
   }
 }
 
-/// The button that starts a sign-in: the one of the service where it has
-/// one, unchanged but for its size, and a plain button else.
+/// The button that starts a sign-in: the glass of the app, with the sign of
+/// the service where it has one.
 struct ProviderSignInButton: View {
+  @ObservedObject var viewModel: AppShellViewModel
   let kind: String
-  let localized: (String) -> String
   var height: CGFloat = 40
+  var fillsTheWidth = false
   let action: () -> Void
-  @Environment(\.colorScheme) private var colorScheme
 
   var body: some View {
-    if let art = ProviderArt.of(kind).signInButton {
-      let picture = colorScheme == .dark ? art.dark : art.light
+    if let sign = ProviderArt.of(kind).signIn {
       Button(action: action) {
-        Image(nsImage: picture)
-          .resizable()
-          .interpolation(.high)
-          .aspectRatio(picture.size, contentMode: .fit)
-          .frame(height: height)
-          .contentShape(Capsule(style: .continuous))
+        HStack(spacing: height / 4) {
+          SizedPicture(width: height / 2) { columns in
+            SizedPictures.picture("sign-\(kind)", columns: columns) {
+              sign.cgImage(forProposedRect: nil, context: nil, hints: nil)
+                .flatMap { SizedPictures.shrunk($0, columns: columns) }
+            }
+          }
+          .accessibilityHidden(true)
+          Text(viewModel.signInTitle(ofKind: kind))
+        }
       }
-      .buttonStyle(.plain)
-      .accessibilityLabel(localized(art.labelKey))
+      .buttonStyle(SignInButtonStyle(height: height, fillsTheWidth: fillsTheWidth))
     } else {
-      Button(localized("sign_in_button"), action: action)
+      Button(viewModel.signInTitle(ofKind: kind), action: action)
         .buttonStyle(.vaporProminent)
     }
+  }
+}
+
+/// The clear glass of the other buttons, as high as its place asks for, with
+/// the sign as near to the round end as the words are to the other one.
+private struct SignInButtonStyle: ButtonStyle {
+  let height: CGFloat
+  let fillsTheWidth: Bool
+
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .font(.system(size: height > 36 ? 15 : 13, weight: .medium))
+      .foregroundStyle(Color.vaporText)
+      .padding(.leading, height * 0.36)
+      .padding(.trailing, height * 0.46)
+      .frame(maxWidth: fillsTheWidth ? .infinity : nil)
+      .frame(height: height)
+      .onGlass(.clear, isPressed: configuration.isPressed)
   }
 }

@@ -37,6 +37,7 @@ struct ProfileSwitcher: View {
     HStack(spacing: 9) {
       Orb(
         colors: viewModel.orb(of: profile.id),
+        picture: viewModel.picture(of: profile.id),
         needsUser: viewModel.anotherProfileNeedsUser)
       VStack(alignment: .leading, spacing: 0) {
         Text(profile.name)
@@ -256,6 +257,7 @@ private struct ProfileListRow: View {
     HStack(spacing: 9) {
       Orb(
         colors: viewModel.orb(of: profile.id),
+        picture: viewModel.picture(of: profile.id),
         needsUser: viewModel.state(of: profile)?.needsUser == true)
       VStack(alignment: .leading, spacing: 0) {
         Text(profile.name)

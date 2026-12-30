@@ -59,7 +59,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V146",
             name: "sign-in-and-out-in-settings",
-            proves: "on the page of a profile in Settings, a sign-in that the user refuses says why under its button, and one that the user accepts signs the profile in; while Drive cannot be reached the account row says so and still offers Sign Out; with Drive there it names the account, and Sign Out asks first, signs the profile out, and offers Sign In again",
+            proves: "on the page of a profile in Settings, a sign-in that the user refuses says why under its button, and one that the user accepts signs the profile in; while Drive cannot be reached the account row says so and still offers Sign Out; with Drive there it names the account and shows its picture in place of the colour, and Sign Out asks first, signs the profile out, removes the picture, and offers Sign In again",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: sign_in_and_out_in_settings,
         },
@@ -69,6 +69,7 @@ pub fn scenarios() -> Vec<Scenario> {
 const SWITCHER: &str = "id=sidebar.profile-switcher";
 const CLOSE_BUTTON: &str = "subrole=AXCloseButton";
 const ACCOUNT: &str = "id=settings.profile.account";
+const PROFILE_ORB: &str = "id=settings.profile-orb";
 const SIGN_IN: &str = "id=settings.profile.sign-in";
 const SIGN_OUT: &str = "id=settings.profile.sign-out";
 /// The question of the page, which macOS puts over the window.
@@ -172,7 +173,7 @@ fn row(profile: &str) -> String {
 
 /// The processes of the sign-ins of `profile` that run, or of every
 /// profile. The brackets keep the pattern from matching its own shell.
-fn sign_in_processes(ctx: &Ctx, profile: Option<&str>) -> Result<Vec<String>, Failure> {
+pub(super) fn sign_in_processes(ctx: &Ctx, profile: Option<&str>) -> Result<Vec<String>, Failure> {
     let pattern = match profile {
         Some(profile) => format!("[v]apor auth login --profile {profile} "),
         None => "[v]apor auth login".to_string(),
@@ -411,7 +412,7 @@ fn accept_and_come_back(
 
 pub(super) const SAFARI: &str = "com.apple.Safari";
 /// The text of the page that `vapor auth login` answers the browser with.
-const AUTHORIZED_PAGE: &str = "value=Vapor is authorized. You can close this tab.";
+const AUTHORIZED_PAGE: &str = "value=You’re signed in";
 
 pub(super) fn wait_for_the_front(ctx: &Ctx, app: &str) -> Result<(), Failure> {
     let mut last = None;
@@ -452,7 +453,7 @@ fn sign_in_and_out_in_settings(ctx: &mut Ctx) -> Result<(), Failure> {
     let result = with_profiles_that_ask(ctx, &[HOME], |ctx| {
         google(ctx, "start")?;
         ctx.profile_page(HOME.0)?;
-        let signed_out = filled(ctx, "profiles_settings_signed_out_format", "Google Drive")?;
+        let signed_out = ctx.copy.get("profiles_settings_signed_out")?.to_string();
         wait_account(ctx, &signed_out, |text| text == signed_out)?;
         ctx.shot("signed-out")?;
 
@@ -464,8 +465,10 @@ fn sign_in_and_out_in_settings(ctx: &mut Ctx) -> Result<(), Failure> {
             Some(MAIN_WINDOW),
             READ_TIMEOUT,
             "the reason of the refused sign-in under its button",
-            // The code that Google gives for a person who says no.
-            |node| node.text().starts_with(&refused) && node.text().contains("access_denied"),
+            |node| {
+                node.text().starts_with(&refused)
+                    && node.text().contains("no access in the browser")
+            },
         )?;
         ctx.note(format!("under Sign In: {}", reason.text()));
         ensure!(
@@ -507,6 +510,12 @@ fn sign_in_and_out_in_settings(ctx: &mut Ctx) -> Result<(), Failure> {
         ctx.app().click(SIDEBAR_OVERVIEW, Some(MAIN_WINDOW))?;
         ctx.profile_page(HOME.0)?;
         wait_account(ctx, ACCOUNT_ADDRESS, |text| text == ACCOUNT_ADDRESS)?;
+        // The picture stands for the profile, so there is no colour to choose.
+        ctx.app().wait_gone(PROFILE_ORB, None)?;
+        ensure!(
+            pictures(ctx)?.lines().count() == 1,
+            "the picture of the account is not on this Mac"
+        );
         ctx.shot("signed-in")?;
 
         ctx.app().click(SIGN_OUT, Some(MAIN_WINDOW))?;
@@ -526,10 +535,21 @@ fn sign_in_and_out_in_settings(ctx: &mut Ctx) -> Result<(), Failure> {
             state == auth::STATE_SIGNED_OUT,
             "after Sign Out, `auth status` says {state}"
         );
+        ctx.app().wait_for(PROFILE_ORB, Some(MAIN_WINDOW))?;
+        let left = pictures(ctx)?;
+        ensure!(left.is_empty(), "after Sign Out the picture stays: {left}");
         ctx.shot("signed-out-again")
     });
     let stopped = google(ctx, "stop");
     result.and(stopped)
+}
+
+/// The files with a picture of an account.
+fn pictures(ctx: &Ctx) -> Result<String, Failure> {
+    let files = ctx
+        .guest
+        .sh_ok("ls ~/.vapor/state/pictures 2>/dev/null | grep -v '[.]sign-in' || true")?;
+    Ok(files.trim().to_string())
 }
 
 /// Presses the sign-in on the page of the profile and waits for the

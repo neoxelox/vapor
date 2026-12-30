@@ -259,7 +259,10 @@ mod tests {
             json!({ "code": "rate-limited", "message": "slower", "retryAfterSeconds": 30 })
         );
         // An answer to another question is none.
-        let mut other = |_: &CloudRequest| CloudAnswer::Account { email: None };
+        let mut other = |_: &CloudRequest| CloudAnswer::Account {
+            email: None,
+            picture: None,
+        };
         let refused = list(account("gdrive"), None, &mut other).expect_err("no level");
         assert_eq!(refused.code, constants::folders::REFUSAL_FAILED);
     }

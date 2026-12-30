@@ -158,14 +158,19 @@ pub fn write_private_document(
     path: &std::path::Path,
     document: &serde_json::Value,
 ) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        ensure_private_directory(parent)?;
-    }
     let mut serialized = serde_json::to_string_pretty(document)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     serialized.push('\n');
+    write_private_bytes(path, serialized.as_bytes())
+}
+
+/// [`write_private_document`] for a file of any kind.
+pub fn write_private_bytes(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        ensure_private_directory(parent)?;
+    }
     let temp = unique_temp_path(path);
-    write_private_file(&temp, serialized.as_bytes())?;
+    write_private_file(&temp, contents)?;
     fs::rename(&temp, path)?;
     sync_directory_of(path);
     Ok(())

@@ -410,6 +410,11 @@ public struct AppShellState: Equatable, Codable, Sendable {
     }
   }
 
+  /// The sign-in that `stateAction` starts.
+  public var neededSignIn: SignInRequest? {
+    stateAction == .signIn ? signInRequired.first { $0.profileId == worstProfile?.id } : nil
+  }
+
   /// The restart comes first: until it, the daemon works with the old
   /// setting. A daemon that the user started by hand with the setting
   /// off is not the app's to restart, and the window says what it needs.

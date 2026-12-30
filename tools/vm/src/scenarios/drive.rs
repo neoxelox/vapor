@@ -491,7 +491,7 @@ fn sign_out(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.app().click(SIGN_OUT, None)?;
     ctx.app().wait_for(QUESTION, None)?;
     ctx.app().click(CONFIRM, Some(QUESTION))?;
-    let signed_out = text(ctx, "profiles_settings_signed_out_format", &[GOOGLE_DRIVE])?;
+    let signed_out = ctx.copy.get("profiles_settings_signed_out")?.to_string();
     wait_account(ctx, &signed_out, "the page to say that nobody is signed in")?;
     ensure!(
         asks_for_a_sign_in(ctx),
@@ -552,9 +552,10 @@ fn sign_in_refused(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.shot_with_notifications("the-banner")?;
     let state = text(ctx, "headline_sign_in_format", &[GOOGLE_DRIVE])?;
     expect_state(ctx, &state, "", "needs-you")?;
-    let item = text(ctx, "menubar_sign_in_format", &[GOOGLE_DRIVE])?;
+    let item = ctx.copy.get("sign_in_with_google")?.to_string();
     expect_item(ctx, MENU_STATE_ACTION, &item)?;
-    ctx.click_menu_item(MENU_STATE_ACTION)?;
+    ctx.close_menu()?;
+    ctx.open_main_window()?;
     ctx.app().wait(
         NOTICE_SIGN_IN_BUTTON,
         Some(MAIN_WINDOW),

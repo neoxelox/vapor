@@ -131,7 +131,8 @@ a read is two processes.
 `StatusItemController` owns an `NSStatusItem` and a small window that
 opens under it (`MenuBar/MenuPanelView.swift`). The window looks like the
 app and behaves as a menu: it opens with the press, and Escape, a click
-anywhere else, or another app in front closes it, so does a click on one of its controls, the
+anywhere else, or another app in front closes it. So does a click on one of
+its controls, but the button of a sign-in leaves that to the browser. The
 arrow keys go from control to control and Return takes one, and Vapor
 does not come to the front for it. Each control has an identifier from
 `AccessibilityID.MenuItem`. `AppShellViewModel.menuContent` says which of
@@ -148,7 +149,7 @@ is open, and a logic test covers it without a view.
    | State | Action |
    |---|---|
    | a sync folder is not found, or a question waits | Show the Question, which opens the window at it |
-   | a sign-in is needed | Sign In to the provider, which opens the window at the button of the provider |
+   | a sign-in is needed | the button of the provider, as on Home, which opens its page in the browser |
    | the pause after repeated crashes | Start Again |
    | sync is off, because it was stopped or because Start at Login is off | Turn On Sync |
    | no profile | Set Up Vapor…, which opens the setup window |

@@ -517,6 +517,10 @@ Settings reads more than a read of the daemon gives:
   the cloud cannot say whose account it is (`unreachable`,
   `rate-limited`, `no-answer`), the row gives the reason and still
   offers Sign Out, which needs no cloud.
+- The picture of an account, with the same command: `vapor profiles list
+  --json` names the one that is on this Mac (`picture`), and the app asks
+  one time after its start for one that is missing, and again after a
+  sign-in and a sign-out.
 - The removals that are not over, from `vapor profiles list --json`:
   when Settings opens, after a removal, and, while one is listed, with
   each read of the daemon that no further read follows. The app tries

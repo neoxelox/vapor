@@ -12,14 +12,15 @@ are provider-neutral unless a section says otherwise.
   `vapor auth login` runs the whole flow: it starts a
   loopback listener on `127.0.0.1`, opens the consent page in the
   default browser, receives the redirect, exchanges the code, and
-  stores the sign-in. The browser gets its page last: it says that Vapor
-  is authorized, or that the sign-in did not complete and that Vapor
-  shows the reason. `vapor init` does the same. The command
+  stores the sign-in. The browser gets its page last: "You’re signed
+  in", or "That didn’t work" with the word that Vapor shows the reason. A
+  page (`core/cli/src/commands/sign_in_page.rs`) loads nothing, runs no
+  script, and names no account. `vapor init` does the same. The command
   waits up to 30 minutes for the consent. The consent page stays open
   in the browser after that and looks alive, so a wait that timed out
   leaves a small process on the redirect address for one day (`vapor
   auth expired`, hidden): a sign-in that comes late gets a page that
-  says to sign in again, where the browser showed a refused connection
+  says "That took too long", where the browser showed a refused connection
   before. The process holds no secret and answers every request with
   that one page. The command runs the browser flow only from a
   terminal; `--browser` runs it without one (the app's Sign In
@@ -414,9 +415,8 @@ file, so it holds the profile instead of failing work
   not reached yet, and after it the ask for a sign-in; sync stays
   paused (`docs/tasks/core.md`). In the macOS app the menu bar mark turns orange, and
   Home of each profile on hold says "Sign in to Google Drive" and has the
-  button of the provider. The menu names the provider in an action that
-  opens the window at that button. The button runs `vapor auth login --profile <id>
-  --browser` from the bundled CLI. When that command fails, its reason
+  button of the provider, and so has the window of the menu bar. The button
+  runs `vapor auth login --profile <id> --browser` from the bundled CLI. When that command fails, its reason
   shows under the button, such as a login keychain
   that is locked.
 - **Another sign-in.** The button stays active while the browser has the
@@ -496,14 +496,29 @@ build with no team signature, and no token leaves it. A look works
 with and without a running daemon, and before the profile exists: it
 uses the sign-in stored under the id of the profile, also one that
 waits for the first profile or for the change of a provider. A look writes its lines in
-`logs/vapord.log` and no other file. An access token
+`logs/vapord.log` and no other file; `vapor` keeps the picture of the
+account that it gives. An access token
 that has ended is renewed in memory, and the store keeps the sign-in
 as it was. A look ends after 60 seconds. A `vapor` with no `vapord`
 next to it looks in its own process.
 
-`vapor auth account` asks Google for the address of the account (the
-`about` resource, `user.emailAddress`), which the `drive` scope gives.
-No file and no log keeps it.
+`vapor auth account` asks Google for the address and the picture of the
+account (the `about` resource, `user.emailAddress` and `user.photoLink`),
+which the `drive` scope gives. No file and no log keeps the address.
+
+The picture comes from the link that Google gives, which opens it for
+everybody who has the link. So the request goes to a host under
+`googleusercontent.com`, over HTTPS, and never carries the sign-in, and no
+log and no message has the link. When that host sends the request on to
+another one, the answer does not count. A picture is a PNG or a JPEG of 256 KB at
+most. It lies in `<vapor_dir>/state/pictures/`, for this user alone, for the
+Mac app to show in place of the orb of the profile. It goes with the sign-in
+(`vapor auth logout`, a new sign-in, a change of the provider) and with the
+profile, and `vapor report` does not take it. A small file next to it,
+`<profile id>.sign-in`, begins with the first look at the account and goes
+with each sign-in and sign-out, so an answer of the cloud that comes late
+keeps no picture of the account before. With no picture the profile
+keeps its orb.
 
 ## Security requirements
 

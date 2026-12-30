@@ -275,6 +275,112 @@ func theLineUnderAProfileNamesBothFoldersAndSaysTheWayInWords() throws {
   #expect(places(modes.twoWay, cloud: nil).cloud == "Not set")
 }
 
+/// The list of the profiles is as old as `vapor.json`, and a sign-in does not
+/// change that file.
+@MainActor
+@Test
+func thePictureOfAnAccountStandsForItsProfileUntilTheSignOut() async throws {
+  let app = try await ProfilesApp()
+  #expect(app.viewModel.picture(of: "work") == nil)
+  #expect(app.controller.pictureReads == 1, "a folder on a disk has no account")
+  app.viewModel.healthMonitor.readNow()
+  await app.settle()
+  #expect(app.controller.pictureReads == 1, "one time")
+
+  app.controller.pictures = ["work": "/state/pictures/work.1.png"]
+  app.viewModel.accountChanged(of: "work")
+  await app.settle()
+  #expect(app.viewModel.picture(of: "work") == "/state/pictures/work.1.png")
+  #expect(app.viewModel.picture(of: "home") == nil)
+
+  app.controller.pictures = [:]
+  app.viewModel.accountChanged(of: "work")
+  #expect(app.viewModel.picture(of: "work") == nil, "at once")
+  await app.settle()
+  #expect(app.viewModel.picture(of: "work") == nil)
+}
+
+/// A picture must not stand for an account that the profile has no more.
+@MainActor
+@Test
+func aPictureGoesWithTheAccountTheProviderAndTheProfile() async throws {
+  let app = try await ProfilesApp()
+  let picture = "/state/pictures/work.1.png"
+  func read(_ profiles: [SyncProfile], signedOut: Bool = false) {
+    var work = ProfileStatusSnapshot.sample(id: "work")
+    work.signInRequired = signedOut
+    var status = DaemonStatusSnapshot.sample(profiles: [.sample(id: "home"), work])
+    status.signInRequired =
+      signedOut
+      ? [SignInRequest(providerKind: "gdrive", profileId: "work", profileName: "Work")] : []
+    app.viewModel.apply(
+      DaemonReading(
+        service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
+        status: status, profiles: profiles, questions: nil))
+  }
+  func known() -> String? { app.viewModel.picture(of: "work") }
+  app.viewModel.take(picture: picture, of: "work")
+  read([home, work])
+  #expect(known() == picture)
+
+  // A sign-in that only ended keeps its picture, and nobody asks again.
+  let file = app.fixture.rootURL.appending(path: "work.3.png")
+  try Data("a picture".utf8).write(to: file)
+  let kept = file.path(percentEncoded: false)
+  app.viewModel.take(picture: kept, of: "work")
+  let asked = app.controller.pictureReads
+  read([home, work], signedOut: true)
+  read([home, work])
+  await app.settle()
+  #expect(known() == kept)
+  #expect(app.controller.pictureReads == asked)
+
+  // A terminal signs out while the profile asks, which takes the file, and
+  // signs in again.
+  read([home, work], signedOut: true)
+  try FileManager.default.removeItem(at: file)
+  read([home, work], signedOut: true)
+  #expect(known() == nil)
+  app.controller.pictures = ["work": "/state/pictures/work.2.png"]
+  read([home, work])
+  await app.settle()
+  #expect(known() == "/state/pictures/work.2.png")
+
+  var onADisk = work
+  onADisk.providerKind = "filesystem"
+  app.controller.pictures = [:]
+  read([home, onADisk])
+  #expect(known() == nil)
+
+  app.viewModel.take(picture: picture, of: "work")
+  read([home])
+  read([home, onADisk])
+  #expect(known() == nil, "a new profile with the same id")
+}
+
+/// The page asks the cloud, and its answer is newer than what the app knew.
+@MainActor
+@Test
+func theAccountInSettingsBringsItsPicture() async throws {
+  let app = try await ProfilesApp(accounts: ["work": "alice@example.com"])
+  let asked = app.controller.pictureReads
+  app.controller.pictures = ["work": "/state/pictures/work.2.png"]
+  app.viewModel.selectSettingsProfile("work")
+  await app.settle()
+  #expect(app.viewModel.picture(of: "work") == "/state/pictures/work.2.png")
+  #expect(app.controller.pictureReads == asked, "one request gives both")
+}
+
+@MainActor
+@Test
+func aPictureThatIsOnThisMacIsAskedForNoMore() async throws {
+  var signedIn = work
+  signedIn.picture = "/state/pictures/work.1.png"
+  let app = try await ProfilesApp([home, signedIn])
+  #expect(app.viewModel.picture(of: "work") == "/state/pictures/work.1.png")
+  #expect(app.controller.pictureReads == 0)
+}
+
 /// The daemon can hold a pause of a profile that is off in `vapor.json` too, so
 /// it gets the resume as well.
 @MainActor

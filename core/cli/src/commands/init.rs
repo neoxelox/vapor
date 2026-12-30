@@ -480,6 +480,7 @@ fn first_profile(
     let outcome = profiles::add_asked_later(config_path, storage, &add, now)?;
     if let Some(left) = auth::forget_other_providers(
         secrets.store,
+        &storage.state,
         &outcome.profile.id,
         &outcome.profile.provider,
     ) {
@@ -849,9 +850,12 @@ fn make_sign_in(
         is_a_profile,
     )
     .map_err(AuthError::from)?;
-    auth::login_with(secrets.store, account, &watch, || {
+    let left = auth::login_with(secrets.store, account, &watch, || {
         host.sign_in(&account.provider)
     })?;
+    if let Some(left) = left {
+        host.note(&left);
+    }
     if is_a_profile {
         host.sign_in_changed(&account.profile_id);
     }
@@ -1062,7 +1066,13 @@ mod tests {
 
         fn look(&mut self, request: &CloudRequest) -> CloudAnswer {
             let (at, answer) = match &request.look {
-                CloudLook::Account => ("account", Ok(CloudAnswer::Account { email: None })),
+                CloudLook::Account => (
+                    "account",
+                    Ok(CloudAnswer::Account {
+                        email: None,
+                        picture: None,
+                    }),
+                ),
                 CloudLook::Source { .. } => (
                     "source",
                     Err(CloudRefusal::new(
@@ -1536,13 +1546,13 @@ mod tests {
 
         let (ended, page) = sign_in(&InMemorySecretStore::new());
         assert_eq!(ended.state, names::STATE_DONE);
-        assert!(page.contains("Vapor is authorized"), "{page}");
+        assert!(page.contains("You’re signed in"), "{page}");
 
         let (ended, page) = sign_in(&Refusing(InMemorySecretStore::new()));
         assert_eq!(ended.state, names::STATE_FAILED);
         let refused = ended.detail.expect("the reason");
         assert!(refused.contains("remove the item first"), "{refused}");
-        assert!(page.contains("did not complete"), "{page}");
+        assert!(page.contains("That didn’t work"), "{page}");
     }
 
     /// The browser of the first account can be open for minutes, and the
@@ -2629,6 +2639,7 @@ mod tests {
                 resource_limits: None,
                 idle_boost: None,
                 problem: None,
+                picture: None,
             }],
             question: None,
             daemon: Some(DaemonLine {

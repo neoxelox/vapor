@@ -6,13 +6,13 @@ it syncs with, as Google's branding pages allow. Google Drive is a
 trademark of Google Inc. Use of this trademark is subject to Google
 Permissions.
 
-Nothing here may change: no other colour, no other shape, no shadow, no
-part of it alone. Only the size may, with the same proportions.
+Nothing here may change: no other colour, no other shape, and no shadow.
+Only the size may, with the same proportions.
 
 | File | What it is | From |
 |---|---|---|
 | `google-drive@2x.png` | The Google Drive product logo, 64 points at double resolution. Google offers it as PNG only. | The logo link on the page [Branding guidelines for Google Drive](https://developers.google.com/workspace/drive/api/guides/branding), 2026-12-25 |
-| `sign-in-with-google-light`, `sign-in-with-google-dark`: the SVG, and the `@2x.png` that the app shows | The pre-approved "Sign in with Google" button, pill shape, with text, 180 by 40 points. The text is outlines, so it needs no font. | `signin-assets.zip` of the page [Sign in with Google Branding Guidelines](https://developers.google.com/identity/branding-guidelines), folder `Android + Web`, 2026-12-25 |
+| `google-g@2x.png` | The coloured "G" of the "Sign in with Google" button, 20 points at double resolution. It is cut out of the light and the dark picture of that button: the difference of the two grounds gives the exact cover of each point, so no point is drawn anew. | `signin-assets.zip` of the page [Sign in with Google Branding Guidelines](https://developers.google.com/identity/branding-guidelines), folder `Android + Web`, 2026-12-25 |
 
 Rules that a change here must keep:
 
@@ -21,12 +21,10 @@ Rules that a change here must keep:
   in full.
 - The logo is at most 64 points large in the app, because the file has no
   more pixels.
-- The button is the whole picture, border and text included. The light one
-  goes on a light window and the dark one on a dark window. The "G" never
-  stands alone.
-- The text of the button is English. Google allows other languages. A
-  second catalog of the app needs the button in that language, made as the
-  page says.
+- The "G" stands in the button that starts a sign-in with Google, and nowhere
+  else. The button itself is the one of the app: its glass, its font, and the
+  words "Continue with Google" (owner, 2026-12-29). Google asks for its own
+  font and one of its own shapes there; the owner decided against both.
 
 A new version of a file comes from the same two pages, and this table gets
 its new date.

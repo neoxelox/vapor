@@ -115,7 +115,9 @@ the `--id` of a profile that exists, the check takes its provider and
 its mode, unless they are given.
 `auth account --json` gives `profileId`, `provider`, and `email`: the
 account of the sign-in, as the cloud says it. `email` is `null` for a
-provider with no account. No file and no log keeps it. With
+provider with no account. No file and no log keeps it. `picture` is the
+picture of the account, a file under `state/pictures/`, and is not there
+when the cloud gives none; `profiles list --json` has it too. With
 `--provider` it is the sign-in of the profile to that provider, also one
 that waits for the change. With no profile of the id, it is the sign-in
 that waits for one. With no such

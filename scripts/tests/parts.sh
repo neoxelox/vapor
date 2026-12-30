@@ -54,6 +54,7 @@ case_each_file_has_its_parts() {
   expect_parts M apps/macos/Sources/Vapor/MenuBarIcon.swift app
   expect_parts M assets/locales/es.json app
   expect_parts M assets/locales/en.json app "reader vapor-vm"
+  expect_parts M assets/windows/unplated/vapor-256.png "crate vapor-cli"
   expect_parts M tools/vm/driver/Sources/main.swift driver
   expect_parts M apps/macos/scripts/package.sh "script heavy" "script installer" "script package"
   expect_parts M scripts/notes.sh "script heavy" "script notes"
