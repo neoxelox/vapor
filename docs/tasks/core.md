@@ -2800,6 +2800,8 @@ Vapor's trash off, such a file is gone at once.
          it synced last, so this device wins, which is right (`side_of` with `last.had`).
       3. The old commit gets the ref `refs/remotes/cloud/<name>`, although the reflog here names
          it. `side_in_doubt` looks into the reflog for that, and this way does not.
+      A branch that the user deleted in step 1 leaves such a name too, and then only the reflog
+      of `HEAD` still has its commit (found in the code, not seen in a run).
       What a user sees: one branch `cloud/<name>` too many, which they can remove. Nothing is
       lost. Seen one time in 6 updates while git worked. In doubt a commit keeps its name, so
       the repair needs the reflog as evidence. Done when a forced test has a commit in the

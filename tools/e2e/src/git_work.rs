@@ -293,23 +293,19 @@ impl Repository {
     /// but for the ones under `hidden`, which it must not have. Then git
     /// itself must find nothing wrong with the copy.
     pub fn is_whole_in(&self, copy: &Self, hidden: Option<&str>) -> Result<(), Failure> {
-        self.is_in(copy, hidden, false)
+        self.is_in(copy, hidden, MoreObjects::Nobody)
     }
 
-    /// The same, and with `keeps_objects` one side may have objects and packs that the other
-    /// one lacks: a device keeps an object that left the cloud, until git there throws it away.
-    fn is_in(&self, copy: &Self, hidden: Option<&str>, keeps_objects: bool) -> Result<(), Failure> {
+    /// The same, and the sides that `more` names may have objects and packs that the other one
+    /// lacks.
+    fn is_in(&self, copy: &Self, hidden: Option<&str>, more: MoreObjects) -> Result<(), Failure> {
         let is_hidden = |path: &str| hidden.is_some_and(|hidden| path.starts_with(hidden));
         let (mut here, mut there) = (self.files()?, copy.files()?);
-        if keeps_objects {
-            let on_both: BTreeSet<String> = (here
-                .keys()
-                .filter(|path| there.contains_key(*path))
-                .cloned())
-            .collect();
-            for side in [&mut here, &mut there] {
-                side.retain(|path, _| !is_an_object(path) || on_both.contains(path));
-            }
+        if matches!(more, MoreObjects::TheOneThatWorked | MoreObjects::Each) {
+            here.retain(|path, _| !is_an_object(path) || there.contains_key(path));
+        }
+        if matches!(more, MoreObjects::TheCopy | MoreObjects::Each) {
+            there.retain(|path, _| !is_an_object(path) || here.contains_key(path));
         }
         let missing: Vec<&String> = here
             .iter()
@@ -939,6 +935,16 @@ impl Work {
     }
 }
 
+/// Who may have objects and packs that the other side lacks. A device keeps an object that left
+/// the cloud, until git there throws it away. One that git needs is a fault on each side.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum MoreObjects {
+    Nobody,
+    TheOneThatWorked,
+    TheCopy,
+    Each,
+}
+
 /// What has to be equal at the end.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Check {
@@ -952,8 +958,7 @@ pub struct Check {
     pub clones: PathBuf,
     /// Whether this device only sent, so that Vapor wrote nothing into a `.git` of it.
     pub only_sent: bool,
-    /// Whether one of the two is a device that took in what another one removed.
-    pub keeps_objects: bool,
+    pub more_objects: MoreObjects,
     /// The repositories where this device may have refs under `refs/remotes/cloud/`, which
     /// the control lacks: Vapor keeps a commit of another state there.
     pub more_refs: Vec<String>,
@@ -979,7 +984,11 @@ impl Check {
             for part in ["", SUBMODULE] {
                 let [here, control] =
                     [&here, &control].map(|side| side.beside(side.folder.join(part)));
-                say(is_as_the_control(&here, &control, more_refs));
+                say(is_as_the_control(
+                    &here,
+                    &control,
+                    more_refs && part.is_empty(),
+                ));
             }
             say(same_files(
                 "this device",
@@ -1004,8 +1013,8 @@ impl Check {
             ));
             let Some(copy) = &self.copy else { continue };
             let copy = here.beside(copy.join(name));
-            say(here.is_in(&copy, None, self.keeps_objects));
-            // The comparison takes a missing object, and git says whether it needs that one.
+            say(here.is_in(&copy, None, self.more_objects));
+            // The comparison can take a missing object, and git says whether it needs that one.
             for part in [&copy, &copy.submodule(SUBMODULE)] {
                 say(is_whole(part));
             }
@@ -1385,7 +1394,7 @@ mod tests {
             names: work.names,
             clones: dir.join("clones"),
             only_sent: true,
-            keeps_objects: false,
+            more_objects: MoreObjects::Nobody,
             more_refs: Vec::new(),
         };
         assert_eq!(check.run().expect("the check runs"), [""; 0]);
@@ -1415,7 +1424,7 @@ mod tests {
     fn a_check_asks_git_for_the_objects_of_a_submodule() {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let (mut check, copy) = one_and_two(dir.path());
-        check.keeps_objects = true;
+        check.more_objects = MoreObjects::Each;
         assert_eq!(check.run().expect("the check runs"), [""; 0]);
         let objects = (copy.join("one/.git/modules").join(SUBMODULE)).join("objects");
         fs::remove_dir_all(&objects).expect("removes");
@@ -1425,6 +1434,10 @@ mod tests {
             matches!(&faults[..], [one] if one.starts_with("one: ") && one.contains("is not whole")),
             "{faults:?}"
         );
+        // A copy that only gets objects has each one that is there.
+        check.more_objects = MoreObjects::TheCopy;
+        let faults = check.run().expect("the check runs");
+        assert!(faults[0].contains("misses these files"), "{faults:?}");
     }
 
     #[test]

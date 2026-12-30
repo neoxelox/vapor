@@ -588,16 +588,18 @@ and so is the copy of its submodule. A look holds each daemon with
 looks begin after the update, and only at the copy in the cloud. The note
 says for each part of a round how many of the copies the looks saw: in the
 first part many are not there yet. A round in which they never saw a copy
-that they looked for is red. On a second device git can say for some seconds that an object is missing,
-while the first device still commits: a download takes the content that the
-cloud has at that moment, and the next look at the cloud brings the objects.
-So an object may be missing there for a minute at most, and the note of the
-result says how long the longest one was missing. When no work is left,
-after each part of a round, the second device is whole too. It keeps the
-objects that a `git gc` on the other device removed, so the comparison takes
-objects and packs that only one of the two has, and `git fsck` says whether
-one of them is needed. `V215` does the same for Google Drive: it takes the
-files that Google names, each with its hash, and lets git check them.
+that they looked for is red. On a second device git can say for some seconds
+that an object is missing, while the first device still commits: a download
+takes the content that the cloud has at that moment, and the next look at
+the cloud brings the objects. So an object may be missing there for a minute
+at most, and the note of the result says how long the longest one was
+missing. When no work is left, after each part of a round, the second device
+is whole too. It keeps the objects that a `git gc` on the other device
+removed, so it may have more objects and packs than the cloud, and it may
+lack none. After the second device worked too, each of the two may have some
+that the other one lacks, and `git fsck` says whether one of them is needed.
+`V215` does the same for Google Drive: it takes the files that Google names,
+each with its hash, and lets git check them.
 
 One gap is known, and `S373` shows it: when git leaves a branch that is only
 in `packed-refs` and deletes it, the new list of branches goes up before the
@@ -605,11 +607,11 @@ new `HEAD`. Until that comes, the `HEAD` of the copy names a branch that is
 gone. The scenarios allow it, as `S350` does, only for a branch that is gone
 on the device where git works too, and the note says how often a look saw it.
 
-Another gap is known in `V216`. This Mac sent a branch, a `git reset` took its
-last commit back, and the update came before the new place of the branch went
-up. Then Vapor names that commit once more under `refs/remotes/cloud/`, though
-the reflog here has it. The note of the round says when that happened. A ref
-for any other commit that this Mac names is red.
+Another gap is known in `V216`. This Mac sent a branch, the user took its last
+commit back or deleted the branch, and the update came before that went up.
+Then Vapor names the commit once more under `refs/remotes/cloud/`, though a
+reflog here has it. The note of the round says when that happened. A ref for a
+commit that a branch, a tag, or the stash here leads to is red.
 
 The second device is the installed daemon with a runtime directory of its
 own. A round takes about ten minutes, and twenty with Google Drive. A run

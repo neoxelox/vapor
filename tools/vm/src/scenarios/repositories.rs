@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use vapor_e2e::cloud::CloudSide;
-use vapor_e2e::git_work::{Check, Look, Order, Report, Seen, Work};
+use vapor_e2e::git_work::{Check, Look, MoreObjects, Order, Report, Seen, Work};
 use vapor_e2e::wait::{stop_requested, wait_until};
 use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::engine::THROTTLE_INPUTS_STATIC;
@@ -414,7 +414,7 @@ impl Round {
             names: self.names.clone(),
             clones: self.home.join("clones"),
             only_sent: true,
-            keeps_objects: false,
+            more_objects: MoreObjects::Nobody,
             more_refs: self.more_refs.clone(),
         });
         let faults: Vec<String> = ask(ctx, &order)?;
@@ -424,9 +424,18 @@ impl Round {
 
     /// The comparison of the device that worked with its control and with a copy.
     fn check(&self, worked: Device, copy: PathBuf, only_sent: bool) -> Order {
+        let is_the_cloud = copy.parent().is_some_and(|folder| {
+            self.cloud.as_deref() == Some(folder) || folder.ends_with(FROM_GOOGLE)
+        });
         Order::Check(Check {
-            // The cloud has exactly what this Mac has, as long as nothing came down here.
-            keeps_objects: !(only_sent && self.cloud.as_deref() == copy.parent()),
+            // The cloud keeps no object that the device that worked does not have. A device can
+            // still have the ones that came down before.
+            more_objects: match (only_sent, is_the_cloud) {
+                (true, true) => MoreObjects::Nobody,
+                (true, false) => MoreObjects::TheCopy,
+                (false, true) => MoreObjects::TheOneThatWorked,
+                (false, false) => MoreObjects::Each,
+            },
             more_refs: self.more_refs.clone(),
             synced: self.folder_of(worked),
             control: self.control(),
@@ -437,9 +446,13 @@ impl Round {
         })
     }
 
-    /// Waits until each device has no work left, and compares everything.
-    fn ends_the_same(&self, ctx: &Ctx, worked: Device, only_sent: bool) -> Result<(), Failure> {
-        let copies = self.others(worked);
+    /// Waits until no device has work left and `compare` finds no fault. A change that is still
+    /// on its way is none yet, and the status does not name each one.
+    fn wait_until_equal(
+        &self,
+        ctx: &Ctx,
+        compare: impl Fn() -> Result<Vec<String>, Failure>,
+    ) -> Result<(), Failure> {
         let until = Instant::now()
             + match self.cloud {
                 Some(_) => ENDS_WITHIN,
@@ -452,15 +465,9 @@ impl Round {
                 self.devices().iter().all(|device| device.is_quiet(ctx))
             })
             .map_err(|failure| Failure::new(format!("{failure}; {}", faults.join("; "))))?;
-            faults.clear();
-            for copy in &copies {
-                let found: Vec<String> =
-                    ask(ctx, &self.check(worked, copy.join("code"), only_sent))?;
-                faults.extend(found);
-            }
-            // A change that is still on its way to the other device is no fault yet.
+            faults = compare()?;
             if faults.is_empty() {
-                break;
+                return Ok(());
             }
             if Instant::now() >= until {
                 self.keep_the_status(ctx);
@@ -468,6 +475,20 @@ impl Round {
             }
             std::thread::sleep(Duration::from_secs(10));
         }
+    }
+
+    /// Waits until everything is equal, and nobody is asked anything.
+    fn ends_the_same(&self, ctx: &Ctx, worked: Device, only_sent: bool) -> Result<(), Failure> {
+        let copies = self.others(worked);
+        self.wait_until_equal(ctx, || {
+            let mut faults: Vec<String> = Vec::new();
+            for copy in &copies {
+                let found: Vec<String> =
+                    ask(ctx, &self.check(worked, copy.join("code"), only_sent))?;
+                faults.extend(found);
+            }
+            Ok(faults)
+        })?;
         for device in self.devices() {
             let open = device.open_questions(ctx)?;
             ensure!(open.is_empty(), "{device:?} asks {open:?}");
@@ -887,7 +908,7 @@ fn refs_of_vapor(ctx: &Ctx, name: &str) -> Result<BTreeSet<String>, Failure> {
 
 /// The refs that Vapor made for each repository. It may make one kind: a name under
 /// `refs/remotes/cloud/` for a commit that the cloud named before this build ended its first
-/// work, and that nothing here names. Nobody can say whether a person still needs such a
+/// work, and that no ref here leads to. Nobody can say whether a person still needs such a
 /// commit.
 fn vapor_keeps_only_old_commits(
     ctx: &mut Ctx,
@@ -900,36 +921,24 @@ fn vapor_keeps_only_old_commits(
         let refs = refs_of_vapor(ctx, &name)?;
         let control = format!("~/control/{name}");
         let named_by_the_cloud = lines(format!("cat ~/{OLD_NAMES}/{name} 2>/dev/null; true"))?;
-        // What each ref, reflog, and entry of the stash names.
-        let mut named_here = lines(format!(
-            "cd {control} && git for-each-ref --format='%(objectname)' && \
-             git log --walk-reflogs --all --format=%H"
+        let led_to = lines(format!(
+            "cd {control} && git rev-list --all $(git stash list --format=%H)"
         ))?;
-        named_here.extend(lines(format!("git -C {control} stash list --format=%H"))?);
+        let in_a_reflog = lines(format!(
+            "git -C {control} log --walk-reflogs --all --format=%H"
+        ))?;
         let more: Vec<(&str, &str)> = (refs.iter())
             .filter_map(|line| line.split_once(' '))
             .collect();
         for (of, commit) in &more {
-            let branch = of.strip_prefix("refs/remotes/cloud/");
-            // A known gap: this Mac had sent the branch, and a `git reset` took the commit back
-            // before the update. Its reflog here names the commit, and Vapor names it once more.
-            let was_taken_back = branch.is_some_and(|branch| {
-                let log = format!("grep -q {commit} {control}/.git/logs/refs/heads/{branch}");
-                ctx.guest.succeeds(&log)
-            });
             ensure!(
-                branch.is_some()
+                of.starts_with("refs/remotes/cloud/")
                     && named_by_the_cloud.contains(*commit)
-                    && (was_taken_back || !named_here.contains(*commit)),
-                "{name} has the ref {of} at {commit}, which the control lacks. Named by the cloud before: {}. Named here before: {}",
+                    && !led_to.contains(*commit),
+                "{name} has the ref {of} at {commit}, which the control lacks. Named by the cloud before: {}. A ref here leads to it: {}",
                 named_by_the_cloud.contains(*commit),
-                named_here.contains(*commit)
+                led_to.contains(*commit)
             );
-            if was_taken_back {
-                ctx.note(format!(
-                    "{name}: a known gap, {of} names a commit that a `git reset` took back here"
-                ));
-            }
         }
         let commits: BTreeSet<&str> = more.iter().map(|(_, commit)| *commit).collect();
         ensure!(
@@ -942,14 +951,28 @@ fn vapor_keeps_only_old_commits(
             keeps_the_branch || name != WRITTEN_ANEW,
             "{name} has no ref for the old commit {old}, only {more:?}"
         );
-        let kept: Vec<String> = (more.iter())
-            .map(|(of, commit)| format!("{of} at {}", &commit[..7]))
-            .collect();
-        if !kept.is_empty() {
-            ctx.note(format!(
-                "{name}: Vapor keeps {}, because only the cloud named it",
-                kept.join(", ")
-            ));
+        // A known gap: this Mac had sent the branch, and the user took the commit back or deleted
+        // the branch just before the update. A reflog here still has the commit.
+        let (taken_back, only_there): (Vec<_>, Vec<_>) =
+            (more.iter()).partition(|(_, commit)| in_a_reflog.contains(*commit));
+        // The published version sent neither the hidden branch nor a `HEAD` on no branch.
+        let never_sent = [HIDDEN_BRANCH, "detached"];
+        for (of, _) in &taken_back {
+            ensure!(
+                !never_sent.iter().any(|name| of.ends_with(name)),
+                "{name} has the ref {of}, and a reflog here has its commit"
+            );
+        }
+        for (refs, why) in [
+            (only_there, "because only the cloud named it"),
+            (taken_back, "a known gap: a reflog here has it"),
+        ] {
+            let refs: Vec<String> = (refs.iter())
+                .map(|(of, commit)| format!("{of} at {}", &commit[..7]))
+                .collect();
+            if !refs.is_empty() {
+                ctx.note(format!("{name}: Vapor keeps {}, {why}", refs.join(", ")));
+            }
         }
         all.insert(name, refs);
     }
@@ -1027,12 +1050,23 @@ impl AnotherProgram {
         Ok(Self { work })
     }
 
+    /// Waits for the end of the work. Each device has to have a part of the repository before.
     fn ends(&self, ctx: &Ctx) -> Result<(), Failure> {
-        ensure!(
-            !is_over(ctx, Self::RUN)?,
-            "the other program was over before the second device ran"
-        );
+        let has_a_part = |device: &Device| {
+            let objects = format!("~/{}/{}/six/.git/objects", device.local(), Self::FOLDER);
+            ctx.guest.succeeds(&format!("test -d {objects}"))
+        };
+        let mut waits: Vec<Device> = Device::BOTH.to_vec();
         let mut ended = Ok(false);
+        wait_until(ENDS_WITHIN, "the other program to end its work", || {
+            waits.retain(|device| !has_a_part(device));
+            ended = is_over(ctx, Self::RUN);
+            !matches!(ended, Ok(false)) || waits.is_empty()
+        })?;
+        ensure!(
+            waits.is_empty() || ended.is_err(),
+            "the other program was over before {waits:?} had a part of its repository"
+        );
         wait_until(ENDS_WITHIN, "the other program to end its work", || {
             ended = is_over(ctx, Self::RUN);
             !matches!(ended, Ok(false))
@@ -1042,27 +1076,28 @@ impl AnotherProgram {
 
     /// Each device has what the cloud has, and Vapor changed nothing in the cloud.
     fn came_to_each_device(&self, ctx: &mut Ctx, round: &Round) -> Result<(), Failure> {
-        for device in Device::BOTH {
-            let folder = round.home.join(device.local()).join(Self::FOLDER);
-            let faults: Vec<String> = ask(
-                ctx,
-                &Order::Check(Check {
-                    synced: self.work.synced.clone(),
-                    control: self.work.control.clone(),
-                    copy: Some(folder),
-                    names: self.work.names.clone(),
-                    clones: round.home.join("clones"),
-                    only_sent: true,
-                    keeps_objects: true,
-                    more_refs: Vec::new(),
-                }),
-            )?;
-            ensure!(
-                faults.is_empty(),
-                "the repository of another program on {device:?}: {}",
-                faults.join("; ")
-            );
-        }
+        round.wait_until_equal(ctx, || {
+            let mut faults = Vec::new();
+            for device in Device::BOTH {
+                let found: Vec<String> = ask(
+                    ctx,
+                    &Order::Check(Check {
+                        synced: self.work.synced.clone(),
+                        control: self.work.control.clone(),
+                        copy: Some(round.home.join(device.local()).join(Self::FOLDER)),
+                        names: self.work.names.clone(),
+                        clones: round.home.join("clones"),
+                        only_sent: true,
+                        more_objects: MoreObjects::TheCopy,
+                        more_refs: Vec::new(),
+                    }),
+                )?;
+                let at =
+                    |fault| format!("the repository of another program on {device:?}: {fault}");
+                faults.extend(found.into_iter().map(at));
+            }
+            Ok(faults)
+        })?;
         let did = result_of(ctx, Self::RUN)?.did;
         ctx.note(format!(
             "another program made {} commits in the cloud while the devices took its repository",
