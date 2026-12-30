@@ -1335,7 +1335,9 @@ fn an_upload_that_made_no_object_ends_its_check_at_the_reads_of_the_name_and_of_
             sent[0].url,
             sent[1].url
         );
-        assert!(stored_after(&provider, stored).is_empty());
+        // Drive can still make it, and the feed tells of it then.
+        assert_eq!(stored_after(&provider, stored).len(), 1);
+        assert_eq!(provider.how_many_can_come_late(), 1);
     }
 }
 
@@ -1447,7 +1449,9 @@ fn a_record_of_four_uploads_costs_one_read_of_the_name_and_one_of_its_trash() {
         "one read of the name and one of its trash for four uploads, the read after the \
          removal, and the feed"
     );
-    assert!(stored_after(&provider, stored).is_empty());
+    // Three of the four made no object that anybody saw.
+    assert_eq!(stored_after(&provider, stored).len(), 3);
+    assert_eq!(provider.how_many_can_come_late(), 3);
 
     // The daemon tells of them again before the index records the
     // path: nothing is owed a second time, and the poll reads only the
@@ -2291,7 +2295,8 @@ fn a_folder_that_is_made_while_a_check_of_its_name_runs_is_checked_at_the_next_p
         .expect("a token")
         .to_string();
     let stored = stored_after(&provider, stored);
-    assert_eq!(stored.len(), 2, "the folder and its file: {stored:?}");
+    assert_eq!(stored.len(), 3, "the folder and its file: {stored:?}");
+    assert_eq!(provider.how_many_can_come_late(), 1, "the first try");
     assert!(stored.iter().any(|record| record.contains(&token)));
 
     let changes = poll(
@@ -2318,8 +2323,12 @@ fn a_folder_that_is_made_while_a_check_of_its_name_runs_is_checked_at_the_next_p
         "the engine walks the folder that holds `docs`"
     );
     let stored = stored_after(&provider, stored);
-    assert_eq!(stored.len(), 1, "the file in the first folder: {stored:?}");
-    assert!(stored[0].contains(r#""parentId":"fy""#));
+    assert_eq!(
+        stored.len(),
+        2,
+        "the first try and the file in the first folder: {stored:?}"
+    );
+    assert!((stored.iter()).any(|record| record.contains(r#""parentId":"fy""#)));
 }
 
 #[test]
@@ -4666,7 +4675,6 @@ fn after_a_new_folder_in_a_new_folder(
             nothing_listed(),
             nothing_listed(),
             r#"{"id":"fx"}"#.to_string(),
-            nothing_listed(),
             r#"{"id":"sx"}"#.to_string(),
         ],
     );
@@ -4677,7 +4685,7 @@ fn after_a_new_folder_in_a_new_folder(
             .expect("a token")
             .to_string()
     };
-    let (docs_token, sub_token) = (token_of(&sent[2]), token_of(&sent[4]));
+    let (docs_token, sub_token) = (token_of(&sent[2]), token_of(&sent[3]));
     some_seconds_later(&provider);
     let stored = stored_after(&provider, Vec::new());
     assert_eq!(stored.len(), 3);
@@ -4887,9 +4895,7 @@ fn three_folders_one_inside_the_other_are_merged_from_the_inside_out() {
             nothing_listed(),
             nothing_listed(),
             r#"{"id":"fx"}"#.to_string(),
-            nothing_listed(),
             r#"{"id":"sx"}"#.to_string(),
-            nothing_listed(),
             r#"{"id":"dx"}"#.to_string(),
         ],
     );
@@ -4901,7 +4907,7 @@ fn three_folders_one_inside_the_other_are_merged_from_the_inside_out() {
             .to_string()
     };
     let (docs_token, sub_token, deep_token) =
-        (token_of(&sent[2]), token_of(&sent[4]), token_of(&sent[6]));
+        (token_of(&sent[2]), token_of(&sent[3]), token_of(&sent[4]));
     let stored = stored_after(&provider, Vec::new());
     assert_eq!(stored.len(), 4);
 
@@ -5828,7 +5834,211 @@ fn a_create_that_ends_with_no_outcome_is_checked_all_the_same() {
         &[],
     );
     assert!(changes.is_empty());
-    assert!(stored_after(&provider, stored).is_empty());
+    assert_eq!(stored_after(&provider, stored).len(), 1);
+    assert_eq!(provider.how_many_can_come_late(), 1);
+}
+
+/// The records of folders in the cloud root whose creates got no answer.
+fn folders_with_no_answer(provider: &GoogleDriveProvider, names: &[&str]) -> Vec<String> {
+    for name in names {
+        let token = format!("token-{name}");
+        let twins = &provider.twins;
+        drop(super::super::twins::NewObjectReport::of_a_folder(
+            twins, ROOT, ROOT, name, &token,
+        ));
+    }
+    let stored = stored_after(provider, Vec::new());
+    assert_eq!(stored.len(), names.len());
+    stored
+}
+
+/// Two tries to make the folder got no answer, Drive never made it, and the daemon
+/// starts again. The next upload looks for the folder under its name and one time in
+/// the trash, and makes it. It waits for no poll.
+#[test]
+fn a_folder_that_drive_never_made_is_made_right_after_a_restart() {
+    for is_checked in [false, true] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let stored = folders_with_no_answer(&checking_provider(&transport), &["docs", "docs"]);
+        let provider = provider_after_a_stop(&transport, &stored);
+        check_at_the_next_poll(&provider);
+        let mut looks = vec![nothing_listed(), nothing_listed(), nothing_listed()];
+        if is_checked {
+            let nothing = [
+                ok(nothing_listed()),
+                ok(nothing_listed()),
+                ok(nothing_listed()),
+            ];
+            assert!(poll(&provider, &transport, &nothing, "", &[]).is_empty());
+            assert_eq!(provider.how_many_can_come_late(), 2);
+            looks.pop();
+        }
+        looks.push(r#"{"id":"fx"}"#.to_string());
+        let (body, op_id): (&[u8], _) = (b"content", "dev-x-op1");
+        make_file(
+            &provider,
+            &transport,
+            "docs/a.txt",
+            body,
+            op_id,
+            "xa",
+            &looks,
+        );
+    }
+}
+
+/// One such record, and the stop came in the middle of a join: the own folder is still
+/// under its name with the note of the join, or in the trash as the later one of two. A
+/// check that runs at this moment can be at it too. What the join moved comes back
+/// first, so no read says that something is gone.
+#[test]
+fn a_join_that_a_stop_cut_before_its_record_holds_the_reads_of_its_name() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let stored = folders_with_no_answer(&checking_provider(&transport), &["docs"]);
+    let provider = provider_after_a_stop(&transport, &stored);
+    let own = |more: &str| {
+        format!(
+            r#"{{"id":"fx","name":"docs","mimeType":"application/vnd.google-apps.folder",
+            "parents":["root-folder"],"appProperties":{{"vaporMade":"token-docs",{more}}}}}"#
+        )
+    };
+    transport.push_response(200, listed(&[own(r#""vaporJoins":"f0""#)]));
+    assert_the_join_comes_first(&provider);
+
+    let check = provider.twins_running.lock().expect("lock");
+    transport.push_response(200, nothing_listed());
+    assert_the_join_comes_first(&provider);
+    drop(check);
+
+    transport.push_response(200, nothing_listed());
+    transport.push_response(200, listed(&[own(r#""vaporTwin":"f0""#)]));
+    assert_the_join_comes_first(&provider);
+    // The trash is read one time only.
+    transport.push_response(200, nothing_listed());
+    assert_the_join_comes_first(&provider);
+}
+
+fn assert_the_join_comes_first(provider: &GoogleDriveProvider) {
+    let path = RemotePath::new("docs/a.txt").expect("path");
+    let error = provider.stat(&path).expect_err("the join comes first");
+    assert_eq!(error.kind, vapor_shared::ProviderErrorKind::Transient);
+    assert!(
+        error.message.contains("joined another one"),
+        "{}",
+        error.message
+    );
+}
+
+/// Two creates in one folder had no answer. One poll checks both.
+#[test]
+fn creates_next_to_each_other_are_checked_in_one_poll() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = checking_provider(&transport);
+    folders_with_no_answer(&provider, &["docs", "more"]);
+    let nothing = [
+        ok(nothing_listed()),
+        ok(nothing_listed()),
+        ok(nothing_listed()),
+    ];
+    assert!(poll(&provider, &transport, &nothing, "", &[]).is_empty());
+    assert_eq!(provider.how_many_can_come_late(), 2);
+}
+
+/// The feed starts again, and the entry of the late folder is in the part that nobody
+/// reads. The name is checked at the next poll.
+#[test]
+fn a_late_create_is_looked_for_again_when_the_feed_lost_its_place() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = checking_provider(&transport);
+    folders_with_no_answer(&provider, &["docs"]);
+    let nothing = [ok(nothing_listed()), ok(nothing_listed())];
+    assert!(poll(&provider, &transport, &nothing, "", &[]).is_empty());
+    // Nothing is due.
+    assert!(poll(&provider, &transport, &[], "", &[]).is_empty());
+    provider.the_feed_lost_its_place();
+    assert!(poll(&provider, &transport, &nothing, "", &[]).is_empty());
+    assert_eq!(provider.how_many_can_come_late(), 1);
+}
+
+/// A look found the late folder at its path before the feed told of it. Its name is
+/// checked all the same: another folder can have the name too, or get it later.
+#[test]
+fn a_late_folder_that_a_look_found_first_is_checked_too() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = checking_provider(&transport);
+    folders_with_no_answer(&provider, &["docs"]);
+    let nothing = [ok(nothing_listed()), ok(nothing_listed())];
+    assert!(poll(&provider, &transport, &nothing, "", &[]).is_empty());
+    assert_eq!(provider.how_many_can_come_late(), 1);
+    provider.cache_mapping("docs", "fx");
+    let late = folder("fx", "docs", ROOT, "token-docs", &LATER);
+    let entry = format!(r#"{{"fileId":"fx","file":{late}}}"#);
+    poll(&provider, &transport, &[], &entry, &[]);
+    assert_eq!(provider.how_many_can_come_late(), 0);
+}
+
+/// The create of a folder had no answer, and the folder that holds it joins another one.
+/// The join looks for the new folder, finds nothing, and its record waits for the feed.
+#[test]
+fn a_late_create_in_a_folder_that_joins_another_one_waits_too() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, token, _stored) = after_a_new_folder(&transport);
+    drop(super::super::twins::NewObjectReport::of_a_folder(
+        &provider.twins,
+        ROOT,
+        "fx",
+        "sub",
+        "token-sub",
+    ));
+    poll(
+        &provider,
+        &transport,
+        &answers(&[
+            vec![ok(two_folders(&token))],
+            a_pass(&token),
+            vec![
+                ok(listed(&[own_a(), own_z()])),
+                // The trash of `sub`. Then Drive is busy, and the join waits.
+                ok(nothing_listed()),
+                (503, String::new()),
+            ],
+        ]),
+        "",
+        &[],
+    );
+    assert_eq!(provider.how_many_can_come_late(), 1);
+}
+
+/// A create waits a day for its object, and the newest ones only.
+#[test]
+fn the_wait_for_a_late_create_has_an_end() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = checking_provider(&transport);
+    let names: Vec<String> = (0..257).map(|number| format!("n{number}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let stored = folders_with_no_answer(&provider, &names);
+    for record in &stored {
+        provider
+            .twins
+            .lock()
+            .expect("lock")
+            .end_with_no_object(record);
+    }
+    let left = stored_after(&provider, stored.clone());
+    assert_eq!(left, stored[1..], "the oldest one ends");
+    assert_eq!(provider.how_many_can_come_late(), 256);
+
+    let mut record: serde_json::Value = serde_json::from_str(&stored[1]).expect("a record");
+    let made_at = record["newFolder"]["madeAtMs"].as_u64().expect("a time");
+    record["newFolder"]["madeAtMs"] = (made_at - 24 * 60 * 60 * 1_000 - 1_000).into();
+    let old = vec![record.to_string()];
+    let provider = provider_after_a_stop(&transport, &old);
+    check_at_the_next_poll(&provider);
+    let nothing = [ok(nothing_listed()), ok(nothing_listed())];
+    assert!(poll(&provider, &transport, &nothing, "", &[]).is_empty());
+    assert_eq!(stored_after(&provider, old.clone()), old);
+    assert!(poll(&provider, &transport, &[], "", &[]).is_empty());
+    assert_eq!(stored_after(&provider, old), Vec::<String>::new());
 }
 
 #[test]

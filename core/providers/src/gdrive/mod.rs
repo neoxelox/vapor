@@ -190,8 +190,6 @@ struct Missing {
     folder_id: String,
     /// Which name of the path it is, from the top.
     at: usize,
-    /// The walk took a folder on the way that an earlier request confirmed.
-    trusts_a_folder: bool,
 }
 
 /// The entries that a look for a removal went through although they
@@ -2434,10 +2432,11 @@ pub struct GoogleDriveProvider {
     /// What the last look for a removal of each path went through
     /// ([`HIDDEN_PATH_TRUST`]).
     hidden_paths: Mutex<BTreeMap<String, HiddenPath>>,
-    /// Held while a missing folder is looked up and created. Drive
-    /// allows two folders with one name, so two uploads into one new
-    /// folder must not both find it missing and both create it.
-    folder_creation: Mutex<()>,
+    /// The names that a walk looks up and makes a folder for at this moment,
+    /// each with the id of the folder that holds it. Drive allows two folders
+    /// with one name, so two uploads into one new folder must not both find it
+    /// missing and both create it. Other folders are made next to it.
+    folder_makes: one_read::FolderReads,
     /// The folders that a walk reads at this moment.
     folder_reads: one_read::FolderReads,
     /// What is left to do for versions that uploads replaced. An
@@ -2525,7 +2524,7 @@ impl GoogleDriveProvider {
             trust_changes: trust_changes.clone(),
             trashed_by_request: Mutex::new(BTreeMap::new()),
             hidden_paths: Mutex::new(BTreeMap::new()),
-            folder_creation: Mutex::new(()),
+            folder_makes: one_read::FolderReads::default(),
             folder_reads: one_read::FolderReads::default(),
             out_of_scope: Mutex::new(BTreeMap::new()),
             chunk_hint: Arc::new(Mutex::new(CHUNK_START)),
@@ -4286,6 +4285,7 @@ impl GoogleDriveProvider {
         self.forget_the_places_no_path_names();
         self.look_again_at_deletions(|_| true);
         crate::deletion_checks::look_again_at(&self.moves, |_| true);
+        self.look_again_at_late_creates();
         self.replaced
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -5166,9 +5166,9 @@ impl GoogleDriveProvider {
     /// The lookup behind [`Self::resolve`]: [`Self::look_once`], and in two cases a
     /// second one.
     ///
-    /// The object can leave a folder that the look trusts while the request in that
-    /// folder runs: a merge of two folders moves it. The folder has lost its trust
-    /// in that time, and that the object is not there says nothing.
+    /// The object can leave a folder after the look found that folder: a merge of two
+    /// folders moves it. The folder has lost its trust in that time, and that the
+    /// object is not there says nothing.
     ///
     /// The object can carry the tag of a write that got no answer. That write
     /// counts as landed only when the folders above were still there after it: Drive
@@ -5186,7 +5186,6 @@ impl GoogleDriveProvider {
     ) -> Result<Found, ProviderError> {
         let mut found = self.look_once(path, for_a_listing, from)?;
         if let Some(missing) = &found.missing
-            && missing.trusts_a_folder
             && found.seen != self.trust_changes_so_far()
         {
             let above: Vec<&str> = path.as_str().split('/').take(missing.at).collect();
@@ -5306,7 +5305,6 @@ impl GoogleDriveProvider {
             WalkFrom::Root => None,
         }
         .unwrap_or((0, root_id, walk_began));
-        let mut trusts_a_folder = start > 0;
         // The folders of this device that join the folder at `walked`.
         let mut joining = Vec::new();
         let mut joined = false;
@@ -5341,7 +5339,6 @@ impl GoogleDriveProvider {
                     within.and_then(|within| self.confirmed_folder(&walked, within))
             {
                 confirmed_at = confirmed_at.min(at);
-                trusts_a_folder = true;
                 folders.push((walked.clone(), id.clone()));
                 parent_id = id;
                 continue;
@@ -5368,7 +5365,6 @@ impl GoogleDriveProvider {
                     missing: Some(Missing {
                         folder_id: parent_id,
                         at: index,
-                        trusts_a_folder,
                     }),
                     folders: Vec::new(),
                     confirmed_at,
@@ -5489,16 +5485,6 @@ impl GoogleDriveProvider {
         {
             return Ok(only_the_folder(id));
         }
-        // One walk at a time: the second one finds what the first made.
-        let _creating = self
-            .folder_creation
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if use_the_cache
-            && let Some((id, _)) = self.confirmed_folder(folder.as_str(), FOLDER_WRITE_TRUST)
-        {
-            return Ok(only_the_folder(id));
-        }
         let mut seen = self.trust_changes_so_far();
         let mut parent_id = root_id;
         // A folder that the walk finds or makes stands from the time of
@@ -5513,20 +5499,44 @@ impl GoogleDriveProvider {
         // As in a lookup: a folder lost its trust while the walk ran,
         // and nothing more goes into the cache.
         let mut lost = false;
+        let mut is_new = false;
         for (index, segment) in folder.as_str().split('/').enumerate() {
             if !walked.is_empty() {
                 walked.push('/');
             }
             walked.push_str(segment);
-            if use_the_cache
-                && let Some((id, at)) = self.confirmed_folder(&walked, FOLDER_WRITE_TRUST)
-            {
+            let known_folder = || {
+                let seen = self.trust_changes_so_far();
+                let (id, at) = self.confirmed_folder(&walked, FOLDER_WRITE_TRUST)?;
+                Some((id, at, seen))
+            };
+            let mut known_now = use_the_cache.then(known_folder).flatten();
+            // One walk at a time makes the folder of a name: the next one finds
+            // what this one made.
+            let _turn = known_now.is_none().then(|| {
+                let name = format!("{parent_id}/{segment}");
+                let turn = self.folder_makes.read_or_wait(&name).unwrap_or_else(|| {
+                    // Another walk was in the new folder: it can hold something now.
+                    is_new = false;
+                    self.folder_makes.turn(&name)
+                });
+                known_now = use_the_cache.then(known_folder).flatten();
+                turn
+            });
+            if let Some((id, at, now)) = known_now {
+                // The walk rests on this folder from here on, and on nothing that it
+                // read before. The wait for a turn can be long.
+                (seen, lost) = (now, false);
                 parent_id = id;
                 confirmed_at = at;
+                is_new = false;
                 folders.push((walked.clone(), parent_id.clone()));
                 continue;
             }
             let existing = match on_the_way {
+                // The request before made the folder that would hold it, so its answer
+                // says that the folder is empty, as a look right now would.
+                _ if is_new && !self.made_an_object_named(&parent_id, segment) => None,
                 OnTheWay::TheNamedObject => self.find_child(&parent_id, segment)?,
                 OnTheWay::FoldersOnly => {
                     let (folder, named) = self.find_child_folder(&parent_id, segment)?;
@@ -5534,8 +5544,8 @@ impl GoogleDriveProvider {
                     folder
                 }
             };
-            let made = existing.is_none();
-            if made
+            is_new = existing.is_none();
+            if is_new
                 && let Some((known, object)) = known
                 && index < known.depth()
             {
@@ -5554,7 +5564,7 @@ impl GoogleDriveProvider {
                     || !self.trust_folder(seen, &walked, &parent_id, confirmed_at);
                 // The engine has the folders of an upload. A folder that
                 // a put-back made has no row: the feed tells of it.
-                if !lost && made && on_the_way == OnTheWay::TheNamedObject {
+                if !lost && is_new && on_the_way == OnTheWay::TheNamedObject {
                     self.note_the_engine_has(&walked, &parent_id);
                 }
             }
@@ -6359,6 +6369,14 @@ impl Provider for GoogleDriveProvider {
             ProviderError::permanent(format!(
                 "Drive reports no md5 for {path} (Google-native document types cannot sync as files)"
             ))
+        })
+    }
+
+    fn knows_the_folder_of(&self, path: &RemotePath) -> bool {
+        self.take_in_what_landings_found();
+        (path.parent()).is_none_or(|folder| {
+            let confirmed = || self.confirmed_folder(folder.as_str(), FOLDER_WRITE_TRUST);
+            folder.is_root() || confirmed().is_some()
         })
     }
 
@@ -7216,6 +7234,10 @@ impl Provider for GoogleDriveProvider {
                     .as_ref()
                     .map(|file| file.trashed)
                     .unwrap_or(true);
+            // A look can have found the object at its path before this entry.
+            if let Some(file) = change.file.as_ref().filter(|_| !removed) {
+                self.note_an_object_that_came_late(file);
+            }
             if removed {
                 // A device took this object out as the later one of
                 // two under one name. The name stands for the other

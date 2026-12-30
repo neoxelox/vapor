@@ -645,6 +645,31 @@ Vapor's trash off, such a file is gone at once.
       to take away.
       Done when a test for each of the two orders keeps the file, and the two other things
       are gone or are a stated limit. 2026-12-29.
+- [ ] P-368 (fault) Take no file for removed after a stop in the middle of a join on Google
+      Drive. Vapor joins two folders of one name and stops in the middle. Before the
+      first check after the start, somebody removes the folder that was made first, and a
+      third folder gets the name. `the_join_has_to_end` in
+      `core/providers/src/gdrive/twins.rs` lets a look go on then, because another folder
+      has the name. The third folder does not hold the files that the join had moved, and
+      a scan can take them for removed. A file goes to the trash of this device, and it
+      is lost only with the trash off.
+      A first repair looked for the own folder in that case too. Its review found two new
+      orders: a wait with no end while the folder that stays still has the name (P-369 has
+      the reason), and an own folder that is live, with the note of the join, while its
+      record has no id. So do P-369 first, or both at once: they are in the same functions.
+      From reading the code: nobody reproduced it, and it needs a rare order. Done when
+      forced orders of the stop, the removal, and the third folder keep each file, with
+      and with no id on record, and each wait has an end. 2026-12-30.
+- [ ] P-369 (fault) Let a join on Google Drive go on next to many uploads with no record.
+      After a stop the daemon tells the provider of the uploads whose outcome nobody
+      stored. `place_the_told_creates` in `core/providers/src/gdrive/twins.rs` runs first
+      in each poll and spends one request for each. When eight or more of them are under a
+      folder that is being joined, each look at that folder says "wait", the 8 requests of
+      the poll are spent, and the join gets none. The next poll begins the same way. The
+      folder can stop syncing until the records are 30 days old. Nothing is lost. P-368 is
+      in the same functions, and its repair needs this one.
+      From reading the code: nobody reproduced it, and it needs a rare order. Done when a
+      test with eight such uploads ends the join. 2026-12-30.
 - [ ] P-181 (fault) Give each row a note of the disk also when the disk is
       silent right after the take of the cloud folder. The write that
       adopts the folder holds the note. When the disk answers the take,

@@ -1195,6 +1195,14 @@ pub trait Provider: Send + Sync {
     /// providers); callers keep it out of hot paths.
     fn content_hash(&self, path: &RemotePath) -> Result<String, ProviderError>;
 
+    /// Whether a new file at `path` goes into a folder that this provider knows. An
+    /// upload into any other folder looks for it first, and makes it when there is
+    /// none, while the next uploads into it wait for that. The engine gives their
+    /// places to files of other folders then. Sends no request.
+    fn knows_the_folder_of(&self, _path: &RemotePath) -> bool {
+        true
+    }
+
     /// Starts the upload of `request.local_source`. A backend that cannot
     /// tell the name of the object, or of a folder on the way to it, from
     /// one that it stores under another spelling refuses with

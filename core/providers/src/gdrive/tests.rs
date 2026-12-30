@@ -1757,7 +1757,6 @@ fn an_upload_names_the_folders_that_it_found_or_made_on_its_way() {
     transport.push_response(200, none);
     transport.push_response(200, none);
     transport.push_response(200, r#"{"id":"id-a"}"#);
-    transport.push_response(200, none);
     transport.push_response(200, r#"{"id":"id-b"}"#);
     transport.push_response(200, r#"{"id":"one","md5Checksum":"m1"}"#);
     assert_eq!(folders_of(&upload("a/b/one.txt")), ["a=id-a", "a/b=id-b"]);
@@ -2353,6 +2352,91 @@ fn a_time_that_a_path_kept_from_a_folder_that_left_it_confirms_no_folder_bound_t
     assert!(asked.contains("root-folder"), "{asked}");
 }
 
+/// A folder that a walk just made is empty, so the walk makes the next folder in it
+/// with no look. Another upload can have made that one already.
+#[test]
+fn a_walk_looks_into_its_new_folder_when_another_upload_was_there() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = Arc::new(ensured_provider(transport.clone()));
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(200, r#"{"id":"id-a"}"#);
+    transport.while_request_runs(2, {
+        let (provider, transport) = (Arc::downgrade(&provider), Arc::downgrade(&transport));
+        move || {
+            let provider = provider.upgrade().expect("the provider");
+            let transport = transport.upgrade().expect("the transport");
+            transport.push_response(200, r#"{"id":"id-b"}"#);
+            let made = provider.create_folder_for_an_upload("id-a", "b");
+            assert_eq!(made.expect("made"), "id-b");
+            transport.push_response(
+                200,
+                r#"{"files":[{"id":"id-b","name":"b","mimeType":"application/vnd.google-apps.folder"}]}"#,
+            );
+        }
+    });
+    let folder = provider
+        .ensure_parent_id(&RemotePath::new("a/b/one.txt").expect("path"), None)
+        .expect("the folder");
+    assert_eq!(folder, "id-b");
+    assert_eq!(
+        transport.recorded_requests().last().expect("sent").method,
+        "GET"
+    );
+}
+
+/// Another walk is in the new folder at that moment, and it makes something that leaves
+/// no record behind. The walk that waited for it looks.
+#[test]
+fn a_walk_that_waited_looks_into_its_new_folder() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(200, r#"{"id":"id-a"}"#);
+    let other = provider.folder_makes.turn("id-a/b");
+    let folder = std::thread::scope(|scope| {
+        let walk = scope.spawn(|| {
+            let path = RemotePath::new("a/b/one.txt").expect("path");
+            provider.ensure_parent_id(&path, None)
+        });
+        while provider.folder_makes.waits() == 0 {
+            std::thread::yield_now();
+        }
+        transport.push_response(200, FOLDER_B);
+        drop(other);
+        walk.join().expect("the walk")
+    });
+    assert_eq!(folder.expect("the folder"), "id-b");
+    let sent = transport.recorded_requests();
+    assert_eq!(sent.last().expect("sent").method, "GET");
+}
+
+/// The feed moved something while a walk ran, and the walk comes to a folder that is
+/// known at that moment. What it makes in that folder is known then.
+#[test]
+fn a_walk_that_comes_to_a_known_folder_keeps_what_it_makes_in_it() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = Arc::new(ensured_provider(transport.clone()));
+    transport.push_response(200, FOLDER_A);
+    transport.while_request_runs(1, {
+        let (provider, transport) = (Arc::downgrade(&provider), Arc::downgrade(&transport));
+        move || {
+            let provider = provider.upgrade().expect("the provider");
+            provider.distrust_folders_at("elsewhere");
+            provider.cache_mapping("a/b", "id-b");
+            let (seen, now) = (provider.trust_changes_so_far(), crate::time::instant());
+            assert!(provider.trust_folder(seen, "a/b", "id-b", now));
+            let transport = transport.upgrade().expect("the transport");
+            transport.push_response(200, r#"{"files":[]}"#);
+            transport.push_response(200, r#"{"id":"id-c"}"#);
+        }
+    });
+    let folder = provider
+        .ensure_parent_id(&RemotePath::new("a/b/c/one.txt").expect("path"), None)
+        .expect("the folder");
+    assert_eq!(folder, "id-c");
+    assert_eq!(provider.trusted_folder_id("a/b/c").as_deref(), Some("id-c"));
+}
+
 /// Polls the feed while the `nth` request from now runs: its one entry
 /// gives the folder `id` the name `name` in the folder `parent`. Then
 /// scripts `next`, the answers that the caller of that request gets
@@ -2396,7 +2480,7 @@ fn a_walk_from_the_root_keeps_nothing_under_a_folder_that_the_feed_moved_while_i
         &transport,
         2,
         ("id-a", "a2", "root-folder"),
-        vec![r#"{"files":[]}"#],
+        vec![r#"{"files":[]}"#, r#"{"files":[]}"#],
     );
     assert_eq!(
         provider
@@ -2495,7 +2579,7 @@ fn a_walk_keeps_nothing_of_a_folder_that_the_feed_placed_elsewhere_while_it_ran(
         &transport,
         2,
         ("id-b", "c", "id-a"),
-        vec![r#"{"files":[]}"#],
+        vec![r#"{"files":[]}"#, r#"{"files":[]}"#],
     );
     assert_eq!(
         provider
@@ -5893,13 +5977,12 @@ fn a_folder_that_this_device_made_gives_no_change_from_its_own_echo() {
     let transport = Arc::new(ScriptedHttpTransport::new());
     let provider = ensured_provider(transport.clone());
     // An upload into two folders that the cloud does not have: the
-    // lookup of the file finds no folder `New`, and the provider makes
-    // each folder after a lookup that finds nothing.
+    // lookup of the file finds no folder `New`. The provider makes it after a
+    // lookup that finds nothing, and `Inner` right after it: a new folder is empty.
     for answer in [
         r#"{"files":[]}"#,
         r#"{"files":[]}"#,
         r#"{"id":"n1"}"#,
-        r#"{"files":[]}"#,
         r#"{"id":"n2"}"#,
         r#"{"id":"f1","md5Checksum":"served-md5"}"#,
     ] {

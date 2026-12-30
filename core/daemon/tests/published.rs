@@ -251,6 +251,15 @@ fn each_state_database_opens_with_every_row_and_with_the_tables_of_this_build() 
                 let entry = entry.unwrap_or_else(|| panic!("{case}: no row for {path:?}"));
                 assert_eq!(entry.content_hash, text(row, "content_hash"), "{case}");
                 assert_eq!(entry.last_op_id, text(row, "last_op_id"), "{case}");
+                // A time in the row is one that a transfer or a comparison gave it.
+                let stored = match row["local_changed_at_ns"] {
+                    Cell::Integer(since) => Some(u128::try_from(since).expect("a time")),
+                    _ => None,
+                };
+                let since = |at: SystemTime| at.duration_since(SystemTime::UNIX_EPOCH);
+                let read = (entry.local_changed_at).map(|at| since(at).expect("a time").as_nanos());
+                assert_eq!(read, stored, "{case}: {path:?}");
+                assert_eq!(entry.was_compared, stored.is_some(), "{case}: {path:?}");
             }
             drop(opened);
 

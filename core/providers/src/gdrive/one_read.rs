@@ -1,8 +1,10 @@
-//! One read for the looks that need the same folder at the same moment.
+//! One request for the work that needs the same folder at the same moment.
 //!
 //! The files of a burst are looked for together, one on each lane. When nobody
 //! looked at their folder for a while, each of these looks would walk the path to
-//! it for itself: a list for each level, times the number of lanes.
+//! it for itself: a list for each level, times the number of lanes. And the
+//! uploads of a burst need new folders together: each folder is made one time,
+//! while others are made next to it.
 
 use std::collections::BTreeMap;
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -13,7 +15,8 @@ use std::time::Duration;
 /// waits this long and no longer in that time.
 const LONGEST_WAIT: Duration = Duration::from_secs(5);
 
-/// The folders that are read at this moment, by their path.
+/// The folders that are read or made at this moment, by their path, or by the
+/// name in the folder that holds them.
 pub(super) struct FolderReads {
     state: Mutex<State>,
     ended: Condvar,
@@ -76,6 +79,24 @@ impl FolderReads {
         let waited = (self.ended).wait_timeout_while(state, self.longest_wait, is_read);
         drop(waited);
         None
+    }
+}
+
+impl FolderReads {
+    /// How often somebody waited so far.
+    #[cfg(test)]
+    pub(super) fn waits(&self) -> usize {
+        self.state().waiting
+    }
+
+    /// The turn of the caller at the folder `key`, after everybody who came
+    /// before. What they found or made is known then.
+    pub(super) fn turn(&self, key: &str) -> FolderRead<'_> {
+        loop {
+            if let Some(turn) = self.read_or_wait(key) {
+                return turn;
+            }
+        }
     }
 }
 

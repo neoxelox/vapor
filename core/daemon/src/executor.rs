@@ -1489,6 +1489,19 @@ impl StagedExecutor {
             .collect()
     }
 
+    /// Whether the upload `intent_id` waits for another one that looks for its cloud
+    /// folder, or makes it.
+    pub fn waits_for_its_folder(&self, intent_id: i64) -> bool {
+        let Some(execution) = self.active.get(&intent_id) else {
+            return false;
+        };
+        let ActiveStage::WaitingForUpload { plan } = &execution.stage else {
+            return false;
+        };
+        execution.intent.kind != PendingIntentKind::Delete
+            && (self.jobs).is_the_folder_on_its_way(&plan.remote_path, self.clock.now())
+    }
+
     pub fn try_start(
         &mut self,
         app: &mut DaemonApp,
@@ -5558,6 +5571,17 @@ impl StagedExecutor {
                 return Ok(None);
             }
         }
+        // This upload would only wait for the one that looks for its folder, or makes
+        // it. A file of another folder can use the place in that time.
+        if intent.kind != PendingIntentKind::Delete
+            && (self.jobs).is_the_folder_on_its_way(&plan.remote_path, now_inst)
+        {
+            return Ok(Some(ActiveExecution {
+                intent,
+                stage: ActiveStage::WaitingForUpload { plan },
+                stage_started_inst,
+            }));
+        }
         // A deletion in the cloud moves no bytes.
         let small = intent.kind == PendingIntentKind::Delete
             || plan
@@ -6117,7 +6141,7 @@ impl StagedExecutor {
             precondition: guard_of(&plan, env.sync_mode),
             planned_hash,
         };
-        let context = context_of_a_change(
+        let mut context = context_of_a_change(
             app,
             env,
             &self.clock,
@@ -6126,6 +6150,10 @@ impl StagedExecutor {
             &[],
             false,
         );
+        if !app.provider().knows_the_folder_of(&plan.remote_path) {
+            context.folder_on_its_way =
+                (self.jobs).looks_for_the_folder_of(&plan.remote_path, now_inst);
+        }
         self.dispatch_an_upload(intent.id, context, ProviderJobKind::Upload(request), &plan);
         Ok(Some(ActiveExecution {
             intent,
@@ -17737,6 +17765,7 @@ fn job_context(
         device_room: env.device_room.cloned(),
         profile_id: env.profile_id.to_string(),
         rules_are_unknown: None,
+        folder_on_its_way: None,
     }
 }
 
@@ -35719,6 +35748,7 @@ mod tests {
             device_room: None,
             profile_id: fixture.profile_id.to_string(),
             rules_are_unknown: None,
+            folder_on_its_way: None,
         };
         // No intent has this id, so nothing takes the answer of the job.
         fixture.executor.jobs.dispatch(
@@ -35918,6 +35948,7 @@ mod tests {
                 device_room: None,
                 profile_id: fixture.profile_id.to_string(),
                 rules_are_unknown: None,
+                folder_on_its_way: None,
             };
             fixture.executor.jobs.dispatch(
                 removal.id,
