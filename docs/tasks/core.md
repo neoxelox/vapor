@@ -2502,7 +2502,9 @@ Vapor's trash off, such a file is gone at once.
       sync there, so the save is a change on one side only.
       Done when a forced test has the save under its name on both sides and no copy,
       with Google Drive and with a cloud folder on a disk, and a text that another
-      device saved there in that time still gives two versions. 2026-12-30.
+      device saved there in that time still gives two versions. Until then the judge of the
+      soak counts such a file and is not red (`tools/soak/src/driver/cut_moves.rs`): about one
+      full run in four meets one. That rule goes with the repair. 2026-12-30.
 - [ ] P-415 (fault) Record each folder above a file that goes up to Google Drive. The order:
       1. A program empties `exports` and `exports/sub` on this device and makes both anew.
       2. A file goes up from `exports/sub`. When Google Drive confirmed that folder in the 5
@@ -3912,6 +3914,21 @@ Vapor's trash off, such a file is gone at once.
       release after 2026-11-29 runs `./scripts/release.sh` with the
       leg for real. The gate stops at its start when the sign-in of
       the test account is missing or over.
+- [ ] P-414 (ci) Make a full run of `prove.yml` shorter with no check less. The first
+      one took 78 minutes (2026-12-30, run 52816688192), and that was the job `perf`
+      alone: 36 minutes for the model tests before its first measurement, 19 of them
+      to compile with no cache, 17 for its soak cell, and 24 for the speed suite. The
+      model tests measure nothing. Three steps, in this order:
+      1. They go to a Linux job of their own, compiled as `search.yml` does it (no link
+         time optimization). `perf` then takes about 42 minutes.
+      2. The short soak of the Mac waits for `lint` of the Mac. Six jobs want the five
+         Macs of GitHub, and a long one can start late.
+      3. The long soak takes 41 minutes in place of 45. The check of the memory judges
+         from 40 minutes on, and the slowest load needs up to 35 for one cycle.
+      The long soak is the longest job then, with about 50 minutes, so the whole run
+      takes about that. These are estimates. Below that a check has to change. Done when
+      a run on `main` shows it, and `scripts/proof.sh` knows the new job. After the first
+      release. 2026-12-30.
 - [ ] TR-35 (ci) Let the answer of `scripts/proof.sh` count. In its
       first form the tag only writes down whether a run of `prove.yml`
       tested its tree, and then it tests again. After one release where the

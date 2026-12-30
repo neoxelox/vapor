@@ -38,6 +38,9 @@ pub struct PhaseRecord {
     pub seconds: f64,
     pub converge_seconds: f64,
     pub violations: Vec<Violation>,
+    /// What a known fault of the product explains. It makes no phase red.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known: Vec<Violation>,
     /// Removed paths that came back by right, for triage.
     #[serde(default)]
     pub came_back: Vec<CameBack>,
