@@ -1823,7 +1823,9 @@ impl GoogleDriveProvider {
     /// that `shown`, a read of the name, shows first, as a lookup does,
     /// when the maps bind the path to no object. The echo of a create
     /// leaves the path to this read. `own`, the object of the create,
-    /// keeps no place there when it is not that object.
+    /// keeps no place there when it is not that object. A path that is
+    /// bound to an object that the read does not show gets no trust: that
+    /// object left the name, and the feed did not tell of it yet.
     fn bind_a_free_name(&self, parent_id: &str, name: &str, shown: &[GdFile], own: Option<&str>) {
         let Some(first) = shown
             .iter()
@@ -1838,8 +1840,12 @@ impl GoogleDriveProvider {
             .id_by_path
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains_key(&path);
-        if bound {
+            .get(&path)
+            .cloned();
+        if let Some(bound) = bound {
+            if !shown.iter().any(|file| file.id == bound) {
+                self.distrust_folders_at(&path);
+            }
             return;
         }
         self.cache_mapping(&path, &first.id);
