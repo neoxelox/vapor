@@ -474,7 +474,10 @@ impl Book {
         }
         let is_another = |act: &Act| act.file != Some(original);
         match who {
-            Who::Here => ledger.left_here.retain(|_, act| is_another(act)),
+            // Vapor still has to empty the place of an earlier copy that the user moved.
+            Who::Here => {
+                (ledger.left_here).retain(|(at, _), act| is_another(act) || act.moved && at != path)
+            }
             Who::Cloud => {
                 ledger.left_there.retain(|_, act| is_another(act));
                 ledger.left_in.retain(|_, act| is_another(act));
@@ -612,6 +615,8 @@ impl Book {
         self.joins(path);
         let file = self.file_at(path, body);
         self.ledger.here.remove(path);
+        let of_a_copy = file.filter(|_| name_of_the_older_version(path).is_some());
+        self.ledger.removed_copies.extend(of_a_copy);
         let last = file.filter(|file| !self.ledger.here.values().any(|held| held == file));
         self.ledger
             .removed_by
@@ -679,7 +684,9 @@ impl Book {
         self.ledger.here.remove(from);
         self.user_acts(from, body, Act::of_the_user(self.awake_ms(), file).a_move());
         if let Some(file) = file {
-            if name_of_the_older_version(from).is_some() {
+            // A copy that moves with its folder is still the copy.
+            let is_the_copy = |path| name_of_the_older_version(path).is_some();
+            if is_the_copy(from) && !is_the_copy(to) {
                 self.ledger.kept.remove(&file);
             }
             // The other device can have taken the old place just before. The user
@@ -704,7 +711,11 @@ impl Book {
         let body = self.objects[id].body.clone();
         let there = self.ledger.known(self.ledger.there.get(id), &body);
         self.ledger.touched.extend(there);
-        if there.is_some_and(|file| self.is_kept_apart_from(file, id)) {
+        self.ledger.forgets_what_came_back();
+        if let Some(file) = there.filter(|file| self.is_kept_apart_from(*file, id)) {
+            let both_took_it = self.ledger.removed_copies.contains(&file);
+            let why = format!("the user removed its copy, and the other device took {id}");
+            self.ledger.is_gone(both_took_it.then_some(file), &why);
             return;
         }
         // As long as the user has the file, it is gone only when Vapor takes it
@@ -759,7 +770,8 @@ impl Book {
                 // The user can have taken the old place just before. The cloud has
                 // the file, so it is gone only when Vapor takes it too.
                 if let Some(file) = file {
-                    if name_of_the_older_version(&path).is_some() {
+                    // A copy that moves with its folder is still the copy.
+                    if each == id && name_of_the_older_version(&path).is_some() {
                         self.ledger.kept.remove(&file);
                     }
                     self.ledger.touched.insert(file);
@@ -2324,9 +2336,12 @@ struct Ledger {
     came_down: BTreeSet<usize>,
     /// The files that the user gave another place, and not with a folder.
     by_hand: BTreeSet<usize>,
-    /// The versions of the cloud that Vapor kept as a conflict copy, until a person moves the
-    /// copy.
+    /// The versions of the cloud that Vapor kept as a conflict copy, until a person gives the
+    /// copy another name.
     kept: BTreeSet<usize>,
+    /// Those of which the user removed the copy, until the version is on this device again. The
+    /// next act of the other device on the object of the version ends it.
+    removed_copies: BTreeSet<usize>,
     /// What the user, or the other device, took away from a path, until Vapor has
     /// done the same on the other side. In that time an edit can go over a copy of
     /// the version that it began with, and a removal can take an equal copy along.
@@ -2647,6 +2662,15 @@ impl Ledger {
         if act.is_some_and(|act| act.moved && act.file == Some(file)) {
             self.left_here.remove(&at);
         }
+    }
+
+    /// The version is on this device again, by a backup or by Vapor. So what the user removed
+    /// before was not the last copy of it.
+    fn forgets_what_came_back(&mut self) {
+        let is_here = |file: &usize| {
+            self.came_down.contains(file) || self.here.values().any(|held| held == file)
+        };
+        self.removed_copies.retain(|file| !is_here(file));
     }
 
     /// A person removed or replaced the file.
@@ -3225,6 +3249,7 @@ impl Run {
             !is_back && row.is_some_and(|row| row.content_hash.ends_with(&md5_of(body)))
         };
         let ledger = &mut book.ledger;
+        ledger.forgets_what_came_back();
         // An upload that is on its way goes by the row that it began with.
         ledger
             .bases
@@ -6157,17 +6182,51 @@ fn a_copy_of_a_replaced_version_counts_next_to_an_equal_file_that_went() {
 /// Vapor keeps the version of the cloud as a conflict copy. With it comes the name of the copy
 /// and its upload, which waits.
 fn a_copy_of_the_cloud_version(text: &str) -> (Run, String, u64) {
+    let mut run = two_saves(text);
+    let upload = "POST files name new~conflict-";
+    run.reaches(upload, None, 250);
+    let copy = the_copy(&run, text);
+    let held = run.waiting(upload);
+    (run, copy, held)
+}
+
+/// The same, but the save of the user waits next to the upload of the copy. It found the
+/// version in its place.
+fn a_copy_next_to_the_save(mut run: Run, text: &str) -> (Run, String, [u64; 2]) {
+    let version = run.drive.book().at("src/new.rs").expect("the object");
+    let save = format!("PATCH files/{version}");
+    let both = ["POST files name new~conflict-", &save];
+    // Any of the two can come first.
+    run.reaches(&both.join("|"), None, 250);
+    let first = run.waiting(&both.join("|"));
+    let waits = |label: &&str| {
+        let state = run.drive.gate.state();
+        let mut waiting = state.waiting.values();
+        waiting.any(|waiting| waiting.label.contains(*label))
+    };
+    if let Some(other) = both.into_iter().find(|label| !waits(label)) {
+        run.reaches(other, Some(first), 250);
+    }
+    let copy = the_copy(&run, text);
+    let held = both.map(|label| run.waiting(label));
+    (run, copy, held)
+}
+
+/// The other device saves `text` at `src/new.rs`, and the user another text.
+fn two_saves(text: &str) -> Run {
     let mut run = Run::in_sync();
     run.step(Who::Cloud, &write("src/new.rs", text));
     run.tick(3_000);
     run.step(Who::Here, &write("src/new.rs", "own h00001"));
-    let upload = "POST files name new~conflict-";
-    run.reaches(upload, None, 250);
+    run
+}
+
+/// The name of the copy that Vapor made of the version with `text`.
+fn the_copy(run: &Run, text: &str) -> String {
     let copy = run.copies_of("src/new.rs").remove(0);
     let kept = std::fs::read(run.device.local(&copy)).expect("the copy");
     assert_eq!(kept, text.as_bytes());
-    let held = run.waiting(upload);
-    (run, copy, held)
+    copy
 }
 
 /// Nothing is wrong, and then Vapor loses the file at `path`: that has to count.
@@ -6325,6 +6384,178 @@ fn a_lost_copy_counts_when_a_save_takes_the_version_at_the_name() {
             &format!("{who:?} saves, the copy is up: {is_up}"),
         );
     }
+}
+
+/// The user removes the folder with the conflict copy in it before the copy is up, and the other
+/// device saves over its own version. Two persons took that version away, so it is not lost.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_version_is_gone_when_the_user_removes_its_copy_and_the_other_device_saves_over_it() {
+    let (mut run, _, upload) = a_copy_of_the_cloud_version("own c00001");
+    run.step(Who::Here, &Step::Remove("src".to_string()));
+    run.step(Who::Cloud, &write("src/new.rs", "own c00002"));
+    run.let_go(upload, Fault::NotMade);
+    assert_eq!(run.judge(), Vec::<String>::new());
+}
+
+/// The other device saves over, removes, or moves the version of which Vapor has a copy. The user
+/// gives that copy another place, makes a new file from it, or puts it back with its folder, or
+/// a person renames the folder. The text stays there. When Vapor then takes it away on both
+/// sides, that counts.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn the_copy_of_a_version_counts_wherever_the_user_puts_it() {
+    let text = "own c00001";
+    let path = |name: &str| name.to_string();
+    let user = |step: Step| (Who::Here, step);
+    let other = |step: Step| (Who::Cloud, step);
+    let moves = |from: &str, to: &str| user(Step::Rename(path(from), path(to)));
+    let saves = || other(write("src/new.rs", "own c00002"));
+    let removes = || other(Step::Remove(path("src/new.rs")));
+    for (case, is_here_first) in (0..20).map(|nth| (nth / 2, nth % 2 == 0)) {
+        let (mut run, copy, save) = a_copy_that_is_up(two_saves(text), text);
+        let to_the_name = moves(&copy, "src/new.rs");
+        let away = user(Step::Remove(copy.clone()));
+        let (acts, at) = match case {
+            0 => (vec![saves(), to_the_name], "src/new.rs"),
+            1 => (vec![removes(), to_the_name], "src/new.rs"),
+            2 => {
+                let to_another_name = Step::Rename(path("src/new.rs"), path("src/other.rs"));
+                (vec![other(to_another_name), to_the_name], "src/new.rs")
+            }
+            3 => {
+                let and_on = moves("src/new.rs", "kept.txt");
+                (vec![saves(), to_the_name, and_on], "kept.txt")
+            }
+            4 => {
+                let free = user(Step::Remove(path("src/new.rs")));
+                let again = user(Step::Copy(copy.clone(), path("src/new.rs")));
+                (vec![saves(), free, again, away], "src/new.rs")
+            }
+            5 => {
+                let again = user(write("src/new.rs", text));
+                (vec![removes(), again, away], "src/new.rs")
+            }
+            6 => {
+                let backup = user(Step::Copy(path("src"), path("backup")));
+                let free = user(Step::Remove(path("src")));
+                (
+                    vec![backup, free, moves("backup", "src"), saves()],
+                    copy.as_str(),
+                )
+            }
+            7 => {
+                let backup = user(Step::Copy(path("src"), path("backup")));
+                let free = user(Step::Remove(path("src")));
+                (
+                    vec![backup, free, saves(), moves("backup", "src")],
+                    copy.as_str(),
+                )
+            }
+            8 => {
+                let its_folder = other(Step::Rename(path("src"), path("code")));
+                let and_saves = other(write("code/new.rs", "own c00002"));
+                (vec![its_folder, and_saves], copy.as_str())
+            }
+            _ => (vec![moves("src", "code"), saves()], "the copy in code"),
+        };
+        let at = match at {
+            "the copy in code" => copy.replacen("src", "code", 1),
+            at => path(at),
+        };
+        for (who, step) in &acts {
+            run.step(*who, step);
+        }
+        vapor_takes_all(&run, &at, text, is_here_first);
+        run.let_go(save, Fault::NotMade);
+        a_file_is_lost(run, text, &format!("{acts:?}, here first: {is_here_first}"));
+    }
+}
+
+/// The conflict copy of the version with `text` is up, and the save of the user still waits. So
+/// that save cannot land on the version, which Vapor would then keep once more.
+fn a_copy_that_is_up(run: Run, text: &str) -> (Run, String, u64) {
+    let (mut run, copy, [upload, save]) = a_copy_next_to_the_save(run, text);
+    run.let_go(upload, Fault::None);
+    goes_until(&mut run, save, |run| run.cloud_has(&copy, text));
+    (run, copy, save)
+}
+
+/// Lets each request but `held` go on until `is_done`.
+fn goes_until(run: &mut Run, held: u64, is_done: impl Fn(&Run) -> bool) {
+    let mut rounds = 0..80;
+    while !is_done(run) {
+        rounds.next().expect("an end");
+        run.let_others_go(Some(held), None);
+        run.tick(250);
+    }
+}
+
+/// The user removes the conflict copy. Then the version gets another name in the cloud, where
+/// the user has an own file too, so Vapor makes a second copy of the same version. Nobody
+/// removed that one, so it counts when the other device acts on the version and Vapor then
+/// loses the copy.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn the_second_copy_of_a_version_counts() {
+    let text = "own c00001";
+    let path = |name: &str| name.to_string();
+    for (saves, is_here_first) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (mut run, copy, save) = a_copy_that_is_up(two_saves(text), text);
+        run.step(Who::Here, &Step::Remove(copy.clone()));
+        goes_until(&mut run, save, |run| !run.cloud_has(&copy, text));
+        let to_another_name = Step::Rename(path("src/new.rs"), path("src/other.rs"));
+        run.step(Who::Cloud, &to_another_name);
+        run.step(Who::Here, &write("src/other.rs", "own h00002"));
+        goes_until(&mut run, save, |run| {
+            !run.copies_of("src/other.rs").is_empty()
+        });
+        let second = run.copies_of("src/other.rs").remove(0);
+        let act = match saves {
+            true => write("src/other.rs", "own c00002"),
+            false => Step::Remove(path("src/other.rs")),
+        };
+        run.step(Who::Cloud, &act);
+        vapor_takes_all(&run, &second, text, is_here_first);
+        run.let_go(save, Fault::NotMade);
+        a_file_is_lost(run, text, &format!("{act:?}, here first: {is_here_first}"));
+    }
+}
+
+/// Vapor takes `text` away on both sides: the file at `at` here, and each object with it.
+fn vapor_takes_all(run: &Run, at: &str, text: &str, is_here_first: bool) {
+    if is_here_first {
+        vapor_takes_here(run, at);
+    }
+    let there = run.both_sides().1;
+    for (held, _) in there.iter().filter(|(_, body)| body == text) {
+        vapor_takes(run, held);
+    }
+    if !is_here_first {
+        vapor_takes_here(run, at);
+    }
+}
+
+/// The user puts a backup of the folder `lib` in its place, two times, and the other device does
+/// the same with a backup of `lib/a`. Both have the files that they had before. The object of the
+/// first backup stands at its old place until Vapor removes it, and it is no file of its own.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_folder_that_both_sides_replace_by_a_copy_has_its_files_one_time() {
+    let path = |name: &str| name.to_string();
+    let mut run = Run::in_sync();
+    for backup in ["backup", "backup-2"] {
+        run.step(Who::Here, &Step::Copy(path("lib"), path(backup)));
+        if backup == "backup" {
+            run.rest("the first backup");
+        }
+        run.step(Who::Here, &Step::Remove(path("lib")));
+        run.step(Who::Here, &Step::Rename(path(backup), path("lib")));
+    }
+    run.step(Who::Cloud, &Step::Copy(path("lib/a"), path("other")));
+    run.step(Who::Cloud, &Step::Remove(path("lib/a")));
+    run.step(Who::Cloud, &Step::Rename(path("other"), path("lib/a")));
+    is_right_until_vapor_loses(run, "lib/a/LICENSE", "both sides");
 }
 
 /// A person gives the conflict copy another name, on any side. From then on it is a file as

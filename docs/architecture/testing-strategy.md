@@ -376,7 +376,9 @@ takes, and of no other file after that. A save over an equal file of another dev
 a loss when Vapor itself took the old file away from that name before.
 When this device has the newer file and Vapor keeps the older version of the cloud as a
 conflict copy, the user has that version there from then on, also when another file has the
-same text. A save at the name takes nothing from the copy.
+same text. A save at the name takes nothing from the copy. The copy is still that copy when
+its folder gets another name, or comes back from a backup. When the user removes it, the
+version is gone as soon as the other device saves over its object or removes it.
 
 Next to the seeds, the file forces the orders in which a file was once lost. Tier 1
 runs a part of its longer tables, and the release gate all of them.
