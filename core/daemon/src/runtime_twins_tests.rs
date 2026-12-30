@@ -421,47 +421,51 @@ fn a_mirror_does_not_go_on_with_a_removal() {
 /// of the user the same answer works at once.
 #[test]
 fn an_answer_ends_when_google_drive_keeps_the_files() {
-    let mut run = with_notes();
-    let pairs = ["src/notes.md", "src/main.rs", "src/util.rs"]
-        .map(|path| a_second_file(&mut run, path, "own newer text"));
-    let kept = [&pairs[0][0], &pairs[1][0]].map(String::clone);
-    let third = pairs[2][0].clone();
-    run.drive.book().of_others.extend(kept.clone());
-    run.asks_for_a_scan();
-    minutes(&mut run, 3);
-    answers(&mut run, "keep-newest");
-    let request = format!("PATCH files/{third} into the trash");
-    for _ in 0..3 {
-        run.reaches(&request, None, 1_000);
-        let ticket = run.waiting(&request);
-        run.let_go(ticket, Fault::NotMade);
-    }
-    minutes(&mut run, 5);
-    let (_, evidence, _) = the_question(&run).expect("a question");
-    let left = evidence["twins"].as_array().expect("a list");
-    assert_eq!(left.len(), 2);
-    assert!(left.iter().all(|one| one["why"] == "refused"), "{left:#?}");
-    assert!(!lives(&run, &third), "the third one went");
-    let writes = run.drive.book().writes.clone();
-    for id in &kept {
-        let line = format!("refused: {id} is of somebody else");
-        let asked = writes.iter().filter(|write| **write == line).count();
-        assert_eq!(asked, 1, "{writes:#?}");
-    }
-    let why = "\"notes.md\" (the cloud did not let Vapor remove one of them)";
-    let text = open_questions(&run.device).remove(0).question;
-    assert!(text.contains(why), "{text}");
-    run.quits();
-    run.restart();
-    minutes(&mut run, 2);
-    let after_a_start = open_questions(&run.device).remove(0).question;
-    assert_eq!(after_a_start, text);
+    for starts_again in [false, true] {
+        let mut run = with_notes();
+        let pairs = ["src/notes.md", "src/main.rs", "src/util.rs"]
+            .map(|path| a_second_file(&mut run, path, "own newer text"));
+        let kept = [&pairs[0][0], &pairs[1][0]].map(String::clone);
+        let third = pairs[2][0].clone();
+        run.drive.book().of_others.extend(kept.clone());
+        run.asks_for_a_scan();
+        minutes(&mut run, 3);
+        answers(&mut run, "keep-newest");
+        let request = format!("PATCH files/{third} into the trash");
+        for _ in 0..3 {
+            run.reaches(&request, None, 1_000);
+            let ticket = run.waiting(&request);
+            run.let_go(ticket, Fault::NotMade);
+        }
+        minutes(&mut run, 5);
+        let (_, evidence, _) = the_question(&run).expect("a question");
+        let left = evidence["twins"].as_array().expect("a list");
+        assert_eq!(left.len(), 2);
+        assert!(left.iter().all(|one| one["why"] == "refused"), "{left:#?}");
+        assert!(!lives(&run, &third), "the third one went");
+        let writes = run.drive.book().writes.clone();
+        for id in &kept {
+            let line = format!("refused: {id} is of somebody else");
+            let asked = writes.iter().filter(|write| **write == line).count();
+            assert_eq!(asked, 1, "{writes:#?}");
+        }
+        let why = "\"notes.md\" (the cloud did not let Vapor remove one of them)";
+        let text = open_questions(&run.device).remove(0).question;
+        assert!(text.contains(why), "{text}");
+        if starts_again {
+            run.quits();
+            run.restart();
+            minutes(&mut run, 2);
+            let after_a_start = open_questions(&run.device).remove(0).question;
+            assert_eq!(after_a_start, text);
+        }
 
-    run.drive.book().of_others.clear();
-    answers(&mut run, "keep-newest");
-    minutes(&mut run, 5);
-    assert!(kept.iter().all(|id| !lives(&run, id)));
-    assert_eq!(the_question(&run), None);
+        run.drive.book().of_others.clear();
+        answers(&mut run, "keep-newest");
+        minutes(&mut run, 5);
+        assert!(kept.iter().all(|id| !lives(&run, id)));
+        assert_eq!(the_question(&run), None);
+    }
 }
 
 /// Of three equal files one is edited in the moment of its removal, and Google Drive does not
@@ -892,9 +896,7 @@ fn each_name_in_a_folder_that_the_user_removes_is_in_one_question() {
         run.step(Who::Here, &Step::Remove("src".to_string()));
         for moment in ["after the removal", "after a scan"] {
             minutes(&mut run, 5);
-            let mut open = open_questions(&run.device);
-            // The question about the two files of one name ends with the next scan.
-            open.retain(|one| one.kind != KIND_FOLDER_TWINS || moment == "after a scan");
+            let open = open_questions(&run.device);
             let (list, kind) = match has_a_second_file {
                 false => ("objects", KIND_CLOUD_ONLY_FILES),
                 true => ("names", KIND_FOLDER_NAMES),

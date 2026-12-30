@@ -4424,6 +4424,45 @@ fn the_feed_tells_of_a_shared_name_when_one_object_leaves_it() {
     let left = listed(&[object("a2", "a.txt")]);
     let page = [changes_to("a2", &object("a2", "a.txt")), goes("a1")].join(",");
     assert_eq!(told(&page, &[left]), ["a.txt"]);
+
+    // Listings that are no walk come between the end of an object and the word of the feed.
+    // The word is said all the same, and not again after the next listing.
+    let [e1, e2] = ["e1", "e2"].map(|id| object(id, "e.txt"));
+    lists(&[e1, e2.clone()]);
+    lists(std::slice::from_ref(&e2));
+    lists(std::slice::from_ref(&e2));
+    assert_eq!(told(&goes("e1"), &[]), ["e.txt"]);
+    lists(&[e2]);
+    assert_eq!(told(&goes("e1"), &[]), none);
+
+    // The listing shows the object under a free name of the same folder.
+    let [f1, f2] = ["f1", "f2"].map(|id| object(id, "f.txt"));
+    let free = object("f1", "f free.txt");
+    lists(&[f1, f2.clone()]);
+    lists(&[free.clone(), f2]);
+    assert_eq!(told(&changes_to("f1", &free), &[]), ["f.txt"]);
+
+    // The listing shows it as the second one of another name. The word is about the first one.
+    let [z1, z2] = ["z1", "z2"].map(|id| object(id, "z.txt"));
+    let [h1, second] = ["h1", "z2"].map(|id| object(id, "h.txt"));
+    lists(&[z1.clone(), z2, h1.clone()]);
+    lists(&[z1, h1.clone(), second.clone()]);
+    let lookup = listed(&[h1, second.clone()]);
+    assert_eq!(told(&changes_to("z2", &second), &[lookup]), ["z.txt"]);
+
+    // The feed starts again after the end of an object, and no word of it comes.
+    let [k1, k2] = ["k1", "k2"].map(|id| object(id, "k.txt"));
+    lists(&[k1, k2.clone()]);
+    lists(std::slice::from_ref(&k2));
+    provider.the_feed_lost_its_place();
+    lists(&[k2]);
+    assert!(
+        !provider
+            .sharing_a_name
+            .lock()
+            .expect("lock")
+            .contains_key("k1")
+    );
 }
 
 /// Two files in `lib` share a name. One page of the feed removes one of them, and gives the folder

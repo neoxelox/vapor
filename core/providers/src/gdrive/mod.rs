@@ -2369,12 +2369,19 @@ struct RootChain {
     folders: Vec<RootFolder>,
 }
 
+/// Whether the path of a name stands for the object of an id, by a listing of its folder.
+type StandsFor<'a> = &'a dyn Fn(&str, &str) -> bool;
+
 /// A name that two objects in one folder have.
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 struct SharedName {
     folder_id: String,
     name: String,
 }
+
+/// The names that one object shares, each with whether the feed told that the object
+/// left it.
+type SharedNames = BTreeMap<SharedName, bool>;
 
 pub struct GoogleDriveProvider {
     tokens: Arc<TokenManager>,
@@ -2421,8 +2428,9 @@ pub struct GoogleDriveProvider {
     shadowed_folders: Mutex<BTreeMap<String, std::time::Instant>>,
     /// The objects that share a name with another one, by their id, as the
     /// last read of the name showed them: the one that the path stands for,
-    /// and each one that stays in the cloud only.
-    sharing_a_name: Mutex<BTreeMap<String, SharedName>>,
+    /// and each one that stays in the cloud only. One that left its name since
+    /// is here until the feed told of it.
+    sharing_a_name: Mutex<BTreeMap<String, SharedNames>>,
     /// For each cached folder path, the id of the folder that requests
     /// confirmed there, and the time of the oldest of them
     /// ([`FOLDER_ID_TRUST`]). It stands only while the cache binds the
@@ -4069,27 +4077,38 @@ impl GoogleDriveProvider {
     }
 
     /// Keeps which objects share a name in the folder `folder_id`: `sharing` gives
-    /// each one by its id and its name. A whole listing of the folder says
-    /// everything about it. A lookup of one name only adds what it saw: the
-    /// object that is not in it any more can have its entry later in the same
-    /// page of the feed.
+    /// each one by its id and its name. A whole listing of the folder comes with
+    /// `stands_for`, and it ends what the folder shares no more. An object that left
+    /// its name stays noted until the feed told of it: the listing can be one that no
+    /// walk asked for, such as the one before a removal of the folder. A lookup of one
+    /// name only adds what it saw: the object that is not in it any more can have its
+    /// entry later in the same page of the feed.
     fn note_the_shared_names<'a>(
         &self,
         folder_id: &str,
-        is_a_listing: bool,
+        stands_for: Option<StandsFor<'_>>,
         sharing: impl Iterator<Item = (&'a str, &'a str)>,
     ) {
         let mut noted =
             (self.sharing_a_name.lock()).unwrap_or_else(|poisoned| poisoned.into_inner());
-        if is_a_listing {
-            noted.retain(|_, shared| shared.folder_id != folder_id);
+        if let Some(stands_for) = stands_for {
+            noted.retain(|id, names| {
+                names.retain(|shared, is_told| {
+                    let waits_for_the_feed = !*is_told && !stands_for(&shared.name, id);
+                    shared.folder_id != folder_id || waits_for_the_feed
+                });
+                !names.is_empty()
+            });
         }
         for (id, name) in sharing {
             let shared = SharedName {
                 folder_id: folder_id.to_string(),
                 name: name.to_string(),
             };
-            noted.insert(id.to_string(), shared);
+            noted
+                .entry(id.to_string())
+                .or_default()
+                .insert(shared, false);
         }
     }
 
@@ -4104,24 +4123,31 @@ impl GoogleDriveProvider {
         let others: Vec<&GdFile> = are_shown_as(found, name).filter(is_another).collect();
         let kept = kept.filter(|_| !others.is_empty());
         let sharing = (others.into_iter().chain(kept)).map(|file| (&*file.id, name));
-        self.note_the_shared_names(folder_id, false, sharing);
+        self.note_the_shared_names(folder_id, None, sharing);
     }
 
-    /// The shared name that the object of `change` had, when it does not
-    /// have that name any more. The path can stand for another object then,
-    /// or for one alone, and no other entry of the feed says so. What it
-    /// shared stays noted until the next listing of the folder: the engine
-    /// can read this page of the feed again.
-    fn shared_name_that_ends(&self, change: &GdChange) -> Option<SharedName> {
-        let noted = (self.sharing_a_name.lock()).unwrap_or_else(|poisoned| poisoned.into_inner());
-        let shared = noted.get(&change.file_id)?;
-        let has_it = change.file.as_ref().is_some_and(|file| {
-            !change.removed
-                && !file.trashed
-                && file.name == shared.name
-                && file.parents.contains(&shared.folder_id)
-        });
-        (!has_it).then(|| shared.clone())
+    /// The shared names that the object of `change` had and does not have any
+    /// more. The path can stand for another object then, or for one alone, and
+    /// no other entry of the feed says so. What it shared stays noted until the
+    /// next listing of the folder: the engine can read this page of the feed
+    /// again.
+    fn shared_names_that_end(&self, change: &GdChange) -> Vec<SharedName> {
+        let mut noted =
+            (self.sharing_a_name.lock()).unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut ended = Vec::new();
+        for (shared, is_told) in noted.get_mut(&change.file_id).into_iter().flatten() {
+            let has_it = change.file.as_ref().is_some_and(|file| {
+                !change.removed
+                    && !file.trashed
+                    && file.name == shared.name
+                    && file.parents.contains(&shared.folder_id)
+            });
+            if !has_it {
+                *is_told = true;
+                ended.push(shared.clone());
+            }
+        }
+        ended
     }
 
     /// Says one time that a file shares its name with another one in
@@ -4314,6 +4340,11 @@ impl GoogleDriveProvider {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .change_waiting(|_| true, WaitingCheck::is_named);
+        let mut noted =
+            (self.sharing_a_name.lock()).unwrap_or_else(|poisoned| poisoned.into_inner());
+        for is_told in noted.values_mut().flat_map(BTreeMap::values_mut) {
+            *is_told = true;
+        }
     }
 
     /// Drops each place that no path names. A look left it for an entry
@@ -4628,7 +4659,9 @@ impl GoogleDriveProvider {
             let kept = by_name.get(&left.name).map(|(_, kept)| kept);
             (kept.into_iter().chain([left])).map(|file| (&*file.id, &*file.name))
         });
-        self.note_the_shared_names(&folder.id, true, sharing);
+        let stands_for =
+            |name: &str, id: &str| by_name.get(name).is_some_and(|(_, file)| file.id == id);
+        self.note_the_shared_names(&folder.id, Some(&stands_for), sharing);
         // What a listing reads in a folder that joins is not where its
         // path says, and no cache holds it.
         // A listing that a drop of trust passed binds nothing, as a walk.
@@ -7266,7 +7299,7 @@ impl Provider for GoogleDriveProvider {
                 // the root.
                 continue;
             }
-            names_that_end.extend(self.shared_name_that_ends(change));
+            names_that_end.extend(self.shared_names_that_end(change));
             // No path stands for a name such as `plan 3/4.pdf`. A listing of the folder
             // tells the user of it, and that it is gone, and one answers for all of them.
             if let Some(file) = &change.file
