@@ -198,9 +198,7 @@ public final class AppShellViewModel: ObservableObject {
     self.localization = localizationStore.resolve(languageCode: resolvedConfiguration.language)
     self.trashSettings = TrashSettings(
       group: resolvedConfiguration.additionalKeys[VaporConstants.ConfigKeys.trash])
-    self.limitSettings = LimitSettings(
-      limits: resolvedConfiguration.additionalKeys[VaporConstants.ConfigKeys.resourceLimits],
-      idleBoost: resolvedConfiguration.additionalKeys[VaporConstants.ConfigKeys.idleBoost])
+    self.limitSettings = LimitSettings(file: resolvedConfiguration.additionalKeys)
 
     // Startup reads must stay in-process (config file only): a read of
     // the daemon spawns the `vapor` CLI, so the state stays `Checking`

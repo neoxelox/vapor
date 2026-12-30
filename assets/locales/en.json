@@ -491,6 +491,8 @@
   "settings_limit_transfers_detail": "Automatic is fastest, a number is only a limit",
   "settings_limit_transfers_automatic": "Automatic",
   "settings_idle_boost": "Speed up when you’re away",
+  "settings_keep_awake": "Keep this Mac awake",
+  "settings_keep_awake_detail": "While files sync and it’s plugged in",
   "settings_ignored": "Ignored",
   "settings_ignored_detail": "These files never sync",
   "settings_use_gitignore": "Follow .gitignore files",

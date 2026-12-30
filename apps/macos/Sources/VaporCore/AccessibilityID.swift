@@ -420,6 +420,8 @@ public enum AccessibilityID {
     public static let concurrentTransfers = "settings.limit.concurrent-transfers"
     public static let concurrentTransfersDetail = "settings.limit.concurrent-transfers.detail"
     public static let idleBoost = "settings.idle-boost"
+    public static let keepAwake = "settings.keep-awake"
+    public static let keepAwakeDetail = "settings.keep-awake.detail"
 
     public static let trashEnabled = "settings.trash.enabled"
     public static let retentionDays = "settings.trash.retention-days"

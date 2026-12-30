@@ -10,7 +10,8 @@ use serde_json::Value;
 use vapor_e2e::wait::{hold_for, wait_until};
 use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::config::{
-    KEY_IDLE_BOOST, KEY_PROFILES, KEY_RESOURCE_LIMITS, KEY_TRASH,
+    DEFAULT_KEEP_AWAKE, KEY_IDLE_BOOST, KEY_KEEP_AWAKE, KEY_PROFILES, KEY_RESOURCE_LIMITS,
+    KEY_TRASH,
 };
 use vapor_shared::constants::profile::{DEFAULT_PROFILE_ID, DEFAULT_PROFILE_NAME};
 use vapor_shared::constants::{auth, decision, env, idle_boost, resource_limits, sync_mode, trash};
@@ -31,6 +32,8 @@ const LANGUAGE: &str = "id=settings.language";
 const APPEARANCE: &str = "id=settings.appearance";
 const PROFILE_ORB: &str = "id=settings.profile-orb";
 const IDLE_BOOST: &str = "id=settings.idle-boost";
+const KEEP_AWAKE: &str = "id=settings.keep-awake";
+const KEEP_AWAKE_DETAIL: &str = "id=settings.keep-awake.detail";
 const TRANSFERS: &str = "id=settings.limit.concurrent-transfers";
 const TRASH_ENABLED: &str = "id=settings.trash.enabled";
 const RETENTION: &str = "id=settings.trash.retention-days";
@@ -88,6 +91,13 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "a move of a limit, a choice of transfers, and the idle switch in Performance each write their one field of resourceLimits or idleBoost in vapor.json; Automatic removes the field of transfers",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: general_limits,
+        },
+        Scenario {
+            id: "V196",
+            name: "awake-switch",
+            proves: "Performance says when Vapor keeps the Mac awake; the switch is on with no keepAwake in vapor.json, shows and writes that it is off and changes no other key, and shows what a command wrote",
+            guest: GuestKind::Shared(Start::Unconfigured),
+            run: awake_switch,
         },
         Scenario {
             id: "V132",
@@ -587,6 +597,52 @@ fn general_limits(ctx: &mut Ctx) -> Result<(), Failure> {
         },
     )?;
     ctx.shot("limits-changed")
+}
+
+fn awake_switch(ctx: &mut Ctx) -> Result<(), Failure> {
+    ctx.open_settings(SettingsPage::Performance)?;
+    let toggle = ctx.app().wait_for(KEEP_AWAKE, None)?;
+    ensure!(
+        toggle.is_on() == DEFAULT_KEEP_AWAKE && group(ctx, KEY_KEEP_AWAKE)?.is_null(),
+        "the switch shows {} with no keepAwake in vapor.json",
+        toggle.is_on()
+    );
+    let line = ctx.app().wait_for(KEEP_AWAKE_DETAIL, None)?;
+    let expected = ctx.copy.get("settings_keep_awake_detail")?;
+    ensure!(line.text() == expected, "the line says `{}`", line.text());
+    ctx.shot("on")?;
+
+    let file = |ctx: &Ctx| -> Result<Value, Failure> {
+        let text = ctx.guest.sh_ok("cat ~/.vapor/vapor.json")?;
+        Ok(serde_json::from_str(&text)?)
+    };
+    let mut expected = file(ctx)?;
+    expected[KEY_KEEP_AWAKE] = Value::Bool(false);
+    ctx.app().click(KEEP_AWAKE, None)?;
+    wait_until(
+        PROCESS_TIMEOUT,
+        "the switch to write keepAwake and no other key",
+        || file(ctx).is_ok_and(|written| written == expected),
+    )?;
+    ctx.app().wait(
+        KEEP_AWAKE,
+        None,
+        READ_TIMEOUT,
+        "the switch to show that it is off",
+        |node: &Node| !node.is_on(),
+    )?;
+    ctx.shot("off")?;
+    ctx.vapor_ok("config set keepAwake true")?;
+    ctx.settings_page(SettingsPage::First)?;
+    ctx.settings_page(SettingsPage::Performance)?;
+    ctx.app().wait(
+        KEEP_AWAKE,
+        None,
+        READ_TIMEOUT,
+        "the switch to show what the command wrote",
+        Node::is_on,
+    )?;
+    Ok(())
 }
 
 fn trash_settings(ctx: &mut Ctx) -> Result<(), Failure> {

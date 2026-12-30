@@ -613,8 +613,9 @@ is away. The sync goes on when the Mac wakes. `vapor status` says when Vapor
 keeps the Mac awake. In macOS, `pmset -g assertions` lists it as "Vapor is
 syncing files".
 
-A running daemon applies a change within a few seconds. On Linux and Windows
-the key changes nothing yet.
+A running daemon applies a change within a few seconds. In the Mac app the
+switch is in Settings, Performance. On Linux and Windows the key changes
+nothing yet.
 
 ### `fastFirstSync`
 

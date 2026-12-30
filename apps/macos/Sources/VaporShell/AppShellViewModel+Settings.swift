@@ -145,6 +145,15 @@ extension AppShellViewModel {
       .bool(enabled))
   }
 
+  public func setKeepsAwake(_ enabled: Bool) {
+    let key = VaporConstants.ConfigKeys.keepAwake
+    guard limitSettings.keepsAwake != enabled else {
+      return
+    }
+    _ = save(.limits, [key], { $0.additionalKeys[key] = .bool(enabled) })
+    showSettingGroups()
+  }
+
   private var trashGroup: String { VaporConstants.ConfigKeys.trash }
   private var limitsGroup: String { VaporConstants.ConfigKeys.resourceLimits }
 
@@ -174,8 +183,7 @@ extension AppShellViewModel {
   private func showSettingGroups() {
     let keys = configuration.additionalKeys
     trashSettings = TrashSettings(group: keys[trashGroup])
-    limitSettings = LimitSettings(
-      limits: keys[limitsGroup], idleBoost: keys[VaporConstants.ConfigKeys.idleBoost])
+    limitSettings = LimitSettings(file: keys)
   }
 
   /// Writes the changed keys, and only those. When the file cannot be
