@@ -46,6 +46,7 @@ pub mod folder_twins;
 pub mod folder_waits;
 pub(crate) mod follow_ups;
 pub mod fs_events;
+mod git_at_work;
 pub mod git_index;
 pub mod git_objects;
 pub mod ipc_server;

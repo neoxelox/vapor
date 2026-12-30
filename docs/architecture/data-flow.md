@@ -125,8 +125,97 @@ here.
   seconds with Google Drive, and while those objects come down. git can say there that
   an object is missing, and some seconds later it does not. When this device goes off in
   that moment, it lasts until the device is back.
+- A write into a `.git` of this device also waits while git works there: see the
+  next section.
 - The order is for git. The folders of Jujutsu, Mercurial, and Subversion, and a
   bare repository with no `.git` in its path, sync file by file.
+
+### While git works in a repository
+
+A write into a `.git` in the middle of a git command, or while a rebase is open,
+makes git fail, or git goes over what was written. git says itself when it works
+(`core/daemon/src/git_at_work.rs`):
+
+- A command holds a lock: `index.lock`, `HEAD.lock`, `packed-refs.lock`, or the
+  `.lock` of the file that Vapor is about to write.
+- An operation is open: `rebase-merge/`, `rebase-apply/`, `MERGE_HEAD`,
+  `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `sequencer/`, or `BISECT_START`.
+- The user writes the message of a commit in an editor: `COMMIT_EDITMSG` is newer
+  than the last line of `logs/HEAD`, and git explains itself in it (a line that
+  begins with `#`). git holds no lock then, and ends the commit with an error when
+  its branch moved. After 10 minutes the message belongs to a commit that the user
+  gave up. A `git commit -m` in a script leaves no such message. With another
+  comment character (`core.commentChar`) or with `commit.status` off git explains
+  nothing, and Vapor does not see the open message. A branch that comes then ends the
+  commit with "cannot lock ref", and the next `git commit` works.
+
+Until that ends, nothing but objects and packs is written into that `.git`: no
+download, no removal, no move, and no conflict copy. The files of the project go
+on. Vapor asks before it plans the work and again at its last step. For a ref it
+also takes the lock of git (`<ref>.lock`) for the moment in which the new version
+gets its name. A lock of Vapor that a killed daemon left is known by its content,
+and the next write there removes it. No lock syncs, in either direction, also
+when the user has ignore rules that do not name the locks.
+
+**Which file waits for what.** A commit of another device comes down while git works on
+this one:
+
+| What comes down | git works in the project | git works in the linked worktree `wt` | git works in a submodule |
+|---|---|---|---|
+| objects and packs, of all | come at once | come at once | come at once |
+| the index, the branches, `packed-refs`, the reflogs, and `HEAD` of the project | wait for git | come in the order. The branch that `wt` is on waits for git | come in the order |
+| the index, `HEAD`, and the reflog of `wt` | come in the order. `HEAD` waits for the branches of the project, so it waits for git too while one of them does | wait for git | come in the order |
+| the files of the submodule | come in the order of their own repository | come in the order | wait for git |
+
+"In the order" is the table of the last section: objects first, then the index, then the
+branches, then `HEAD`. When git is done, what waited comes in that order too. What waits for
+git is still on its way, so each name that needs it waits as well: a branch comes after the
+index also when a `git status` held only the index back for a moment. Three things are places
+of their own, and no name outside waits for them: another repository (a submodule, or the
+project around it), the folder of a linked worktree, and the branch that this one is on. The
+table is for a command that runs and for an open operation. A lock that a killed command left
+in a linked worktree or in a submodule holds only the one ref after the first minute, and
+`HEAD` of the project does not wait for that ref.
+
+- **Whose operation it is.** The files of an open operation sync like all others.
+  On another device they are a copy, and nothing waits for them there. An
+  operation counts on the device that made one of its files or changed it since.
+  The id of the last write in the index row says which device that was. When the user
+  goes on with it on another device and ends it there, its files leave the cloud. They
+  hold nothing here from then on, and leave this device too. `git worktree prune` on
+  another device can remove the data of a linked worktree whose work tree is only here. An
+  open operation in it stays until git ends it here. When somebody ended it there and
+  removed the worktree too, its data and its branch wait here until `git worktree prune`,
+  and `vapor blocked` names it. Vapor does not decide this by the work tree: it can be on a
+  disk that is away, or somebody moved it.
+- **One by one.** Nothing inside a `.git` is taken for a renamed file, in neither
+  direction, but for a change of only its capitals. Many refs have one content: `git gc`
+  puts `main` into `packed-refs`, and a new branch begins at the same commit. The new name
+  comes and the old one goes, each at its place in the order, and each asks git first. The
+  old name of a branch waits for a new `HEAD`, so git finds the current branch until then. A
+  folder that the cloud removed, such as the one of a linked worktree, goes when git uses
+  nothing in it. A `.git` still moves with its project.
+- **Which `.git`.** A submodule and a linked worktree have an index and a `HEAD`
+  of their own, so each holds only its own files. A branch waits too while git
+  works in the linked worktree that is on it, or that rebases it.
+- **How long.** A look comes each 2 seconds in the first minute, and each 30
+  seconds after that. The wait costs no attempt. After 10 minutes the row counts
+  as blocked, and its reason says what the user has to end: "waits for git: a
+  rebase is open in app". Vapor never writes into an open rebase, also not after
+  days.
+- **Limits.** A download that is complete and meets a command of git at its last step is
+  thrown away and comes again. A submodule or a linked worktree that is new on this device
+  waits while git works in the project. A conflict copy gets its name some milliseconds
+  after the last look at git. When a person goes on with a merge on two devices at one
+  time, the staged files of this one become a conflict copy. A `pre-commit` hook that runs for long leaves no sign. A branch
+  that comes at that moment ends the commit with "cannot lock ref", and the next
+  `git commit` works. The removal of the whole project in the cloud does not
+  wait: it is what the user did there, and the trash keeps the files. A change of
+  only the capitals of a name in a `.git`, which a scan carries, does not wait
+  either. A new `packed-refs` waits for no linked worktree. When it moves a branch
+  that is only packed here, and that a linked worktree rebases at that moment, the
+  end of that rebase says "cannot lock ref". Its commits are there, and
+  `git rebase --abort` ends it.
 
 ## Remote to local (bidirectional MVP)
 

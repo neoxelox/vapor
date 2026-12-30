@@ -152,6 +152,22 @@ impl DeviceRenames<'_> {
         if from == to || (no_entry_at_to.is_none() && self.is_synced_at(to, from, is_folder)?) {
             return Ok(CloudMove::AlreadyThere);
         }
+        if !crate::repository_order::can_be_a_rename(from, to) {
+            return Ok(CloudMove::FileByFile(
+                "the files of a git repository go one by one".to_string(),
+            ));
+        }
+        // git can have the branch in use. The download asks git for itself then, and also who
+        // began what is open: here the work of each device counts.
+        let asker = crate::git_at_work::Asker {
+            state_db: self.state_db,
+            own_op_ids: "",
+        };
+        for place in [from, to] {
+            if asker.at_work(place)?.is_some() {
+                return Ok(CloudMove::FileByFile("git works there".to_string()));
+            }
+        }
         let count_again = self.rows_count_again(from, is_folder, id)?;
         let settled = self.settle_by_the_rows(from, to, is_folder, id, no_entry_at_to)?;
         // Nothing took the rows along. For their own path they say nothing.
@@ -2154,6 +2170,46 @@ mod tests {
             );
             assert!(docs.join("new.txt").is_file(), "{why:?}");
         }
+    }
+
+    /// Another device gives a branch another name. The new one comes and the old one goes, each
+    /// in the order. Only the capitals change in one step, and not while git uses the branch.
+    #[test]
+    fn a_branch_gets_no_other_name_here_but_for_its_capitals() {
+        for (name, in_use, is_renamed) in [
+            ("Topic", None, true),
+            ("Topic", Some("refs/heads/topic.lock"), false),
+            ("Topic", Some("rebase-merge/done"), false),
+            ("topic2", None, false),
+        ] {
+            let mut fixture = Fixture::new();
+            let branch = fixture.synced("app/.git/refs/heads/topic", b"a commit");
+            fixture.synced("app/.git/HEAD", b"ref: refs/heads/topic");
+            let git_folder = fixture.root.join("app/.git");
+            if let Some(name) = in_use {
+                let sign = git_folder.join(name);
+                fs::create_dir_all(sign.parent().expect("a folder")).expect("folder");
+                fs::write(sign, "").expect("git works");
+            }
+            let to = git_folder.join("refs/heads").join(name);
+            let settled = fixture
+                .renames(SyncMode::TwoWay)
+                .settle(&branch, &to, false, None);
+            let settled = settled.expect("settle");
+            match is_renamed {
+                true => assert_eq!(settled, CloudMove::RenamedOnDevice),
+                false => assert!(matches!(settled, CloudMove::FileByFile(_)), "{name}"),
+            }
+        }
+        // The whole `.git` moves with its project.
+        let mut fixture = Fixture::new();
+        fixture.synced("app/.git/refs/heads/topic", b"a commit");
+        let (app, project) = (fixture.root.join("app"), fixture.root.join("project"));
+        let settled = fixture
+            .renames(SyncMode::TwoWay)
+            .settle(&app, &project, true, None);
+        assert_eq!(settled.expect("settle"), CloudMove::RenamedOnDevice);
+        assert!(project.join(".git/refs/heads/topic").is_file());
     }
 
     /// The first files of the folder are gone here, and the queue does

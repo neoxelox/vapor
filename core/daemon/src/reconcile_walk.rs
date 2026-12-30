@@ -2900,6 +2900,12 @@ impl ReconcileWalker {
                         bad_names.extend(self.bad_name_here(&entry));
                         continue;
                     }
+                    // One that a killed daemon left keeps git from the branch.
+                    if name.ends_with(".lock")
+                        && crate::git_at_work::remove_a_lock_that_stayed(&entry.path())
+                    {
+                        continue;
+                    }
                     if vapor_providers::filesystem::is_internal_file_name(&name) {
                         if let Some(original) = crate::conflict::set_aside_original_name(&name) {
                             // An old file that nobody needs. It holds no
@@ -4767,6 +4773,26 @@ mod tests {
         );
         assert_eq!(walker.take_stale_temp_folders(), vec![staging]);
         assert!(fx.queued_kinds().is_empty(), "a staging temp never syncs");
+    }
+
+    #[test]
+    fn a_walk_removes_the_lock_of_a_ref_that_a_killed_daemon_left() {
+        let mut fx = Fixture::new();
+        let folder = fx.local_root.join("app/.git/refs/heads");
+        std::fs::create_dir_all(&folder).expect("folder");
+        for (name, text) in [
+            ("one.lock", "vapor\n"),
+            ("two.lock", "of git"),
+            ("three.lock", ""),
+        ] {
+            std::fs::write(folder.join(name), text).expect("write");
+        }
+        let beside = fx.local_root.join("app/one.lock");
+        std::fs::write(&beside, "vapor\n").expect("a file of the user");
+        fx.run_walk(SyncMode::TwoWay);
+        assert!(!folder.join("one.lock").exists());
+        assert!(folder.join("two.lock").exists() && folder.join("three.lock").exists());
+        assert!(beside.exists());
     }
 
     /// A stop between the landing of a new version and its row. The old version of a file

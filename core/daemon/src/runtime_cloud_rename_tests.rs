@@ -6696,6 +6696,49 @@ fn a_walk_that_waits_for_a_rename_looks_again_at_its_time() {
     }
 }
 
+/// `git gc` moves `main` into `packed-refs`, and a new branch begins at the same commit. The
+/// uploads take their time. The cloud has `main` at each moment, so each other device has it too.
+#[test]
+fn a_branch_that_git_packed_stays_in_the_cloud_until_its_list_is_there() {
+    let [main, packed_refs, feature] = ["refs/heads/main", "packed-refs", "refs/heads/feature"]
+        .map(|name| format!("app/.git/{name}"));
+    let mut device = Device::synced(
+        SyncMode::TwoWay,
+        &[
+            (&main, b"the commit"),
+            ("app/.git/HEAD", b"ref: refs/heads/main"),
+        ],
+    );
+    device.start();
+    device.converge();
+    let waker = Arc::new(TickWaker::default());
+    device
+        .running()
+        .runtime
+        .enable_transfer_workers(Some(waker.clone()));
+    // A move in the cloud needs no upload, so nothing holds one.
+    let uploading = OpenAtTheEnd(device.cloud.book().uploading.clone());
+    uploading.hold();
+
+    std::fs::write(device.local(&packed_refs), b"the commit refs/heads/main").expect("the list");
+    std::fs::remove_file(device.local(&main)).expect("the loose file goes");
+    std::fs::write(device.local(&feature), b"the commit").expect("a new branch");
+    let is_there = |device: &Device, name: &String| device.cloud.root.join(name).is_file();
+    for second in 0..400 {
+        if second == 40 {
+            uploading.release();
+        }
+        device.tick(1_000);
+        waker.wait_for_the_workers();
+        assert!(
+            is_there(&device, &main) || is_there(&device, &packed_refs),
+            "after {second} seconds the cloud has no `main`"
+        );
+    }
+    assert!(is_there(&device, &packed_refs) && is_there(&device, &feature));
+    assert!(!is_there(&device, &main), "the loose file went");
+}
+
 /// A state that a device can pass through: the looks at the files next
 /// to the new file are still queued when the rename starts to wait. They
 /// wait with the work of the user, and send nothing after the rename.
