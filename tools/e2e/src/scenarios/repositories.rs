@@ -94,7 +94,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S373",
             name: "a-new-head-comes-before-its-old-branch-goes",
-            proves: "in a repository whose branches git packed, the user merges a branch and removes it: at each moment the copy is on a branch that is there",
+            proves: "in a repository whose branches git packed, the user merges a branch and removes it: the new `HEAD` comes to the cloud before the list of branches that lost the old one, so the copy is always on a branch that is there",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::KnownGap(
                 "the list of branches that lost the old one goes up before the new `HEAD`",
@@ -664,44 +664,39 @@ fn a_new_head_comes_before_the_branch_goes(ctx: &mut Ctx) -> Result<(), Failure>
         here.commit_files(name, 3)?;
         here.git(&["pack-refs", "--all"])?;
         whole_until_equal(ctx, &here, &[&copy])?;
-        // The usual end of the work on a branch.
+        // The usual end of the work on a branch. Vapor sees all of it at one time: on a slow
+        // host the new `HEAD` could go before git wrote the list.
+        ctx.hold_daemons()?;
         here.git(&["switch", "--quiet", "main"])?;
         here.git(&["merge", "--quiet", "--ff-only", name])?;
         here.git(&["branch", "--quiet", "-d", name])?;
-        has_its_branch_until_equal(&here, &copy)?;
+        ctx.let_daemons_go()?;
         whole_until_equal(ctx, &here, &[&copy])?;
+        // Between the two files are some milliseconds, and a look at each moment misses them on
+        // a busy host. So the order comes from the files that are there now.
+        let came = |file: &str| state_since(&copy.folder.join(".git").join(file));
+        let (list, head) = (came("packed-refs")?, came("HEAD")?);
+        ensure!(
+            head <= list,
+            "`HEAD` of the copy named {name} for a moment, which was gone: the list of branches came at {list:?}, and the new `HEAD` at {head:?}"
+        );
     }
     Ok(())
 }
 
-/// Reads the copy again and again until it has the `HEAD` of this device. A look with git takes
-/// longer than a branch can be away.
-fn has_its_branch_until_equal(here: &Repository, copy: &Repository) -> Result<(), Failure> {
-    let read =
-        |side: &Repository, name| std::fs::read_to_string(side.folder.join(".git").join(name));
-    let deadline = std::time::Instant::now() + CONVERGE_TIMEOUT;
-    let new = read(here, "HEAD")?;
-    loop {
-        let old = read(copy, "HEAD")?;
-        if old == new {
-            return Ok(());
-        }
-        let name = old.trim().trim_start_matches("ref: ");
-        let list = read(copy, "packed-refs")?;
-        let is_there = copy.folder.join(".git").join(name).exists()
-            || list
-                .lines()
-                .any(|line| line.split(' ').nth(1) == Some(name));
-        ensure!(
-            is_there || read(copy, "HEAD")? != old,
-            "`HEAD` of the copy names {name}, which is gone"
-        );
-        ensure!(
-            std::time::Instant::now() < deadline,
-            "the new `HEAD` did not come"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+/// When the file got the state that it has: its content, its name, and its marks. Nobody can
+/// set this time.
+#[cfg(unix)]
+fn state_since(path: &Path) -> Result<(i64, i64), Failure> {
+    use std::os::unix::fs::MetadataExt;
+    let found = fs::metadata(path)?;
+    Ok((found.ctime(), found.ctime_nsec()))
+}
+
+/// The scenario that asks does not run here.
+#[cfg(not(unix))]
+fn state_since(path: &Path) -> Result<std::time::SystemTime, Failure> {
+    Ok(fs::metadata(path)?.modified()?)
 }
 
 fn a_branch_waits_for_its_pack(ctx: &mut Ctx) -> Result<(), Failure> {
