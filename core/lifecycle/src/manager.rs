@@ -522,7 +522,24 @@ impl DaemonLifecycleManager {
         &self,
         now: Instant,
     ) -> Result<DaemonHealthCheckOutcome, DaemonLifecycleError> {
+        self.check_daemon_health_unless_served(now, &|| false)
+    }
+
+    /// The same for a caller that can ask whether a daemon answers for this
+    /// runtime directory. When the job has no process and one answers, a
+    /// person runs it by hand. It holds the lock, so a daemon of the job would
+    /// end at once, and each end would count as a crash until the pause. So
+    /// nothing is started, counted, or written while it answers. One that has
+    /// the lock and does not answer is not seen.
+    pub fn check_daemon_health_unless_served(
+        &self,
+        now: Instant,
+        is_served: &dyn Fn() -> bool,
+    ) -> Result<DaemonHealthCheckOutcome, DaemonLifecycleError> {
         let status = self.installer.status()?;
+        if status == ServiceStatus::Stopped && is_served() {
+            return Ok(DaemonHealthCheckOutcome::Running);
+        }
         self.with_inner(|inner| {
             self.reload_locked(inner, now)?;
             self.check_locked(inner, status, now)
@@ -531,9 +548,9 @@ impl DaemonLifecycleManager {
 
     /// What a supervision tick would find, with nothing changed: no
     /// crash is counted and no daemon is started. A surface that only
-    /// shows the state reads this. The supervisor job is the one caller
-    /// of [`check_daemon_health`](Self::check_daemon_health), so an exit
-    /// is counted once however many surfaces look at it.
+    /// shows the state reads this. Only the supervisor job and `vapor
+    /// service check` count an exit, so it is counted once however many
+    /// surfaces look at it.
     pub fn observe_daemon_health(
         &self,
         now: Instant,

@@ -24,8 +24,10 @@ pub mod menu;
 pub mod messages;
 pub mod notifications;
 pub mod places;
+pub mod protected_folder;
 pub mod provider;
 pub mod published;
+pub mod repositories;
 pub mod settings;
 pub mod setup;
 pub mod sign_in;
@@ -114,6 +116,8 @@ pub fn all() -> Vec<Scenario> {
     list.extend(supervisor::scenarios());
     list.extend(update::scenarios());
     list.extend(published::scenarios());
+    list.extend(protected_folder::scenarios());
+    list.extend(repositories::scenarios());
     // `V101` comes after `V99`, not after `V10`.
     list.sort_by_key(|scenario| (scenario.id.len(), scenario.id));
     list

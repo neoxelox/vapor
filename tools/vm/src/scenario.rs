@@ -328,6 +328,8 @@ pub struct Ctx<'a> {
     /// The published version that the scenario starts from
     /// ([`GuestKind::Published`]).
     pub from: Option<&'a Published>,
+    /// For a scenario that draws its steps.
+    pub seed: u64,
 }
 
 impl<'a> Ctx<'a> {
@@ -355,6 +357,7 @@ impl<'a> Ctx<'a> {
             notes: Vec::new(),
             account: None,
             from: None,
+            seed: 0,
         })
     }
 

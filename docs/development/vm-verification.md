@@ -176,6 +176,7 @@ sees what changed.
 ./scripts/vm.sh --wait 1800        # wait 30 minutes behind a manual guest, not 10
 ./scripts/vm.sh --setup --installers    # download the installers of the published versions
 ./scripts/vm.sh --previous <installer>  # another older build, for V143, V153, and V154
+./scripts/vm.sh --only V214 --seed 7      # the steps of git that seed 7 draws
 ./scripts/vm.sh --drive            # the scenarios against Google Drive, and no other
 ./scripts/vm.sh --e2e              # the scenarios of Tier E2E that no contributor's Mac runs
 ./scripts/vm.sh --guest-stop       # delete every guest of this checkout
@@ -571,6 +572,57 @@ says what the load was:
   shows no fault, run the suite again when the Mac has less to do, and
   report both runs.
 
+## Repositories while git works
+
+`V214`, `V215`, and `V216` let git work in four repositories in the synced
+folder, in the guest, with random steps from a seed. `V216` has a fifth one.
+The generator and the check are `vapor_e2e::git_work`, which Tier E2E uses
+too. The harness puts a copy of itself on the stage and runs it in the guest
+next to the installed product. Each repository has a control outside of the
+synced folder that gets the same steps with the same dates, so both must end
+with the same commit ids.
+
+**What is whole, and when.** The copy in the cloud is whole at each look,
+and so is the copy of its submodule. A look holds each daemon with
+`SIGSTOP`, so it sees what a crash at that moment would leave. In `V216` the
+looks begin after the update, and only at the copy in the cloud. The note
+says for each part of a round how many of the copies the looks saw: in the
+first part many are not there yet. A round in which they never saw a copy
+that they looked for is red. On a second device git can say for some seconds that an object is missing,
+while the first device still commits: a download takes the content that the
+cloud has at that moment, and the next look at the cloud brings the objects.
+So an object may be missing there for a minute at most, and the note of the
+result says how long the longest one was missing. When no work is left,
+after each part of a round, the second device is whole too. It keeps the
+objects that a `git gc` on the other device removed, so the comparison takes
+objects and packs that only one of the two has, and `git fsck` says whether
+one of them is needed. `V215` does the same for Google Drive: it takes the
+files that Google names, each with its hash, and lets git check them.
+
+One gap is known, and `S373` shows it: when git leaves a branch that is only
+in `packed-refs` and deletes it, the new list of branches goes up before the
+new `HEAD`. Until that comes, the `HEAD` of the copy names a branch that is
+gone. The scenarios allow it, as `S350` does, only for a branch that is gone
+on the device where git works too, and the note says how often a look saw it.
+
+Another gap is known in `V216`. This Mac sent a branch, a `git reset` took its
+last commit back, and the update came before the new place of the branch went
+up. Then Vapor names that commit once more under `refs/remotes/cloud/`, though
+the reflog here has it. The note of the round says when that happened. A ref
+for any other commit that this Mac names is red.
+
+The second device is the installed daemon with a runtime directory of its
+own. A round takes about ten minutes, and twenty with Google Drive. A run
+that names one of the three draws new steps, and the whole suite draws the
+same ones each time. Each result has a note with the seed, and with how many
+commits, runs of `git gc`, and packs it had. `--seed` repeats the steps. The
+moments of a kill, of a lost network, and of an upload are not in the seed,
+so a round that failed can pass with the same one.
+
+A round that fails keeps the repositories of all sides as
+`repositories.tgz` in the evidence, with the logs and the state databases
+of both devices.
+
 ## On a Mac of GitHub
 
 The guests have one macOS, and GitHub has runners with macOS 26, the
@@ -608,8 +660,8 @@ gh workflow run vm.yml --ref <branch> -f system=macos-26 -f only=V10,V167
 
 `./scripts/vm.sh --drive` runs the installed app against the real
 Google Drive, with the dedicated test account (`AGENTS.md` §9.8). It
-runs `V160` to `V163`, `V172`, `V188`, `V200`, and `V201`, and no other scenario, in one
-guest with a route to the Internet. A run with no `--drive` never uses the account, and
+runs `V160` to `V163`, `V172`, `V188`, `V200`, `V201`, and `V215`, and no other scenario, in
+one guest with a route to the Internet. A run with no `--drive` never uses the account, and
 `--only V160` without it stops with a sentence that says so. They prove
 what needs Google. The other scenarios of the setup, the sign-in, and
 Settings run with no Internet and a stand-in for the page of Google.
@@ -844,6 +896,7 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V200 `drive-names-and-twins` | drive | In Review, two files of one name in Google Drive are two cards with their dates and sizes. The second one says the name that Keep Both gives it, and that it goes to Trash once the first one is selected. A click on the second one and on Keep This One leaves only that one on both sides. The menu window names their folder. Several names are a list, and Keep the Newer of Each asks one more time with the number of files that go. Names that are too long for this Mac say so, and Rename brings the files down. |
 | V201 `drive-names-that-differ-only-in-capitals` | drive | In Review, a file in Google Drive whose name differs from the one of a file of this Mac only in capitals is a card with both names, and Rename gives it a number on both sides. When the first file is gone and the second one has the name of a conflict copy, the card asks for its real name, and Rename gives it. |
 | V188 `drive-open-in-browser` | drive | A click on the Google Drive card of Home opens a page in the browser, and `vapor profiles link` gives the page of the folder that the profile syncs, by its id. |
+| V215 `drive-git-at-work` | drive | The same with Google Drive, while the network is gone two times for a minute and the daemon is killed one time. |
 | V28 `service-contract` | fresh | The native `ServiceInstaller` keeps every point of its contract against the real launchd. |
 | V97 `app-install-contract` | fresh | The native `AppInstall` keeps every point of its contract against the real app, the real installer, and the package database. |
 | V90 `uninstall-in-a-terminal` | fresh | `vapor uninstall` in a terminal asks one question and one time for the password, and removes the jobs, the daemon, the login item of the app, the sign-in, the settings, the preferences, the record of the installer, the command, and the app. The synced folders and the trash stay as they were, and after a restart, once macOS saved that the login item is off, nothing of Vapor runs or is registered to start. A copy of the CLI, another `HOME`, and `sudo`, also with the `HOME` of root, are refused before that, with nothing changed. |
@@ -853,7 +906,7 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V110 `uninstall-in-settings` | fresh | Uninstall in the sheet of Settings, with the switch for the trash on and the password, removes everything of Vapor, the login item and the whole runtime directory too, and ends the app. The synced folders stay, and after a restart, once macOS saved that the login item is off, nothing of Vapor runs or is registered to start. |
 | V111 `uninstall-in-settings-refused` | fresh | When `vapor uninstall` refuses after Uninstall in Settings, as with a login keychain that was locked after the question, no password dialog comes, a sheet says why, and everything stays as it was, the login item of the app too. |
 | V142 `uninstall-in-settings-partly` | fresh | When a step of `vapor uninstall` fails after Uninstall and the password in Settings, a sheet on the main window says that and why, also when the person closed the window while the password dialog waited. Quit in it ends the app, and `vapor.json` and the synced folders stay. |
-| V174 `supervisor-has-a-name` | fresh | A list of processes shows the supervisor as `vapors` and no process `vapor`, also after a restart of the Mac, and it starts a killed daemon again. `vapors` by hand says what it is and changes nothing. The uninstall leaves nothing, also after the app was in the trash and came back with an install. |
+| V174 `supervisor-has-a-name` | fresh | A list of processes shows the supervisor as `vapors` and no process `vapor`, also after a restart of the Mac, and it starts a killed daemon again, also next to one that a person started by hand and left. While one by hand has the lock of the job, it counts no crash, and it starts the job after that one. `vapors` by hand says what it is and changes nothing. The uninstall leaves nothing, also after the app was in the trash and came back with an install. |
 | V175 `install-stops-in-the-middle` | fresh | With `vapors` missing the CLI supervises, and with another `vapors` than the one that runs the supervisor ends. One supervisor runs in the end each time. Six times an install with another definition ends well, and the daemon that then runs has it. Ten times two installs of the service at one time both end well, with one start of the daemon. |
 | V143 `update-and-rollback` | update | An install of this build over an older one, and of the older one over this one, each make the app that runs start itself again as the installed build, with no quit, no open, and no window, and leave the two jobs of Vapor from their two files and no other, running the installed build, one login item, the command linked to the CLI of the app, the settings, and the synced files, with a new file still syncing. The same holds after Quit and an open. |
 | V153 `update-waits-for-window` | update | With the main window open, at Home or at a page of Settings, or with the setup of a profile open alone, an install leaves the app and its window as they are, and the app starts itself again as the installed build when the window closes. |
@@ -861,6 +914,8 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V169 `update-in-a-sync` | published | An install of this build over a published version in the middle of a sync, with transfers in hand when its daemon starts, ends that sync with both folders the same, no new conflict copy, no deletion, no file that was synced sent or fetched again, and no database set aside. The settings, the open questions with their numbers, and the trash are as before. An answer then does what it says, and a file of the trash comes back. |
 | V170 `update-at-rest` | published | An install of this build over a published version with nothing to do changes no file on either side, and keeps the same things. |
 | V171 `update-and-restart` | published | An install of this build over a published version in the middle of a sync, with a restart of the Mac right after it, ends that sync with the same things kept. |
+| V216 `update-with-git-at-work` | published | An install of this build over a published version while git works: the parts of `.git` that the ignore rules hid from that version, such as the reflogs and a branch `build/first`, go to the cloud, in one repository as new files, and in four over an older version of them that another program left there, also where git packed the branch and has the older commit no more, and where git is on a branch whose commits it wrote anew; nothing of a `.git` goes back to an older state; right after the update each repository is as its control, with at most one ref under `refs/remotes/cloud/` for a commit that only the cloud named until then, and at the end the cloud, a second device that comes new, and a `git clone` are too. Meanwhile another program works in one more repository in the cloud, and both devices end with it as it is there. |
+| V218 `update-with-a-folder-that-cannot-be-read` | published | After an install of this build over a published version, the synced folder in Documents cannot be read, and then not Documents itself: each time the profile holds, Home has a button that leads to the name of the folder and the cause; no question comes, no file is removed or replaced on either side, and a new file of the cloud waits; with the folder readable again sync goes on by itself, and no file from before is sent or fetched again. |
 | V173 `record-a-version` | published | A published version whose daemon is killed in the middle of its work leaves a state with transfers in hand, a failed one, five open questions, a trash, and a removal that is not over. The evidence holds it as `recorded`. |
 | V176 `supervisor-over-a-published-version` | published | From each published version to this build and back, no moment has two supervisors, each one is the program of its build, a daemon that is killed after each step runs again, and the signature of the app holds. |
 | V30 `provider-after-the-move` | shared | After the installed CLI moves a Google Drive profile from the top level of `vapor.json` into the `profiles` list, the app that starts with no daemon names the provider from the file: Google Drive, not the default. |
@@ -902,6 +957,7 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V80 `conflict-in-finder` | shared | Show in Finder at a conflict opens the folder of its files. |
 | V81 `home-leads-to-the-question` | shared | With a question of another profile the switcher says that another profile needs the user. Home of that profile says what the question is about, and its button opens the question in Review. |
 | V204 `a-question-next-to-a-sync` | shared | While 80 files sync and two questions wait, Home and the window of the menu bar item say how many files are done and of how many, with a bar, and next to it that there are 2 questions, with a button that opens Review. All of it is inside the smallest window too. With the files there, the question has the large words again. |
+| V214 `git-at-work` | shared | In four repositories at one time, random steps of git, with a user at the device and with none, while the daemon is killed three times: at each look the copy in the cloud folder is whole, and a second device misses an object for a minute at most; in the end both, a `git clone` of the copy, and a control outside of the synced folder have the same commits, index, and files; then the second device works and this one receives; no conflict copy is made, no question is asked, and Vapor writes nothing into a `.git` of this Mac while only it works. |
 | V207 `a-full-disk-says-so` | shared | When the disk of the cloud folder is full in the middle of a sync, Home and the window of the menu bar item keep the numbers and say under them that the disk is full, with a button that opens Help. |
 | V219 `a-folder-that-macos-keeps-from-vapor` | fresh | When macOS keeps the daemon out of the synced folder in Documents, Home, the menu, `vapor status`, and `vapor doctor` all name macOS, and the button of Home and of the menu opens Files and Folders in System Settings. When the permissions of the folder refuse it, they name these and no System Settings. No question comes, nothing is deleted or replaced on either side, a new file of the cloud waits, and with the folder readable again sync goes on by itself. A cloud folder on a disk that macOS refuses is named the same way, at the first contact and later. macOS asks nothing in a guest, so the scenario runs the daemon in a sandbox that refuses the folder with the same error number. |
 | V82 `questions-not-read` | shared | For a profile whose records do not open, and for a `vapor.json` that cannot be read, Review says that the questions could not be read, never that there is none, with the reason of the CLI for the file, and Try Again reads them once they can be. |
@@ -1369,9 +1425,16 @@ pace that the daemon reports.
 - **What macOS asks about a folder.** With System Integrity Protection
   off, macOS asks nothing in a guest for a folder in Documents,
   Desktop, or Downloads, or on another disk, and the daemon goes in.
-  What it asks on a Mac with that protection on for Documents, Desktop,
-  and Downloads, and what Vapor shows after a "no", is a part of the
-  same test by hand.
+  Nobody has shown a guest with that protection on. `csrutil clear` runs
+  in a normal macOS, with the user of the image and with the Internet,
+  and says that it succeeded. After a restart the status still said
+  "disabled" (tried on 2026-12-30). So what macOS asks on a Mac with that
+  protection on for Documents, Desktop, and Downloads, whether it asks
+  again after an update, and what Vapor shows after a "no", is a part of
+  the same test by hand. `V218` shows the part with no answer: it takes
+  the rights of the folder away, and the daemon cannot list it. For a
+  "no" of macOS the system gives another number of the error (`EPERM`,
+  not `EACCES`).
 - **A changed schema.** Each version since `1.0.0-alpha.2` has the same
   schema of the state database, so no run has carried one over yet. Tier 1
   tests the way with made-up versions.

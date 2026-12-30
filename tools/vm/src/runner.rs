@@ -122,6 +122,8 @@ pub struct RunOptions {
     pub previous: Option<PathBuf>,
     /// Run the scenarios against Google Drive, and no other.
     pub drive: bool,
+    /// For the scenarios that draw their steps.
+    pub seed: u64,
     /// Run on this machine in place of a guest. See [`crate::here`].
     pub here: bool,
 }
@@ -391,6 +393,9 @@ pub(crate) fn check_image() -> Result<(), Failure> {
     Ok(())
 }
 
+/// The name of this program in the stage directory.
+pub(crate) const HARNESS: &str = "vapor-vm";
+
 /// Copies what the guests need into the stage directory: the
 /// installer of the build, the installers of the older builds of the run,
 /// and the programs that work inside a guest.
@@ -419,6 +424,8 @@ fn stage(paths: &Paths, older: &OlderBuilds) -> Result<(), Failure> {
             .map_err(|error| Failure::new(format!("cannot copy {}: {error}", older.display())))?;
     }
     stage_driver(paths)?;
+    // The harness itself, for the scenarios that let it work in the guest.
+    fs::copy(std::env::current_exe()?, paths.stage.join(HARNESS))?;
 
     // The scenario that needs the contract program says so when it does
     // not exist.
@@ -858,11 +865,12 @@ fn run_scenario(
     build: &Build,
     video: bool,
     account: Option<&TestAccount>,
+    seed: u64,
 ) -> ScenarioResult {
     let evidence = guest.results().to_path_buf();
     or_panicked(|| {
         Ok(run_scenario_in(
-            scenario, guest, copy, build, video, account,
+            scenario, guest, copy, build, video, account, seed,
         ))
     })
     .unwrap_or_else(|failure| failed(scenario, failure.message, &evidence))
@@ -875,6 +883,7 @@ fn run_scenario_in(
     build: &Build,
     video: bool,
     account: Option<&TestAccount>,
+    seed: u64,
 ) -> ScenarioResult {
     let started = Instant::now();
     let slug = scenario.slug();
@@ -906,6 +915,7 @@ fn run_scenario_in(
     ctx.record_video = video;
     ctx.account = account;
     ctx.from = scenario.from.as_ref();
+    ctx.seed = seed;
     let outcome = match scenario.guest {
         GuestKind::Shared(start) => reset(&ctx, start),
         GuestKind::Drive | GuestKind::DrivePublished => reset(&ctx, Start::Unconfigured),
@@ -1073,6 +1083,7 @@ struct Run<'a> {
     places: &'a TartPlaces,
     /// The test account of a run with `--drive`.
     account: Option<&'a TestAccount>,
+    seed: u64,
 }
 
 /// The claim of a group of scenarios on its place, or `None` for a
@@ -1159,6 +1170,7 @@ impl Run<'_> {
                     self.build,
                     self.video,
                     self.account,
+                    self.seed,
                 )
             },
             |result| stop_requested() || (!is_of_a_panic(result) && is_alive(&guest.borrow())),
@@ -1235,6 +1247,7 @@ impl Run<'_> {
                             self.build,
                             self.video,
                             None,
+                            self.seed,
                         );
                         if self.finish(guest, result.verdict.is_red()) {
                             kept = Some(name);
@@ -1545,6 +1558,7 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
         video: options.video,
         places: &places,
         account: account.as_ref(),
+        seed: options.seed,
     };
     let (mut results, warnings) =
         run.both_groups(&shared, &fresh, &left, shared_claim, fresh_claim);
@@ -2505,7 +2519,7 @@ mod tests_on_a_stand_in {
         let mut guest = start_guest(&claim, GUEST, &desk.paths(1), desk.results(), Session::Run)
             .expect("the guest starts");
         let job = Job::of(scenario);
-        run_scenario(&job, &mut guest, &copy, &build, video, None)
+        run_scenario(&job, &mut guest, &copy, &build, video, None, 0)
     }
 
     /// The run goes on with its report, and the guest takes no other scenario.
