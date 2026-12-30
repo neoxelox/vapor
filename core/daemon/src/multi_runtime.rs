@@ -32,8 +32,8 @@ use vapor_shared::{RunState, ThrottleState, constants, waits};
 use crate::DaemonApp;
 use crate::clock::SharedClock;
 use crate::fs_events::{
-    FsEventErrorRecord, FsEventRecord, FsEventRecording, FsEventsWatcher, SharedEventPathFilter,
-    normalize_watch_root,
+    FsEventErrorRecord, FsEventRecord, FsEventRecording, FsEventsWatcher, FsEventsWatcherError,
+    SharedEventPathFilter, normalize_watch_root,
 };
 use crate::ipc_service::{DaemonStatusSnapshot, StatusPublisher};
 use crate::logging;
@@ -4213,6 +4213,36 @@ fn start_deduplicated_watchers(
     slots: &mut [ProfileSlot],
     waker: &Arc<TickWaker>,
 ) -> Vec<FsEventsWatcher> {
+    start_watchers_with(slots, waker, |root, recorder, filter| {
+        FsEventsWatcher::start_with_shared_filter(root, recorder, filter)
+    })
+}
+
+/// No watcher can start on the local root of the profile. The folder went, or the
+/// system does not show it, since the last root check. The next check tells which, and
+/// the profile goes on when it is back.
+fn wait_for_the_local_root(slot: &mut ProfileSlot, error: &FsEventsWatcherError) {
+    logging::info(
+        "No filesystem watcher can start on the local root now; the next root check says why",
+        &[
+            ("profile_id", slot.profile.id.clone()),
+            ("error", error.to_string()),
+        ],
+    );
+    slot.runtime
+        .doubt_the_local_root(format!("cannot watch the local root: {error}"));
+}
+
+/// [`start_deduplicated_watchers`], with what starts each watcher.
+fn start_watchers_with(
+    slots: &mut [ProfileSlot],
+    waker: &Arc<TickWaker>,
+    mut start: impl FnMut(
+        PathBuf,
+        Arc<dyn FsEventRecording>,
+        Arc<SharedEventPathFilter>,
+    ) -> Result<FsEventsWatcher, FsEventsWatcherError>,
+) -> Vec<FsEventsWatcher> {
     struct RootGroup {
         recorder: FanOutRecorder,
         filter: Arc<SharedEventPathFilter>,
@@ -4244,19 +4274,8 @@ fn start_deduplicated_watchers(
         }
         let canonical = match normalize_watch_root(root) {
             Ok(canonical) => canonical,
-            // The folder went, or the system does not show it, since the
-            // last root check. The next check tells which, and the
-            // profile goes on when it is back.
             Err(error) => {
-                logging::info(
-                    "No filesystem watcher can start on the local root now; the next root check says why",
-                    &[
-                        ("profile_id", slot.profile.id.clone()),
-                        ("error", error.to_string()),
-                    ],
-                );
-                slot.runtime
-                    .doubt_the_local_root(format!("cannot watch the local root: {error}"));
+                wait_for_the_local_root(slot, &error);
                 continue;
             }
         };
@@ -4277,11 +4296,7 @@ fn start_deduplicated_watchers(
     let mut watchers = Vec::new();
     for (root, group) in by_root {
         let shared_profiles = group.recorder.targets.len();
-        match FsEventsWatcher::start_with_shared_filter(
-            root.clone(),
-            Arc::new(group.recorder),
-            group.filter,
-        ) {
+        match start(root.clone(), Arc::new(group.recorder), group.filter) {
             Ok(watcher) => {
                 watchers.push(watcher);
                 logging::info(
@@ -4293,6 +4308,15 @@ fn start_deduplicated_watchers(
                 );
             }
             Err(error) => {
+                // The folder can go while its watches are added.
+                if let Err(gone) = normalize_watch_root(root) {
+                    let of_the_root =
+                        |slot: &&mut ProfileSlot| group.profile_ids.contains(&slot.profile.id);
+                    for slot in slots.iter_mut().filter(of_the_root) {
+                        wait_for_the_local_root(slot, &gone);
+                    }
+                    continue;
+                }
                 for profile_id in group.profile_ids {
                     suspend.push((profile_id, format!("fs watcher failed to start: {error:?}")));
                 }
@@ -9665,6 +9689,27 @@ mod tests {
             std::fs::read(fixture.cloud_roots["only"].join("unseen.txt")).expect("uploaded"),
             b"unseen"
         );
+    }
+
+    #[test]
+    fn a_root_that_goes_while_its_watcher_starts_suspends_nothing() {
+        let mut fixture = MultiFixture::new(&[("only", SyncMode::TwoWay, false)]);
+        fixture.tick(6_000);
+        let local = fixture.local_roots["only"].clone();
+        let waker = fixture.multi.tick_waker.clone();
+        let watchers = start_watchers_with(
+            &mut fixture.multi.slots,
+            &waker,
+            |root, recorder, filter| {
+                let parked = local.with_file_name("parked");
+                std::fs::rename(&local, parked).expect("the drive is unplugged");
+                FsEventsWatcher::start_with_shared_filter(root, recorder, filter)
+            },
+        );
+        assert!(watchers.is_empty(), "there is no folder to watch");
+        assert_eq!(fixture.multi.failed_profile_count(), 0);
+        let runtime = fixture.multi.runtime_for("only").expect("runtime");
+        assert!(runtime.waits_for_its_local_root());
     }
 
     #[test]
