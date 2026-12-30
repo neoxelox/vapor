@@ -461,6 +461,16 @@ pub fn scenarios() -> Vec<Scenario> {
             run: |ctx| with_the_cloud_in_mind(older_file_takes_the_name_of_a_new_one(ctx)),
         },
         Scenario {
+            id: "S375",
+            name: "drive-the-old-name-goes-when-a-file-takes-a-new-one",
+            proves: "with Google Drive and no scan, another device gives an older file the name of a file with the same content that this device sent a moment ago: the older file is not on this device under its old name any more, and the new file stays",
+            needs: NEEDS,
+            expect: Expect::KnownGap(
+                "when another device gives an older file the name of a file with the same content that this device sent a moment ago, the old name stays on this device until the next whole scan",
+            ),
+            run: |ctx| with_the_cloud_in_mind(old_name_goes_when_a_file_takes_a_new_one(ctx)),
+        },
+        Scenario {
             id: "S313",
             name: "drive-a-save-in-a-backup-is-a-second-version",
             proves: "with Google Drive, a save of a large file that is on its way when another device puts the old file aside as a backup and writes a new one is not lost when that device removes the backup: it is one conflict copy of the file that the user saved, on both sides, with an open question, and no file has the name of the backup",
@@ -1352,24 +1362,14 @@ fn two_names_that_differ_only_in_capitals(ctx: &mut Ctx) -> Result<(), Failure> 
 fn older_file_takes_the_name_of_a_new_one(ctx: &mut Ctx) -> Result<(), Failure> {
     let (home, cloud, _) = signed_in_device(ctx)?;
     let content = document("one text in each of these files");
-    let mark = ctx.mark();
-    write_file(&home.local.join("first.txt"), &content)?;
-    local_change_reaches_the_cloud(ctx, &cloud, &mark, "first.txt", Some(&content), "a file")?;
-    let first = cloud
-        .id_of("first.txt")?
-        .ok_or_else(|| Failure::new("first.txt has no id in the cloud"))?;
+    let first = a_first_file(ctx, &home, &cloud, &content)?;
     ctx.allow_warning("Two files in the cloud folder share one name");
     ctx.allow_warning("has names that more than one object has");
     // The time and the first name of the one tell that nobody made it for
     // that name. The young one has only its first name.
     for (age, created_time) in [("old", Some(LONG_AGO)), ("young", None)] {
         let named = format!("{age}.txt");
-        let older = ctx.drive()?.copy(&first, &named, created_time)?;
-        let older_here = home.local.join(&named);
-        wait_for_the_cloud(FROM_THE_CLOUD, "the older file on this device", || {
-            Ok(file_holds(&older_here, &content))
-        })?;
-        ctx.settle(FROM_THE_CLOUD)?;
+        let older = an_older_file(ctx, &home, &first, (&named, &content), created_time)?;
         let (name, new) = a_new_file_that_waits_for_its_look(ctx, &home, age, &content)?;
         both_stay_when_the_older_one_gets_the_name(
             ctx,
@@ -1380,6 +1380,67 @@ fn older_file_takes_the_name_of_a_new_one(ctx: &mut Ctx) -> Result<(), Failure> 
         )?;
     }
     Ok(())
+}
+
+fn old_name_goes_when_a_file_takes_a_new_one(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let content = document("one text in each of these files");
+    let first = a_first_file(ctx, &home, &cloud, &content)?;
+    ctx.allow_warning("Two files in the cloud folder share one name");
+    ctx.allow_warning("has names that more than one object has");
+    let older = an_older_file(ctx, &home, &first, ("old.txt", &content), Some(LONG_AGO))?;
+    let (name, _) = a_new_file_that_waits_for_its_look(ctx, &home, "old", &content)?;
+    the_older_one_gets_the_name(ctx, &home, &older, &name)?;
+    let old_name = home.local.join("old.txt");
+    wait_for_the_cloud(
+        FROM_THE_CLOUD,
+        "the older file gone from its old name on this device",
+        || Ok(!old_name.exists()),
+    )?;
+    // The read of the feed comes before the next look then, and it still finds the old name.
+    let log = fs::read_to_string(home.daemon_log()).unwrap_or_default();
+    ensure!(
+        !log.contains("Could not check a name that this device made in Google Drive"),
+        "the first look at {name} failed, so the run did not have the order of this scenario"
+    );
+    ensure!(
+        file_holds(&home.local.join(&name), &content),
+        "{name} is not on this device any more"
+    );
+    ctx.settle(FROM_THE_CLOUD)
+}
+
+/// `first.txt` on both sides, and its id.
+fn a_first_file(
+    ctx: &mut Ctx,
+    home: &Home,
+    cloud: &CloudSide,
+    content: &[u8],
+) -> Result<String, Failure> {
+    let mark = ctx.mark();
+    write_file(&home.local.join("first.txt"), content)?;
+    local_change_reaches_the_cloud(ctx, cloud, &mark, "first.txt", Some(content), "a file")?;
+    cloud
+        .id_of("first.txt")?
+        .ok_or_else(|| Failure::new("first.txt has no id in the cloud"))
+}
+
+/// Another device puts a copy of the file `first` into the cloud, and it comes
+/// down here. Its id.
+fn an_older_file(
+    ctx: &Ctx,
+    home: &Home,
+    first: &str,
+    (named, content): (&str, &[u8]),
+    created_time: Option<&str>,
+) -> Result<String, Failure> {
+    let older = ctx.drive()?.copy(first, named, created_time)?;
+    let here = home.local.join(named);
+    wait_for_the_cloud(FROM_THE_CLOUD, "the older file on this device", || {
+        Ok(file_holds(&here, content))
+    })?;
+    ctx.settle(FROM_THE_CLOUD)?;
+    Ok(older)
 }
 
 /// Vapor looks for a file that two devices made when it reads the changes
@@ -1429,6 +1490,43 @@ fn looks_owed_for(ctx: &Ctx, home: &Home, name: &str) -> Option<i64> {
     ))
 }
 
+/// The other device gives the file `older` the name of the new file, and Vapor
+/// goes on when a listing of Google Drive shows both. The look at that file is
+/// over then, and the index has the older one under the name, because Google
+/// Drive made that one first.
+fn the_older_one_gets_the_name(
+    ctx: &Ctx,
+    home: &Home,
+    older: &str,
+    name: &str,
+) -> Result<(), Failure> {
+    let drive = ctx.drive()?;
+    drive.give_name(older, name)?;
+    let folder = (drive.folder_id(&home.cloud.to_string_lossy())?)
+        .ok_or_else(|| Failure::new("the cloud folder of the scenario has no id"))?;
+    wait_for_the_cloud(
+        TO_THE_CLOUD,
+        "a listing with both files under one name",
+        || {
+            let shown = drive.children(&folder)?;
+            Ok(shown.iter().filter(|child| child.name == name).count() == 2)
+        },
+    )?;
+    ctx.cli().resume()?;
+    wait_for_the_cloud(
+        FROM_THE_CLOUD,
+        "the look of Vapor at two files with one name",
+        || {
+            // A look that failed comes again.
+            let is_over = looks_owed_for(ctx, home, name) == Some(0);
+            let under_the_name = ctx.db_for(home).scalar_text(&format!(
+                "SELECT remote_id FROM sync_index WHERE path_text LIKE '%/{name}';"
+            ));
+            Ok(is_over && under_the_name.as_deref() == Some(older))
+        },
+    )
+}
+
 fn both_stay_when_the_older_one_gets_the_name(
     ctx: &Ctx,
     home: &Home,
@@ -1437,28 +1535,10 @@ fn both_stay_when_the_older_one_gets_the_name(
     [older, new]: [&str; 2],
 ) -> Result<(), Failure> {
     let drive = ctx.drive()?;
-    drive.give_name(older, name)?;
-    ctx.cli().resume()?;
+    the_older_one_gets_the_name(ctx, home, older, name)?;
     let is_there = |id: &str| -> Result<bool, Failure> {
         Ok(drive.object_state(id)?.is_some_and(|state| !state.trashed))
     };
-    // It says one of the two: that both files have the name, or that the new
-    // one was a double.
-    wait_for_the_cloud(
-        FROM_THE_CLOUD,
-        "the look of Vapor at two files with one name",
-        || {
-            let log = fs::read_to_string(home.daemon_log()).unwrap_or_default();
-            // A look that failed comes again.
-            let is_over = looks_owed_for(ctx, home, name) == Some(0);
-            Ok(is_over
-                && log.lines().any(|line| {
-                    line.contains(name)
-                        && (line.contains("Two files in the cloud folder share one name")
-                            || line.contains("Two devices made one new file"))
-                }))
-        },
-    )?;
     ctx.settle(FROM_THE_CLOUD)?;
     ensure!(
         is_there(new)? && is_there(older)?,
