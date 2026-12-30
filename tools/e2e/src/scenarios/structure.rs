@@ -2987,7 +2987,7 @@ fn disk_mounted_inside_the_local_root(ctx: &mut Ctx) -> Result<(), Failure> {
 
     // The disk leaves, and no event says so. Nothing is deleted, and
     // the folder syncs again.
-    image.detach();
+    image.detach()?;
     ensure!(kept.is_file(), "the folder under the mount is back");
     cli.ok(&["reconcile"])?;
     ctx.wait_exists(&folder.join("from-the-cloud.txt"), CONVERGE_TIMEOUT)?;
@@ -3086,7 +3086,7 @@ fn disk_mounted_inside_the_cloud_folder(ctx: &mut Ctx) -> Result<(), Failure> {
 
     // The disk over the folder leaves. Nothing is deleted, the edit
     // goes up, and the new file goes up.
-    over_synced_files.detach();
+    over_synced_files.detach()?;
     // The daemon may send the edit as soon as it sees the disk leave,
     // so a file that nothing writes shows that the folder is back.
     ensure!(
@@ -3180,13 +3180,13 @@ fn disk_mounted_inside_the_cloud_folder(ctx: &mut Ctx) -> Result<(), Failure> {
     );
     // The disk leaves. The file that it hid is in sight again, and the
     // removal of the folder on this device reaches it now.
-    two_folders_down.detach();
+    two_folders_down.detach()?;
     cli.ok(&["reconcile"])?;
     ctx.wait_absent(&deep.join("hidden.txt"), CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
 
     // The trees are compared with no disk in them.
-    at_empty_folder.detach();
+    at_empty_folder.detach()?;
     ctx.settle(CONVERGE_TIMEOUT)?;
     Ok(())
 }
@@ -3269,7 +3269,7 @@ fn cloud_rename_of_a_folder_under_a_disk(ctx: &mut Ctx) -> Result<(), Failure> {
     // sight. The cloud has no folder of that name any more, and each
     // copy is what was synced: they go to the trash, and the files
     // under the new name stay on both sides.
-    image.detach();
+    image.detach()?;
     // The daemon sees the copies when the volume leaves, which can be
     // before `hdiutil` returns: a copy is at its place or in the trash.
     let first = albums.join("first.txt");
@@ -3421,14 +3421,20 @@ fn cloud_trash_of_a_disabled_profile_ages_out(ctx: &mut Ctx) -> Result<(), Failu
         trash.join(&today).join("new.txt").is_file(),
         "a day inside the retention went with the old one"
     );
-    let log = fs::read_to_string(home.daemon_log()).unwrap_or_default();
-    ensure!(
-        log.lines().any(|line| {
-            line.contains("Purged expired trash entries of profiles that do not run")
-                && line.contains("cloud_days=1")
-        }),
-        "the daemon log must count the day of the trash of the cloud folder that went"
-    );
+    // The line comes after the last removal.
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the daemon log to count the day of the trash of the cloud folder that went",
+        || {
+            crate::logs::has_line(
+                &home.daemon_log(),
+                &[
+                    "Purged expired trash entries of profiles that do not run",
+                    "cloud_days=1",
+                ],
+            )
+        },
+    )?;
 
     let oracle = crate::oracle::TreeOracle::new(&crate::oracle::OracleOptions {
         extra_ignore_rules: Vec::new(),

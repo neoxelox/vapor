@@ -94,7 +94,7 @@ vapor_parts_of() {
       ;;
     core/shared/src/constants.rs) echo "reader vapor-daemon" ;;
     # What the published versions stored.
-    core/daemon/tests/published/*) echo "reader vapor-lifecycle"; echo app ;;
+    core/daemon/tests/published/*) echo "reader vapor-lifecycle"; echo "reader vapor-vm"; echo app ;;
     .github/*) echo "reader vapor-e2e"; known=true ;;
     deny.toml) echo deny; echo "reader vapor-notices"; known=true ;;
     scripts/fuzz.sh) echo "reader vapor-fuzz" ;;

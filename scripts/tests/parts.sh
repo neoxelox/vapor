@@ -46,7 +46,7 @@ case_each_file_has_its_parts() {
   expect_parts M core/shared/src/constants.rs "crate vapor-shared" "reader vapor-daemon" "script parts"
   expect_parts M tools/fuzz/corpus/frame/a.bin "crate vapor-fuzz"
   expect_parts A core/daemon/tests/published/1.0.0-alpha.2/vapor-dir/vapor.json \
-    "crate vapor-daemon" "reader vapor-lifecycle" app
+    "crate vapor-daemon" "reader vapor-lifecycle" "reader vapor-vm" app
   expect_parts M core/cli/Cargo.toml "crate vapor-cli" deny "reader vapor-notices"
   expect_parts M deny.toml deny "reader vapor-notices"
   expect_parts M docs/architecture/data-flow.md docs
@@ -113,6 +113,7 @@ tools/fuzz/tests/replay.rs scripts/fuzz.sh
 tools/notices/src/lib.rs deny.toml
 tools/notices/tests/workspace.rs Cargo.toml
 tools/notices/tests/workspace.rs core/cli/Cargo.toml
+tools/vm/src/published.rs core/daemon/tests/published/1.0.0-alpha.2/folders.json
 tools/vm/src/runner.rs assets/locales/en.json
 tools/vm/src/scenario.rs apps/macos/Sources/VaporCore/AccessibilityID.swift'
 

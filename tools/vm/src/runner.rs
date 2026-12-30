@@ -30,6 +30,7 @@ use crate::e2e;
 use crate::guest::{Guest, Session, guest_results, guest_stage};
 use crate::host::Load;
 use crate::places::{self, Claim, Files, Place, Places, Processes, Ps};
+use crate::published::{self, Published};
 use crate::scenario::{
     APP_PATH, Build, CLI_PATH, Copy, Ctx, GuestKind, INSTALLER, PREVIOUS_INSTALLER, SETUP_CANCEL,
     SETUP_WINDOW, Scenario, Start,
@@ -115,7 +116,8 @@ pub struct RunOptions {
     /// How long a guest waits for its place behind a guest that no
     /// run owns.
     pub wait: Duration,
-    /// The installer of an older build, for the scenarios of an update.
+    /// The installer of an older build for the scenarios of
+    /// [`GuestKind::Update`], in place of the last published one.
     pub previous: Option<PathBuf>,
     /// Run the scenarios against Google Drive, and no other.
     pub drive: bool,
@@ -134,6 +136,113 @@ pub fn previous_installer(value: &str) -> Result<PathBuf, String> {
         ));
     }
     Ok(path)
+}
+
+/// A scenario of a run, with the published version that it starts from.
+#[derive(Clone, Debug)]
+struct Job {
+    scenario: Scenario,
+    from: Option<Published>,
+}
+
+impl Job {
+    fn of(scenario: Scenario) -> Self {
+        Self {
+            scenario,
+            from: None,
+        }
+    }
+
+    fn name(&self) -> String {
+        match &self.from {
+            Some(from) => format!("{}-from-{}", self.scenario.name, from.version),
+            None => self.scenario.name.to_string(),
+        }
+    }
+
+    /// The name of the directory with the evidence.
+    fn slug(&self) -> String {
+        format!("{}-{}", self.scenario.id, self.name())
+    }
+}
+
+impl std::ops::Deref for Job {
+    type Target = Scenario;
+
+    fn deref(&self) -> &Scenario {
+        &self.scenario
+    }
+}
+
+/// The older builds that the scenarios of a run can start from.
+#[derive(Debug, Default)]
+struct OlderBuilds {
+    /// For [`GuestKind::Update`].
+    previous: Option<PathBuf>,
+    /// Every published version, for the scenario that records one.
+    published: Vec<Published>,
+    /// The version of this build. The supervisor leaves a daemon of its own
+    /// version alone, so nothing updates from there.
+    version: String,
+    /// Why no scenario updates from a published version.
+    reason: String,
+}
+
+impl OlderBuilds {
+    /// Without one of the installers a run is not whole, so it takes none.
+    fn of(previous: Option<&Path>, version: &str, vm_root: &Path) -> Self {
+        let all = published::all();
+        let missing = all.iter().find_map(|one| one.checked(vm_root).err());
+        let mut older = Self {
+            previous: previous.map(Path::to_path_buf),
+            published: if missing.is_none() { all } else { Vec::new() },
+            version: version.to_string(),
+            reason: missing.map_or(String::new(), |failure| failure.message),
+        };
+        if older.reason.is_empty() {
+            let last = older.before_this_build().last();
+            let last = last.map(|published| published.installer(vm_root));
+            if last.is_none() {
+                older.reason = format!(
+                    "this build has the version of the only release, {version}, so its install updates no daemon. Give it the next version (docs/development/vm-verification.md)"
+                );
+            }
+            older.previous = older.previous.or(last);
+        }
+        older
+    }
+
+    fn before_this_build(&self) -> impl DoubleEndedIterator<Item = &Published> {
+        self.published
+            .iter()
+            .filter(|published| published.version != self.version)
+    }
+
+    /// The published version that a run leaves out although it could look as
+    /// if it tested it.
+    fn not_tested(&self) -> Option<&Published> {
+        self.published
+            .iter()
+            .find(|published| published.version == self.version)
+    }
+
+    /// The jobs of a scenario: one from each published version, or the
+    /// scenario itself. `None` when this run cannot give it an older build.
+    fn jobs(&self, scenario: Scenario) -> Option<Vec<Job>> {
+        let from = |published: &Published| Job {
+            scenario,
+            from: Some(published.clone()),
+        };
+        let jobs: Vec<Job> = match scenario.guest {
+            GuestKind::Published | GuestKind::DrivePublished => {
+                self.before_this_build().map(from).collect()
+            }
+            GuestKind::Recorded => self.published.iter().map(from).collect(),
+            GuestKind::Update if self.previous.is_none() => Vec::new(),
+            _ => vec![Job::of(scenario)],
+        };
+        (!jobs.is_empty()).then_some(jobs)
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -280,9 +389,9 @@ pub(crate) fn check_image() -> Result<(), Failure> {
 }
 
 /// Copies what the guests need into the stage directory: the
-/// installer of the build, the installer of an older build when the run
-/// has one, and the programs that work inside a guest.
-pub fn stage(paths: &Paths, previous: Option<&Path>) -> Result<(), Failure> {
+/// installer of the build, the installers of the older builds of the run,
+/// and the programs that work inside a guest.
+fn stage(paths: &Paths, older: &OlderBuilds) -> Result<(), Failure> {
     fs::create_dir_all(&paths.stage)?;
     let installer = paths.repo_root.join("dist").join(INSTALLER);
     ensure!(
@@ -291,13 +400,20 @@ pub fn stage(paths: &Paths, previous: Option<&Path>) -> Result<(), Failure> {
         installer.display()
     );
     fs::copy(&installer, paths.stage.join(INSTALLER))?;
-    // Only a run with `--previous` runs the scenario that reads this
-    // file, and it copies its own first. A copy of an earlier run stays,
+    // Only a run with older builds runs the scenarios that read these
+    // files, and it copies its own first. A copy of an earlier run stays,
     // so a run that stages next to a running one takes nothing from it.
-    if let Some(previous) = previous {
-        fs::copy(previous, paths.stage.join(PREVIOUS_INSTALLER)).map_err(|error| {
-            Failure::new(format!("cannot copy {}: {error}", previous.display()))
-        })?;
+    let previous = older.previous.iter().map(|previous| {
+        let name = PREVIOUS_INSTALLER.to_string();
+        (previous.clone(), name)
+    });
+    let published = older
+        .published
+        .iter()
+        .map(|published| (published.installer(&paths.vm_root), published.staged()));
+    for (older, name) in previous.chain(published) {
+        fs::copy(&older, paths.stage.join(name))
+            .map_err(|error| Failure::new(format!("cannot copy {}: {error}", older.display())))?;
     }
     stage_driver(paths)?;
 
@@ -674,35 +790,23 @@ fn allow_notifications(
 
 /// The failure of a scenario that did not run, with its line. The load
 /// is the one of this moment: it can be why its guest did not come up.
-fn failed(scenario: &Scenario, reason: String, results: &Path) -> ScenarioResult {
+fn failed(scenario: &Job, reason: String, results: &Path) -> ScenarioResult {
     not_run(scenario, Verdict::Fail, reason, results)
 }
 
-/// Whether this run can give the scenario its guest. A scenario of an
-/// update needs the installer of an older build.
-fn can_run(scenario: &Scenario, previous: bool) -> bool {
-    scenario.guest != GuestKind::Update || previous
-}
-
-/// The result of a scenario that this run cannot give its guest: a skip
-/// in the whole suite, and a failure when `--only` named it, because a
+/// The result of a scenario that this run cannot give its older build: a
+/// skip in the whole suite, and a failure when `--only` named it, because a
 /// person asked for it.
-fn cannot_run(scenario: &Scenario, named: bool, results: &Path) -> ScenarioResult {
+fn cannot_run(scenario: Scenario, reason: &str, named: bool, results: &Path) -> ScenarioResult {
     let verdict = if named { Verdict::Fail } else { Verdict::Skip };
-    let reason = "no older installer: give one with --previous <installer>".to_string();
-    not_run(scenario, verdict, reason, results)
+    not_run(&Job::of(scenario), verdict, reason.to_string(), results)
 }
 
-fn not_run(
-    scenario: &Scenario,
-    verdict: Verdict,
-    reason: String,
-    results: &Path,
-) -> ScenarioResult {
+fn not_run(scenario: &Job, verdict: Verdict, reason: String, results: &Path) -> ScenarioResult {
     let load = Load::now();
     let result = ScenarioResult {
         id: scenario.id.to_string(),
-        name: scenario.name.to_string(),
+        name: scenario.name(),
         proves: scenario.proves.to_string(),
         verdict,
         reasons: vec![reason],
@@ -722,7 +826,7 @@ fn not_run(
 /// one and, on a failure, a screenshot and the list of controls. A video
 /// that is not whole is a failure too: a person asked for it.
 fn run_scenario(
-    scenario: &Scenario,
+    scenario: &Job,
     guest: &mut Guest,
     copy: &Copy,
     build: &Build,
@@ -739,7 +843,7 @@ fn run_scenario(
 }
 
 fn run_scenario_in(
-    scenario: &Scenario,
+    scenario: &Job,
     guest: &mut Guest,
     copy: &Copy,
     build: &Build,
@@ -751,7 +855,7 @@ fn run_scenario_in(
     let evidence = guest.results().join(&slug).display().to_string();
     let mut result = ScenarioResult {
         id: scenario.id.to_string(),
-        name: scenario.name.to_string(),
+        name: scenario.name(),
         proves: scenario.proves.to_string(),
         verdict: Verdict::Pass,
         reasons: Vec::new(),
@@ -775,10 +879,11 @@ fn run_scenario_in(
     };
     ctx.record_video = video;
     ctx.account = account;
+    ctx.from = scenario.from.as_ref();
     let outcome = match scenario.guest {
         GuestKind::Shared(start) => reset(&ctx, start),
-        GuestKind::Drive => reset(&ctx, Start::Unconfigured),
-        GuestKind::Fresh | GuestKind::Update => Ok(()),
+        GuestKind::Drive | GuestKind::DrivePublished => reset(&ctx, Start::Unconfigured),
+        GuestKind::Fresh | GuestKind::Update | GuestKind::Published | GuestKind::Recorded => Ok(()),
     }
     .and_then(|()| {
         ctx.start_video();
@@ -845,19 +950,19 @@ const SECOND_SHARED: &str = "shared2";
 /// The scenarios of the installed app that no guest took yet. Each
 /// shared guest takes its next one here, so a scenario runs one time,
 /// in the guest that is free first.
-struct Left(Mutex<VecDeque<Scenario>>);
+struct Left(Mutex<VecDeque<Job>>);
 
 impl Left {
-    fn new(scenarios: &[Scenario]) -> Self {
-        Self(Mutex::new(scenarios.iter().copied().collect()))
+    fn new(jobs: &[Job]) -> Self {
+        Self(Mutex::new(jobs.iter().cloned().collect()))
     }
 
     /// A guest that panicked with the lock took a whole scenario or none.
-    fn list(&self) -> MutexGuard<'_, VecDeque<Scenario>> {
+    fn list(&self) -> MutexGuard<'_, VecDeque<Job>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn take(&self) -> Option<Scenario> {
+    fn take(&self) -> Option<Job> {
         self.list().pop_front()
     }
 
@@ -871,7 +976,7 @@ impl Left {
     /// all from the other guest.
     fn each(
         &self,
-        mut run: impl FnMut(&Scenario) -> ScenarioResult,
+        mut run: impl FnMut(&Job) -> ScenarioResult,
         can_go_on: impl Fn(&ScenarioResult) -> bool,
     ) -> OfAGuest {
         let mut of = OfAGuest::default();
@@ -914,18 +1019,19 @@ fn is_alive(guest: &Guest) -> bool {
 /// Whether a run uses the place of the fresh guests: for these, or for a
 /// second shared guest. The scenarios against Google Drive share one
 /// sign-in and one folder in the account, so they stay in one guest.
-fn asks_for_the_second_place(shared: &[Scenario], fresh: &[Scenario], drive: bool) -> bool {
+fn asks_for_the_second_place(shared: &[Job], fresh: &[Job], drive: bool) -> bool {
     !fresh.is_empty() || (!drive && shared.len() > LEAST_FOR_A_SECOND_GUEST)
 }
 
 /// The scenarios of `asked` that have no result: no guest came up for
 /// them, or the harness panicked while one ran.
-fn without_result(asked: &[Scenario], results: &[ScenarioResult]) -> Vec<Scenario> {
-    let done: BTreeSet<&str> = results.iter().map(|result| result.id.as_str()).collect();
+fn without_result(asked: &[Job], results: &[ScenarioResult]) -> Vec<Job> {
+    // By name: a scenario that starts from each published version has one id.
+    let done: BTreeSet<&str> = results.iter().map(|result| result.name.as_str()).collect();
     asked
         .iter()
-        .filter(|scenario| !done.contains(scenario.id))
-        .copied()
+        .filter(|job| !done.contains(job.name().as_str()))
+        .cloned()
         .collect()
 }
 
@@ -1042,7 +1148,7 @@ impl Run<'_> {
     /// the claim back when another guest can start in the place.
     fn fresh<'c>(
         &self,
-        scenarios: &[Scenario],
+        scenarios: &[Job],
         claim: TartClaim<'c>,
     ) -> (Vec<ScenarioResult>, GroupClaim<'c>) {
         // A guest that `--keep` left runs in the place, so no later
@@ -1086,7 +1192,11 @@ impl Run<'_> {
                         self.dir,
                     );
                 }
-                let name = self.guest_name(scenario.id);
+                let from = scenario.from.as_ref();
+                let from = from.map_or(String::new(), |from| {
+                    format!("-{}", from.version.replace('.', "-"))
+                });
+                let name = self.guest_name(&format!("{}{from}", scenario.id));
                 match start_guest(&claim, &name, self.paths, self.dir, Session::Run) {
                     Ok(mut guest) => {
                         let result = run_scenario(
@@ -1130,8 +1240,8 @@ impl Run<'_> {
     /// shared guest that no scenario is red for.
     fn both_groups(
         &self,
-        shared: &[Scenario],
-        fresh: &[Scenario],
+        shared: &[Job],
+        fresh: &[Job],
         left: &Left,
         shared_claim: GroupClaim<'_>,
         fresh_claim: GroupClaim<'_>,
@@ -1208,7 +1318,7 @@ impl Run<'_> {
 /// that no scenario is red for. Each scenario of `shared` that no guest ran is
 /// red here, with `faults` as the reason.
 fn end_of(
-    shared: &[Scenario],
+    shared: &[Job],
     mut results: Vec<ScenarioResult>,
     faults: Vec<String>,
     dir: &Path,
@@ -1239,7 +1349,7 @@ fn select(only: &[String], drive: bool) -> Result<Vec<Scenario>, Failure> {
                 "no scenario has the id or the name `{wanted}`; see --list"
             )));
         };
-        let needs_drive = scenario.guest == GuestKind::Drive;
+        let needs_drive = scenario.guest.needs_drive();
         ensure!(
             needs_drive == drive,
             "{} {}",
@@ -1253,7 +1363,7 @@ fn select(only: &[String], drive: bool) -> Result<Vec<Scenario>, Failure> {
     }
     Ok(all
         .into_iter()
-        .filter(|scenario| (scenario.guest == GuestKind::Drive) == drive)
+        .filter(|scenario| scenario.guest.needs_drive() == drive)
         .filter(|scenario| only.is_empty() || only.iter().any(|wanted| is(scenario, wanted)))
         .collect())
 }
@@ -1327,10 +1437,11 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
     let paths = Paths::new(&options.repo_root)?;
     check_host()?;
     check_image()?;
-    let selected = select(&options.only, options.drive)?;
+    let scenarios = select(&options.only, options.drive)?;
     let copy = Copy::load(&options.repo_root)?;
     let build = Build::load(&options.repo_root)?;
-    stage(&paths, options.previous.as_deref())?;
+    let older = OlderBuilds::of(options.previous.as_deref(), &build.version, &paths.vm_root);
+    stage(&paths, &older)?;
     let id = run_id();
     // Before the run asks for a place: a sign-in that is missing or over
     // ends it here.
@@ -1338,12 +1449,24 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
         .drive
         .then(|| TestAccount::open(&options.repo_root, &id))
         .transpose()?;
-    let (selected, cannot): (Vec<Scenario>, Vec<Scenario>) = selected
-        .into_iter()
-        .partition(|scenario| can_run(scenario, options.previous.is_some()));
-    let (shared, fresh): (Vec<Scenario>, Vec<Scenario>) = selected
-        .iter()
-        .partition(|scenario| matches!(scenario.guest, GuestKind::Shared(_) | GuestKind::Drive));
+    if let Some(same) = older.not_tested() {
+        println!(
+            "[vm] this build has the version of the published {}, so no scenario updates from that one",
+            same.version
+        );
+    }
+    let (mut selected, mut cannot) = (Vec::new(), Vec::new());
+    for scenario in scenarios {
+        match older.jobs(scenario) {
+            Some(jobs) => selected.extend(jobs),
+            None => cannot.push(scenario),
+        }
+    }
+    let (mut shared, fresh): (Vec<Job>, Vec<Job>) = (selected.iter().cloned())
+        .partition(|job| matches!(job.guest, GuestKind::Shared(_)) || job.guest.needs_drive());
+    // One that fails can leave an older build in the guest, and only
+    // another one of its kind installs what it needs.
+    shared.sort_by_key(|job| job.guest == GuestKind::DrivePublished);
     // The run asks for its places before anything else in the store:
     // from here it has its turn, and a clean of another checkout
     // leaves the prepared guests for it.
@@ -1367,7 +1490,7 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
     let named = !options.only.is_empty();
     let not_run: Vec<ScenarioResult> = cannot
         .iter()
-        .map(|scenario| cannot_run(scenario, named, &dir))
+        .map(|scenario| cannot_run(*scenario, &older.reason, named, &dir))
         .collect();
     let load_at_start = Load::now();
     if let Some(load) = load_at_start.filter(|load| load.is_high()) {
@@ -1474,10 +1597,18 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
 
 // -- Setup, the manual guest, and cleaning -----------------------------
 
-/// Pulls the image when it is missing and makes the prepared guest.
-/// The one command of the tier that uses the network.
-pub fn setup(repo_root: &Path) -> Result<(), Failure> {
+/// Downloads the installers of the published versions, pulls the image
+/// when it is missing, and makes the prepared guest. The one command of the
+/// tier that uses the network. With `installers` it does the first part only.
+pub fn setup(repo_root: &Path, installers: bool) -> Result<(), Failure> {
     let paths = Paths::new(repo_root)?;
+    for published in published::all() {
+        published.fetch(&paths.vm_root)?;
+        println!("[vm] the installer of {} is here", published.version);
+    }
+    if installers {
+        return Ok(());
+    }
     check_host()?;
     let places = tart_places(&paths, places::DEFAULT_WAIT)?;
     if places.store().image_present() {
@@ -1543,7 +1674,7 @@ pub fn manual_guest(
     check_image()?;
     let copy = Copy::load(repo_root)?;
     let build = Build::load(repo_root)?;
-    stage(&paths, None)?;
+    stage(&paths, &OlderBuilds::default())?;
     let place = if second { Place::Fresh } else { Place::Shared };
     let places = tart_places(&paths, wait)?;
     let claim = places.ask(place)?;
@@ -1640,35 +1771,73 @@ mod tests {
         assert!(shared.starts_with(VM_PREFIX) && fresh.starts_with(VM_PREFIX));
     }
 
-    #[test]
-    fn a_scenario_of_an_update_with_no_older_installer_is_a_skip_unless_named() {
-        let scenario = |guest| Scenario {
+    fn stand_in(guest: GuestKind) -> Scenario {
+        Scenario {
             id: "V0",
             name: "stand-in",
             proves: "nothing",
             guest,
             run: |_| Ok(()),
-        };
-        let update = scenario(GuestKind::Update);
-        assert!(!can_run(&update, false));
-        assert!(can_run(&update, true));
-        assert!(can_run(&scenario(GuestKind::Fresh), false));
+        }
+    }
 
-        let in_the_suite = cannot_run(&update, false, Path::new("results"));
+    #[test]
+    fn a_scenario_of_an_update_with_no_older_installer_is_a_skip_unless_named() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let update = stand_in(GuestKind::Update);
+        let none = OlderBuilds::of(None, "0.0.0-next", temp.path());
+        assert!(none.reason.contains("--setup --installers"), "{none:?}");
+        assert!(none.jobs(update).is_none());
+        assert!(none.jobs(stand_in(GuestKind::Published)).is_none());
+        assert!(none.jobs(stand_in(GuestKind::Fresh)).is_some());
+        let given = OlderBuilds::of(Some(Path::new("older.pkg")), "0.0.0-next", temp.path());
+        assert!(given.jobs(update).is_some());
+
+        let results = Path::new("results");
+        let in_the_suite = cannot_run(update, &none.reason, false, results);
         assert_eq!(in_the_suite.verdict, Verdict::Skip);
         assert!(!in_the_suite.verdict.is_red());
-        assert_eq!(
-            in_the_suite.reasons,
-            ["no older installer: give one with --previous <installer>"]
-        );
-        let named = cannot_run(&update, true, Path::new("results"));
+        assert_eq!(in_the_suite.reasons, [none.reason.as_str()]);
+        let named = cannot_run(update, &none.reason, true, results);
         assert_eq!(named.verdict, Verdict::Fail);
         assert_eq!(named.reasons, in_the_suite.reasons);
     }
 
     #[test]
+    fn a_scenario_from_the_published_versions_runs_one_time_from_each() {
+        let version = |version: &str| Published {
+            version: version.to_string(),
+            sha256: String::new(),
+        };
+        let older = |build: &str| OlderBuilds {
+            previous: Some(PathBuf::from("the last one")),
+            published: vec![version("1.0.0"), version("1.1.0")],
+            version: build.to_string(),
+            reason: String::new(),
+        };
+        let slugs = |build: &str, guest| -> Vec<String> {
+            let jobs = older(build).jobs(stand_in(guest)).expect("jobs");
+            jobs.iter().map(Job::slug).collect()
+        };
+        let from_each = ["V0-stand-in-from-1.0.0", "V0-stand-in-from-1.1.0"];
+        for guest in [GuestKind::Published, GuestKind::DrivePublished] {
+            assert_eq!(slugs("1.2.0", guest), from_each);
+            // A daemon of the same version is not replaced.
+            assert_eq!(slugs("1.1.0", guest), from_each[..1]);
+        }
+        // Right after a release the build still has its version, and that is
+        // when the release gets recorded.
+        assert_eq!(slugs("1.1.0", GuestKind::Recorded), from_each);
+        assert_eq!(older("1.1.0").not_tested().expect("one").version, "1.1.0");
+        assert!(older("1.2.0").not_tested().is_none());
+        for guest in [GuestKind::Update, GuestKind::Fresh, GuestKind::Drive] {
+            assert_eq!(slugs("1.2.0", guest), ["V0-stand-in"]);
+        }
+    }
+
+    #[test]
     fn a_scenario_against_google_drive_runs_with_its_option_only() {
-        let is_drive = |scenario: &Scenario| scenario.guest == GuestKind::Drive;
+        let is_drive = |scenario: &Scenario| scenario.guest.needs_drive();
         let suite = select(&[], false).expect("a selection");
         assert!(!suite.is_empty() && !suite.iter().any(is_drive));
         let drive = select(&[], true).expect("a selection");
@@ -1685,23 +1854,24 @@ mod tests {
         assert!(select(&["V0".to_string()], false).is_err());
     }
 
-    fn of_the_installed_app() -> Vec<Scenario> {
+    fn of_the_installed_app() -> Vec<Job> {
         select(&[], false)
             .expect("a selection")
             .into_iter()
             .filter(|scenario| matches!(scenario.guest, GuestKind::Shared(_)))
+            .map(Job::of)
             .collect()
     }
 
-    fn ids(scenarios: &[Scenario]) -> Vec<&str> {
-        scenarios.iter().map(|scenario| scenario.id).collect()
+    fn ids(jobs: &[Job]) -> Vec<&str> {
+        jobs.iter().map(|job| job.id).collect()
     }
 
     /// The result of a scenario that passed.
-    fn passes(scenario: &Scenario) -> ScenarioResult {
+    fn passes(scenario: &Job) -> ScenarioResult {
         ScenarioResult {
             id: scenario.id.to_string(),
-            name: scenario.name.to_string(),
+            name: scenario.name(),
             proves: String::new(),
             verdict: Verdict::Pass,
             reasons: Vec::new(),
@@ -1761,7 +1931,7 @@ mod tests {
         let shared = &of_the_installed_app()[..4];
         let left = Left::new(shared);
         let is_red = |id: &'static str| {
-            move |scenario: &Scenario| match scenario.id == id {
+            move |scenario: &Job| match scenario.id == id {
                 true => failed(scenario, "red".to_string(), Path::new("")),
                 false => passes(scenario),
             }
@@ -1812,6 +1982,19 @@ mod tests {
         let results = [passes(&shared[0]), passes(&shared[2])];
         assert_eq!(ids(&without_result(shared, &results)), [shared[1].id]);
         assert_eq!(ids(&without_result(shared, &[])), ids(shared));
+
+        // One scenario from two published versions, and one of them ran.
+        let from = |version: &str| Job {
+            scenario: stand_in(GuestKind::DrivePublished),
+            from: Some(Published {
+                version: version.to_string(),
+                sha256: String::new(),
+            }),
+        };
+        let both = [from("1.0.0"), from("1.1.0")];
+        let missing = without_result(&both, &[passes(&both[0])]);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].name(), both[1].name());
     }
 
     #[test]
@@ -2263,7 +2446,8 @@ mod tests_on_a_stand_in {
         let claim = places.ask(Place::Fresh).expect("asks");
         let mut guest = start_guest(&claim, GUEST, &desk.paths(1), desk.results(), Session::Run)
             .expect("the guest starts");
-        run_scenario(&scenario, &mut guest, &copy, &build, video, None)
+        let job = Job::of(scenario);
+        run_scenario(&job, &mut guest, &copy, &build, video, None)
     }
 
     /// The run goes on with its report, and the guest takes no other scenario.

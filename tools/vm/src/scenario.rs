@@ -20,6 +20,7 @@ use vapor_shared::constants::throttle_state;
 
 use crate::account::TestAccount;
 use crate::guest::{Guest, guest_results, guest_stage};
+use crate::published::Published;
 use crate::ui::{self, Node, Ui};
 
 /// The bundle identifier of the Mac app (`AGENTS.md` §2.2).
@@ -29,8 +30,9 @@ pub const APP_PATH: &str = "/Applications/Vapor.app";
 pub const CLI_PATH: &str = "/usr/local/bin/vapor";
 /// The installer under test, as `apps/macos/scripts/package.sh` names it.
 pub const INSTALLER: &str = "Vapor-macos-arm64.pkg";
-/// The installer of an older build that `--previous` gives, as the
-/// stage holds it.
+/// The installer of the older build for the scenarios of
+/// [`GuestKind::Update`], as the stage holds it: the one that `--previous`
+/// gives, or the one of the last published version.
 pub const PREVIOUS_INSTALLER: &str = "Vapor-previous.pkg";
 /// The sync roots of a scenario's profile, under the guest's home.
 pub const LOCAL_ROOT: &str = "VaporTest/local";
@@ -98,9 +100,15 @@ pub enum GuestKind {
     /// A fresh clone with no Vapor on it. The scenario installs.
     Fresh,
     /// A fresh clone, and the installer of an older build next to the
-    /// one under test (`--previous`). The scenario installs both. A
-    /// run with no older installer cannot run it.
+    /// one under test. The scenario installs both. A run with no older
+    /// installer cannot run it.
     Update,
+    /// The same for each published version ([`crate::published`]): the
+    /// scenario runs one time from each, in a fresh clone of its own.
+    Published,
+    /// The same, also for the published version that this build still has.
+    /// The scenario records that version, and never installs this build.
+    Recorded,
     /// The guest that scenarios of the installed app share, in turn.
     Shared(Start),
     /// The guest that the scenarios against Google Drive share, in turn.
@@ -108,6 +116,16 @@ pub enum GuestKind {
     /// Internet and a client of Google Drive. Only a run with `--drive`
     /// has it, and that run has no other guest.
     Drive,
+    /// The same guest, one time for each published version, which the
+    /// scenario installs first.
+    DrivePublished,
+}
+
+impl GuestKind {
+    /// Whether the scenario runs against Google Drive, in a run of its own.
+    pub fn needs_drive(self) -> bool {
+        matches!(self, Self::Drive | Self::DrivePublished)
+    }
 }
 
 pub type ScenarioFn = fn(&mut Ctx) -> Result<(), Failure>;
@@ -222,15 +240,21 @@ impl Copy {
     }
 }
 
-/// The build under test, as the repository describes it.
+/// The build under test.
 #[derive(Clone, Debug, Default)]
 pub struct Build {
-    /// The product version, from the root `VERSION` file.
+    /// The product version of the app that the installer holds. `VERSION` in
+    /// the root can be another one by the time of a run with `--skip-build`.
     pub version: String,
 }
 
 impl Build {
     pub fn load(repo_root: &Path) -> Result<Self, Failure> {
+        let bundle = repo_root.join("dist/Vapor.app/Contents/Info.plist");
+        if let Some(version) = (fs::read_to_string(bundle).ok()).and_then(|it| version_in(&it)) {
+            return Ok(Self { version });
+        }
+        // Before the first build.
         let path = repo_root.join("VERSION");
         let version = fs::read_to_string(&path)
             .map_err(|error| Failure::new(format!("cannot read {}: {error}", path.display())))?
@@ -239,6 +263,14 @@ impl Build {
         ensure!(!version.is_empty(), "{} is empty", path.display());
         Ok(Self { version })
     }
+}
+
+/// The version in the `Info.plist` of an app that `package.sh` made.
+fn version_in(plist: &str) -> Option<String> {
+    let (_, after) = plist.split_once("<key>VaporVersion</key>")?;
+    let (_, value) = after.split_once("<string>")?;
+    let (version, _) = value.split_once("</string>")?;
+    Some(version.trim().to_string()).filter(|version| !version.is_empty())
 }
 
 /// The file with the controls of the screen that a scenario failed at.
@@ -293,6 +325,9 @@ pub struct Ctx<'a> {
     pub notes: Vec<String>,
     /// The test account of a run with `--drive`.
     pub account: Option<&'a TestAccount>,
+    /// The published version that the scenario starts from
+    /// ([`GuestKind::Published`]).
+    pub from: Option<&'a Published>,
 }
 
 impl<'a> Ctx<'a> {
@@ -319,6 +354,7 @@ impl<'a> Ctx<'a> {
             click_hold: None,
             notes: Vec::new(),
             account: None,
+            from: None,
         })
     }
 
@@ -494,9 +530,17 @@ impl<'a> Ctx<'a> {
         self.install_package(INSTALLER)
     }
 
-    /// Installs the older build that `--previous` gave, the same way.
+    /// Installs the older build of the scenario, the same way.
     pub fn install_previous(&self) -> Result<(), Failure> {
-        self.install_package(PREVIOUS_INSTALLER)
+        match self.from {
+            Some(published) => self.install_published(published),
+            None => self.install_package(PREVIOUS_INSTALLER),
+        }
+    }
+
+    /// Installs a published version, the same way.
+    pub fn install_published(&self, published: &Published) -> Result<(), Failure> {
+        self.install_package(&published.staged())
     }
 
     fn install_package(&self, file: &str) -> Result<(), Failure> {
@@ -1139,6 +1183,20 @@ mod tests {
 
     fn repo_root() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
+    }
+
+    #[test]
+    fn the_build_is_the_one_in_dist_and_not_the_one_of_the_version_file() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        fs::write(temp.path().join("VERSION"), "1.0.0\n").expect("the file");
+        let version = || Build::load(temp.path()).expect("a version").version;
+        assert_eq!(version(), "1.0.0", "before the first build");
+        let contents = temp.path().join("dist/Vapor.app/Contents");
+        fs::create_dir_all(&contents).expect("the app");
+        let plist = "<dict>\n  <key>CFBundleVersion</key>\n  <string>7</string>\n  \
+                     <key>VaporVersion</key>\n  <string>1.1.0-rc.1</string>\n</dict>\n";
+        fs::write(contents.join("Info.plist"), plist).expect("the plist");
+        assert_eq!(version(), "1.1.0-rc.1");
     }
 
     /// Every `"id=<identifier>"` literal in the Rust sources of this

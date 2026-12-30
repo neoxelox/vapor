@@ -58,7 +58,11 @@ ONE_INSTALLER='[[{"tag_name": "v0.2.0", "draft": false, "published_at": "2026-01
 # one in AT_LEG runs the command in THEN.
 make_tree() {
   local tree="$TEST_ROOT/$1" leg
-  mkdir -p "$tree/scripts"
+  mkdir -p "$tree/scripts" "$tree/tools/vm" "$tree/core/daemon/tests/published/0.2.0"
+  echo '[{"version": "0.2.0", "sha256": ""}]' >"$tree/tools/vm/published.json"
+  echo '{}' >"$tree/core/daemon/tests/published/0.2.0/folders.json"
+  echo "${VERSION_OF_THE_TREE:-0.4.0}" >"$tree/VERSION"
+  [[ -z "${NOT_RECORDED:-}" ]] || rm -r "$tree/core/daemon/tests/published/0.2.0"
   cp "$ROOT_DIR/scripts/release.sh" "$ROOT_DIR/scripts/rollback.sh" "$tree/scripts/"
   # The legs of this tree do nothing, so the gate is no heavy job here.
   echo 'vapor_heavy_script() { :; }' >"$tree/scripts/heavy.sh"
@@ -95,37 +99,48 @@ refuses() {
   [[ -z "$legs" ]] || fail "a leg ran after the refusal: $legs"
 }
 
-# passes <options of the Tier VM leg>
 passes() {
   [[ "$status" == 0 ]] || fail "exit $status, expected 0: $said"
   local expected
-  expected="$(printf '%s\n' "e2e --drive-check" "${WITH_A_LINK[@]}" "${WITHOUT_ONE[@]}")"
-  [[ "$(grep -v -- --providers <<<"$legs")" == "${expected%vm }vm $1" ]] ||
-    fail "expected the legs with a link first, then the others to 'vm $1': $legs"
+  expected="$(printf '%s\n' "vm --setup --installers" "e2e --drive-check" "${WITH_A_LINK[@]}" "${WITHOUT_ONE[@]}")"
+  [[ "$(grep -v -- --providers <<<"$legs")" == "$expected" ]] ||
+    fail "expected the legs with a link first, then the others: $legs"
 }
 
-# The setting is on, and no release has an installer yet.
-the_first_installer_passes() {
+no_release_with_an_installer_passes() {
   gate first "$TEST_ROOT/gh:$PATH" true "" '[[]]'
-  passes ""
-  [[ "$said" == *"Tier VM skipped its scenarios of an update"* ]] || fail "the skip has no name: $said"
+  passes
 }
 
-an_installer_that_the_gate_lacks_stops_it() {
-  gate lacks "$TEST_ROOT/gh:$PATH" true "" "$ONE_INSTALLER"
-  refuses "gh release download v0.2.0 --pattern Vapor-macos-arm64.pkg --dir .context/previous --clobber"
-  refuses "./scripts/release.sh --previous .context/previous/Vapor-macos-arm64.pkg"
-  gate lacks "$TEST_ROOT/gh:$PATH" true "" "$ONE_INSTALLER" --resume
-  refuses "./scripts/release.sh --resume --previous .context/previous/Vapor-macos-arm64.pkg"
+the_last_release_is_one_that_an_update_starts_from() {
+  gate listed "$TEST_ROOT/gh:$PATH" true "" "$ONE_INSTALLER"
+  passes
 }
 
-# The gate has the file, so it does not read the releases.
-the_installer_of_the_last_release_reaches_tier_vm() {
-  local installer="$TEST_ROOT/Vapor-macos-arm64.pkg"
-  : >"$installer"
-  gate has "$TEST_ROOT/gh:$PATH" true "" "" --previous "$installer"
-  passes "--previous $installer"
-  [[ "$said" != *"skipped"* ]] || fail "nothing was skipped: $said"
+# 0.2.0 is in the list of the tree, and 0.2.0-rc.1 and 0.2.01 are not it.
+a_release_that_no_test_updates_from_stops_the_gate() {
+  local version
+  for version in 0.3.0 0.2.0-rc.1 0.2.01; do
+    gate unlisted "$TEST_ROOT/gh:$PATH" true "" "${ONE_INSTALLER/v0.2.0/v$version}"
+    refuses "v$version is published, and tools/vm/published.json does not name it"
+    refuses "./scripts/vm.sh --only V173"
+  done
+}
+
+a_release_with_no_recorded_state_stops_the_gate() {
+  NOT_RECORDED=1 gate unrecorded "$TEST_ROOT/gh:$PATH" true "" "$ONE_INSTALLER"
+  refuses "core/daemon/tests/published/ has no state of it"
+}
+
+# Its install would update no daemon, so each scenario of an update is a skip.
+a_version_that_is_published_stops_the_gate() {
+  VERSION_OF_THE_TREE=0.2.0 gate published "$TEST_ROOT/gh:$PATH" true "" "$ONE_INSTALLER"
+  refuses "the version 0.2.0 is published already"
+}
+
+an_installer_that_does_not_come_stops_the_gate() {
+  RED_LEG="vm --setup --installers" gate offline "$TEST_ROOT/gh:$PATH" true "" "$ONE_INSTALLER"
+  [[ "$status" == 1 && "$legs" == "vm --setup --installers" ]] || fail "exit $status, legs: $legs"
 }
 
 unreadable_releases_stop_the_gate() {
@@ -215,7 +230,7 @@ stopped() {
 # The checks before the first leg are not in the list, and always run.
 ran() {
   local expected
-  expected="$(printf '%s\n' "e2e --drive-check" "$@")"
+  expected="$(printf '%s\n' "vm --setup --installers" "e2e --drive-check" "$@")"
   [[ "$status" == 0 ]] || fail "exit $status, expected 0: $said"
   [[ "$(grep -v -- --providers "$TEST_ROOT/$checkout/legs")" == "$expected" ]] ||
     fail "expected the legs $expected, got $legs"
@@ -326,7 +341,7 @@ a_red_first_leg_stops_the_gate_at_once() {
   make_checkout "$checkout"
   RED_LEG="$PERF" again "$checkout"
   [[ "$status" == 1 ]] || fail "the gate went on after a red leg: $said"
-  [[ "$legs" == "e2e --drive-check"$'\n'"$PERF" ]] || fail "another leg ran: $legs"
+  [[ "$legs" == "vm --setup --installers"$'\n'"e2e --drive-check"$'\n'"$PERF" ]] || fail "another leg ran: $legs"
   again "$checkout" --resume
   every_leg_ran
 }
@@ -440,23 +455,13 @@ a_pass_counts_for_twelve_hours() {
   every_leg_ran
 }
 
-another_installer_is_another_test() {
-  local checkout=installer installer="$TEST_ROOT/the-last/Vapor-macos-arm64.pkg"
-  make_checkout "$checkout"
-  mkdir -p "$(dirname "$installer")"
-  echo one >"$installer"
-  again "$checkout" --previous "$installer"
-  again "$checkout" --resume --previous "$installer"
-  ran
-  echo two >"$installer"
-  again "$checkout" --previous "$installer" --resume
-  ran "vm --previous $installer"
-}
-
 run_cases release-test "$TEST_ROOT" \
-  the_first_installer_passes \
-  an_installer_that_the_gate_lacks_stops_it \
-  the_installer_of_the_last_release_reaches_tier_vm \
+  no_release_with_an_installer_passes \
+  the_last_release_is_one_that_an_update_starts_from \
+  a_release_with_no_recorded_state_stops_the_gate \
+  a_version_that_is_published_stops_the_gate \
+  a_release_that_no_test_updates_from_stops_the_gate \
+  an_installer_that_does_not_come_stops_the_gate \
   unreadable_releases_stop_the_gate \
   the_setting_off_stops_the_gate \
   a_404_stops_the_gate \
@@ -478,7 +483,6 @@ run_cases release-test "$TEST_ROOT" \
   a_leg_that_starts_with_a_change_gets_no_record \
   a_red_leg_takes_its_old_pass_away \
   other_tools_start_at_the_beginning \
-  a_pass_counts_for_twelve_hours \
-  another_installer_is_another_test
+  a_pass_counts_for_twelve_hours
 
 echo "[release-test] OK"

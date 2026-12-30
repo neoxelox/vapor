@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use vapor_e2e::process::InTurn;
 
 use crate::store_files::StoreFiles;
 use crate::tart::Vm;
@@ -166,7 +167,7 @@ impl Host for ThisMac {
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err)
-            .spawn()?;
+            .spawn_in_turn()?;
         Ok(Box::new(child))
     }
 
@@ -314,7 +315,7 @@ fn output_with_input(
     } else {
         Stdio::null()
     };
-    let mut child = command.stdin(stdin).spawn()?;
+    let mut child = command.stdin(stdin).spawn_in_turn()?;
     if let (Some(input), Some(mut pipe)) = (input, child.stdin.take()) {
         // A command that reads nothing must not hold the caller. One that
         // ended before it read its input says so with its exit status.
