@@ -364,11 +364,6 @@ fn file_name(path: &Path) -> String {
 pub struct Conflict {
     /// The path every version competes for.
     pub original: PathBuf,
-    /// The local file holding a spelling of `original` that this
-    /// filesystem folds onto it (`readme.md` for a cloud `Readme.md`).
-    /// The copies then stand in for other cloud files rather than for
-    /// edits of this one, so only this file can be kept.
-    pub clash: Option<PathBuf>,
     /// The file under the name first, when there is one, then the
     /// copies, oldest first.
     pub versions: Vec<PathBuf>,
@@ -377,7 +372,10 @@ pub struct Conflict {
 impl Conflict {
     /// The conflict over `original`, or `None` while no copy of it
     /// exists. A folder is never in conflict: a copy next to one is the
-    /// `keep-both` answer to a file/folder clash, not a question. A
+    /// `keep-both` answer to a file/folder clash, not a question. Nor is
+    /// a name that this volume takes for the one of another file
+    /// (`readme.md` for a cloud `Readme.md`): the copies are other files
+    /// then, and [`crate::folder_names`] asks about them. A
     /// folder that cannot be listed (an unplugged drive, a permission
     /// error) is an error, never "no copy left". A link is no version,
     /// and a folder of `local_root` that is behind a link is not
@@ -424,36 +422,21 @@ impl Conflict {
         if copies.is_empty() {
             return Ok(None);
         }
+        if crate::name_collision::colliding_local_path(original).is_some() {
+            return Ok(None);
+        }
         copies.sort();
-        let clash = crate::name_collision::colliding_local_path(original);
-        let under_the_name = match &clash {
-            Some(sibling) => Some(sibling.clone()),
-            None => fs::symlink_metadata(original)
-                .is_ok_and(|metadata| metadata.is_file())
-                .then(|| original.to_path_buf()),
-        };
+        let under_the_name = fs::symlink_metadata(original)
+            .is_ok_and(|metadata| metadata.is_file())
+            .then(|| original.to_path_buf());
         let versions = under_the_name
             .into_iter()
             .chain(copies.into_iter().map(|(_, _, path)| path))
             .collect();
         Ok(Some(Self {
             original: original.to_path_buf(),
-            clash,
             versions,
         }))
-    }
-
-    /// The versions the user may keep.
-    pub fn keepable(&self) -> &[PathBuf] {
-        match &self.clash {
-            Some(_) => &self.versions[..1],
-            None => &self.versions,
-        }
-    }
-
-    /// Where the kept version ends up.
-    fn destination(&self) -> &Path {
-        self.clash.as_deref().unwrap_or(&self.original)
     }
 
     fn under_the_name(&self) -> Option<&Path> {
@@ -467,8 +450,7 @@ impl Conflict {
 /// Why an answer to a conflict could not be applied.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum KeepError {
-    /// The chosen file is not a version that can be kept: it is gone,
-    /// or it stands in for another cloud file.
+    /// The chosen file is not a version that can be kept: it is gone.
     NotAVersion(String),
     /// A file operation failed; trying again may work.
     Io(String),
@@ -530,7 +512,7 @@ fn keep_with(
     mut discard: impl FnMut(&Path, &Path) -> io::Result<()>,
 ) -> Result<(), KeepError> {
     let kept = conflict
-        .keepable()
+        .versions
         .iter()
         .find(|version| file_name(version) == choice)
         .ok_or_else(|| {
@@ -538,14 +520,14 @@ fn keep_with(
                 "{choice} is not a version of {} that can be kept; choose one of {}",
                 conflict.original.display(),
                 conflict
-                    .keepable()
+                    .versions
                     .iter()
                     .map(|version| file_name(version))
                     .collect::<Vec<_>>()
                     .join(", ")
             ))
         })?;
-    let destination = conflict.destination();
+    let destination = &conflict.original;
     let mut discard_one = |version: &Path, recorded: &Path| match discard(version, recorded) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -776,64 +758,45 @@ pub fn question(conflict: &Conflict, this_device: &str, trash_enabled: bool) -> 
         && conflict.versions.len() == 2
         && (conflict.versions.iter()).any(|version| is_older(device_of(version).as_deref()));
     let options = conflict
-        .keepable()
+        .versions
         .iter()
         .map(|version| DecisionOption {
             key: file_name(version),
-            label: match (&conflict.clash, device_of(version)) {
-                (Some(_), _) => format!("Keep Only {}", file_name(version)),
-                (None, None) if are_newer_and_older => "Keep the Newer Version".to_string(),
-                (None, None) => "Keep the Cloud's Version".to_string(),
-                (None, device) if is_older(device.as_deref()) => match are_newer_and_older {
+            label: match device_of(version) {
+                None if are_newer_and_older => "Keep the Newer Version".to_string(),
+                None => "Keep the Cloud's Version".to_string(),
+                device if is_older(device.as_deref()) => match are_newer_and_older {
                     true => "Keep the Older Version".to_string(),
                     false => format!("Keep Only {}", file_name(version)),
                 },
-                (None, Some(device)) if device == this_device => {
-                    "Keep This Device's Version".to_string()
-                }
-                (None, Some(device)) if device == constants::conflict::REPLACED_VERSION => {
+                Some(device) if device == this_device => "Keep This Device's Version".to_string(),
+                Some(device) if device == constants::conflict::REPLACED_VERSION => {
                     "Keep the Replaced Version".to_string()
                 }
-                (None, Some(device)) => format!("Keep the Version from {device}"),
+                Some(device) => format!("Keep the Version from {device}"),
             },
         })
         .collect();
     let original = conflict.original.display();
     let total = conflict.versions.len();
-    let question = if let Some(sibling) = &conflict.clash {
-        let removed = if trash_enabled {
-            "The copies go to the trash and their cloud files are deleted."
-        } else {
-            "The copies and their cloud files are deleted."
-        };
-        format!(
-            "The cloud has {total} files named like {original} that differ only in case or \
-             accents. This device can hold one of them, {}, so the others are here as \
-             conflict copies. Keep only {}? {removed}",
-            sibling.display(),
-            file_name(sibling),
-        )
+    let others = if trash_enabled {
+        "The others go to the trash."
     } else {
-        let others = if trash_enabled {
-            "The others go to the trash."
-        } else {
-            "The others are deleted (the trash is turned off)."
-        };
-        match (conflict.under_the_name(), conflict.versions.as_slice()) {
-            (Some(_), _) => format!(
-                "{original} was changed in more than one place before the changes synced, so \
-                 Vapor kept all {total} versions. Which one stays? {others}"
-            ),
-            (None, [only]) => format!(
-                "{original} is gone, but its conflict copy {} is still here. Keep it under the \
-                 name?",
-                file_name(only)
-            ),
-            (None, _) => format!(
-                "{original} is gone, and Vapor kept {total} conflicting versions of it. Which \
-                 one takes the name? {others}"
-            ),
-        }
+        "The others are deleted (the trash is turned off)."
+    };
+    let question = match (conflict.under_the_name(), conflict.versions.as_slice()) {
+        (Some(_), _) => format!(
+            "{original} was changed in more than one place before the changes synced, so Vapor \
+             kept all {total} versions. Which one stays? {others}"
+        ),
+        (None, [only]) => format!(
+            "{original} is gone, but its conflict copy {} is still here. Keep it under the name?",
+            file_name(only)
+        ),
+        (None, _) => format!(
+            "{original} is gone, and Vapor kept {total} conflicting versions of it. Which one \
+             takes the name? {others}"
+        ),
     };
     ConflictQuestion {
         question,
@@ -907,7 +870,6 @@ mod tests {
             .expect("listable")
             .expect("a conflict");
         assert_eq!(names(&conflict.versions), vec!["report.md", MINE, THEIRS]);
-        assert_eq!(conflict.keepable().len(), 3);
         assert!(
             Conflict::find(&original.with_file_name("plain.md"))
                 .expect("listable")
@@ -1599,36 +1561,30 @@ mod tests {
         assert!(original.with_file_name(THEIRS).exists());
     }
 
+    /// The copy stands for another file of the cloud, so no answer about versions can remove
+    /// it. The names of the folder are asked about.
     #[test]
-    fn a_name_clash_offers_only_the_local_file_and_drops_the_stand_ins() {
+    fn two_names_that_differ_in_capitals_are_no_conflict() {
         let temp = TempDir::new().expect("temp");
         fs::write(temp.path().join("readme.md"), b"local readme").expect("seed");
         if !temp.path().join("README.MD").exists() {
-            return; // a case-sensitive volume has no clash to make
+            return; // a case-sensitive volume holds both names
         }
-        let stand_in = temp.path().join("Readme~conflict-dev-1750000000123.md");
-        fs::write(&stand_in, b"the cloud's other Readme").expect("seed");
-        let bin = temp.path().join("bin");
+        let copy = "Readme~conflict-dev-1750000000123.md";
+        fs::write(temp.path().join(copy), b"the cloud's other Readme").expect("seed");
+        let original = temp.path().join("Readme.md");
+        assert_eq!(Conflict::find(&original).expect("listable"), None);
 
-        let conflict = Conflict::find(&temp.path().join("Readme.md"))
-            .expect("listable")
-            .expect("a clash");
-        let asked = question(&conflict, "dev", true);
-        let keys: Vec<_> = asked.options.iter().map(|o| o.key.as_str()).collect();
-        assert_eq!(keys, vec!["readme.md"]);
-        assert!(
-            asked.question.contains("Keep only readme.md"),
-            "{}",
-            asked.question
-        );
+        let bad = crate::folder_names::BadName::of_a_copy(temp.path(), copy.as_ref());
+        let bad = bad.expect("a second spelling");
+        assert_eq!(bad.name, "Readme.md");
+        assert_eq!(bad.next_to.as_deref(), Some("readme.md"));
 
-        keep(&conflict, "readme.md", trash_into(&bin)).expect("keep");
-        assert_eq!(
-            fs::read(temp.path().join("readme.md")).expect("read"),
-            b"local readme"
-        );
-        assert!(!stand_in.exists());
-        assert!(bin.join(stand_in.file_name().expect("name")).exists());
+        fs::remove_file(temp.path().join("readme.md")).expect("the other one goes");
+        let alone = Conflict::find(&original).expect("listable");
+        assert!(alone.is_some(), "the copy can take its name now");
+        let bad = crate::folder_names::BadName::of_a_copy(temp.path(), copy.as_ref());
+        assert_eq!(bad, None);
     }
 
     #[cfg(unix)]

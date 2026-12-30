@@ -110,8 +110,8 @@ version than the last release: `docs/development/vm-verification.md`
 never committed. Without both they are a `SKIP`, and with `--only` a
 `FAIL`, with the reason.
 
-`--drive` runs `V160` to `V163`, `V172`, and `V188` against the real Google Drive and no
-other scenario. Run it with no question to the owner when a change
+`--drive` runs `V160` to `V163`, `V172`, `V188`, `V200`, and `V201` against the real
+Google Drive and no other scenario. Run it with no question to the owner when a change
 touches what the app shows or does with a Google Drive profile. It needs
 the OAuth client and the sign-in of the dedicated test account in `.env`
 (`vapor-e2e`, Google Drive mode). That sign-in ends after 7 days, and

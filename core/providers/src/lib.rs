@@ -734,7 +734,7 @@ pub enum RemoteChangeKind {
     /// never sends this for a move. It sends it for a folder whose
     /// content it left out and has in sight again with no event for
     /// each file: a folder that a disk was mounted at, after the disk
-    /// left, and a folder at a path that another one left as a whole.
+    /// left, and a folder at a path that a folder left as a whole.
     FolderMoved,
 }
 

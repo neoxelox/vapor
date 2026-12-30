@@ -1233,6 +1233,10 @@ pub mod conflict {
     /// whose versions changed gets the question rewritten, and one with
     /// no copy left has its question closed.
     pub const DECISION_SYNC_SECONDS: u64 = 5;
+    /// How long an answer that gives a copy a new name waits for a newer text that comes
+    /// down for the copy. After it the copy gets the name with the text that is here, and
+    /// the newer text comes down as one more copy.
+    pub const NEWER_TEXT_WAIT_SECONDS: u64 = 600;
     /// `vapor decisions resolve` applies a conflict answer itself, in
     /// milliseconds; one still answered but unapplied after this long
     /// belongs to a command that died, and the daemon opens the

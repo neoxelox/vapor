@@ -608,8 +608,8 @@ gh workflow run vm.yml --ref <branch> -f system=macos-26 -f only=V10,V167
 
 `./scripts/vm.sh --drive` runs the installed app against the real
 Google Drive, with the dedicated test account (`AGENTS.md` §9.8). It
-runs `V160` to `V163`, `V172`, and `V188`, and no other, in one guest with a route
-to the Internet. A run with no `--drive` never uses the account, and
+runs `V160` to `V163`, `V172`, `V188`, `V200`, and `V201`, and no other scenario, in one
+guest with a route to the Internet. A run with no `--drive` never uses the account, and
 `--only V160` without it stops with a sentence that says so. They prove
 what needs Google. The other scenarios of the setup, the sign-in, and
 Settings run with no Internet and a stand-in for the page of Google.
@@ -842,6 +842,7 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V163 `drive-sign-in-refused` | drive | A sign-in that Google refuses comes as a banner and shows as Sign in to Google Drive in the menu and with the button for it in the window, with no file gone on either side. A good sign-in ends all of that with no restart, and sends the file that waited. |
 | V172 `drive-update` | drive | With Google Drive, an install of this build over each published version, whose sign-in macOS can keep from the new build, keeps the sync index with the ids of the files, the place in the feed of changes, and the open question. A file that is saved while the profile waits for the sign-in waits here. After the sign-in it goes up, and no file from before is sent again, gets another id, or gets a conflict copy. |
 | V200 `drive-names-and-twins` | drive | In Review, two files of one name in Google Drive are two cards with their dates and sizes. The second one says the name that Keep Both gives it, and that it goes to Trash once the first one is selected. A click on the second one and on Keep This One leaves only that one on both sides. The menu window names their folder. Several names are a list, and Keep the Newer of Each asks one more time with the number of files that go. Names that are too long for this Mac say so, and Rename brings the files down. |
+| V201 `drive-names-that-differ-only-in-capitals` | drive | In Review, a file in Google Drive whose name differs from the one of a file of this Mac only in capitals is a card with both names, and Rename gives it a number on both sides. When the first file is gone and the second one has the name of a conflict copy, the card asks for its real name, and Rename gives it. |
 | V188 `drive-open-in-browser` | drive | A click on the Google Drive card of Home opens a page in the browser, and `vapor profiles link` gives the page of the folder that the profile syncs, by its id. |
 | V28 `service-contract` | fresh | The native `ServiceInstaller` keeps every point of its contract against the real launchd. |
 | V97 `app-install-contract` | fresh | The native `AppInstall` keeps every point of its contract against the real app, the real installer, and the package database. |

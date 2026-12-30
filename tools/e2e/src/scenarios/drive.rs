@@ -445,6 +445,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: |ctx| with_the_cloud_in_mind(two_equal_files_become_one(ctx)),
         },
         Scenario {
+            id: "S361",
+            name: "drive-two-names-that-differ-only-in-capitals",
+            proves: "with Google Drive, a second file whose name differs from the one of a synced file only in capitals, and one with the other form of an accent, come down as copies and are one question with the answer Rename; it gives each a number on both sides, each object keeps its id, and no question is left (on a disk that takes two such names for one)",
+            needs: &[Need::NativeWatcher, Need::Gdrive, Need::CaseInsensitiveFs],
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(two_names_that_differ_only_in_capitals(ctx)),
+        },
+        Scenario {
             id: "S310",
             name: "drive-an-older-file-takes-the-name-of-a-new-one",
             proves: "with Google Drive, a file that this device just sent stays when another file with the same content, one from years ago and one from a minute ago, gets its name in the cloud: neither object goes to the trash as a double of the other, and when the older one goes, the new one is still on both sides",
@@ -1267,6 +1275,73 @@ fn names_that_no_device_can_hold(ctx: &mut Ctx) -> Result<(), Failure> {
         ensure!(
             now.as_ref() == Some(id),
             "{name:?} is another object in the cloud"
+        );
+    }
+    let open = open_decisions(&cli)?;
+    ensure!(open.is_empty(), "a question is left: {open:?}");
+    Ok(())
+}
+
+fn two_names_that_differ_only_in_capitals(ctx: &mut Ctx) -> Result<(), Failure> {
+    use crate::scenarios::cli::answer_with_its_mark;
+    use crate::scenarios::modes::{listed_names, open_decisions};
+
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    ctx.allow_warning("has names that one side cannot hold");
+    ctx.allow_warning("collides with a differently-cased local file");
+    ctx.allow_warning("differ only by case");
+    // What this device has, the second name, and what that one becomes.
+    let names = [
+        ("Code/start.S", "start.s", "start (2).s"),
+        (
+            "Code/caf\u{e9}.txt",
+            "cafe\u{301}.txt",
+            "cafe\u{301} (2).txt",
+        ),
+    ];
+    let mut ids = Vec::new();
+    for (path, second, _) in names {
+        let mark = ctx.mark();
+        write_file(&home.local.join(path), document(path))?;
+        let content = document(path);
+        local_change_reaches_the_cloud(ctx, &cloud, &mark, path, Some(&content), "a file")?;
+        let folder = format!("{}/Code", home.cloud.to_string_lossy());
+        let folder = (ctx.drive()?.folder_id(&folder)?)
+            .ok_or_else(|| Failure::new("the folder has no id"))?;
+        let first = cloud.id_of(path)?;
+        let second = ctx.drive()?.make_file(&folder, second, &document(second))?;
+        ids.push((first, second));
+    }
+    let cli = ctx.cli_for(&home);
+    let mut expected: Vec<(String, String)> = (names.iter())
+        .map(|(_, second, new)| (second.to_string(), new.to_string()))
+        .collect();
+    expected.sort();
+    let mut asked = Vec::new();
+    wait_for_the_cloud(FROM_THE_CLOUD, "one question with both names", || {
+        asked = open_decisions(&cli)?;
+        Ok(asked.len() == 1 && listed_names(&asked[0]) == expected)
+    })
+    .map_err(|failure| Failure::new(format!("{}: {asked:?}", failure.message)))?;
+    ensure!(
+        asked[0]["options"][0]["label"] == "Rename",
+        "the answer has another name: {}",
+        asked[0]["options"]
+    );
+
+    answer_with_its_mark(&cli, &asked[0], constants::decision::OPTION_RENAME)?;
+    wait_for_the_cloud(FROM_THE_CLOUD, "both names on this device", || {
+        Ok(names.iter().all(|(path, second, new)| {
+            file_holds(&home.local.join(path), &document(path))
+                && file_holds(&home.local.join("Code").join(new), &document(second))
+        }))
+    })?;
+    ctx.settle(FROM_THE_CLOUD)?;
+    for ((path, _, new), (first, second)) in names.iter().zip(&ids) {
+        let now = cloud.id_of(&format!("Code/{new}"))?;
+        ensure!(
+            cloud.id_of(path)? == *first && now.as_ref() == Some(second),
+            "{new:?} is another object in the cloud"
         );
     }
     let open = open_decisions(&cli)?;

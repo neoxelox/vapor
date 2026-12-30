@@ -257,13 +257,15 @@ locally.
 Name-clash copies: a copy that stands in for a cloud name this
 filesystem folds onto another local name (`data-flow.md` §Directory and
 symlink semantics, name collisions) is aliased to its own cloud object,
-not an edit of the local file. Its question offers only the local file
-that holds the folded name; keeping it moves the copies to the trash,
-which drops their cloud objects through the normal delete path. Moving
-a copy onto the kept name would only swap which cloud object is
-stranded. When the other file is gone, the copy can get its own name, by
-the question or by the user. That file is the one of the cloud file from
-then on, so the end of the copy removes nothing there.
+not an edit of the local file. So it is no version, and no `conflict`
+question is about it: the `folder-names` question of its folder is, and
+its answer gives the copy a number (`data-flow.md` §Decisions). When the
+other file is gone, the same question offers the copy the name that it has
+in the cloud, and Vapor gives it no name by itself. A file with that name
+is the one of the cloud file from then on, also when the user gave the
+copy the name by hand, so the end of the copy removes nothing there. A `conflict` question about such a
+copy from `1.0.0-alpha.2`, whose one answer removed the copy, closes at
+the next look.
 
 ## Per-surface responsibilities
 

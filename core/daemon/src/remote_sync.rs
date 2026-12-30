@@ -1506,6 +1506,12 @@ fn folders_to_walk(
         id,
     } in moved
     {
+        // This device cannot hold a folder of that name, so there is nothing to walk. A look
+        // at the names above asks about it: with no id it lists the folder above.
+        let (folder, id) = match crate::folder_names::first_refused_name(local_root, &folder) {
+            Some((above, _)) => (above.join(vapor_shared::new_name::NAME_OF_NOTHING), None),
+            None => (folder, id),
+        };
         if walks
             .iter()
             .any(|(walked, _, _)| folder.starts_with(walked))

@@ -1121,6 +1121,32 @@ impl DurableStateDb {
         Ok(false)
     }
 
+    /// Whether the queue holds work, waiting or under way, for a name next to `path` that
+    /// some volume takes for the one of `path`. A folder with very much work says yes.
+    pub(crate) fn has_work_at_a_spelling_of(&self, path: &Path) -> Result<bool, StateDbError> {
+        const MOST: usize = 1_000;
+        let Some(folder) = path.parent() else {
+            return Ok(false);
+        };
+        let (lower, upper) = rows_under_bounds(folder)?;
+        let mut statement = self.connection.prepare_cached(
+            "SELECT path_text FROM queue_intents
+             WHERE path_text >= ?1 AND path_text < ?2 LIMIT ?3",
+        )?;
+        let queued = statement.query_map(params![lower, upper, MOST as i64], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let key = crate::name_collision::widest_fold(&path_to_text(path)?);
+        let mut read = 0;
+        for queued in queued {
+            read += 1;
+            if crate::name_collision::widest_fold(&queued?) == key {
+                return Ok(true);
+            }
+        }
+        Ok(read == MOST)
+    }
+
     /// The paths of the questions that wait for their answer. `None` while one is
     /// about the whole profile.
     pub(crate) fn paths_asked_about(
@@ -9622,15 +9648,19 @@ impl DurableStateDb {
     /// The local paths that stand in for a cloud object of another
     /// name.
     pub fn aliased_local_paths(&self) -> Result<std::collections::HashSet<PathBuf>, StateDbError> {
+        let aliases = self.every_name_alias()?;
+        Ok(aliases.into_iter().map(|(local, _)| local).collect())
+    }
+
+    /// Every alias, as `(local path, remote path)`.
+    pub fn every_name_alias(&self) -> Result<Vec<(PathBuf, String)>, StateDbError> {
         let mut statement = self
             .connection
-            .prepare("SELECT local_path_text FROM name_aliases")?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        let mut paths = std::collections::HashSet::new();
-        for row in rows {
-            paths.insert(path_from_text(row?));
-        }
-        Ok(paths)
+            .prepare_cached("SELECT local_path_text, remote_path_text FROM name_aliases")?;
+        let rows = statement.query_map([], |row| {
+            Ok((path_from_text(row.get::<_, String>(0)?), row.get(1)?))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// The file that was here as the copy `copy` has `own`, the name of its cloud file, from
@@ -9646,6 +9676,15 @@ impl DurableStateDb {
                 None => state_db.rekey_sync_index(copy, own),
                 Some(_) => state_db.remove_sync_index_of_file(copy),
             }
+        })
+    }
+
+    /// The copy `copy` stands in for no cloud file any more, because another file here has the
+    /// name of that one. It is a file that no side synced.
+    pub fn let_go_of_a_copy(&mut self, copy: &Path) -> Result<(), StateDbError> {
+        self.in_one_write(|state_db| {
+            state_db.remove_name_alias_for_local(copy)?;
+            state_db.remove_sync_index_of_file(copy)
         })
     }
 

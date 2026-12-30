@@ -277,7 +277,7 @@ private func bad(
     ),
     (
       [bad("a", to: nil, side: "local"), bad("b", to: nil)],
-      "2 names in “plan.txt” can’t sync", "Give them other names, or leave them out"
+      "2 names in “plan.txt” can’t sync", "Give them other names, or leave them as they are"
     ),
     (
       [bad("a", to: nil)],
@@ -295,6 +295,68 @@ func theNamesOfAFolderSayWhereTheyAreAndWhoRefusesThem(
   let asked = question(kinds.folderNames, evidence: ["names": .array(names)])
 
   #expect(viewModel.words(for: asked) == QuestionWords(title: title, detail: detail))
+}
+
+/// `start.s` next to `start.S` is a name that this Mac cannot save, and the card says next to
+/// which one. When that one is gone, the card offers the real name.
+@MainActor
+@Test
+func aNameThatDiffersInCapitalsIsOneThatThisMacCannotSave() throws {
+  let viewModel = try viewModel(provider: "gdrive")
+  func pair(_ name: String, next other: String, to new: String?) -> JSONValue {
+    .object([
+      "name": .string(name), "nextTo": .string(other), "side": .string("local"),
+      "why": .string("spelling"), "newName": new.map(JSONValue.string) ?? .null,
+    ])
+  }
+  func words(_ names: [JSONValue]) -> QuestionWords {
+    viewModel.words(for: question(kinds.folderNames, evidence: ["names": .array(names)]))
+  }
+  let start = pair("start.S", next: "start.s", to: "start (2).S")
+  let readme = pair("readme.md", next: "Readme.md", to: "readme (2).md")
+  let copy = bad("a~conflict-mac-1.txt", to: "a.txt", side: "local", why: "real-name")
+
+  #expect(
+    words([start])
+      == QuestionWords(
+        title: "“start.s” and “start.S” can’t both be on this Mac",
+        detail: "Both are in “plan.txt” in Google Drive"))
+  #expect(
+    words([start, readme])
+      == QuestionWords(
+        title: "2 names in “plan.txt” clash with others",
+        detail: "Only the capitals differ. Vapor can rename them in Google Drive."))
+  let accent = pair("cafe\u{301}.txt", next: "caf\u{e9}.txt", to: "cafe\u{301} (2).txt")
+  let street = pair("strasse.txt", next: "straße.txt", to: "strasse (2).txt")
+  for other in [accent, street] {
+    #expect(
+      words([start, other]).detail
+        == "They look the same to this Mac. Vapor can rename them in Google Drive.")
+  }
+  #expect(
+    words([start, bad("a very long name", why: "disk")]).title
+      == "2 names in “plan.txt” can’t be saved on this Mac")
+  #expect(
+    words([pair("start.S", next: "start.s", to: nil)]).detail
+      == "Both are in “plan.txt” in Google Drive. You can rename one of them there.")
+  #expect(
+    words([
+      pair("start.S", next: "start.s", to: nil), pair("readme.md", next: "Readme.md", to: nil),
+    ]).detail
+      == "Only the capitals differ. Rename them in Google Drive, or leave them as they are.")
+  #expect(words([start, bad("a/b")]).title == "2 names in “plan.txt” can’t sync")
+
+  #expect(
+    words([copy])
+      == QuestionWords(
+        title: "A file in “plan.txt” can have its real name",
+        detail: "Vapor can rename it on this Mac"))
+  #expect(words([copy, copy]).title == "2 files in “plan.txt” can have their real names")
+  #expect(
+    words([start, copy])
+      == QuestionWords(
+        title: "A name in “plan.txt” can’t be saved on this Mac",
+        detail: "Vapor can rename them for you"))
 }
 
 @Test

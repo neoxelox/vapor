@@ -1,7 +1,8 @@
 # Names that one side cannot hold, twins, and capitals
 
-Status: decided. Built: the names (D1 to D8) and the twins (D9 to D13). To build:
-the capitals (D14, D15).
+Status: built. The names are D1 to D8, the twins D9 to D13, and the capitals
+D17 and D18. D16 is one question at a time, and D19 is the card of two files of
+one name. D17 replaces D14 and D15.
 
 ## Goal
 
@@ -53,9 +54,11 @@ and HFS+.
 | D11 | An equal pair stands for 10 minutes first, because a program that puts a backup under the name for a moment makes such a pair. Both are read again right before the removal, and none goes while Vapor sends, fetches, or moves one of them. D9 to D11 replace D94 of `2026-11-29-core-cli-round-four.md` for equal files that a person or another program made. Its rule for a new file of this device stays, and so do D95 to D98 (coordinator, 2026-12-29). |
 | D12 | When the one that would go belongs to somebody else, or is shared while the other one is not, Vapor asks and removes nothing. A link that somebody has does not die in silence (coordinator, 2026-12-29). |
 | D13 | Two folders of one name: "Keep Both" gives the second one a number. No merge, and no answer that removes one. With several pairs in one folder the question is a list with "Keep Both"; files also get "Keep the Newer of Each", which asks one time more and says how many go to the trash (coordinator, 2026-12-29). |
-| D14 | Two files whose names differ only in capitals: "Keep Both" is the first answer, and one gets a number (owner, 2026-12-29). |
-| D15 | The answer that keeps one of the two says that the other one is another file. With several pairs in one folder there is only "Keep Both": newer means nothing between a source and what a compiler made of it (coordinator, 2026-12-29). |
+| D14 | Two files whose names differ only in capitals: "Keep Both" is the first answer, and one gets a number (owner, 2026-12-29). Replaced by D17: the answer is called "Rename". |
+| D15 | The answer that keeps one of the two says that the other one is another file. With several pairs in one folder there is only "Keep Both": newer means nothing between a source and what a compiler made of it (coordinator, 2026-12-29). Replaced by D17. |
 | D16 | An entry is in one question at a time. A folder that the user removed here, and that stays in the cloud because it holds files that cannot sync, has the question about these files. The question about its names leaves them out until that one is over, whichever came first (coordinator, 2026-12-30). |
+| D17 | Names that differ only in capitals, or in the form of an accent, are in the question of the names of their folder (D1, D2), and look like the others there. The owner, 2026-12-30: "this case should raise a review question similar to the case where the file name is not compatible with Mac, it should show you a question and a button to rename one of the two". So the title is "“start.s” and “start.S” can’t both be on this Mac", with one row, `start.S` to `start (2).S`, and the answers Skip and Rename. No answer is called "Keep Both". Several pairs of one folder are several rows of one card, which says why: "2 names in “Notes” clash with others", and under it "Only the capitals differ". The second file is the one that came later here, so the file that a program uses keeps its name, and it stays the same object in the cloud. No answer removes a file: who wants only one deletes the other. An open question of `1.0.0-alpha.2` that would remove the second file goes, also with an answer that was not carried out (coordinator, 2026-12-30). |
+| D18 | Vapor renames nothing by itself, also when the other file is gone. The second file is here as a conflict copy only because its name could not stand next to the other one, so it is another file and no version. Once its real name is free, the same question asks: the row shows the name of now and the real name, with Rename (coordinator, 2026-12-30, from the words of the owner in D17). |
 | D19 | The card for two files of one name says it of two files, and not of two places. The owner, 2026-12-30, about the card with "is in Google Drive twice" and with "Also on this Mac" and "Only in Google Drive" on the two tiles: "it says garden.txt is in google drive twice, but below that it shows me 'also on this mac' and 'only in google drive' options? i dont understand the options with the question". So the title is "Two files are named “Garden.txt”", and the line under it names the folder in Google Drive. Each tile has the name, the date, and the size of its file, and the file that syncs has the tag "On this Mac". What the main button does stands on the file that it changes: "Becomes “Garden (2).txt”", and with the other one selected "Goes to Trash in Google Drive" (coordinator, 2026-12-30). |
 
 ## Design
@@ -66,7 +69,10 @@ and HFS+.
 - `Provider::rename_objects` in `core/providers/src/lib.rs` renames in the
   cloud by the key of each object.
 - `core/daemon/src/folder_names.rs` holds the question and its answer. A scan
-  finds the names (`core/daemon/src/reconcile_walk.rs`).
+  finds the names (`core/daemon/src/reconcile_walk.rs`). A second spelling of a
+  name is found by its conflict copy (`BadName::of_a_copy`).
+- `DaemonRuntime::ask_about_real_names` finds the copies whose other file is gone,
+  and takes the name that the user gave a copy.
 - `core/daemon/src/folder_twins.rs` holds the wait of equal files, the question
   about the others, and its answers.
 - `core/providers/src/gdrive/twins/equal.rs` looks at who the equal files belong

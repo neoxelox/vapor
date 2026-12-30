@@ -437,17 +437,14 @@ mod tests {
             }
         }
         let at = |name: &str| Path::new("/home/sam/Photos").join(name);
-        for clash in [None, Some(at("report.md"))] {
-            let conflict = crate::conflict::Conflict {
-                original: at("report.md"),
-                clash,
-                versions: ["report.md", MINE, COPY, REPLACED].map(at).to_vec(),
-            };
-            offered.push((
-                KIND_CONFLICT,
-                crate::conflict::question(&conflict, "this-mac", true).options,
-            ));
-        }
+        let conflict = crate::conflict::Conflict {
+            original: at("report.md"),
+            versions: ["report.md", MINE, COPY, REPLACED].map(at).to_vec(),
+        };
+        offered.push((
+            KIND_CONFLICT,
+            crate::conflict::question(&conflict, "this-mac", true).options,
+        ));
         offered
     }
 
