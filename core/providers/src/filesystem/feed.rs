@@ -2126,7 +2126,7 @@ fn normalize_watch_event(
             // A removal event carries the time the removal was seen.
             // Any other event of an object that is gone now was read
             // too late: it says that the object was there at that time,
-            // and the removal came after it. The engine drops a removal
+            // and the removal came after it. The engine waits with a removal
             // that is older than the last sync of its path, so the time
             // of a create or a write must not stand in for the time of
             // the removal. Such a change gets the time of this poll,

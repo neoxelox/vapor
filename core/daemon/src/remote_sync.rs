@@ -1087,9 +1087,9 @@ impl RemotePoller {
                     }
                     // Enqueue with the change's *observed* time, not the
                     // poll time: the deletion guard orders a remote delete
-                    // against the last sync via this timestamp, and a lagging
-                    // feed (up to 60s under Throttled) would otherwise let a
-                    // stale Removed delete a freshly re-uploaded local file.
+                    // against the last sync via this timestamp, and asks the
+                    // cloud again about one that is older. A feed can lag by
+                    // up to 60 s under Throttled.
                     let event_time = change.observed_at;
                     if sync_mode == SyncMode::PushOnly
                         && change.kind == RemoteChangeKind::CreatedOrModified
