@@ -4426,7 +4426,11 @@ say which reading is right. The rules:
   names of the list, and about no other one. A `pull-only` profile
   changes nothing on either side, so it offers only `skip`, and so does
   `push-only` for a name in the cloud, because the mirror would remove the
-  renamed file. Nothing waits for the answer: each file stays on its side.
+  renamed file. Nobody is asked two times about one file: an entry that an
+  open `cloud-only-files` question of the folder lists is not in this one,
+  whichever of the two came first, and the next walk after that question
+  asks about what is left. Nothing waits for the answer: each file stays on
+  its side.
   A walk that compared the folder and finds none of these names withdraws
   the question. A change in a folder with an open question reads the names
   of that folder again, with one listing for each poll, and walks nothing
