@@ -2144,6 +2144,16 @@ it (`sync_index.local_changed_at_ns`).
   disk. exFAT and FAT32 have none, HFS+ counts whole seconds, a share gives what
   its server has, and Windows gives none here yet. The row holds none there, and
   the report of the watcher is the only word.
+- **A reader waits for the end of a step of it.** Linux moves this time in steps of
+  some milliseconds. From 6.13 on ext4, XFS, Btrfs, and tmpfs give finer times. Two
+  writes in one step, with a read between them, would leave the file with the size and
+  every time that it had at the read. So each read that hashes a file notes its times
+  first, and then waits until a write gets another one
+  (`fs_ops::wait_for_the_next_change_time`). It is some 10 ms, and only for a file that
+  changed in this step. When the clock was set back a moment before, it can be 100 ms.
+  A download waits the same way before it lands. APFS counts in nanoseconds, so
+  nothing waits on a Mac. ext2, ext3, and an ext4 disk with small inodes count whole
+  seconds. They give a file no number, so each report counts there.
 
 - **It says nothing of a file whose content is not on the disk**
   (`fs_ops::content_is_away`). iCloud Drive takes the content of a file off a full

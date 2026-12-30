@@ -529,7 +529,11 @@ fn flush_the_drive_of(_path: &Path) -> io::Result<()> {
 
 #[cfg(not(target_os = "macos"))]
 fn make_durable_impl(file: &std::fs::File) -> io::Result<()> {
-    file.sync_all()
+    file.sync_all()?;
+    // The flush of a disk in memory takes no time. A save by a program right after this
+    // file lands has to get a later time than the last write here.
+    wait_for_the_next_change_time(file);
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -3139,6 +3143,127 @@ fn file_system_of(path: &Path) -> io::Result<libc::statfs> {
 /// it has, which misses a time that a program set back.
 pub fn change_time(metadata: &std::fs::Metadata) -> Option<std::time::SystemTime> {
     change_time_impl(metadata)
+}
+
+/// Waits until a write to `file` gives it another [`change_time`] than it has now. For a
+/// reader that notes the times of a file and then reads it: Linux moves that time in
+/// steps of some milliseconds (from 6.13 on not on each file system), and a write right
+/// after the read would leave the file as it was noted. Call it between the two. It
+/// returns at once for a file that did not change in this step, and on every other
+/// system. Not for the tick thread.
+pub fn wait_for_the_next_change_time(file: &std::fs::File) {
+    #[cfg(any(test, feature = "copy-hook"))]
+    step_of_the_change_time::goes_on();
+    #[cfg(target_os = "linux")]
+    if let Some(changed_at) = (file.metadata().ok()).and_then(|metadata| change_time(&metadata)) {
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(1));
+        wait_until_after(changed_at, time_of_a_write_now, pause);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
+}
+
+/// What a test does while a reader waits for the end of a step.
+#[cfg(any(test, feature = "copy-hook"))]
+pub mod step_of_the_change_time {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static IN_THE_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// `act` runs when a reader of this thread waits the next time.
+    pub fn at_the_next_wait(act: impl FnOnce() + 'static) {
+        IN_THE_STEP.set(Some(Box::new(act)));
+    }
+
+    pub(super) fn goes_on() {
+        if let Some(act) = IN_THE_STEP.take() {
+            act();
+        }
+    }
+}
+
+/// Waits until the clock of the writes is past `changed_at`. A time that is further ahead
+/// than a step is from before the clock was set back, and no write gets it again.
+#[cfg(any(test, target_os = "linux"))]
+fn wait_until_after(
+    changed_at: std::time::SystemTime,
+    mut time_of_a_write: impl FnMut() -> Option<std::time::SystemTime>,
+    mut pause: impl FnMut(),
+) {
+    const LONGER_THAN_A_STEP: std::time::Duration = std::time::Duration::from_millis(100);
+    while time_of_a_write().is_some_and(|now| {
+        let ahead = changed_at.duration_since(now);
+        ahead.is_ok_and(|ahead| ahead < LONGER_THAN_A_STEP)
+    }) {
+        pause();
+    }
+}
+
+/// The time that a write gives a file right now.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn time_of_a_write_now() -> Option<std::time::SystemTime> {
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: `time` has room for one `timespec`, which the call fills when it
+    // returns 0.
+    if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, time.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: the call returned 0, so it wrote the whole struct.
+    let time = unsafe { time.assume_init() };
+    time_of(time.tv_sec, time.tv_nsec)
+}
+
+#[cfg(test)]
+mod change_time_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn a_reader_waits_for_the_end_of_the_step_and_no_longer() {
+        let changed_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let ms = Duration::from_millis;
+        // The clock of the writes at each look, and how often the reader waits.
+        for (clock, waits) in [
+            (vec![changed_at; 3], 3),
+            (vec![changed_at - ms(4), changed_at], 2),
+            (vec![], 0),
+            (vec![changed_at - ms(100); 9], 0),
+        ] {
+            let mut looks = clock
+                .into_iter()
+                .chain(std::iter::repeat(changed_at + ms(4)));
+            let mut waited = 0;
+            wait_until_after(changed_at, || looks.next(), || waited += 1);
+            assert_eq!(waited, waits);
+        }
+        let mut waited = 0;
+        wait_until_after(changed_at, || None, || waited += 1);
+        assert_eq!(waited, 0, "a clock that does not answer");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_write_after_the_wait_shows() {
+        let folder = tempfile::TempDir::new().expect("a folder");
+        let path = folder.path().join("a.txt");
+        std::fs::write(&path, "a file").expect("a save");
+        let metadata = std::fs::metadata(&path).expect("the file");
+        // A disk that counts whole seconds gives a file no number.
+        if !volume_keeps_change_times(folder.path()) || number_of_a_file(&metadata).is_none() {
+            return;
+        }
+        let changed_at = || change_time(&std::fs::metadata(&path).expect("the file"));
+        for round in 0..20 {
+            std::fs::write(&path, format!("one {round:04}")).expect("a save");
+            let noted = changed_at();
+            wait_for_the_next_change_time(&std::fs::File::open(&path).expect("the file"));
+            std::fs::write(&path, format!("two {round:04}")).expect("the next save");
+            assert_ne!(changed_at(), noted, "round {round}");
+        }
+    }
 }
 
 #[cfg(unix)]
