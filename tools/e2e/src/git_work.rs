@@ -945,6 +945,18 @@ pub enum MoreObjects {
     Each,
 }
 
+/// A line of the `packed-refs` of a device that receives, from before another one went on
+/// to work. When that one replaces the commit, this device keeps it: a list does not say
+/// who has seen it.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PackedRef {
+    pub repository: String,
+    pub name: String,
+    pub commit: String,
+    /// The ref that keeps the commit then.
+    pub kept_as: String,
+}
+
 /// What has to be equal at the end.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Check {
@@ -962,6 +974,8 @@ pub struct Check {
     /// The repositories where this device may have refs under `refs/remotes/cloud/`, which
     /// the control lacks: Vapor keeps a commit of another state there.
     pub more_refs: Vec<String>,
+    /// What else a device may keep, and only when the ref has another commit now.
+    pub packed_refs: Vec<PackedRef>,
 }
 
 impl Check {
@@ -976,6 +990,9 @@ impl Check {
                 Repository::with_home_of_git(Some(self.control.clone()), side.join(name))
             });
             let more_refs = self.more_refs.contains(name);
+            let packed: Vec<&PackedRef> = (self.packed_refs.iter())
+                .filter(|packed| packed.repository == *name)
+                .collect();
             let mut say = |found: Result<(), Failure>| {
                 if let Err(failure) = found {
                     faults.push(format!("{name}: {failure}"));
@@ -984,11 +1001,11 @@ impl Check {
             for part in ["", SUBMODULE] {
                 let [here, control] =
                     [&here, &control].map(|side| side.beside(side.folder.join(part)));
-                say(is_as_the_control(
-                    &here,
-                    &control,
-                    more_refs && part.is_empty(),
-                ));
+                let (more_refs, packed) = match part {
+                    "" => (more_refs, &packed[..]),
+                    _ => (false, &[][..]),
+                };
+                say(is_as_the_control(&here, &control, more_refs, packed));
             }
             say(same_files(
                 "this device",
@@ -1054,16 +1071,24 @@ fn is_as_the_control(
     here: &Repository,
     control: &Repository,
     more_refs: bool,
+    packed: &[&PackedRef],
 ) -> Result<(), Failure> {
     let mut differ = Vec::new();
     for list in LISTS {
         // A branch that git cannot open makes some of them fail.
         let [(_, ours), (_, theirs)] = [here.asked(list)?, control.asked(list)?];
+        let theirs: Vec<&str> = theirs.lines().collect();
+        let keeps_a_replaced_one = |line: &str| {
+            packed.iter().any(|packed| {
+                let as_a_line = |name: &str| format!("{} commit\t{name}", packed.commit);
+                line == as_a_line(&packed.kept_as) && !theirs.contains(&&*as_a_line(&packed.name))
+            })
+        };
         // Such a ref has no reflog, so it is in the list of the refs only.
         let ours: Vec<&str> = (ours.lines())
             .filter(|line| !(more_refs && line.contains(REFS_OF_VAPOR)))
+            .filter(|line| !keeps_a_replaced_one(line))
             .collect();
-        let theirs: Vec<&str> = theirs.lines().collect();
         let only = |of: &[&str], other: &[&str], who: &str| {
             let only = of.iter().filter(|line| !other.contains(line)).take(5);
             only.map(|line| format!("{who} `{line}`"))
@@ -1396,6 +1421,7 @@ mod tests {
             only_sent: true,
             more_objects: MoreObjects::Nobody,
             more_refs: Vec::new(),
+            packed_refs: Vec::new(),
         };
         assert_eq!(check.run().expect("the check runs"), [""; 0]);
         (check, copy)
@@ -1462,6 +1488,45 @@ mod tests {
             matches!(&faults[..], [one] if one.contains("refs/heads/back") && !one.contains("cloud")),
             "{faults:?}"
         );
+    }
+
+    /// The ref counts only with the commit of the list, under that name, and when the branch
+    /// has another commit now.
+    #[test]
+    fn a_check_takes_a_packed_commit_that_another_device_replaced() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let (mut check, copy) = one_and_two(dir.path());
+        let one = Repository::with_home_of_git(None, check.synced.join("one"));
+        let commit = one.git(&["rev-parse", "HEAD"]).expect("git answers");
+        let on_both = |name: &str| {
+            for side in [&check.synced, &copy] {
+                let file = side.join("one/.git").join(name);
+                fs::create_dir_all(file.parent().expect("a folder")).expect("makes");
+                fs::write(file, &commit).expect("writes");
+            }
+        };
+        on_both("refs/remotes/a-mac/work");
+        let is_taken = |check: &Check| check.run().expect("the check runs").is_empty();
+        assert!(!is_taken(&check), "no list had the commit");
+        let packed = |name: &str, commit: &str, kept_as: &str| {
+            vec![PackedRef {
+                repository: "one".to_string(),
+                name: name.to_string(),
+                commit: commit.trim().to_string(),
+                kept_as: kept_as.to_string(),
+            }]
+        };
+        let branch = one.git(&["symbolic-ref", "HEAD"]).expect("git answers");
+        let kept_as = "refs/remotes/a-mac/work";
+        for (name, of, kept_as, may_be_there) in [
+            ("refs/heads/work", &*commit, kept_as, true),
+            (branch.trim(), &*commit, kept_as, false),
+            ("refs/heads/work", &*"1".repeat(40), kept_as, false),
+            ("refs/heads/work", &*commit, "refs/remotes/b/work", false),
+        ] {
+            check.packed_refs = packed(name, of, kept_as);
+            assert_eq!(is_taken(&check), may_be_there, "{:?}", check.packed_refs);
+        }
     }
 
     #[test]

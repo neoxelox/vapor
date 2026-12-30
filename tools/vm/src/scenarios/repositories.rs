@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use vapor_e2e::cloud::CloudSide;
-use vapor_e2e::git_work::{Check, Look, MoreObjects, Order, Report, Seen, Work};
+use vapor_e2e::git_work::{Check, Look, MoreObjects, Order, PackedRef, Report, Seen, Work};
 use vapor_e2e::wait::{stop_requested, wait_until};
 use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::engine::THROTTLE_INPUTS_STATIC;
@@ -172,6 +172,10 @@ struct Round {
     names: Vec<String>,
     /// The repositories where this Mac keeps a commit of the cloud under a ref of Vapor.
     more_refs: Vec<String>,
+    /// What this Mac had packed when the second device went on to work.
+    packed_refs: Vec<PackedRef>,
+    /// How many of these commits have a ref of their own at the end.
+    kept_refs: usize,
     home: PathBuf,
     /// The cloud folder, where it is one on the disk of the guest.
     cloud: Option<PathBuf>,
@@ -204,6 +208,8 @@ impl Round {
             seed: ctx.seed,
             names: REPOSITORIES.map(str::to_string).to_vec(),
             more_refs: Vec::new(),
+            packed_refs: Vec::new(),
+            kept_refs: 0,
             cloud: cloud.map(|cloud| home.join(cloud)),
             home,
             has_two: false,
@@ -416,6 +422,7 @@ impl Round {
             only_sent: true,
             more_objects: MoreObjects::Nobody,
             more_refs: self.more_refs.clone(),
+            packed_refs: self.packed_refs.clone(),
         });
         let faults: Vec<String> = ask(ctx, &order)?;
         ensure!(faults.is_empty(), "{}", faults.join("; "));
@@ -437,6 +444,7 @@ impl Round {
                 (false, false) => MoreObjects::Each,
             },
             more_refs: self.more_refs.clone(),
+            packed_refs: self.packed_refs.clone(),
             synced: self.folder_of(worked),
             control: self.control(),
             copy: Some(copy),
@@ -519,7 +527,7 @@ impl Round {
         let did = self.last.did;
         let [here, control] = self.seconds;
         ctx.note(format!(
-            "seed {}: {} commits, {} merges, {} rebases, {} stashes, {} runs of `git gc`, {} of `git repack`, {} packs at the end; {} looks saw {} in the parts of the round; at {} of the looks the device that receives still missed an object, one for {:.0} s at most; {} times the `HEAD` of a copy named a branch that git had deleted; git took {here:.1} s in the synced folder and {control:.1} s outside; the slowest of {} files next to the repositories came after {:.0} s; the pace of the daemon at the looks: {:?}",
+            "seed {}: {} commits, {} merges, {} rebases, {} stashes, {} runs of `git gc`, {} of `git repack`, {} packs at the end; {} looks saw {} in the parts of the round; at {} of the looks the device that receives still missed an object, one for {:.0} s at most; {} times the `HEAD` of a copy named a branch that git had deleted; git took {here:.1} s in the synced folder and {control:.1} s outside; the slowest of {} files next to the repositories came after {:.0} s; {} commits that this Mac had packed and the second device replaced have a ref of their own; the pace of the daemon at the looks: {:?}",
             self.seed,
             did.commits,
             did.merges,
@@ -539,6 +547,7 @@ impl Round {
             self.with_a_deleted_branch,
             self.notes,
             self.slowest_note.as_secs_f64(),
+            self.kept_refs,
             self.paces
         ));
     }
@@ -741,6 +750,30 @@ fn end_of_the_round(ctx: &Ctx, outcome: Result<(), Failure>) -> Result<(), Failu
 
 // -- The scenarios ------------------------------------------------------
 
+/// Each ref in the `packed-refs` of this Mac, with the name that would keep its commit. A
+/// known gap: when the second device replaces the commit, this Mac cannot tell whether that
+/// one knew it, so it keeps the commit under its own name.
+fn packed_on_this_mac(ctx: &Ctx, names: &[String]) -> Result<Vec<PackedRef>, Failure> {
+    let device = (ctx.guest).sh_ok("plutil -extract deviceId raw -o - ~/.vapor/vapor.json")?;
+    let mut all = Vec::new();
+    for name in names {
+        let list = format!("~/{LOCAL_ROOT}/code/{name}/.git/packed-refs");
+        for line in lines_of(ctx, &format!("cat {list} 2>/dev/null; true"))? {
+            let Some((commit, of)) = line.split_once(" refs/") else {
+                continue;
+            };
+            let short = of.strip_prefix("heads/").unwrap_or(of);
+            all.push(PackedRef {
+                repository: name.clone(),
+                name: format!("refs/{of}"),
+                commit: commit.to_string(),
+                kept_as: format!("refs/remotes/{}/{short}", device.trim()),
+            });
+        }
+    }
+    Ok(all)
+}
+
 /// The app syncs the folder at the pace that the host gives it: git keeps the processors
 /// of the guest busy, as it does on the Mac of a person.
 fn work_on_both_devices(
@@ -766,6 +799,7 @@ fn work_on_both_devices(
         round.work(ctx, &stretch)?;
         round.ends_the_same(ctx, Device::ThisMac, true)?;
     }
+    round.packed_refs = packed_on_this_mac(ctx, &round.names)?;
     let stretch = Stretch {
         device: Device::Second,
         steps: steps[2],
@@ -778,6 +812,9 @@ fn work_on_both_devices(
     };
     round.work(ctx, &stretch)?;
     round.ends_the_same(ctx, Device::Second, false)?;
+    for name in &round.names {
+        round.kept_refs += refs_of_vapor(ctx, name)?.len();
+    }
     round.saw_each_copy()
 }
 
@@ -1090,6 +1127,7 @@ impl AnotherProgram {
                         only_sent: true,
                         more_objects: MoreObjects::TheCopy,
                         more_refs: Vec::new(),
+                        packed_refs: Vec::new(),
                     }),
                 )?;
                 let at =

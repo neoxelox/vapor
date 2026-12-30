@@ -613,6 +613,14 @@ Then Vapor names the commit once more under `refs/remotes/cloud/`, though a
 reflog here has it. The note of the round says when that happened. A ref for a
 commit that a branch, a tag, or the stash here leads to is red.
 
+A third gap is known in `V214` and `V215`. This Mac packed a branch with
+`git gc`, and then the second device replaced its commit, for example with an
+amend. A list of refs does not say who has seen it, so this Mac keeps the
+commit under `refs/remotes/<this Mac>/`. The scenarios allow that ref only for
+a commit that the list of this Mac had for that branch when the second device
+went on to work, and only when the branch has another commit now. The note of
+the round counts them.
+
 The second device is the installed daemon with a runtime directory of its
 own. A round takes about ten minutes, and twenty with Google Drive. A run
 that names one of the three draws new steps, and the whole suite draws the
