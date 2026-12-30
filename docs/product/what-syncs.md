@@ -72,6 +72,13 @@ reasons in engine terms, are in
   git remote with the name `cloud` later,
   `git fetch --prune cloud` removes the names too. A branch that you deleted,
   and that the old copy still has, comes back one time.
+- When `git gc` says "bad tree object" in a project whose old copy was in
+  the cloud before Vapor, an old name came back without its files. It
+  needs a `git gc --prune=now` or a `git prune` during the first sync. Run
+  `git reflog expire --stale-fix --all`. When the message stays,
+  `git fsck` names the broken commit, and
+  `git branch -a --contains <commit>` names the branch to remove. Your own
+  branches, commits, and files are whole.
 - An old copy of a repository can be from the middle of a merge or a
   rebase. Its files come to this device then, and `git status` says that
   a merge or a rebase is open, although you began none. The same shows
@@ -103,7 +110,10 @@ reasons in engine terms, are in
   can still disturb it. When both changed a file of the `.git` before they
   synced, Vapor keeps both versions of that file, and git does not
   understand the second one. Let one device sync before you go on on the
-  other one.
+  other one. The update from `1.0.0-alpha.2` can do the same with nobody
+  at work, and then a device can lose stashes from its list. The
+  [install guide](install.md#one-git-project-on-two-devices) says what to
+  do before it, and how to get them back.
 - After you take away a disk that was mounted inside a synced folder
   or inside a cloud folder, run `vapor reconcile` (Sync Now in the
   app). Nothing tells Vapor that a disk left, so the files under that

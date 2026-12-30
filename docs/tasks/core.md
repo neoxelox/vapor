@@ -2938,6 +2938,58 @@ Vapor's trash off, such a file is gone at once.
       log, the log keeps its bound, and a daemon with a slow disk
       (`tools/e2e/src/slow_disk.rs`) goes on with its ticks. 2026-12-30.
 
+- [ ] P-419 (fault) Let no old name come back without its files. The order, forced on `main`:
+      1. Another program left an old copy of a repository in the cloud, and the first sync begins.
+      2. A tree or a file of a commit in that copy is on this device too, so it gets a row in the
+         sync index. The commit is not here yet.
+      3. The user throws the object away, with `git gc --prune=now` or `git prune`. Its row stays,
+         and its removal goes to the cloud after all names.
+      4. The commit comes down. It has no row. Then the old branch or the old reflog comes back.
+      Vapor asks only whether the commit is here (`Objects::has` in `git_objects.rs`, called in
+      `repository_work.rs` and by the landing of a ref), and for a reflog it asks nothing. So the
+      name lands, and the removal takes the object out of the cloud. Then nobody has it.
+      What a user sees: `git gc`, `git repack`, and `git fsck` say "bad tree object" in that
+      project until the old name goes. The files, the branches, and the commits of this device are
+      whole. What is lost is a part of an old branch that this device had thrown away. The usual
+      `git gc` removes only an object that is older than two weeks and that no ref and no reflog
+      names, so it can do this practically never. Random work of git with `--prune=now` found it
+      (S350, seed 198739936).
+      A way to do it: before a name of the cloud lands, look for removals of objects of that
+      repository that still wait. When git here has such an object in no pack either, drop its row
+      and bring it down again. The name waits for objects on their way already. No walk over the
+      trees is needed, and with no such removal it costs one question to the queue. It has to run on
+      a worker, because it reads the lists of the packs. The other way is to walk what the commit
+      needs, which is slow for a large project.
+      Done when a forced test with a branch and one with a reflog end with `git fsck` clean here and
+      in the cloud, and a normal `git gc` next to a commit of another device brings nothing back
+      that is in a pack. 2026-12-30.
+- [ ] P-416 (fault) Lose no stash and no commit when two devices with Vapor changed one git
+      repository. Each file of the `.git` goes for itself. The version of one device takes the
+      name, and the other one becomes a conflict copy, which git does not understand.
+      What a user sees, each measured with two devices on 2026-12-30:
+      1. `1.0.0-alpha.2` used the ignore rules of a project for its `.git` too. With a rule such
+         as `logs/` each device has a list of stashes of its own. The devices update one after
+         the other, and both lists go up. `git stash list` on the second device then has only the
+         stashes of the first one. A stash of the second device can have no name any more, and a
+         later `git gc` removes it.
+      2. With `build/` or `*`, a branch that differs gets a copy in `refs/heads/`. `git fetch`,
+         `git pull`, `git gc`, and `git log --all` fail then on both devices. The same comes with
+         no update, when both devices moved one branch before they synced.
+      `docs/product/install.md` says what to do before the update. That text goes when this is
+      repaired.
+      The repair is built and not merged (#496, for the version after `1.0.0-alpha.3`). The new
+      lines of a list of stashes go after the ones of the cloud, and each commit that only one
+      version names gets a ref under `refs/remotes/<device>/`. The text of this task on that
+      branch has what its last reads left open. It comes here with the change.
+      Done when S376 and S377 of that branch are green on `main`, when 160 forced orders with a
+      stash on each device lose none, and when no conflict copy lands in `refs/`. P-395 is the
+      step after it: one state of the repository wins as a whole.
+      Two gaps next to it are on `main` too, read in the code and not forced. A commit counts as
+      not there when nobody could look it up: a pack that cannot be opened at that moment, or an
+      `.idx` of version 1. Then a stash of a list that gives way, or a branch that is only
+      packed, gets no ref, and nothing says so. The lookup has to say "unknown", and the landing
+      has to try again. And a ref or a reflog here that cannot be read one time counts as one
+      that nobody can read, and gets a conflict copy. 2026-12-30.
 - [ ] P-395 (fault) Let one state of a git repository win as a whole when two devices of Vapor
       changed it. Today each file of the `.git` goes for itself. So a branch or the index can get a
       conflict copy, git refuses one in `refs/`, and `git status` in an editor is enough for one of
