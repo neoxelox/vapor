@@ -67,7 +67,8 @@ Push the branch, which needs no pull request, and then:
 ./scripts/try.sh --tests "<part of a name> <another one>" --rounds 5
 ./scripts/try.sh --tests "<part of a name>" --on windows
 ./scripts/try.sh --tests all --crates vapor-providers
-./scripts/try.sh --all                             # two branches merged into one tree
+./scripts/try.sh --all                             # a branch that holds more than one change
+./scripts/try.sh --all --merge <commit>,<commit>   # `main` after the merge of these pull requests
 ./scripts/try.sh --scenarios all --rounds 15       # a rare red one
 ```
 

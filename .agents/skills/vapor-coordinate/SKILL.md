@@ -317,6 +317,21 @@ What you do to keep a stage short. What the worker does is in
   run between them. After each merge, run `git fetch origin` and
   compare `git rev-parse 'origin/main^{tree}'` with the tree of the
   matching merge of step 3. When they differ, stop and find out why.
+- **The same run on GitHub** takes no place of your Mac, and it runs every
+  scenario of Linux too (coordinator, 2026-12-30). It replaces the steps 1 to 4
+  of the local run:
+
+  ```sh
+  ./scripts/try.sh --all --merge <head>,<head>   # all 40 digits, in the merge order
+  ```
+
+  The heads are those of open PRs into `main`, or into one before it in the
+  list, as in a stack. The machine merges them as squashes, and the report has the id of the tree after each one, for the look
+  at `main` after the real merges. `A MAC HAS TO TEST THIS TOO` names the files
+  that no machine there compiles. Run what covers them here:
+  `./scripts/test.sh --app` for the app, and the tests of a Rust file by name.
+  A group that changes a dependency needs `./scripts/lint.sh` here too. Step 5
+  stays with you.
 - **One wave.** Several PRs that meet in the same files merge as one
   wave, so that each one is rebased and pushed one time, and not after
   every merge:

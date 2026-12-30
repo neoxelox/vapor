@@ -1,6 +1,7 @@
 name: try
 
-# Tests or scenarios of a branch, on Linux and Windows machines of GitHub.
+# Tests or scenarios of a branch, or of `main` with some pull requests in it, on
+# Linux and Windows machines of GitHub.
 # `./scripts/try.sh` starts it and prints what is red. Only by hand, and no
 # pull request waits for it. The logs are public: no secret, and never the
 # account of Google Drive.
@@ -34,6 +35,9 @@ on:
         description: "Clippy, and every test of what the branch changes"
         type: boolean
         default: false
+      merge:
+        description: "Pull requests to merge into the commit, which is `main` then: their heads, all 40 digits, in this order"
+        type: string
       systems:
         description: "The machines, as a list in JSON"
         type: string
@@ -73,14 +77,34 @@ jobs:
           fi
 
       # What a branch changes is the difference to where it left `main`, so that
-      # needs the commits of both, without the content of old files.
+      # needs the commits of both, without the content of old files. A merge needs the
+      # commits too, and git fetches the few old files that it reads.
       - name: Checkout the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.commit }}
-          fetch-depth: ${{ inputs.changed && '0' || '1' }}
-          filter: ${{ inputs.changed && 'blob:none' || '' }}
+          fetch-depth: ${{ (inputs.changed || inputs.merge) && '0' || '1' }}
+          filter: ${{ (inputs.changed || inputs.merge) && 'blob:none' || '' }}
           persist-credentials: false
+
+      # The script of this workflow and not the one of the commit.
+      - name: Checkout the script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: .context/try
+          sparse-checkout: |
+            scripts/try.sh
+            scripts/parts.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      # Nobody pushes such a tree. The script takes the heads of pull requests from
+      # branches of this repository, and no commit of a fork.
+      - name: Merge the pull requests
+        if: inputs.merge != ''
+        env:
+          TRY_MERGE: ${{ inputs.merge }}
+        run: .context/try/scripts/try.sh merge
 
       - name: Set up Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
@@ -126,15 +150,6 @@ jobs:
             sudo apt-get install --yes --no-install-recommends btrfs-progs
           fi
 
-      # The script of this workflow and not the one of the commit.
-      - name: Checkout the script
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: .context/try
-          sparse-checkout: scripts/try.sh
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
       - name: Run them
         env:
           TRY_TESTS: ${{ inputs.tests }}
@@ -143,6 +158,7 @@ jobs:
           TRY_SCENARIOS: ${{ runner.os == 'Linux' && inputs.scenarios || '' }}
           TRY_ROUNDS: ${{ inputs.rounds }}
           TRY_CHANGED: ${{ inputs.changed }}
+          TRY_MERGE: ${{ inputs.merge }}
         run: |
           # As in `test.yml`: the drive of the workspace is the faster one.
           if [[ "$RUNNER_OS" == Windows ]]; then

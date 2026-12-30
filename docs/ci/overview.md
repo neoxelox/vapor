@@ -96,16 +96,24 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   and the tests of what the branch changes (`scripts/parts.sh`), so a fault that
   one system alone shows is known before a pull request opens. With `--all` it
   runs clippy, every test of every crate, and the script tests on both systems,
-  and every scenario on Linux, for a tree that no pull request tests, such as one
-  of two branches together. A pull request also has the Macs, the other checks of
-  `lint`, the release build, the service contract on Linux, the scenario of
-  Windows, and the limit of 300 s for the tests. `./scripts/try.sh` starts it,
-  waits, and prints only what is red (`docs/development/runbook.md`). By hand only
-  (`workflow_dispatch`) and no gate. It runs from `main` and gets the commit
-  as an input, so a branch from before the workflow can use it. The commit has
-  to be the end of a branch of this repository, because its code runs with the
-  rights of `main` to the caches. The workflow reads the Rust caches of
-  `test.yml` and `lint.yml` and writes none, and it has no secret.
+  and every scenario on Linux, for a tree that no pull request tests. With
+  `--all --merge <commit>,<commit>` that tree is the one that `main` has after
+  the merge of these pull requests, in this order. The machine makes it, as
+  GitHub does at a squash merge, so nobody pushes it. It takes the heads of pull
+  requests from branches of this repository, and no commit of a fork. The report
+  has the id of the tree after each merge, to compare with `git merge-tree` and
+  later with `main`. Such a run also checks the texts and the format on Linux.
+  No Mac runs here, so it names each changed file with code that only a Mac
+  compiles: the app, and the lines under a condition for macOS. A pull request
+  also has the Macs, the check of the dependencies, the release build, the
+  service contract on Linux, the scenario of Windows, and the limit of 300 s for
+  the tests. `./scripts/try.sh` starts it, waits, and prints only what is red
+  (`docs/development/runbook.md`). By hand only (`workflow_dispatch`) and no
+  gate. It runs from `main` and gets the commit as an input, so a branch from
+  before the workflow can use it. The commit has to be the end of a branch of
+  this repository, because its code runs with the rights of `main` to the
+  caches. The workflow reads the Rust caches of `test.yml` and `lint.yml` and
+  writes none, and it has no secret.
 - `vm.yml`: a few scenarios of Tier VM on a runner with macOS 26, the minimum
   that Vapor supports, or with macOS 27. A runner cannot hold a guest, so the
   harness installs and drives the build on the runner itself. By hand only
