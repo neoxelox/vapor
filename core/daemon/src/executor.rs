@@ -650,6 +650,10 @@ pub struct StagedExecutor {
     /// meanwhile: each row that asked again by itself would take a turn from
     /// other work. Memory only: after a start nothing is under way.
     renames_behind_work: Vec<Respelling>,
+    /// The folders that the cloud removed while a file came down into them. The removal took
+    /// the rest and ended. The folder gets another one when no download runs in it any more.
+    /// Memory only: the scan of a start compares each folder.
+    removed_during_a_download: BTreeSet<PathBuf>,
     /// The changes of a spelling that the cloud refused because it holds both
     /// names, each as the old and the new path. The move is asked for one
     /// time, for as long as the index has something under the old name.
@@ -1302,6 +1306,7 @@ impl StagedExecutor {
             respells_running: BTreeMap::new(),
             scans_go_first: false,
             renames_behind_work: Vec::new(),
+            removed_during_a_download: BTreeSet::new(),
             refused_spellings: BTreeSet::new(),
             folder_pairs: crate::remote_move::FolderPairs::default(),
             folder_moves_waiting: BTreeMap::new(),
@@ -1687,6 +1692,7 @@ impl StagedExecutor {
         self.end_waits_for_work(state_db, now)?;
         self.repository_waits
             .end(state_db, &env.changes_not_queued, now)?;
+        self.ask_about_removed_folders(state_db, now)?;
         // One time for all that landed in this tick: a landing waits while
         // the ignore files are read, so a request after each ignore file
         // would let them land one by one.
@@ -2706,6 +2712,11 @@ impl StagedExecutor {
                         ("reason", reason.to_string()),
                     ],
                 );
+                if reason == SOMETHING_STAYS_IN_THE_FOLDER
+                    && state_db.a_download_runs_under(&intent.path)?
+                {
+                    self.removed_during_a_download.insert(intent.path.clone());
+                }
                 self.complete(state_db, &intent, report)?;
                 Ok(None)
             }
@@ -6536,6 +6547,28 @@ impl StagedExecutor {
         Ok(!intent.path.ancestors().any(|name| open.contains(name)))
     }
 
+    /// Each folder that the cloud removed during a download gets one more removal when no
+    /// download runs in it any more, however the last one ended. That removal asks the cloud
+    /// again, as each one does.
+    fn ask_about_removed_folders(
+        &mut self,
+        state_db: &mut DurableStateDb,
+        now: SystemTime,
+    ) -> Result<(), StateDbError> {
+        let mut again = Vec::new();
+        for folder in std::mem::take(&mut self.removed_during_a_download) {
+            if state_db.a_download_runs_under(&folder)? {
+                self.removed_during_a_download.insert(folder);
+            } else {
+                again.push((folder, PendingIntentKind::ApplyRemoteDelete, now));
+            }
+        }
+        if !again.is_empty() {
+            state_db.enqueue_intents_coalesced(&again, crate::safeguards::IntentSource::Fresh)?;
+        }
+        Ok(())
+    }
+
     fn complete(
         &mut self,
         state_db: &mut DurableStateDb,
@@ -7512,6 +7545,7 @@ impl StagedExecutor {
         self.respells_running.clear();
         self.renames_behind_work.clear();
         self.older_versions_asked.clear();
+        self.removed_during_a_download.clear();
         for (_id, execution) in active {
             match execution.stage {
                 ActiveStage::Planner { permit }
@@ -17119,7 +17153,7 @@ fn guarded_remove_dir(
     now: SystemTime,
 ) -> PlanOutcome {
     match remove_dir_preserving_unsynced(env, state_db, dir, local_hashes, now) {
-        Ok(Left::Nothing) => match fs_ops::remove_empty_folder(dir) {
+        Ok(Left::Nothing) => match remove_emptied_folder(dir) {
             Ok(()) => {
                 let _ = env.tags.remove(dir);
                 env.local_echoes.record_delete(path_key(dir), now);
@@ -17128,15 +17162,11 @@ fn guarded_remove_dir(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 PlanOutcome::Noop("local directory already gone")
             }
-            // Something reappeared under the directory since the walk: leave
-            // it, the next reconcile converges.
-            Err(_) => PlanOutcome::Noop(
-                "preserved local content that reappeared under a deleted directory",
-            ),
+            // Something appeared in the directory since the walk, such as
+            // the first bytes of a download: it stays.
+            Err(_) => PlanOutcome::Noop(SOMETHING_STAYS_IN_THE_FOLDER),
         },
-        Ok(Left::Kept) => {
-            PlanOutcome::Noop("preserved unsynced local content under a remotely-deleted directory")
-        }
+        Ok(Left::Kept) => PlanOutcome::Noop(SOMETHING_STAYS_IN_THE_FOLDER),
         Ok(Left::OsFilesForAWorker) => PlanOutcome::DiscardOnWorker {
             cloud_folder_waits: false,
             what: DiscardOf::OsFilesOfAFolder,
@@ -17148,6 +17178,17 @@ fn guarded_remove_dir(
         },
     }
 }
+
+/// [`fs_ops::remove_empty_folder`] for a folder that a walk just emptied.
+fn remove_emptied_folder(dir: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    hooks::run(&hooks::BEFORE_AN_EMPTIED_FOLDER_GOES);
+    fs_ops::remove_empty_folder(dir)
+}
+
+/// How a removal ends that left something in a folder.
+const SOMETHING_STAYS_IN_THE_FOLDER: &str =
+    "preserved unsynced local content under a remotely-deleted directory";
 
 /// What a guarded walk left in a folder that the cloud removed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17908,6 +17949,7 @@ mod hooks {
         pub(super) static AFTER_THE_LANDING: Hook = const { RefCell::new(None) };
         pub(super) static BEFORE_AN_ASIDE_GOES: Hook = const { RefCell::new(None) };
         pub(super) static BEFORE_A_LOCAL_MOVE: Hook = const { RefCell::new(None) };
+        pub(super) static BEFORE_AN_EMPTIED_FOLDER_GOES: Hook = const { RefCell::new(None) };
         /// Runs before the comparison of a file that the cloud removed,
         /// and before each removal here that acts on such an answer.
         pub(super) static AT_THE_LOOK_OF_A_REMOVAL: Hook = const { RefCell::new(None) };
@@ -31034,6 +31076,147 @@ mod tests {
             fixture.run_to_quiescence_at(later, 16);
         }
         panic!("the queue does not empty");
+    }
+
+    /// Somebody removes a folder in the cloud while a file of it comes down, and the download
+    /// has all of the file. So the file lands after the removal, which took the rest.
+    #[test]
+    fn a_folder_that_the_cloud_removed_goes_when_a_download_into_it_still_lands() {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        enum Then {
+            ItStaysAway,
+            ItIsBack,
+            TheUserMakesAFileInIt,
+            TheUserChangesTheFile,
+        }
+        for (then, is_left) in [
+            (Then::ItStaysAway, &[][..]),
+            (Then::ItIsBack, &["new.txt"][..]),
+            (Then::TheUserMakesAFileInIt, &["mine.txt"][..]),
+            (Then::TheUserChangesTheFile, &["new.txt"][..]),
+        ] {
+            let mut fixture = Fixture::new();
+            keep_vapor_files_out(&mut fixture);
+            let (inbox, synced) = seed_a_synced_inbox(&mut fixture);
+            let new = inbox.join("new.txt");
+            let download = fixture.enqueue_and_lease(&new, PendingIntentKind::Download);
+            std::fs::write(staging_of(&fixture, &download), b"new in").expect("what came so far");
+            let there = fixture.cloud_root.join("Inbox");
+            let aside = fixture._temp.path().join("aside");
+            std::fs::rename(&there, &aside).expect("cloud removal");
+            let removal = fixture.enqueue_and_lease(&inbox, PendingIntentKind::ApplyRemoteDelete);
+            start(&mut fixture, removal);
+            fixture.run_to_quiescence(16);
+            assert!(!synced.exists(), "{then:?}: the synced file goes at once");
+            if then == Then::TheUserMakesAFileInIt {
+                std::fs::write(inbox.join("mine.txt"), b"mine").expect("a new file");
+            }
+
+            std::fs::rename(&aside, &there).expect("for the transfer");
+            let goes = there.clone();
+            hooks::set(
+                &hooks::AT_THE_END_OF_A_TRANSFER,
+                one_time(move || {
+                    if then != Then::ItIsBack {
+                        std::fs::remove_dir_all(&goes).expect("it is gone");
+                    }
+                }),
+            );
+            start(&mut fixture, download);
+            fixture.run_to_quiescence(16);
+            assert!(new.exists(), "{then:?}: the file came down");
+            if then == Then::TheUserChangesTheFile {
+                std::fs::write(&new, b"changed by the user").expect("an edit");
+            }
+            // The other work waits for news of the folder, which no feed brings here.
+            let later = fixture.now + Duration::from_secs(60);
+            let (mut other_work, mut removals) = (BTreeSet::new(), 0);
+            while let Some(intent) = fixture.state_db.lease_next_ready(later).expect("lease") {
+                if intent.kind == PendingIntentKind::ApplyRemoteDelete {
+                    removals += 1;
+                    start(&mut fixture, intent);
+                    fixture.run_to_quiescence_at(later, 16);
+                } else {
+                    other_work.insert((intent.kind.wire_action(), intent.path));
+                }
+            }
+            let mut here = Vec::new();
+            if inbox.exists() {
+                here = names_in(&inbox);
+                here.retain(|name| !vapor_providers::filesystem::is_internal_file_name(name));
+            }
+            assert_eq!(here, is_left, "{then:?}");
+            assert_eq!(removals, 1, "{then:?}: the folder is asked about once more");
+            let work = |kind: PendingIntentKind, path: PathBuf| {
+                BTreeSet::from([(kind.wire_action(), path)])
+            };
+            let expected = match then {
+                Then::ItStaysAway => BTreeSet::new(),
+                Then::ItIsBack => work(PendingIntentKind::ReconcileSubtree, inbox.clone()),
+                Then::TheUserMakesAFileInIt => {
+                    work(PendingIntentKind::Upload, inbox.join("mine.txt"))
+                }
+                Then::TheUserChangesTheFile => work(PendingIntentKind::Upload, new.clone()),
+            };
+            assert_eq!(other_work, expected, "{then:?}");
+            if then == Then::TheUserChangesTheFile {
+                assert_eq!(
+                    std::fs::read(&new).expect("the file"),
+                    b"changed by the user"
+                );
+            }
+            assert_eq!(inbox.exists(), then != Then::ItStaysAway, "{then:?}");
+            assert_eq!(
+                fixture.state_db.failed_depth().expect("failed"),
+                0,
+                "{then:?}"
+            );
+        }
+    }
+
+    /// The cloud removed a folder while a file came down into it, and that download does not
+    /// end: it goes back to the queue. Or its first bytes come between the two steps of the
+    /// removal, the walk and the end of the empty folder. The folder is asked about once more.
+    #[test]
+    fn a_folder_that_the_cloud_removed_is_asked_about_when_no_download_runs_in_it() {
+        for the_first_bytes_come_late in [false, true] {
+            let mut fixture = Fixture::new();
+            keep_vapor_files_out(&mut fixture);
+            let (inbox, synced) = seed_a_synced_inbox(&mut fixture);
+            let new = inbox.join("new.txt");
+            let download = fixture.enqueue_and_lease(&new, PendingIntentKind::Download);
+            let staging = staging_of(&fixture, &download);
+            let first_bytes = move || std::fs::write(&staging, b"new in").expect("the first bytes");
+            if the_first_bytes_come_late {
+                hooks::set(&hooks::BEFORE_AN_EMPTIED_FOLDER_GOES, one_time(first_bytes));
+            } else {
+                first_bytes();
+            }
+            std::fs::remove_dir_all(fixture.cloud_root.join("Inbox")).expect("cloud removal");
+            let removal = fixture.enqueue_and_lease(&inbox, PendingIntentKind::ApplyRemoteDelete);
+            start(&mut fixture, removal);
+            fixture.run_to_quiescence(16);
+            assert!(
+                !synced.exists() && inbox.exists(),
+                "late: {the_first_bytes_come_late}"
+            );
+            let queued =
+                |fixture: &Fixture| fixture.state_db.queued_kinds_at(&inbox).expect("queue");
+            assert_eq!(queued(&fixture), [], "late: {the_first_bytes_come_late}");
+
+            let later = fixture_now() + Duration::from_secs(3_600);
+            (fixture
+                .state_db
+                .requeue_leased(download.id, later, Some("no room")))
+            .expect("back");
+            fixture.tick_at(fixture_now(), |_| {});
+            let removal = PendingIntentKind::ApplyRemoteDelete;
+            assert_eq!(
+                queued(&fixture),
+                [removal],
+                "late: {the_first_bytes_come_late}"
+            );
+        }
     }
 
     #[test]

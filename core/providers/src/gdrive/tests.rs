@@ -4725,6 +4725,103 @@ fn provider_that_knows_two_folders(transport: &Arc<ScriptedHttpTransport>) -> Go
     provider
 }
 
+/// A look finds a folder gone before the feed tells of it. The feed can have one entry for the
+/// folder and none for what it held. So the engine still hears that the folder is gone, and
+/// when it came back meanwhile, under its name or another one, the engine walks it. While
+/// another folder has the name, the path is the place of that one.
+#[test]
+fn a_look_at_a_folder_that_left_keeps_its_news_for_the_feed() {
+    let folder = |id: &str, name: &str, trashed: bool| {
+        format!(
+            r#"{{"id":"{id}","name":"{name}","parents":["root-folder"],"trashed":{trashed},"mimeType":"application/vnd.google-apps.folder"}}"#
+        )
+    };
+    let entry = |name: &str, trashed| {
+        format!(
+            r#"{{"fileId":"d1","file":{}}}"#,
+            folder("d1", name, trashed)
+        )
+    };
+    let gone = r#"{"fileId":"d1","removed":true}"#.to_string();
+    let nothing = r#"{"files":[]}"#.to_string();
+    let another = format!(r#"{{"files":[{}]}}"#, folder("d9", "Reports", false));
+    let told = |path: &str, kind| (path.to_string(), kind);
+    let removed = told("Reports", RemoteChangeKind::Removed);
+    let in_the_trash = (200, folder("d1", "Reports", true));
+    let not_found = (404, r#"{"error":{"code":404}}"#.to_string());
+    for (case, answer, list, news, expected) in [
+        (
+            "the trash",
+            &in_the_trash,
+            &nothing,
+            entry("Reports", true),
+            vec![removed.clone()],
+        ),
+        (
+            "gone for good",
+            &not_found,
+            &nothing,
+            gone.clone(),
+            vec![removed.clone()],
+        ),
+        (
+            "back again",
+            &in_the_trash,
+            &nothing,
+            entry("Reports", false),
+            vec![told("Reports", RemoteChangeKind::FolderMoved)],
+        ),
+        (
+            "back under another name",
+            &in_the_trash,
+            &nothing,
+            entry("Old reports", false),
+            vec![
+                told("Old reports", folder_moved_from("Reports")),
+                told("Old reports", RemoteChangeKind::FolderMoved),
+            ],
+        ),
+        (
+            "another one has the name",
+            &in_the_trash,
+            &another,
+            gone.clone(),
+            vec![],
+        ),
+        (
+            "another one had the name",
+            &in_the_trash,
+            &another,
+            gone,
+            vec![removed],
+        ),
+    ] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = provider_that_knows_two_folders(&transport);
+        if case.starts_with("back") {
+            assert!(provider.note_the_engine_has("Reports", "d1"));
+        }
+        transport.push_response(answer.0, answer.1.clone());
+        transport.push_response(200, list.clone());
+        let path = RemotePath::new("Reports").expect("path");
+        let found = provider.stat(&path).expect("stat");
+        assert_eq!(found.is_some(), case.starts_with("another one"), "{case}");
+        if case == "another one had the name" {
+            provider.end_place("d9", None);
+        }
+        let list = folder_listed("d1", "Old reports", "root-folder");
+        let looks: &[(u16, &str)] = match case {
+            "back under another name" => &[(200, &list)],
+            _ => &[],
+        };
+        assert_eq!(
+            poll_the_feed(&provider, &transport, &news, looks),
+            expected,
+            "{case}"
+        );
+    }
+}
+
 /// The kind of a change that says a folder is the one that was at
 /// `from`.
 fn folder_moved_from(from: &str) -> RemoteChangeKind {

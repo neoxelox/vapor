@@ -1355,6 +1355,16 @@ impl DurableStateDb {
             ])?)
     }
 
+    /// Whether a download of a file under `folder` is in work. One that waits is not.
+    pub(crate) fn a_download_runs_under(&self, folder: &Path) -> Result<bool, StateDbError> {
+        let (lower, upper) = rows_under_bounds(folder)?;
+        let download = intent_kind_label(PendingIntentKind::Download);
+        let in_work = "SELECT 1 FROM queue_intents
+             WHERE state = ?1 AND kind = ?2 AND path_text >= ?3 AND path_text < ?4 LIMIT 1";
+        let found = params![STATE_LEASED, download, lower, upper];
+        Ok((self.connection.prepare_cached(in_work)?).exists(found)?)
+    }
+
     /// Whether work at `path`, or at something under it, failed for good.
     pub fn a_failure_is_at_or_under(&self, path: &Path) -> Result<bool, StateDbError> {
         let (lower, upper) = rows_under_bounds(path)?;

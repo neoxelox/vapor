@@ -4185,6 +4185,24 @@ impl GoogleDriveProvider {
         }
     }
 
+    /// Takes `path` from the object `id`, which is in the trash or gone.
+    /// One that can be a folder `keeps_its_place` until its entry in
+    /// the feed: with no place, that entry would say nothing, and
+    /// nobody else tells the engine that a folder is gone. The engine
+    /// does not have it any more. When it comes back before that
+    /// entry, the entry asks for a walk of it.
+    fn unbind_what_left(&self, path: &str, id: &str, keeps_its_place: bool) {
+        if !keeps_its_place {
+            self.evict_path(path);
+            return;
+        }
+        self.engine_has
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(id);
+        self.unbind_path(path);
+    }
+
     /// Takes `path` from the object it stood for, and gives that
     /// object's id. Where the object was stays known: its entry in the
     /// feed can still name the place that it left.
@@ -5334,12 +5352,15 @@ impl GoogleDriveProvider {
                         self.evict_path(path.as_str());
                     }
                 }
-                // Trashed or 404: the cached mapping is stale. Evict and
-                // fall through to the fresh segment walk so we never
-                // write into (or read) whatever file the id now names.
-                Ok(_) => self.evict_path(path.as_str()),
+                // Trashed or 404: the cached mapping is stale. The path
+                // stands for no object from here on, and the fresh
+                // segment walk says what it names now.
+                Ok(file) => {
+                    let keeps = file.mime_type == FOLDER_MIME && self.keeps_its_place(path, &file);
+                    self.unbind_what_left(path.as_str(), &id, keeps);
+                }
                 Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
-                    self.evict_path(path.as_str());
+                    self.unbind_what_left(path.as_str(), &id, true);
                 }
                 Err(error) => return Err(error),
             }
@@ -7455,6 +7476,12 @@ impl Provider for GoogleDriveProvider {
                     }
                     continue;
                 }
+                // A look found the folder gone since, and what it held can
+                // have left this device.
+                let was_gone = !self.the_engine_has(&file.id, &path_before)
+                    && !(self.id_by_path.lock())
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .contains_key(&path_before);
                 // The folder got another name or another place. What
                 // the cache holds for it names the old place.
                 self.end_place(&file.id, Some(path_before.as_str()));
@@ -7486,6 +7513,9 @@ impl Provider for GoogleDriveProvider {
                 {
                     self.reroot_under(&path_before, &resolved.new_path);
                     self.note_in_this_read(&resolved.new_path, &file.id);
+                    let walk = was_gone.then(|| {
+                        bare_change(to.clone(), RemoteChangeKind::FolderMoved, now, &file.id)
+                    });
                     changes.push(bare_change(
                         to,
                         RemoteChangeKind::Moved {
@@ -7495,6 +7525,7 @@ impl Provider for GoogleDriveProvider {
                         now,
                         &file.id,
                     ));
+                    changes.extend(walk);
                     continue;
                 }
                 // The folder left the synced folder, its new place

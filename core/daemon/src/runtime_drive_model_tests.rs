@@ -1895,6 +1895,9 @@ fn label_of(request: &HttpRequest) -> Waiting {
     if text.contains("\"trashed\":true") {
         label += " into the trash";
     }
+    if parameter(query, "alt").as_deref() == Some("media") {
+        label += " for its content";
+    }
     Waiting {
         label,
         writes: request.method != "GET",
@@ -14312,4 +14315,66 @@ fn small_files_in_deep_folders_cost_few_lists() {
         known <= 3 * 48,
         "{known} lists for 48 files in known folders"
     );
+}
+
+/// Another device removes a folder while a file of it comes down here. The other files of
+/// the folder leave this device at once. The folder and the file that came down leave it
+/// after the end of the download. The feed can tell of the folder alone.
+#[test]
+fn a_folder_that_left_the_cloud_during_a_download_leaves_this_device_too() {
+    let mut wrong = Vec::new();
+    for (sync_mode, tells_of_the_folder_alone) in [
+        (SyncMode::TwoWay, true),
+        (SyncMode::TwoWay, false),
+        (SyncMode::PullOnly, true),
+        (SyncMode::PullOnly, false),
+    ] {
+        let case = format!("{sync_mode:?}, the folder alone: {tells_of_the_folder_alone}");
+        let mut run = Run::in_sync();
+        if sync_mode != SyncMode::TwoWay {
+            run.quits();
+            run.drive.gate.set_open(true);
+            run.device.stop();
+            run.device.sync_mode = sync_mode;
+            run.start();
+            run.rest("the mirror");
+        }
+        run.step(Who::Cloud, &write("trip/photo.jpg", "own h00010"));
+        run.run_for(60_000);
+        run.rest("the photo");
+        run.step(Who::Cloud, &write("trip/film.mov", "own h00011"));
+        run.drive.gate.set_open(false);
+        run.reaches("for its content", None, 250);
+        let download = run.waiting("for its content");
+        {
+            let mut book = run.drive.book();
+            let folder = book.at("trip").expect("the folder");
+            book.objects.get_mut(&folder).expect("an object").trashed = true;
+            let now = book.now_ms;
+            book.gone_at.insert(folder.clone(), now);
+            match tells_of_the_folder_alone {
+                true => book.note(&folder),
+                false => book.note_tree(&folder),
+            }
+        }
+        for _ in 0..120 {
+            run.passes(250, &|ticket, _| ticket == download);
+        }
+        if run.device.local("trip/photo.jpg").exists() {
+            wrong.push(format!("{case}: the photo waits for the film"));
+        }
+        if sync_mode == SyncMode::TwoWay && !run.device.local("trip").exists() {
+            wrong.push(format!(
+                "{case}: the folder left before the end, which proves nothing"
+            ));
+        }
+        run.let_go(download, Fault::None);
+        run.run_for(300_000);
+        run.rest("the removal");
+        if run.device.local("trip").exists() {
+            let is_here = files_under(&run.device.local("trip"));
+            wrong.push(format!("{case}: the folder is still here with {is_here:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
