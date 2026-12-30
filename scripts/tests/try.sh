@@ -100,6 +100,16 @@ case_a_wrong_call_starts_nothing() {
   # `all` with a name next to it would be a part of a name.
   try --tests "all install"
   is 2
+  try --tests a --crates "all vapor-ipc"
+  is 2
+  try --scenarios "S01,all"
+  is 2
+  for bad in "--changed" "--tests a" "--crates vapor-ipc" "--scenarios S01"; do
+    # shellcheck disable=SC2086
+    try --all $bad
+    is 2
+    says "name nothing next to it"
+  done
   try --scenarios S01,an-idle-daemon
   is 2
   try --tests a 'wo*k'
@@ -166,6 +176,22 @@ case_it_tests_the_commit_on_github() {
   try --tests all nowhere
   is 1
   says "GitHub has no branch nowhere"
+
+  # Everything, on both systems. Windows runs no scenario.
+  printf '%s\n' "[try] report" "GREEN" "[try] end of the report" | log_of windows-latest >>"$here.log"
+  local everything="-f commit=$pushed -f tests=all -f crates=all"
+  try --all
+  is 0
+  grep -qF -- "$everything -f scenarios=all -f rounds=1 -f changed=false -f systems=[\"ubuntu-latest\",\"windows-latest\"] " "$calls" ||
+    fail "another call: $(cat "$calls")"
+  try --all --on linux --rounds 3
+  is 0
+  grep -qF -- "$everything -f scenarios=all -f rounds=3 -f changed=false -f systems=[\"ubuntu-latest\"] " "$calls" ||
+    fail "another call: $(cat "$calls")"
+  try --all --on windows
+  is 0
+  grep -qF -- "$everything -f scenarios= -f rounds=1 -f changed=false -f systems=[\"windows-latest\"] " "$calls" ||
+    fail "another call: $(cat "$calls")"
 }
 
 case_each_system_says_what_is_red() {
@@ -324,6 +350,11 @@ TEST
 case "$*" in
   "--branch --no-run") ./scripts/rust/test.sh build of the branch ;;
   --branch) ./scripts/rust/test.sh run of the branch ;;
+  --scripts)
+    echo "test.sh --scripts" >>"$CALLS"
+    cat "$HERE.scripts"
+    ! grep -q FAILED "$HERE.scripts"
+    ;;
   *) exit 2 ;;
 esac
 TEST
@@ -403,7 +434,7 @@ case_what_did_not_run_is_red() {
   job "" "" "S01,S271 S999" 1
   is 1
   says "it did not run: needs disk-image: macOS only"
-  says "scenarios: 1 of 1 rounds, 1 ran in the last one"
+  says "scenarios: 1 of 1 rounds, 1 ran and 1 did not run on this system in the last one"
   says "RED S999"
   never_says "RED S01"
   grep -qx "e2e.sh --jobs 32 --only S01,S271,S999" "$calls" || fail "other calls: $(cat "$calls")"
@@ -464,11 +495,91 @@ e2e.sh --jobs 32 --only S01" ]] || fail "other calls: $(cat "$calls")"
   is 0
   says "This runs the script tests of try."
   [[ "$(in_the_report GREEN)" == 1 ]] || fail "it is green: $out"
+  printf '%s\n' "[test] this checks the whole branch, which changes script try. This runs the tests of vapor-ipc, the script tests of try." \
+    "test one::a ... FAILED" >"$here.tests"
+  job "" "" "" 1 true
+  is 1
+  says "the script tests did not run"
   echo "[test] the tests of the change ran in 0s" >"$here.tests"
   job "" "" "" 1 true
   is 0
   says "NOTHING RAN"
   never_says GREEN
+}
+
+case_everything_is_one_call() {
+  on_github everything
+  echo "test one::a ... ok" >"$here.tests"
+  echo "[test] scripts/tests/try.sh took 3 s" >"$here.scripts"
+  printf '%s\n' "[e2e] PASS S01: proves (1.0s)" "[e2e] SKIP S271: needs disk-image: macOS only" >"$here.e2e"
+  # The end of the list is no name.
+  for list in all "all, "; do
+    : >"$calls"
+    job "$list" "$list" "$list" 2
+    is 0
+    says GREEN
+    says "scripts: 2 of 2 rounds, 1 ran in the last one"
+    says "scenarios: 2 of 2 rounds, 1 ran and 1 did not run on this system in the last one"
+    [[ "$(cat "$calls")" == "lint.sh clippy
+test.sh build
+$(for _ in 1 2; do printf '%s\n' "test.sh run" "test.sh --scripts" "e2e.sh --jobs 32"; done)" ]] ||
+      fail "other calls: $(cat "$calls")"
+  done
+
+  # A red test hides neither a red script test nor a program that crashed.
+  printf '%s\n' "test one::a ... FAILED" "  process didn't exit successfully: \`daemon\` (exit status: 101)" \
+    "  process didn't exit successfully: \`shared\` (signal: 6, SIGABRT: process abort signal)" >"$here.tests"
+  printf '%s\n' "it wanted 1" "[test] scripts/tests/try.sh took 3 s" "[test] FAILED: scripts/tests/try.sh" >"$here.scripts"
+  job all all "" 1
+  is 1
+  says "RED one::a"
+  says "    process didn't exit successfully: \`shared\` (signal: 6"
+  [[ "$(in_the_report "exit status: 101")" == 0 ]] || fail "a program with a red test did not crash: $out"
+  says "  RED scripts/tests/try.sh
+    it wanted 1"
+  echo "nothing" >"$here.scripts"
+  job all all "" 1
+  says "    no script test ran"
+
+  # A test by its name in every crate.
+  : >"$calls"
+  echo "test one::a ... ok" >"$here.tests"
+  job one::a all "" 1
+  is 0
+  [[ "$(cat "$calls")" == "test.sh build
+test.sh run -- one::a" ]] || fail "other calls: $(cat "$calls")"
+}
+
+case_every_scenario_needs_no_list() {
+  on_github scenarios
+  printf '%s\n' "[e2e]   S208: the reason" "[e2e] FAIL S208: the reason (3.0s)" "[e2e] PASS S01: proves (1.0s)" >"$here.e2e"
+  job "" "" all 3
+  is 1
+  says "  RED S208
+    the reason"
+  says "red 3 of 3: S208"
+  # The harness ended with no verdict.
+  for said in "no scenario matches" "[e2e] SKIP S271: needs disk-image: macOS only"; do
+    echo "$said" >"$here.e2e"
+    job "" "" all 1
+    is 1
+    says "  RED the scenarios
+    $said"
+  done
+  # It crashed, before its first verdict or after one.
+  for said in "error: it does not compile" "[e2e] PASS S01: proves (1.0s)"; do
+    printf '#!/usr/bin/env bash\necho "%s"\nexit 101\n' "$said" >scripts/e2e.sh
+    job "" "" all 1
+    is 1
+    says "    $said"
+    says "red 1 of 1: the scenarios"
+    never_says "no more time"
+  done
+  # `timeout` ended it.
+  printf '#!/usr/bin/env bash\nexit 124\n' >scripts/e2e.sh
+  job "" "" all 1
+  is 1
+  says "    the machine had no more time"
 }
 
 # A script test that fails prints what the script said, and that can look like
@@ -510,6 +621,10 @@ case_rounds_with_no_time_left_are_red() {
   is 1
   says "only 0 of 3 rounds of the tests ran"
   says "only 0 of 3 rounds of the scenarios ran"
+  never_says "of the scripts"
+  job all all "" 3
+  is 1
+  says "only 0 of 3 rounds of the scripts ran"
 }
 
 case_the_job_checks_its_inputs_too() {
@@ -554,6 +669,8 @@ run_cases try "$TEST_ROOT/logs" \
   case_a_red_scenario_says_each_reason \
   case_code_that_does_not_compile_runs_nothing \
   case_a_branch_gets_clippy_and_its_tests \
+  case_everything_is_one_call \
+  case_every_scenario_needs_no_list \
   case_a_red_script_test_is_red_whatever_it_prints \
   case_a_crash_shows_the_end_of_the_log \
   case_rounds_with_no_time_left_are_red \
