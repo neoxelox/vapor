@@ -66,15 +66,18 @@ reasons in engine terms, are in
   dropped in the same minutes, or took back with `git reset` just
   before the update. You need no name for such a commit of your own.
   These names stay until you remove them: `git branch -r` lists them,
-  and `git branch -dr cloud/stash-0` removes one. When you add a git
-  remote with the name `cloud` later,
-  `git fetch --prune cloud` removes them too. A branch that you deleted,
+  and `git branch -dr cloud/stash-0` removes one, also when it is the
+  only name of a commit. `git log cloud/main --not --branches --tags`
+  lists the commits that no branch and no tag of yours has. When you add a
+  git remote with the name `cloud` later,
+  `git fetch --prune cloud` removes the names too. A branch that you deleted,
   and that the old copy still has, comes back one time.
 - An old copy of a repository can be from the middle of a merge or a
   rebase. Its files come to this device then, and `git status` says that
-  a merge or a rebase is open, although you began none. End it with
-  `git merge --quit` or `git rebase --quit`. Both leave your branch and
-  your files as they are.
+  a merge or a rebase is open, although you began none. The same shows
+  when you began it on another device: then end it there, because an end
+  here ends it there too. Otherwise end it with `git merge --quit` or
+  `git rebase --quit`. Both leave your branch and your files as they are.
 - When git says "cannot read commit object", "unable to read tree", or
   "failed to load pack" in a project that you use on two devices, an
   older version of Vapor may have copied a list of packs from the other

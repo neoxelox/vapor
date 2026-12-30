@@ -38,10 +38,6 @@ folder, changelog = root / ".changelogs", root / "CHANGELOG.md"
 SECTIONS = ["Added", "Changed", "Fixed", "Removed"]
 NOTHING = "Nothing that a user notices: "
 MOST = 300
-# The pull requests that were open on 2026-12-29 have their line in CHANGELOG.md, and
-# it counts like a file. When the last of them is merged, this goes, and what it holds
-# back is red.
-A_LINE_THERE_COUNTS = True
 FORM = (
     "A file has `### Added`, `### Changed`, `### Fixed`, or `### Removed`, and under it lines that begin with `- `. "
     f"Or it has the one line `{NOTHING}<why>`."
@@ -191,11 +187,13 @@ def of_this_change():
     a_line_there = before is not None and bool(lines_of_unreleased(now) - lines_of_unreleased(before))
     # Only a new file: a change of one that is there takes the line of another change.
     a_file = any(status == "A" and path.startswith(".changelogs/") for path, status in changed.items())
-    if a_line_there and not A_LINE_THERE_COUNTS:
-        wrong.append("a new line goes into a file under .changelogs/, and not into CHANGELOG.md")
-    elif a_line_there and a_file and "VERSION" not in changed:
-        wrong.append("the line stands in CHANGELOG.md and in a file, so a release has it two times: leave the file")
-    if not (a_file or a_line_there and A_LINE_THERE_COUNTS) and (what := sorted(filter(ships, changed))):
+    # The revert of a release brings back what stood there.
+    if a_line_there and "VERSION" not in changed:
+        wrong.append(
+            "a new line goes into a file under .changelogs/, and not into CHANGELOG.md. "
+            "To correct a line that stands there, take it out and write it into a file"
+        )
+    if not a_file and (what := sorted(filter(ships, changed))):
         wrong.append(f"this changes what ships ({what[0]}) and has no file under .changelogs/. {FORM}")
     return wrong, on_github
 

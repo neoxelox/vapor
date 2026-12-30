@@ -1,3 +1,1 @@
-### Fixed
-
-- Right after you give a profile another cloud folder, `vapor status` and the Mac app no longer say for a moment that a waiting file cannot sync.
+Nothing that a user notices: the fault came after 1.0.0-alpha.2 and is in no version.

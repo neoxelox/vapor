@@ -1,9 +1,9 @@
 # Git repositories stay whole while they sync
 
-Status: in build. The order and the wait for git are built. Open are the state of
-two devices, the empty folders that git needs, and the removals that come from the
-cloud (`docs/tasks/core.md` P-346). How it works: `docs/architecture/data-flow.md`
-§The order in a git repository.
+Status: built, but for two devices that work in one repository (`docs/tasks/core.md`
+P-395). The order, the wait for git, the empty folders that git needs, the removals
+that come from the cloud, and an old copy in the cloud are built. How it works:
+`docs/architecture/data-flow.md` §The order in a git repository.
 
 ## Goal
 
@@ -106,6 +106,7 @@ Three facts about git, tested the same day:
 ## Verification
 
 Each fact that is repaired has a scenario of Tier E2E: S334 to S337 and S345 for
-the order and the wait for git. S327, S338 to S343, and S346 to S349 come with the
-parts that are open.
+the order and the wait for git, S341 to S343 for what git needs and for removals, and
+S327 for an old copy in the cloud. S338 to S340 are known gaps: they come with the
+state of two devices.
 The proof over a long time is TR-39.

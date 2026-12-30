@@ -1,6 +1,6 @@
 ### Changed
 
-- A large upload to Google Drive now comes under `bandwidthPercent` after its first part. Before, it could take the whole link for many minutes while you work, so it can be slower now.
+- A large upload to Google Drive now keeps to `bandwidthPercent` after its first part. Before, it could take the whole link for many minutes while you work, so it can be slower now.
 
 ### Fixed
 

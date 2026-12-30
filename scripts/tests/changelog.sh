@@ -172,8 +172,7 @@ case_a_test_a_document_or_a_script_needs_none() {
   done
 }
 
-# For now it counts like a file. When `A_LINE_THERE_COUNTS` goes, the first half of
-# this case goes too.
+# It is no file, and another line for the same change does not make it one.
 case_a_line_in_the_changelog_itself() {
   prepare direct
   git switch --quiet -c work
@@ -184,31 +183,23 @@ open("CHANGELOG.md", "w").write(text.replace("- Another old line.", "- Another o
 PY
   commit direct
   as_a_pull_request
-  is 0
-  git switch --quiet work
-  grep -qx "A_LINE_THERE_COUNTS = True" scripts/changelog.sh || fail "the script has no such line"
-  sed 's/^A_LINE_THERE_COUNTS = True$/A_LINE_THERE_COUNTS = False/' "$ROOT_DIR/scripts/changelog.sh" >scripts/changelog.sh
-  commit later
-  as_a_pull_request
   is 1
   says "and not into CHANGELOG.md"
   says "this changes what ships"
   # A correction of a version that is out is no new line.
   git switch --quiet work
   git reset --quiet --hard origin/main
-  cp "$ROOT_DIR/scripts/changelog.sh" scripts/
   python3 - <<'PY'
 text = open("CHANGELOG.md").read()
 open("CHANGELOG.md", "w").write(text.replace("- The first one.", "- The very first one.").replace("What the next", "All that the next"))
 PY
-  sed 's/^A_LINE_THERE_COUNTS = True$/A_LINE_THERE_COUNTS = False/' "$ROOT_DIR/scripts/changelog.sh" >scripts/changelog.sh
   commit correct
   as_a_pull_request
   is 0
 }
 
-# A file that is there belongs to another change, and a line in two places comes
-# out two times.
+# A file that is there belongs to another change. A file of its own is right, and with
+# it a line in the changelog is still wrong.
 case_a_file_of_another_change_is_no_file() {
   prepare another
   printf '### Added\n\n- The line of the first change.\n' >.changelogs/keep-awake.md
@@ -237,7 +228,7 @@ PY
   commit "and in the old place"
   as_a_pull_request
   is 1
-  says "a release has it two times"
+  says "and not into CHANGELOG.md"
 }
 
 case_a_checkout_with_no_parents_is_red() {

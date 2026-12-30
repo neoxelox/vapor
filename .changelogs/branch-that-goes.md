@@ -1,3 +1,1 @@
-### Fixed
-
-- In a git repository, a new branch or commit sometimes went up 30 seconds late, after everything it needs was in the cloud. It goes at once now.
+Nothing that a user notices: the delay came after 1.0.0-alpha.2 and is in no version.

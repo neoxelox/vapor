@@ -25,64 +25,6 @@ folder. The work of the core is in `core.md` under the same title, and the
 order is in `README.md` ("What the first real sync found"). A change of the look
 is shown to the owner before its pull request merges.
 
-- [ ] M3-32 (improvement) Give the button "Sign in with Google" the look of the app. The owner
-      finds the one of today ugly, and it does not follow the design of Vapor (owner, 2026-12-28).
-      It is Google's own picture, unchanged, by an earlier decision
-      (`docs/specs/2026-12-26-mac-app-redesign.md` D4), so this needs a new decision there. Read
-      first what Google's branding page allows for a custom button: the logo, the words, and the
-      font (`assets/providers/google/README.md`). Done when the button looks like the other
-      buttons of the app and keeps Google's rules. 2026-12-28.
-- [ ] M3-33 (improvement) Use the picture of the Google account as the avatar of its profile. It
-      cannot be changed by hand, and each new sign-in fetches it again. It replaces D7 and D79 of
-      `docs/specs/2026-12-26-mac-app-redesign.md` for a profile with Google Drive, so a new
-      decision goes there, also for the row "Color" in Settings. It gets the same glass as the
-      orbs (`apps/macos/Sources/Vapor/Design/Orb.swift`) (owner, 2026-12-28). The request for the
-      address of the account (`/about` in `core/providers/src/gdrive/folders.rs`) can ask for the
-      link of the picture too, with the permission that Vapor has: check it on the test account.
-      The daemon side fetches it, and it stays in the runtime directory, in no log and in no
-      report. With no picture or no connection, the profile keeps its orb. Done when a profile
-      with Google Drive shows the picture in each place that shows an orb, and a sign-in brings a
-      changed one. 2026-12-28.
-- [ ] M3-34 (improvement) Build a page for the end of the sign-in in the browser. Today it is one
-      line of plain text, "Vapor is authorized. You can close this tab." (`SIGNED_IN_PAGE` in
-      `core/cli/src/commands/auth.rs`). It needs a page for the success, the failure, and a
-      sign-in that came too late, in the style of Vapor, light and dark (owner, 2026-12-28). The
-      page loads nothing from the Internet, and holds no detail of the account. Done when the
-      owner saw all three. 2026-12-28.
-- [ ] M3-40 (improvement) Give the charts of Analytics names that say what they show. "Is it
-      gentle?", "How much?", and "Which way" are so simple that the owner does not know what they
-      are about (owner, 2026-12-28). Propose plain names for each title, part, and unit in one
-      list, for example "Time to upload" and "Processor use", and let the owner choose. The new
-      decision replaces D28 of `docs/specs/2026-12-26-mac-app-redesign.md`. The words are the
-      `stats_` keys of `assets/locales/en.json`. Done when the owner agreed on the list and each
-      chart says what it measures, in which unit, and for which time. 2026-12-28.
-- [ ] M3-43 (improvement) Ask in the last step of the setup of a profile whether the first sync
-      may use much more of this Mac, on by default (owner, 2026-12-28). It changes D75 of
-      `docs/specs/2026-12-26-mac-app-redesign.md` and the steps of D9 of
-      `docs/specs/2026-11-21-vapor-init.md`. The core does the work, and
-      `vapor init` gets the same step in the same change. Done when the switch is there and Home says that
-      the first sync runs at full speed (no button there: owner, 2026-12-30). Then measure a first sync
-      with Google Drive with a person at the device and without one: the two have to be about as
-      fast. 2026-12-28.
-
-- [ ] M3-44 (improvement) Say what the switch "Sync this folder" in the settings of a profile
-      does. The owner could not tell what it is for (owner, 2026-12-28). It turns the whole
-      profile off and on: nothing syncs, and the files, the settings, and the sign-in stay
-      (`enabled` in `vapor.json`). It stands between the direction and "Remove", explains itself
-      only once it is off, and looks like the same thing as Pause. Design first: whether a person
-      needs both this switch and Pause. If both stay, the name says "profile" and not "folder",
-      and one line under it says what stops and what stays, also while it is on. Done when the
-      owner agreed on the words, or when the switch is gone. 2026-12-29.
-- [ ] M3-45 (improvement) Open a file from the page Trash, to look at it before it is restored
-      (owner, 2026-12-29). A click opens a preview, and the menu of the row has "Open" and "Show
-      in Finder". A folder opens in the Finder. The preview never changes the file in the trash:
-      an app that saves into it would change what a restore brings back, so "Open" gives the app
-      a copy to read or says that a save goes nowhere. Design that first. The rows are in
-      `apps/macos/Sources/Vapor/Trash/TrashRow.swift`, and the core gives the place of each item.
-      The question with two versions of a file can use the same preview. Done when a person can
-      look at a file, an image, and a folder in the trash, and a restore afterwards brings back
-      the same bytes. 2026-12-29.
-
 ## Diagnostics UX (IPC consumer)
 
 What already ships: the app reads the daemon at its start, after each
@@ -156,6 +98,15 @@ after each id is the kind of the task (`README.md`). M5-1 and M5-7 wait
 for the two Apple certificates. The first release is a prerelease, which
 ships unsigned (`AGENTS.md` §7.1).
 
+- [ ] P-392 (fault) Open the filter of Activity and the export of Analytics with VoiceOver on
+      macOS 26. Both are buttons that open a menu. With the mouse each click opened it (6 of
+      6), and with the press of the accessibility API none did (0 of 18), although the app
+      answered that press with no error. Measured on 2026-12-30 on a runner of GitHub with
+      macOS 26. On macOS 27 the press opens both. VoiceOver and Voice Control may use that
+      press, and nobody tried either of them.
+      What a user can see: with one of the two on macOS 26, the menu does not open.
+      Done when somebody opened both menus with VoiceOver on macOS 26, and a check presses them
+      there. 2026-12-30.
 - [ ] M3-26 (gap) A button on the page Help makes the report of
       `vapor report`, shows the folder in the Finder, and says to read
       it before it goes into an issue. Today a person needs a terminal

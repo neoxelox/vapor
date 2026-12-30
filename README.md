@@ -29,7 +29,7 @@ Vapor is an invisible-first cloud sync app that stays out of your way. It keeps 
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/github/vapor-analytics-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="assets/github/vapor-analytics-light.png">
-    <img src="assets/github/vapor-analytics-light.png" alt="Analytics: is everything fine, how fast, and how much" width="40%">
+    <img src="assets/github/vapor-analytics-light.png" alt="Analytics: sync health, the time to sync, the processor use, and the data synced" width="40%">
   </picture>
 </p>
 
@@ -57,6 +57,7 @@ To remove Vapor, run `vapor uninstall`, or choose Uninstall Vapor… in the app'
 Available now:
 
 - 🔁 **Two-way sync.** A local folder and a cloud folder stay in step, usually within seconds.
+- 🏁 **Fast first sync.** The first sync can run at full speed until all files are there, also while you work. The setup asks you, and heat or battery power still slows it down. In this and every other long sync you see how many files are done, what is left, and about how long it takes.
 - 🧠 **Crash-safe queue.** Every change is saved to disk before it moves, so a crash or a reboot loses nothing.
 - 🛡 **Keep-both conflicts.** When two devices edit the same file, every version is kept and you pick the one to keep.
 - ❓ **Decisions.** When Vapor is not sure, it holds only those files and asks you a plain question. You answer with a button in the Mac app, or with `vapor decisions`.
@@ -64,13 +65,14 @@ Available now:
 - 🗑️ **Trash.** Everything Vapor removes on your device waits in a trash you can restore from. A cloud folder on a disk keeps what a deletion removes there too. The Mac app and `vapor trash` restore from both.
 - ✂️ **Move detection.** A file or a whole folder that you rename or move syncs as a move, never as a new upload.
 - 🔤 **Names that fit both sides.** A name that one side cannot hold gets a new one with one click. Two files that differ only in capitals never overwrite each other, and two equal files under one name in the cloud become one.
+- 🌿 **Git repositories.** A `.git` syncs in the order that git needs: the commits first, then the branch that points to them. Vapor writes nothing there while git works, and an old copy in the cloud does not replace your newer branches. Two devices that work in one repository at the same time can still disturb it, so let one finish its sync before you switch to the other.
 - 🔂 **Loop prevention.** Vapor's own writes never bounce back as new changes.
 - ⏮️ **Offline catch-up.** Edits, renames, and deletions made while Vapor was off sync at the next start.
 - 🔀 **Sync modes.** Two-way, or a one-way mirror for backups, which runs only after you confirm it.
 - 🪄 **One-command setup.** `vapor init` takes a fresh install to a running sync: cloud, sign-in, folders, start at login. You pick each folder from a list of what is in the cloud and on this device, or name a new one. Until you say start it keeps nothing but the sign-in, and run again it does only what is left. `vapor uninstall`, or Uninstall Vapor… in Settings, takes Vapor off a Mac again, and leaves your folders alone.
 - 🚪 **First-run setup.** The first start of the Mac app opens a short setup: the cloud, the sign-in, the two folders, and start at login. Nothing lands on your Mac until you press Start Syncing, and the same window adds another profile.
 - 🗂️ **Cloud folder picker.** Setup lists the folders of your cloud, so you pick one or make a new one.
-- 🧩 **Profiles.** Nothing syncs until you choose a folder pair, and several can run at once (Add Profile… in the Mac app, or `vapor profiles add`). The Mac app gives each one a colour of its own, shows one at a time, and can pause one while the rest go on. Its Settings rename a profile, turn it off, switch its mode, move it to other folders or to another cloud, sign it out, or remove it.
+- 🧩 **Profiles.** Nothing syncs until you choose a folder pair, and several can run at once (Add Profile… in the Mac app, or `vapor profiles add`). The Mac app gives each one a colour of its own, shows one at a time, and can pause one while the rest go on. Its Settings rename a profile, switch its mode, move it to other folders or to another cloud, sign it out, or remove it.
 - 📦 **Resilient transfers.** Downloads land whole, big uploads resume, and retries back off and respect rate limits.
 - 💽 **Room-aware downloads.** A download that your disk has no room for waits, the rest go on, and it lands by itself once you free space. Finder can show more free space than Vapor counts, because it includes space that macOS frees later.
 - 🪶 **Adaptive throttle.** Sync slows down on battery or while you work, and pauses only if the device overheats.
@@ -80,9 +82,10 @@ Available now:
 - 🧹 **Ignore rules.** Your `.gitignore` files work as they are, and `vapor ignored` shows what they hold back.
 - ♻️ **Live settings.** Ceilings, ignore rules, which profiles run, and the folders and direction of each one apply while Vapor runs, with no restart.
 - 🚀 **Always on.** It starts at login, restarts after a crash with or without the app open, and stops retrying when something is really broken.
+- ☕ **Awake while files move.** A long sync goes on through the night: a Mac on its charger does not fall asleep in the middle of it. The screen still turns off, a closed lid still means sleep, and a switch in Settings turns this off.
 - 🧰 **One installer.** The app, the daemon, and `vapor` on your `PATH` arrive together, and installing a newer file updates all three.
-- ⏯️ **Pause, resume, Sync Now.** Changes wait while paused, and Sync Now compares both folders right away.
-- 📈 **Explains itself.** Status gives the reason for each state and names what waits: a file still being written, a folder on another disk. The Mac app and `vapor timeline` list the recent activity of each profile, each file that synced included, and the app folds a busy run of files into one row that opens. A support report hides your file names.
+- ⏯️ **Pause, resume, Sync Now.** A pause lasts until you resume, also after a restart, and your changes wait meanwhile. Sync Now compares both folders right away.
+- 📈 **Explains itself.** Status gives the reason for each state and names what waits: a file still being written, a folder on another disk, or one that macOS keeps Vapor out of, with a button to the right page of System Settings. The Mac app and `vapor timeline` list the recent activity of each profile, each file that synced included, and the app folds a busy run of files into one row that opens. A support report hides your file names.
 - 📊 **Analytics.** The Mac app says in plain words whether all is fine, how fast your files reach the cloud, and how much of your Mac Vapor uses, each with one small chart. `vapor stats` says the same in a terminal, for today, a week, or a month. The numbers never leave your device unless you copy or save them.
 - 🩺 **Help when it stops.** The Mac app shows the pace of each profile and why, the limits it keeps to, the work that waits and the reason, and what your ignore rules hold back. Each file that cannot sync is listed with the cause, and Try Again Now retries them at once. `vapor blocked` gives the same list in a terminal.
 - ⌨️ **Full command line.** Everything the app does, `vapor` does too, for scripts and for servers with no app.
@@ -126,8 +129,8 @@ In flight and coming next:
 | `vapor profiles add` | `--id <id>`, `--name <name>`, `--provider <provider>`, `--local <path>`, `--cloud <path>`, `--mode <mode>`, `--fast-first-sync <on\|off>`, `--stdin`, `--json` | Adds a profile. On a terminal it asks for the cloud, the folders, and the mode that you leave out, with the folders to choose from; its first sync runs at full speed unless you say `--fast-first-sync off`; a script has to give `--local` and `--cloud`. A running daemon starts it within seconds, with no restart. `vapor init` runs it for a fresh install, with the sign-in and the background service. |
 | `vapor profiles check` | `--id <id>`, `--name <name>`, `--provider <provider>`, `--local <path>`, `--cloud <path>`, `--mode <mode>`, `--stdin`, `--json` | Checks the folders of a profile before you add it: whether each one exists or is new, and what would stop the profile, such as a one-way mode that copies from a folder that is not there. With `--name` and no `--id`, it gives the id that the new profile gets. Changes nothing. |
 | `vapor profiles link <id>` | `--json` | Prints the web page of the cloud folder of a profile, to open it in a browser. A folder on a disk has none. |
-| `vapor profiles enable <id>` | `--json` | Starts a profile that was disabled, where it stopped. No restart. |
-| `vapor profiles disable <id>` | `--json` | Stops syncing a profile and keeps its sync state, its sign-in, and the files. The other profiles go on. |
+| `vapor profiles enable <id>` | `--json` | Starts a profile that was disabled, where it stopped, as Resume in the Mac app does. No restart. |
+| `vapor profiles disable <id>` | `--json` | Stops syncing a profile and keeps its sync state, its sign-in, and the files. The other profiles go on. The Mac app shows it as paused. |
 | `vapor profiles rename <id> <name>` | `--json` | Sets the name that `vapor status` and the app show. The id stays. |
 | `vapor profiles set <id>` | `--provider <provider>`, `--local <path>`, `--cloud <path>`, `--mode <mode>`, one flag for each limit (`--resource-limits-cpu-percent <percent>`, `--idle-boost-enabled <on\|off>`, and the rest under [Configuration](#configuration)), `--json` | Changes the folders, the cloud, the direction, or the limits of one profile. What you leave out stays. Another `--provider` needs `--cloud`, and one with an account needs its sign-in first: `vapor auth login --profile <id> --provider <provider>`. A running daemon starts that profile again within seconds for new folders, another cloud, or another direction, and applies new limits while the profile runs. No restart. |
 | `vapor profiles remove <id>` | `--yes`, `--json` | Stops syncing a profile and forgets its sync state and sign-in. The files on both sides stay, and the other profiles go on. No restart. |
@@ -166,7 +169,7 @@ In flight and coming next:
 
 ## Configuration
 
-Settings live in `vapor.json` inside the runtime directory (`~/.vapor/vapor.json` by default). Change any of them with `vapor config set <key> <value>` or by editing the file; the app's Settings covers start at login, the language, the device limits, the ignore rules, the trash, and each profile. A dotted key changes one field of a group (`vapor config set resourceLimits.cpuPercent 10`), and a list takes JSON (`vapor config set postIgnoreRules '["build/", "*.log"]'`). No environment variable overrides a setting.
+Settings live in `vapor.json` inside the runtime directory (`~/.vapor/vapor.json` by default). Change any of them with `vapor config set <key> <value>` or by editing the file; the app's Settings covers start at login, the language, the device limits, whether a Mac stays awake while files move, the ignore rules, the trash, and each profile. A dotted key changes one field of a group (`vapor config set resourceLimits.cpuPercent 10`), and a list takes JSON (`vapor config set postIgnoreRules '["build/", "*.log"]'`). No environment variable overrides a setting.
 
 The Applies column says when a change takes effect: **live** within a few seconds while the daemon runs; **restart** when the daemon restarts (`vapor service restart`; `vapor status` says one is pending); **app** when the Mac app reads it; **now** in the same command. Edge cases, floors, and how profiles merge: `docs/product/configuration.md`.
 

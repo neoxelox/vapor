@@ -1,3 +1,3 @@
 ### Fixed
 
-- A file in Google Drive with a character that this Mac cannot save gets a new name there, and Vapor no longer tries for minutes to remove the old name here.
+- When you rename a file in Google Drive whose name this Mac cannot save, Vapor no longer tries again and again to remove the old name here.
