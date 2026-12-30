@@ -251,7 +251,9 @@ not an edit of the local file. Its question offers only the local file
 that holds the folded name; keeping it moves the copies to the trash,
 which drops their cloud objects through the normal delete path. Moving
 a copy onto the kept name would only swap which cloud object is
-stranded.
+stranded. When the other file is gone, the copy can get its own name, by
+the question or by the user. That file is the one of the cloud file from
+then on, so the end of the copy removes nothing there.
 
 ## Per-surface responsibilities
 

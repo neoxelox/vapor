@@ -20,6 +20,9 @@ use std::thread::ThreadId;
 use vapor_providers::GoogleDriveProvider;
 use vapor_providers::http::{HttpRequest, HttpResponse, HttpTransport, HttpTransportError};
 
+#[path = "runtime_second_spellings_tests.rs"]
+mod second_spellings;
+
 #[path = "runtime_late_report_tests.rs"]
 mod late_reports;
 #[path = "runtime_names_tests.rs"]

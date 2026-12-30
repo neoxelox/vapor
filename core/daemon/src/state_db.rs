@@ -9302,6 +9302,22 @@ impl DurableStateDb {
         Ok(paths)
     }
 
+    /// The file that was here as the copy `copy` has `own`, the name of its cloud file, from
+    /// now on. It stands in for nothing any more, and its row goes along when `own` has none.
+    pub fn give_a_copy_its_own_name(
+        &mut self,
+        copy: &Path,
+        own: &Path,
+    ) -> Result<(), StateDbError> {
+        self.in_one_write(|state_db| {
+            state_db.remove_name_alias_for_local(copy)?;
+            match state_db.sync_index(own)? {
+                None => state_db.rekey_sync_index(copy, own),
+                Some(_) => state_db.remove_sync_index_of_file(copy),
+            }
+        })
+    }
+
     pub fn remove_name_alias_for_local(&mut self, local_path: &Path) -> Result<(), StateDbError> {
         self.connection.execute(
             "DELETE FROM name_aliases WHERE local_path_text = ?",

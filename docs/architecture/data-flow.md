@@ -1592,7 +1592,10 @@ feed.
 The `conflict` decision of a conflict copy offers only the local file
 that holds the folded name, and answering it
 removes the cloud's other object; moving the copy onto the kept name
-would only swap which cloud object is stranded.
+would only swap which cloud object is stranded. A deletion of the copy
+looks for a file with the own name of the copy first, when it is planned
+and right before its request. When one is here, somebody gave the copy
+that name and nothing was deleted.
 
 **A name that the cloud folder holds under another spelling.** A cloud
 folder on a disk that folds case holds `Photos` or `photos`, never both.

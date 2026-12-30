@@ -1520,6 +1520,7 @@ impl StagedExecutor {
         if self.active_paths.contains(&path_key)
             || self.a_move_takes_from(&intent.path, None)
             || self.a_held_rename_names(&path_key)
+            || self.a_deletion_takes_the_file_of(&intent.path)
         {
             return StartDecision::PathBusy;
         }
@@ -4098,7 +4099,19 @@ impl StagedExecutor {
                         Ok(vapor_providers::DeleteOutcome::Removed) => {
                             env.remote_echoes
                                 .record_delete(plan.remote_path.as_str(), now);
+                            let own =
+                                own_name_of_a_copy(state_db, env.local_root, &plan.local_path)?;
                             forget_deleted_path(state_db, &plan.local_path);
+                            // The file came under its own name while the request was out.
+                            let is_here = |own: &PathBuf| {
+                                own.is_file() && crate::name_collision::exactly_present(own)
+                            };
+                            if let Some(own) = own.filter(is_here) {
+                                state_db.enqueue_intents_coalesced(
+                                    &[(own, PendingIntentKind::Upload, now)],
+                                    crate::safeguards::IntentSource::Fresh,
+                                )?;
+                            }
                             forget_rows_under_a_path_that_left_both_sides(
                                 state_db,
                                 env,
@@ -5556,6 +5569,28 @@ impl StagedExecutor {
                 report.retried += 1;
                 return Ok(None);
             }
+            // The file can be here under its own name since the plan.
+            match keep_cloud_file_of_a_copy_with_its_own_name(
+                state_db,
+                env.local_root,
+                &plan.local_path,
+                now,
+            ) {
+                None => {}
+                Some(PlanOutcome::Noop(_)) => {
+                    self.complete(state_db, &intent, report)?;
+                    return Ok(None);
+                }
+                Some(_) => {
+                    state_db.requeue_leased(
+                        intent.id,
+                        now,
+                        Some("cannot tell whether the file of a copy is here"),
+                    )?;
+                    report.retried += 1;
+                    return Ok(None);
+                }
+            }
             // The last check before the request, in the same pass: only
             // a deletion whose request is out ends its file after the
             // question about its name opens again.
@@ -6427,6 +6462,21 @@ impl StagedExecutor {
             .collect();
         names.sort();
         names
+    }
+
+    /// Whether the deletion of a conflict copy removes the cloud file with the name `path`
+    /// now. Work at that path would find a file that is about to leave, and take the one here
+    /// for synced.
+    fn a_deletion_takes_the_file_of(&self, path: &Path) -> bool {
+        let name = path.file_name().and_then(|name| name.to_str());
+        self.active.values().any(|execution| {
+            let copy = &execution.intent.path;
+            execution.intent.kind == PendingIntentKind::Delete
+                && copy != path
+                && copy.parent() == path.parent()
+                && matches!(&execution.stage, ActiveStage::UploadRunning { plan, .. }
+                    if plan.remote_path.file_name() == name)
+        })
     }
 
     /// Whether a move in the cloud takes its object from `path` on this
@@ -9539,6 +9589,75 @@ fn keep_cloud_file_of_present_path(
     ))
 }
 
+/// The path here of the cloud file that the conflict copy `copy` stands in for: a file whose
+/// name this device could not hold next to another one. `None` for every other file.
+pub(crate) fn own_name_of_a_copy(
+    state_db: &DurableStateDb,
+    local_root: Option<&Path>,
+    copy: &Path,
+) -> Result<Option<PathBuf>, StateDbError> {
+    let remote = state_db.alias_remote_for_local(copy)?;
+    let remote = remote.and_then(|remote| RemotePath::new(remote).ok());
+    let own = remote
+        .zip(local_root)
+        .map(|(remote, root)| remote.to_local(root));
+    Ok(own.filter(|own| own != copy))
+}
+
+/// The copy `copy` stood in for a cloud file whose name this device could not hold. When a
+/// file is here under that very name now, somebody gave the copy its own name, and the cloud
+/// file is the one of that path: nothing was deleted. An upload of it compares the two.
+/// Returns `None` when the deletion may go on.
+fn keep_cloud_file_of_a_copy_with_its_own_name(
+    state_db: &mut DurableStateDb,
+    local_root: Option<&Path>,
+    copy: &Path,
+    now: SystemTime,
+) -> Option<PlanOutcome> {
+    let cannot = |error: String| PlanOutcome::Fail {
+        failure: RetryFailureKind::Transient,
+        message: format!("cannot tell whether the file of a copy is here: {error}"),
+    };
+    let own = match own_name_of_a_copy(state_db, local_root, copy) {
+        Ok(own) => own?,
+        Err(error) => return Some(cannot(error.to_string())),
+    };
+    match entry_here(local_root, &own) {
+        Ok(metadata) if metadata.is_file() && crate::name_collision::exactly_present(&own) => {}
+        Ok(_) => return None,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return None;
+        }
+        Err(error) => return Some(cannot(error.to_string())),
+    }
+    let handed_over = state_db
+        .give_a_copy_its_own_name(copy, &own)
+        .and_then(|()| {
+            state_db.enqueue_intents_coalesced(
+                &[(own.clone(), PendingIntentKind::Upload, now)],
+                crate::safeguards::IntentSource::Fresh,
+            )
+        });
+    if let Err(error) = handed_over {
+        return Some(cannot(error.to_string()));
+    }
+    crate::logging::info(
+        "Dropped a deletion: the copy has the name of its cloud file now",
+        &[
+            ("copy", copy.display().to_string()),
+            ("path", own.display().to_string()),
+        ],
+    );
+    Some(PlanOutcome::Noop(
+        "the copy has the name of its cloud file now; nothing to delete",
+    ))
+}
+
 /// Why Vapor removes an object from the cloud, in words a user reads
 /// in the log and the timeline.
 fn cloud_delete_cause(
@@ -9618,7 +9737,10 @@ fn continue_plan_delete(
             return continue_plan_directory_delete(state_db, env, intent, plan, probe, now);
         }
         if let Some(outcome) =
-            keep_cloud_file_of_present_path(state_db, local_root, &plan.local_path, now)
+            keep_cloud_file_of_a_copy_with_its_own_name(state_db, local_root, &plan.local_path, now)
+                .or_else(|| {
+                    keep_cloud_file_of_present_path(state_db, local_root, &plan.local_path, now)
+                })
         {
             return outcome;
         }
@@ -38274,6 +38396,44 @@ mod tests {
         assert!(held.moves().is_empty(), "{:?}", held.moves());
     }
 
+    /// The request of the deletion is out when somebody gives the copy its own name. An upload
+    /// that looked at the cloud now would find the file that leaves, and the file here would
+    /// follow it into the trash. It waits, and goes up as a new file.
+    #[test]
+    fn a_file_that_comes_while_the_deletion_of_its_copy_is_out_goes_up_again() {
+        let (mut fixture, held, copy, moved, own) = fixture_with_a_renamed_alias();
+        std::fs::remove_file(moved).expect("the copy is gone");
+        let deletion = lease_the_deletion_that_waited(&mut fixture, &copy);
+        start(&mut fixture, deletion);
+        fixture.run_on_worker_threads_until(|_| held.waiting() == 1);
+        std::fs::write(&own, b"file number 0").expect("its own name");
+        let upload = fixture.enqueue_and_lease(&own, PendingIntentKind::Upload);
+        let (id, now) = (upload.id, timestamp_ms(0));
+        let decision = fixture.executor.try_start(&mut fixture.app, upload, now);
+        assert_eq!(decision, StartDecision::PathBusy);
+        (fixture.state_db.requeue_leased(id, now, None)).expect("it waits in the queue");
+        held.release();
+        fixture.run_on_worker_threads();
+        let there = fixture.cloud_root.join("Photos/x00.txt");
+        assert!(!there.exists(), "the request was out");
+
+        let upload = (fixture.state_db.lease_next_ready(fixture_now()))
+            .expect("lease")
+            .expect("the upload");
+        assert_eq!(
+            (&upload.path, upload.kind),
+            (&own, PendingIntentKind::Upload)
+        );
+        start(&mut fixture, upload);
+        fixture.run_on_worker_threads();
+        assert_eq!(
+            std::fs::read(&there).ok().as_deref(),
+            Some(&b"file number 0"[..])
+        );
+        assert!(own.exists());
+        assert_eq!(fixture.state_db.queue_depth().expect("queue"), 0);
+    }
+
     #[test]
     fn a_move_holds_both_old_names_of_its_object_until_it_lands() {
         let (mut fixture, held, old, new, mirror) = fixture_with_a_renamed_alias();
@@ -42312,6 +42472,61 @@ mod tests {
             "no request went out"
         );
         assert_eq!(fixture.state_db.queue_depth().expect("queue"), 0);
+    }
+
+    /// Somebody gives a conflict copy the name of its cloud file, which this device could not
+    /// hold before: before the deletion of the copy gets its plan, or while that waits for its
+    /// place. The cloud file stays.
+    #[test]
+    fn a_deletion_of_a_copy_that_got_its_own_name_removes_nothing() {
+        for is_planned_first in [false, true] {
+            let mut fixture = Fixture::new();
+            let copy = fixture
+                .local_root
+                .join("start~conflict-this-mac-1750000000123.s");
+            let (own, there) = (
+                fixture.local_root.join("start.s"),
+                fixture.cloud_root.join("start.s"),
+            );
+            std::fs::write(&there, b"object code").expect("cloud file");
+            seed_synced_index(&mut fixture, &copy, b"object code");
+            let hash = hash_hex_of_bytes(b"object code");
+            fixture
+                .state_db
+                .record_name_alias("start.s", &copy, &hash, timestamp_ms(0))
+                .expect("the copy stands in for it");
+            let mut slots = Vec::new();
+            for class in [WorkClass::SmallUpload, WorkClass::Upload] {
+                while let Ok(permit) = fixture.app.try_acquire_work(class) {
+                    slots.push(permit);
+                }
+            }
+            if !is_planned_first {
+                std::fs::write(&own, b"object code").expect("its own name");
+            }
+            let deletion = lease_the_deletion_that_waited(&mut fixture, &copy);
+            start(&mut fixture, deletion);
+            fixture.run_to_quiescence(4);
+            let stages = fixture.executor.active_stages();
+            let waits =
+                (stages.iter()).any(|stage| matches!(stage.3, ExecutionStage::WaitingForUpload));
+            assert_eq!(waits, is_planned_first, "the deletion waits for its place");
+            std::fs::write(&own, b"object code").expect("its own name");
+            for permit in slots {
+                fixture.app.release_work(permit);
+            }
+            fixture.run_to_quiescence(8);
+
+            assert_eq!(
+                std::fs::read(&there).ok().as_deref(),
+                Some(&b"object code"[..])
+            );
+            let aliases = fixture.state_db.aliased_local_paths().expect("the copies");
+            assert!(
+                aliases.is_empty(),
+                "nothing stands in for the file any more"
+            );
+        }
     }
 
     #[test]

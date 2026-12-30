@@ -26950,6 +26950,86 @@ mod tests {
             .collect()
     }
 
+    /// The cloud folder on a disk held `start.S` and `start.s`, and the second one is here as a
+    /// copy. The first one is gone on both sides. The user answers each question about the copy.
+    /// The file is here and in the cloud folder at the end, under its own name.
+    #[test]
+    fn the_second_of_two_files_stays_in_a_cloud_folder_on_a_disk() {
+        for picks_the_last in [false, true] {
+            the_second_file_stays_on_a_disk(picks_the_last);
+        }
+    }
+
+    fn the_second_file_stays_on_a_disk(picks_the_last: bool) {
+        let mut fixture = BidirectionalFixture::new().watching_the_local_tree();
+        fixture.tick(6_000);
+        let name = format!(
+            "start~conflict-{}-1750000000123.s",
+            fixture.runtime.device_id
+        );
+        let copy = fixture.watch_root.join(name);
+        let (here, there) = (
+            fixture.watch_root.join("start.s"),
+            fixture.cloud_root.join("start.s"),
+        );
+        let text = b"what a compiler made";
+        for path in [&copy, &there] {
+            std::fs::write(path, text).expect("the file");
+        }
+        let time = |path: &Path| {
+            std::fs::metadata(path)
+                .and_then(|file| file.modified())
+                .ok()
+        };
+        let hash = vapor_providers::filesystem::hash_hex_of_bytes(text);
+        let now = timestamp_ms(fixture.now_ms);
+        let database = &mut fixture.runtime.state_db;
+        database
+            .set_sync_index(&copy, &hash, 20, time(&copy), time(&there), "op", now)
+            .expect("its row");
+        database
+            .record_name_alias("start.s", &copy, &hash, now)
+            .expect("the copy stands in for it");
+
+        for _ in 0..6 {
+            for _ in 0..20 {
+                fixture.tick(6_000);
+            }
+            let Some(asked) = conflict_questions(&fixture).pop() else {
+                continue;
+            };
+            let answer = if picks_the_last {
+                asked.options.last()
+            } else {
+                asked.options.first()
+            };
+            let choice = &answer.expect("an answer").key;
+            let versions = crate::conflict::Conflict::find_in(None, &here).expect("the folder");
+            if let Some(versions) = versions {
+                crate::conflict::keep(&versions, choice, |version, _| {
+                    std::fs::remove_file(version)
+                })
+                .expect("the answer");
+            }
+            let now = timestamp_ms(fixture.now_ms);
+            let database = &mut fixture.runtime.state_db;
+            database
+                .resolve_decision(asked.id, choice, now)
+                .expect("the answer");
+            database
+                .mark_decision_applied(asked.id, now)
+                .expect("its end");
+        }
+        let text_of = |path: &Path| std::fs::read(path).ok();
+        assert_eq!(
+            (text_of(&here), text_of(&there)),
+            (Some(text.to_vec()), Some(text.to_vec())),
+            "here, and in the cloud folder"
+        );
+        assert!(!copy.exists());
+        assert!(conflict_questions(&fixture).is_empty());
+    }
+
     /// `report.md` and one copy of it, indexed the way a synced copy is.
     fn seed_conflict(fixture: &mut BidirectionalFixture) -> (PathBuf, PathBuf) {
         let original = fixture.watch_root.join("report.md");
