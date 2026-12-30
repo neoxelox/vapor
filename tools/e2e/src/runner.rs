@@ -40,6 +40,23 @@ pub struct RunOptions {
     /// is the host's CPU and disk, which the deadline scale accounts
     /// for.
     pub jobs: usize,
+    /// See [`RunPaths::seed`].
+    pub seed: u64,
+}
+
+/// The seed of the whole suite.
+pub const DEFAULT_SEED: u64 = 1;
+
+/// The whole suite draws the same steps each time, so no pull request meets steps that
+/// nobody ran before. A run that names its scenarios draws other ones: each round finds
+/// more.
+pub fn default_seed_for(only: &[String]) -> u64 {
+    if only.is_empty() {
+        return DEFAULT_SEED;
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(DEFAULT_SEED, |now| u64::from(now.subsec_nanos()))
 }
 
 /// One scenario per core. A scenario is mostly a daemon waiting on its
@@ -224,6 +241,7 @@ pub fn product_paths_profile(
         cli_bin,
         vapord_bin,
         daemon_kind,
+        seed: DEFAULT_SEED,
     })
 }
 
@@ -268,11 +286,15 @@ pub fn run(options: &RunOptions) -> Result<RunReport, Failure> {
     let run_root = e2e_root(&options.repo_root).join(&run_id);
     fs::create_dir_all(&run_root)?;
     println!("[e2e] sandbox: {}", run_root.display());
+    println!("[e2e] seed: {}", options.seed);
 
     if !options.skip_build {
         build_product(&options.repo_root)?;
     }
-    let paths = product_paths(&options.repo_root, options.daemon_kind)?;
+    let paths = RunPaths {
+        seed: options.seed,
+        ..product_paths(&options.repo_root, options.daemon_kind)?
+    };
     if options.provider == Provider::Filesystem {
         refuse_built_in_oauth_client(&paths.cli_bin, &run_root)?;
     }
@@ -436,10 +458,10 @@ pub fn run(options: &RunOptions) -> Result<RunReport, Failure> {
 /// with no record of an earlier one, as on a CI runner, starts with them,
 /// so that none of them starts last and keeps the run open alone. The first
 /// five need Google Drive.
-const LONGEST: [&str; 34] = [
-    "S303", "S308", "S281", "S148", "S149", "S276", "S298", "S275", "S283", "S271", "S225", "S272",
-    "S244", "S218", "S354", "S95", "S250", "S290", "S268", "S280", "S270", "S249", "S252", "S305",
-    "S123", "S98", "S224", "S192", "S274", "S122", "S234", "S321", "S150", "S245",
+const LONGEST: [&str; 35] = [
+    "S303", "S308", "S281", "S148", "S149", "S350", "S276", "S298", "S275", "S283", "S271", "S225",
+    "S272", "S244", "S218", "S354", "S95", "S250", "S290", "S268", "S280", "S270", "S249", "S252",
+    "S305", "S123", "S98", "S224", "S192", "S274", "S122", "S234", "S321", "S150", "S245",
 ];
 
 /// How many seconds make a scenario one of [`LONGEST`].
@@ -627,6 +649,12 @@ fn run_one(scenario: &Scenario, run: &Run) -> ScenarioResult {
         } else {
             Some(ctx.diagnostics())
         };
+        if let Some(seed) = ctx.seed_that_was_read()
+            && !failures.is_empty()
+        {
+            let again = format!("--only {} --seed {seed} repeats its steps", scenario.id);
+            failures.push(Failure::new(again));
+        }
         let notes = ctx.notes.clone();
         ctx.release();
         Ok((failures, notes, diagnostics))
