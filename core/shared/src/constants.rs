@@ -1918,7 +1918,12 @@ pub mod filtering {
     /// ignored by default. A folder that the cloud no longer has, and
     /// that holds nothing but files with these names, is removed with
     /// them; a folder with any other entry stays.
-    pub const OS_FOLDER_FILES: &[&str] = &[".DS_Store", "Thumbs.db", "desktop.ini", ".directory"];
+    pub const OS_FOLDER_FILES: &[&str] =
+        &[FINDER_FOLDER_FILE, "Thumbs.db", "desktop.ini", ".directory"];
+
+    /// The one that the Finder writes, also into a folder that a person
+    /// only looks into.
+    pub const FINDER_FOLDER_FILE: &str = ".DS_Store";
 
     /// Whether `name` is the name of a file that an OS writes into a
     /// folder by itself ([`OS_FOLDER_FILES`]).

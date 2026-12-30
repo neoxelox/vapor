@@ -546,8 +546,11 @@ fn empty_the_trash_of_this_mac(ctx: &Ctx) -> Result<(), Failure> {
 fn trash_in_the_finder(ctx: &mut Ctx) -> Result<(), Failure> {
     sync_file(ctx, &DEFAULT, "shopping.txt", "bread and milk")?;
     sync_file(ctx, &DEFAULT, "errands.txt", "post office")?;
+    sync_file(ctx, &DEFAULT, "recipes.txt", "soup")?;
     let here = delete(ctx, &DEFAULT, "shopping.txt", DEVICE)?;
     let there = delete(ctx, &DEFAULT, "errands.txt", CLOUD)?;
+    // It keeps the folder of `there` in the trash after a restore.
+    delete(ctx, &DEFAULT, "recipes.txt", CLOUD)?;
     let folders = [folder_of(&here), folder_of(&there)];
     let result = rows_open_the_finder(ctx, &here, &there);
     if result.is_err() {
@@ -596,20 +599,26 @@ fn rows_open_the_finder(ctx: &mut Ctx, here: &Value, there: &Value) -> Result<()
         finder::open_the_file_menu_on(ctx, file)?;
         finder::close(ctx, &[folder])?;
     }
+    // The Finder writes this file when it wants to, so the scenario does it.
+    ctx.guest.sh_ok(&format!(
+        "echo a-view > \"$(dirname '{}')/.DS_Store\"",
+        text(there, "storedAt")
+    ))?;
     ensure!(
         items(ctx, &DEFAULT)? == listed,
         "the look into the trash changed what it lists"
     );
 
     // Restore is a button in the row, and opens no folder.
-    let folders = [folder_of(here), folder_of(there)];
+    let folder = folder_of(there);
     ctx.open_main_window()?;
-    restore(ctx, here)?;
-    ctx.app().wait_gone(&row("name", here), Some(MAIN_WINDOW))?;
+    restore(ctx, there)?;
+    ctx.app()
+        .wait_gone(&row("name", there), Some(MAIN_WINDOW))?;
     hold_for(
         Duration::from_secs(3),
         "the Finder has no window after a Restore",
-        || finder::has_a_window(ctx, &folders) == Some(false),
+        || finder::has_a_window(ctx, &[folder]) == Some(false),
     )
 }
 

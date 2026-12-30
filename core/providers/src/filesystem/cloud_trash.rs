@@ -239,7 +239,7 @@ impl ListedCloudTrash {
     /// is taken. Returns where it is now.
     pub fn restore(&self, id: &str) -> Result<RemotePath, ProviderError> {
         let edge = self.edge.as_ref().ok_or_else(|| no_edge(&self.root, id))?;
-        let tags = OpIdTagStore::new(Arc::new(NativeFilesystemCapabilities::for_current_host()));
+        let tags = native_tags();
         restore(edge, id, &self.files, &tags)
     }
 
@@ -291,7 +291,7 @@ impl ListedCloudTrash {
         {
             return Err(copy_taken_back(id, &copy, copied, &error));
         }
-        let tags = OpIdTagStore::new(Arc::new(NativeFilesystemCapabilities::for_current_host()));
+        let tags = native_tags();
         tidy_after(edge, &file, &copy, &tags);
         Ok(copy)
     }
@@ -344,6 +344,18 @@ fn read_files(edge: &TrashEdge, failure: &mut FirstFailure) -> ReadFiles {
         }
     }
     files
+}
+
+fn native_tags() -> OpIdTagStore {
+    OpIdTagStore::new(Arc::new(NativeFilesystemCapabilities::for_current_host()))
+}
+
+/// Whether the Finder wrote `file`, with the name `name`, into a folder of
+/// the trash that a person looked into. Nobody deleted it, so it is no item,
+/// and it goes with its day. One with the tag of an upload was synced, by a
+/// rule of the user, and is an item like each other file.
+fn is_from_the_finder(file: &Path, name: &str) -> bool {
+    name == constants::filtering::FINDER_FOLDER_FILE && native_tags().read_op_id(file).is_none()
 }
 
 /// Whether `file` still names the file that a read found as `seen`.
@@ -830,10 +842,8 @@ impl TrashEdge {
     }
 
     /// The regular files under `folder`, at any depth, but Vapor's own,
-    /// the ones on a disk, and the ones that an OS writes for the view of a
-    /// folder: a person who looks into the trash in the Finder gets one, and
-    /// it goes with its day. A link is no file and no folder here, and is not
-    /// followed.
+    /// the ones on a disk, and the ones that the Finder wrote here. A link
+    /// is no file and no folder here, and is not followed.
     fn files_under(&self, folder: &Path, failure: &mut FirstFailure) -> Vec<PathBuf> {
         let mut files = Vec::new();
         let mut folders: Vec<PathBuf> = self.folders_to_walk(folder, failure).into_iter().collect();
@@ -847,9 +857,7 @@ impl TrashEdge {
                 } else if kind.is_file() {
                     let name = child.file_name();
                     let name = name.to_string_lossy();
-                    if !is_internal_file_name(&name)
-                        && !constants::filtering::is_os_folder_file(&name)
-                    {
+                    if !is_internal_file_name(&name) && !is_from_the_finder(&child.path(), &name) {
                         files.push(child.path());
                     }
                 }
@@ -1012,8 +1020,6 @@ mod tests {
             b"t",
         );
         cloud.discarded("notes/x.txt", b"x");
-        // The Finder writes one into a folder that a person looks into.
-        cloud.discarded("2026-12-06/docs/.DS_Store", b"view");
 
         let entries = cloud.listed().entries();
 
@@ -1052,6 +1058,28 @@ mod tests {
             .map(|entry| fs::read(&entry.stored_at).expect("where it is"))
             .collect();
         assert_eq!(stored, [&b"b"[..], b"first", b"second"]);
+    }
+
+    #[test]
+    fn the_file_that_the_finder_writes_is_no_item_and_a_synced_one_is() {
+        let cloud = Cloud::new();
+        cloud.discarded("2026-12-06/docs/.DS_Store", b"the look of a person");
+        cloud.discarded("2026-12-06/docs/desktop.ini", b"a rule can sync it");
+        let synced = cloud.discarded("2026-12-06/plans/.DS_Store", b"this too");
+        cloud
+            .provider
+            .tag_store()
+            .write_op_id(&synced, "op-of-the-last-upload")
+            .expect("tag");
+
+        let trash = cloud.listed();
+
+        let listed: Vec<String> = trash.entries().into_iter().map(|entry| entry.id).collect();
+        assert_eq!(
+            listed,
+            ["2026-12-06/docs/desktop.ini", "2026-12-06/plans/.DS_Store"]
+        );
+        assert_eq!(trash.empty(), 2);
     }
 
     #[test]
