@@ -2530,7 +2530,8 @@ Vapor's trash off, such a file is gone at once.
       one. After `git gc` a branch can be only a line in `packed-refs`. The user goes to
       another branch and deletes that one. The new list goes up first, and `HEAD` in the
       cloud names a branch that is gone until the new `HEAD` is there. In a cloud folder on a
-      disk that took 0.01 to 0.03 seconds in 15 of 15 cases (watched each 10 ms, S373). It
+      disk that took 0.01 to 0.03 seconds in 15 of 15 cases (watched each 10 ms). S373 holds
+      it as a known gap, and reads the order from the times of the two files. The gap
       takes longer when the daemon ends in between, when the network goes, or with Google
       Drive, where it is one small upload (not measured). git says then that the copy has no
       commit. No object and no commit is lost.
