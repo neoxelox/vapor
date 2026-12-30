@@ -498,9 +498,11 @@ things do not map. Each one is skipped and reported, never forced:
   this device owes the check of a new folder, its name can stand for a
   folder that another device made first. That folder and what is under it
   are trusted for 5 seconds at most, and not at all when the name stands for
-  that other folder already. The answer after an upload makes that time
-  no longer. A file that goes into the later one of two folders in these
-  seconds moves with the merge, as one that went up before the check does.
+  that other folder already. When a look finds that folder while the
+  request for the own one is out, the name stays with it. The answer
+  after an upload makes that time no longer. A file that goes into the
+  later one of two folders in these seconds moves with the merge, as one
+  that went up before the check does.
   Within the 5 seconds of a write, a `push-only` upload, which sends no
   precondition, can write over a file in a folder that moved away.
   The mirror then brings the cloud to the state of this device all the

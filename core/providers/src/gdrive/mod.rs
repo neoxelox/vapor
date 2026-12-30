@@ -3752,6 +3752,18 @@ impl GoogleDriveProvider {
     /// then one that the feed moves along with the rest, or one that no
     /// confirmation backs and that a read checks by its id.
     fn bind_in(&self, seen: Option<&mut u64>, path: &str, id: &str) -> bool {
+        self.bind_over(seen, path, id, |_| true)
+    }
+
+    /// [`Self::bind_in`], when `may_replace` says so of the id that the path stands for at
+    /// this moment.
+    fn bind_over(
+        &self,
+        seen: Option<&mut u64>,
+        path: &str,
+        id: &str,
+        may_replace: impl FnOnce(Option<&String>) -> bool,
+    ) -> bool {
         let mut path_by_id = self
             .path_by_id
             .lock()
@@ -3763,6 +3775,7 @@ impl GoogleDriveProvider {
         if seen
             .as_ref()
             .is_some_and(|seen| **seen != self.trust_changes_so_far())
+            || !may_replace(id_by_path.get(path))
         {
             return false;
         }
@@ -5537,6 +5550,11 @@ impl GoogleDriveProvider {
                 folders.push((walked.clone(), parent_id.clone()));
                 continue;
             }
+            let bound_before = {
+                let ids = self.id_by_path.lock();
+                let ids = ids.unwrap_or_else(|poisoned| poisoned.into_inner());
+                ids.get(&walked).cloned()
+            };
             let existing = match on_the_way {
                 // The request before made the folder that would hold it, so its answer
                 // says that the folder is empty, as a look right now would.
@@ -5563,8 +5581,16 @@ impl GoogleDriveProvider {
                 Some(existing) => existing.id,
                 None => self.create_folder_for_an_upload(&parent_id, segment)?,
             };
+            // Somebody else can find another object of this name while the own folder is on
+            // its way: most often the folder of another device, which Drive made first. The
+            // path stays with that one, and the own folder joins it. Files of this device
+            // can be in both by now.
+            let may_replace = |bound: Option<&String>| {
+                let is_known = |id| Some(id) == bound_before.as_ref() || *id == parent_id;
+                !is_new || bound.is_none_or(is_known)
+            };
             if !past_a_file && !lost {
-                lost = !self.bind_in(Some(&mut seen), &walked, &parent_id)
+                lost = !self.bind_over(Some(&mut seen), &walked, &parent_id, may_replace)
                     || !self.trust_folder(seen, &walked, &parent_id, confirmed_at);
                 // The engine has the folders of an upload. A folder that
                 // a put-back made has no row: the feed tells of it.

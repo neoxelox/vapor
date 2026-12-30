@@ -13671,6 +13671,152 @@ fn a_removal_while_two_folders_become_one(part: Part) {
     assert!(halfway >= least, "the merge was halfway {halfway} times");
 }
 
+/// Another device makes the same new folder a moment before this one. The own folder is on
+/// its way for a file in a subfolder when the looks for two more files find the first one,
+/// so these go into that one. The own folder is there before they are. Right after, and
+/// before the two folders become one, the user acts on one of them. When they are one, the
+/// user removes a file that was in each.
+fn after_an_act_in_the_first_of_two_new_folders(act: &str) {
+    /// Lets every request go on, but those in `held` and those with `label` in their words,
+    /// until each other worker has ended. `false` when one runs for `limit` with no request:
+    /// it can wait for a lock of a worker that is held.
+    fn all_go_but(run: &mut Run, held: &BTreeSet<u64>, label: &str, limit: Duration) -> bool {
+        let mut since = std::time::Instant::now();
+        while since.elapsed() < limit {
+            let at_work = run.waker.workers_at_work();
+            let (stay, other) = {
+                let state = run.drive.gate.state();
+                let stays = |ticket: &u64, one: &Waiting| {
+                    held.contains(ticket) || (!label.is_empty() && is_one_of(&one.label, label))
+                };
+                let mut others = state.waiting.iter().filter(|(at, one)| !stays(at, one));
+                let other = others.next().map(|(at, one)| (*at, one.label.clone()));
+                (state.waiting.len(), other)
+            };
+            match other {
+                Some((ticket, words)) => {
+                    run.tell(format!("    {words}"));
+                    run.let_go(ticket, Fault::None);
+                    since = std::time::Instant::now();
+                }
+                None if at_work <= stay => return true,
+                None => std::thread::yield_now(),
+            }
+        }
+        false
+    }
+    let slow_machine = Duration::from_secs(30);
+    let mut run = Run::in_sync();
+    let mut expected = BTreeMap::from_iter(run.both_sides().0);
+    let mut save = |run: &mut Run, path: &str, body: &str| {
+        run.step(Who::Here, &write(path, body));
+        expected.insert(path.to_string(), body.to_string());
+    };
+    save(&mut run, "fresh/a/own0.txt", "own h00010");
+    let make = "POST files name fresh";
+    run.reaches(make, None, 250);
+    let own = run.waiting(make);
+    let mark = BTreeMap::from([("vaporMade".to_string(), "the-other-device".to_string())]);
+    let theirs = run.drive.book().make(ROOT, "fresh", true, Vec::new(), mark);
+    run.drive.book().note_tree(&theirs);
+    save(&mut run, "fresh/own1.txt", "own h00011");
+    save(&mut run, "fresh/own2.txt", "own h00012");
+    let mut held = BTreeSet::from([own]);
+    let uploads = "POST files name own1.txt|POST files name own2.txt";
+    for _ in 0..40 {
+        assert!(all_go_but(&mut run, &held, uploads, slow_machine));
+        if run.all_waiting(uploads).len() == 2 {
+            break;
+        }
+        run.tick(250);
+    }
+    assert_eq!(run.all_waiting(uploads).len(), 2, "{:?}", run.told);
+    run.let_go(own, Fault::None);
+    // The next look for the first file starts at the top and sees both folders. It is slow.
+    let look = "GET files 'id-vapor' in parents and name = 'fresh'";
+    held.clear();
+    let too = format!("{uploads}|{look}");
+    assert!(all_go_but(&mut run, &held, &too, slow_machine));
+    assert!(all_go_but(&mut run, &held, look, slow_machine));
+    let in_theirs: BTreeSet<String> = {
+        let book = run.drive.book();
+        let files = book.children(&theirs).into_iter();
+        files.map(|file| file.name.clone()).collect()
+    };
+    let both = ["own1.txt", "own2.txt"].map(String::from);
+    assert_eq!(in_theirs, BTreeSet::from(both), "{:?}", run.told);
+
+    let path = "fresh/own1.txt".to_string();
+    match act {
+        "remove" => {
+            run.step(Who::Here, &Step::Remove(path.clone()));
+            expected.remove(&path);
+        }
+        "rename" => {
+            let new = "fresh/new name.txt".to_string();
+            run.step(Who::Here, &Step::Rename(path.clone(), new.clone()));
+            let body = expected.remove(&path).expect("the file");
+            expected.insert(new, body);
+        }
+        _ => {
+            run.step(Who::Here, &write(&path, "own h00099"));
+            expected.insert(path, "own h00099".to_string());
+        }
+    }
+    let is_so = |run: &Run, expected: &BTreeMap<String, String>, when: &str| {
+        let expected: Vec<_> = expected.clone().into_iter().collect();
+        assert_eq!(
+            run.both_sides(),
+            (expected.clone(), expected),
+            "{act}, {when}"
+        );
+    };
+    // The work for the act can wait for the held look, so a moment is enough here. No
+    // assertion rests on it.
+    let a_moment = Duration::from_millis(50);
+    for _ in 0..12 {
+        if held.is_empty() {
+            all_go_but(&mut run, &held, look, slow_machine);
+            held = run.all_waiting(look).into_iter().take(1).collect();
+        }
+        all_go_but(&mut run, &held, "", a_moment);
+        run.tick(250);
+    }
+    run.run_for(300_000);
+    run.rest("the join");
+    is_so(&run, &expected, "after the join");
+    let left = {
+        let book = run.drive.book();
+        let all = book.children(ROOT).into_iter();
+        all.filter(|one| one.name == "fresh" && !one.trashed)
+            .count()
+    };
+    assert_eq!(left, 1, "the two folders are one: {:?}", run.told);
+
+    for path in ["fresh/a/own0.txt", "fresh/own2.txt"] {
+        run.step(Who::Here, &Step::Remove(path.to_string()));
+        expected.remove(path);
+    }
+    run.run_for(60_000);
+    run.rest("the removals after the join");
+    is_so(&run, &expected, "after two more removals");
+}
+
+#[test]
+fn a_removal_in_the_first_of_two_new_folders_stands() {
+    after_an_act_in_the_first_of_two_new_folders("remove");
+}
+
+#[test]
+fn a_new_name_in_the_first_of_two_new_folders_stands() {
+    after_an_act_in_the_first_of_two_new_folders("rename");
+}
+
+#[test]
+fn a_save_in_the_first_of_two_new_folders_stands() {
+    after_an_act_in_the_first_of_two_new_folders("write");
+}
+
 #[test]
 fn a_file_that_the_user_removes_while_two_folders_become_one_stays_removed() {
     a_removal_while_two_folders_become_one(match std::env::var(ORDERS) {

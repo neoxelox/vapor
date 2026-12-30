@@ -5981,6 +5981,21 @@ fn a_late_folder_that_a_look_found_first_is_checked_too() {
     assert_eq!(provider.how_many_can_come_late(), 0);
 }
 
+/// A look found the folder of another device at the name while the own one was on its way,
+/// so the path stands for that one. Then the other device removed it, and the feed did not
+/// tell of that yet. The check finds the own folder alone, and the path gets no trust.
+#[test]
+fn a_path_of_a_folder_that_left_has_no_trust_after_the_check() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, token, _stored) = after_a_new_folder(&transport);
+    provider.cache_mapping("docs", "fp");
+    let seen = provider.trust_changes_so_far();
+    assert!(provider.trust_folder(seen, "docs", "fp", crate::time::instant()));
+    let alone = listed(&[folder("fx", "docs", ROOT, &token, &LATER)]);
+    poll(&provider, &transport, &[ok(alone)], "", &[]);
+    assert_eq!(provider.trusted_folder_id("docs"), None);
+}
+
 /// The create of a folder had no answer, and the folder that holds it joins another one.
 /// The join looks for the new folder, finds nothing, and its record waits for the feed.
 #[test]
