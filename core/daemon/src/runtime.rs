@@ -3155,10 +3155,20 @@ impl DaemonRuntime {
                         } else {
                             now + self.tick_interval
                         };
+                        // A scan that asks again for a listing that the cloud
+                        // refused keeps the count of its refusals until that
+                        // listing is in.
+                        let refusal = self
+                            .reconcile_walker
+                            .as_ref()
+                            .filter(|walker| !walker.compared_since_stop())
+                            .and(self.state_db.intent_record(reconcile_intent_id)?)
+                            .and_then(|scan| scan.last_error)
+                            .filter(|error| crate::state_db::is_a_refusal(error));
                         self.requeue_runtime_intent(
                             reconcile_intent_id,
                             due,
-                            "reconcile yielded for next safe slice",
+                            (refusal.as_deref()).unwrap_or("reconcile yielded for next safe slice"),
                         )?;
                         self.running_reconcile_intent_id = None;
                         report.requeued_intents += 1;
@@ -32484,6 +32494,14 @@ mod tests {
         /// Google Drive: the hashes of small files have no lane of their
         /// own. Read one time, when the profile starts.
         paced: bool,
+        /// The uploads that the cloud refuses for its rate limit, each time in a
+        /// moment of its own, with how many times it still does.
+        refused_uploads: Arc<Mutex<std::collections::BTreeMap<String, usize>>>,
+        moments: Arc<std::sync::atomic::AtomicU64>,
+        /// Each start of an upload.
+        uploads: Arc<Mutex<Vec<String>>>,
+        /// A listing waits while a test holds it.
+        listings_wait: Arc<Mutex<()>>,
     }
 
     impl ListingFaults {
@@ -32561,6 +32579,7 @@ mod tests {
             &self,
             directory: &vapor_providers::RemotePath,
         ) -> Result<Vec<vapor_providers::RemoteEntry>, vapor_providers::ProviderError> {
+            drop(self.faults.listings_wait.lock().expect("the wait"));
             *self
                 .faults
                 .listings
@@ -32596,7 +32615,28 @@ mod tests {
             request: vapor_providers::UploadRequest,
         ) -> Result<Box<dyn vapor_providers::TransferSession>, vapor_providers::ProviderError>
         {
+            let path = request.remote_path.as_str().to_string();
+            self.faults
+                .uploads
+                .lock()
+                .expect("uploads")
+                .push(path.clone());
+            let mut refused = self.faults.refused_uploads.lock().expect("refused");
+            if let Some(times) = refused.get_mut(&path).filter(|times| **times > 0) {
+                *times -= 1;
+                let moments = &self.faults.moments;
+                moments.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Err(vapor_providers::ProviderError::rate_limited(
+                    None,
+                    "Drive rate limit exceeded",
+                ));
+            }
+            drop(refused);
             self.inner.begin_upload(request)
+        }
+        fn rate_limit_moments(&self) -> u64 {
+            let moments = &self.faults.moments;
+            moments.load(std::sync::atomic::Ordering::SeqCst)
         }
         fn begin_download(
             &self,
@@ -34147,7 +34187,7 @@ mod tests {
         assert!(
             fixture.tick_until(250, |fixture| walks_of(fixture, &root)
                 .first()
-                .is_some_and(|walk| walk.attempt_count > 0)),
+                .is_some_and(|walk| walk.tries() > 0)),
             "the scan stops at the limit"
         );
         let scan = walks_of(&fixture, &root).remove(0);
@@ -34225,7 +34265,7 @@ mod tests {
             }
             fixture.tick(1_000);
             if let Some(scan) = walks_of(&fixture, &root).first() {
-                most_tries = most_tries.max(scan.attempt_count);
+                most_tries = most_tries.max(scan.tries());
             }
             ever_blocked |= fixture.runtime.state_db().blocked_depth().expect("blocked") > 0;
         }
@@ -34467,6 +34507,73 @@ mod tests {
                 fixture.cloud_root.join(name).is_file()
             })
             .count()
+    }
+
+    /// A small file and one that no lane of small work takes.
+    #[test]
+    fn a_file_that_the_cloud_refuses_five_times_in_a_row_loses_no_try_and_goes_up() {
+        for bytes in [10, constants::engine::SMALL_TRANSFER_MAX_BYTES as usize * 4] {
+            let (mut fixture, _control, faults) = a_profile_with(ListingFaults {
+                paced: true,
+                ..ListingFaults::default()
+            });
+            let refused = std::collections::BTreeMap::from([("refused.bin".to_string(), 5)]);
+            *faults.refused_uploads.lock().expect("refused") = refused;
+            let scan_before = fixture.runtime.last_whole_scope_scan_at;
+            fixture.write_local("refused.bin", &vec![7; bytes]);
+            let in_the_cloud = fixture.cloud_root.join("refused.bin");
+            let mut seconds = 0;
+            while !in_the_cloud.is_file() {
+                fixture.tick(1_000);
+                fixture.runtime.wait_for_the_workers();
+                seconds += 1;
+                assert!(seconds < 1_200, "{bytes} bytes: it never goes up");
+                let db = fixture.runtime.state_db();
+                let rows = db.list_queue_intents(8).expect("rows");
+                assert!(rows.iter().all(|row| row.attempt_count == 0), "{rows:?}");
+                assert!(rows.len() <= 1, "no scan of its folder: {rows:?}");
+                assert_eq!(db.blocked_depth().expect("blocked"), 0);
+                assert_eq!(db.failed_depth().expect("failed"), 0);
+            }
+            assert_eq!(faults.uploads.lock().expect("uploads").len(), 6);
+            assert_eq!(fixture.runtime.last_whole_scope_scan_at, scan_before);
+        }
+    }
+
+    /// The cloud refuses eleven files one after the other, while many others go
+    /// up. So many refusals start a pause where no lane can give way. The status
+    /// names the limit of the cloud only in a pause.
+    #[test]
+    fn a_wide_lane_that_is_refused_goes_on_and_starts_no_pause() {
+        let (mut fixture, _control, faults) = a_profile_with(ListingFaults {
+            paced: true,
+            ..ListingFaults::default()
+        });
+        save_files(&mut fixture, 200);
+        assert!(
+            fixture.tick_until(250, |fixture| saved_files_in_the_cloud(fixture, 200) >= 40),
+            "the lane is wide"
+        );
+        let waiting: Vec<String> = (0..200)
+            .map(|number| format!("saved-{number:03}.txt"))
+            .filter(|name| !fixture.cloud_root.join(name).is_file())
+            .collect();
+        for name in waiting.iter().take(11) {
+            let mut refused = faults.refused_uploads.lock().expect("refused");
+            refused.insert(name.clone(), 1);
+        }
+        let mut seconds = 0;
+        while saved_files_in_the_cloud(&fixture, 200) < 200 {
+            fixture.tick(1_000);
+            fixture.runtime.wait_for_the_workers();
+            seconds += 1;
+            let db = fixture.runtime.state_db();
+            let pause = db.retry_slowdown_until().expect("the stored pause");
+            assert_eq!(pause, None, "after {seconds} s");
+            assert!(seconds < 60, "no pause");
+        }
+        let moments = faults.moments.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(moments, 11);
     }
 
     /// The scan of everything stops at the folder `b`, for 30 seconds.
@@ -34869,6 +34976,47 @@ mod tests {
                 "{refusals} refusals: the scan went on from its place"
             );
         }
+    }
+
+    /// Each listing takes longer than the slice of the scan that asked for it.
+    #[test]
+    fn a_scan_that_waits_for_a_slow_listing_keeps_the_count_of_its_refusals() {
+        let (mut fixture, control, faults) = a_profile_with_listing_faults();
+        for root in [&fixture.watch_root, &fixture.cloud_root] {
+            std::fs::create_dir_all(root.join("b")).expect("folder");
+        }
+        fixture.runtime.enable_transfer_workers(None);
+        let refusal = vapor_providers::ProviderError::rate_limited(None, "too many");
+        faults.fail("b", refusal, 2);
+        let root = fixture.watch_root.clone();
+        let tries = |fixture: &BidirectionalFixture| {
+            let scan = walks_of(fixture, &root);
+            scan.first().map_or(0, |scan| scan.tries())
+        };
+        control.request_reconcile();
+        crate::test_wait::until("the first refusal", || {
+            fixture.tick(250);
+            tries(&fixture) == 1 && faults.listings_of("b") == 1
+        });
+
+        let wait = faults.listings_wait.clone();
+        let listing_is_out = wait.lock().expect("the wait");
+        crate::test_wait::until("the listing is asked for again", || {
+            fixture.tick(1_000);
+            let walker = fixture.runtime.reconcile_walker.as_ref();
+            walker.is_some_and(|walker| walker.waits_for_a_listing())
+        });
+        // Each of these ticks ends a slice and begins the next one.
+        for _ in 0..4 {
+            fixture.tick(1_000);
+            assert_eq!(tries(&fixture), 1);
+        }
+        drop(listing_is_out);
+        crate::test_wait::until("the second refusal", || {
+            fixture.tick(250);
+            faults.listings_of("b") == 2 && tries(&fixture) != 1
+        });
+        assert_eq!(tries(&fixture), 2);
     }
 
     /// The scan compares a folder after each refusal, so its own count of tries

@@ -1937,7 +1937,9 @@ impl StagedExecutor {
             for job in completed {
                 self.folders_made_for_nothing
                     .extend(job.folders_made_for_nothing);
-                if a_job_that_sent_requests_ended(&job.outcome) {
+                if matches!(job.outcome, ProviderJobOutcome::Probe(_)) {
+                    app.note_a_probe_that_sent_requests();
+                } else if the_cloud_took_the_requests_of(&job.outcome) {
                     app.note_a_job_that_sent_requests();
                 }
                 if job.intent_id == OWED_TRANSFER_JOB {
@@ -3681,7 +3683,7 @@ impl StagedExecutor {
                 ProviderJobOutcome::Move(Err(error))
                     if error.kind == vapor_shared::ProviderErrorKind::NotFound
                         && source.remote_id.is_some()
-                        && intent.tries() < constants::engine::MOVE_SETTLE_MAX_DEFERRALS =>
+                        && intent.looks() < constants::engine::MOVE_SETTLE_MAX_DEFERRALS =>
                 {
                     // The cloud has no object under the old name, and
                     // the provider knows its objects by id: the object
@@ -7554,7 +7556,8 @@ impl StagedExecutor {
             RetryFailureKind::Transient | RetryFailureKind::RateLimited { .. } => {
                 app.schedule_retry(state_db, intent.id, failure, message, now)?;
                 report.retried += 1;
-                if intent.attempt_count + 1 == constants::state::BLOCKED_AFTER_ATTEMPTS
+                if failure == RetryFailureKind::Transient
+                    && intent.attempt_count + 1 == constants::state::BLOCKED_AFTER_ATTEMPTS
                     && let Some(folder) = intent.path.parent()
                 {
                     // The same failure, several times: the file is
@@ -7775,24 +7778,28 @@ fn small_lanes_open(app: &DaemonApp) -> bool {
     capabilities.small_transfers_share_a_commit || capabilities.paced_small_lanes
 }
 
-/// Whether the job that gave `outcome` sent requests to the cloud and
-/// ended: the paced lanes grow from these. A transfer that is held
-/// goes on later, and counts when it ends.
-fn a_job_that_sent_requests_ended(outcome: &ProviderJobOutcome) -> bool {
-    matches!(
-        outcome,
-        ProviderJobOutcome::Probe(_)
-            | ProviderJobOutcome::RemoteDelete(_)
-            | ProviderJobOutcome::Move(_)
-            | ProviderJobOutcome::MoveMadeEarlier { .. }
-            | ProviderJobOutcome::MoveNameIsThere { .. }
-            | ProviderJobOutcome::MoveSourceHasId { .. }
-            | ProviderJobOutcome::MoveSourceMissing { .. }
-            | ProviderJobOutcome::TransferCompleted { .. }
-            | ProviderJobOutcome::LandingHeld { .. }
-            | ProviderJobOutcome::DownloadSourceMissing { .. }
-            | ProviderJobOutcome::TransferFailed { .. }
-    )
+/// Whether the job that gave `outcome`, and is no probe, sent requests to the
+/// cloud and ended with no refusal for a rate limit: the paced lanes grow from
+/// these. A transfer that is held goes on later, and counts when it ends.
+fn the_cloud_took_the_requests_of(outcome: &ProviderJobOutcome) -> bool {
+    match outcome {
+        ProviderJobOutcome::RemoteDelete(Err(error))
+        | ProviderJobOutcome::Move(Err(error))
+        | ProviderJobOutcome::TransferFailed { error, .. } => !matches!(
+            error.kind,
+            vapor_shared::ProviderErrorKind::RateLimited { .. }
+        ),
+        ProviderJobOutcome::RemoteDelete(Ok(_))
+        | ProviderJobOutcome::Move(Ok(()))
+        | ProviderJobOutcome::MoveMadeEarlier { .. }
+        | ProviderJobOutcome::MoveNameIsThere { .. }
+        | ProviderJobOutcome::MoveSourceHasId { .. }
+        | ProviderJobOutcome::MoveSourceMissing { .. }
+        | ProviderJobOutcome::TransferCompleted { .. }
+        | ProviderJobOutcome::LandingHeld { .. }
+        | ProviderJobOutcome::DownloadSourceMissing { .. } => true,
+        _ => false,
+    }
 }
 
 /// Whether the hashes of small files have a lane: only where the
@@ -8080,7 +8087,7 @@ fn cloud_place_is_about_to_move(
     intent: &DurableIntentRecord,
 ) -> bool {
     intent.kind != PendingIntentKind::ReconcileSubtree
-        && intent.tries() < constants::engine::MOVE_SETTLE_MAX_DEFERRALS
+        && intent.looks() < constants::engine::MOVE_SETTLE_MAX_DEFERRALS
         && env.sync_mode.allows_local_to_remote()
         && app.provider().capabilities().supports_server_side_move
         && state_db.name_carries().is_ok_and(|carries| {
@@ -12563,7 +12570,7 @@ fn continue_plan_download(
             .deletion_is_queued(&plan.local_path)
             .unwrap_or(false)
             || env.changes_not_queued.at_or_above(&plan.local_path)
-                && intent.tries() < constants::engine::MOVE_SETTLE_MAX_DEFERRALS)
+                && intent.looks() < constants::engine::MOVE_SETTLE_MAX_DEFERRALS)
     {
         return PlanOutcome::Defer {
             delay: Duration::from_secs(constants::engine::MOVE_SETTLE_DELAY_SECONDS),
@@ -19533,7 +19540,7 @@ mod tests {
                 ..vapor_providers::ProviderCapabilities::GDRIVE_MVP
             }
         }
-        fn rate_limit_answers(&self) -> u64 {
+        fn rate_limit_moments(&self) -> u64 {
             self.answers.load(std::sync::atomic::Ordering::SeqCst)
         }
         fn ensure_cloud_root(&self, _dir: &str) -> Result<(), ProviderError> {
@@ -19679,6 +19686,117 @@ mod tests {
         );
     }
 
+    /// Refusals of a cloud, each one of another file, as with Google Drive.
+    struct Refusals {
+        db: DurableStateDb,
+        began: SystemTime,
+        moments: Arc<std::sync::atomic::AtomicU64>,
+        _temp: tempfile::TempDir,
+    }
+
+    impl Refusals {
+        fn new(moments: Arc<std::sync::atomic::AtomicU64>) -> Self {
+            let temp = tempfile::TempDir::new().expect("temp dir");
+            let mut db = DurableStateDb::open(temp.path().join("vapor.sqlite")).expect("open");
+            let began = SystemTime::now();
+            for number in 0..100 {
+                let path = PathBuf::from(format!("/watch/{number}.txt"));
+                db.enqueue_intent(&path, PendingIntentKind::Upload, began)
+                    .expect("queue");
+            }
+            Self {
+                db,
+                began,
+                moments,
+                _temp: temp,
+            }
+        }
+
+        /// The next moment begins at `at_ms`, and so many files are refused in
+        /// it, one after the other. Gives the width of the lane then, and whether
+        /// a slowdown is in force.
+        fn next_moment(&mut self, app: &mut DaemonApp, at_ms: u64, files: u64) -> (usize, bool) {
+            (self.moments).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            for file in 0..files {
+                let now = self.began + Duration::from_millis(at_ms + file);
+                let upload = self.db.lease_next_ready(now).expect("lease");
+                let id = upload.expect("a file").id;
+                let refused = RetryFailureKind::RateLimited { retry_after: None };
+                let retry = app.schedule_retry(&mut self.db, id, refused, "too many", now);
+                assert_eq!(retry.expect("retry").intent.attempt_count, 0);
+            }
+            let width = app.small_lane_width().expect("a paced provider").width;
+            (width, app.retry_slowdown_until().is_some())
+        }
+    }
+
+    /// A lane with all its places, and its width.
+    fn a_wide_paced_app() -> (DaemonApp, Refusals, usize, usize) {
+        let (mut app, moments, slots) = paced_app();
+        for _ in 0..slots * constants::engine::SMALL_TRANSFERS_PER_SLOT {
+            app.note_a_job_that_sent_requests();
+        }
+        let refusals = Refusals::new(moments);
+        app.refresh_workgate_caps(refusals.began);
+        let full = slots * (1 + constants::engine::SMALL_TRANSFERS_PER_SLOT);
+        assert_eq!(app.small_lane_width().map(|lane| lane.width), Some(full));
+        (app, refusals, slots, full)
+    }
+
+    #[test]
+    fn a_wide_lane_answers_a_moment_of_refusals_and_the_slots_leave_it_to_a_slowdown() {
+        let (mut app, mut refusals, slots, full) = a_wide_paced_app();
+        app.try_acquire_work(WorkClass::SmallUpload)
+            .expect("a small file that is under way");
+
+        // More refusals than start a slowdown, in one moment.
+        let answered = refusals.next_moment(&mut app, 0, 20);
+        assert_eq!(answered, (full / 2, false));
+        // The requests that went out right after it are another moment.
+        let answered = refusals.next_moment(&mut app, 200, 12);
+        assert_eq!(answered, (full / 4, false));
+        assert_eq!(refusals.next_moment(&mut app, 400, 6), (slots, false));
+
+        // The lane has nothing left to give.
+        assert_eq!(refusals.next_moment(&mut app, 600, 4), (slots, false));
+        assert_eq!(refusals.next_moment(&mut app, 1_700, 4), (slots, false));
+        assert_eq!(refusals.next_moment(&mut app, 2_800, 1), (1, true));
+    }
+
+    /// Large files take the slots, and a ceiling of the user closes the lanes.
+    #[test]
+    fn refusals_that_no_lane_can_answer_start_a_slowdown_at_the_third_moment() {
+        for ceiling in [None, Some(2)] {
+            let (mut app, mut refusals, ..) = a_wide_paced_app();
+            app.set_concurrent_transfers(ceiling);
+            app.try_acquire_work(WorkClass::Upload)
+                .expect("a large file that is under way");
+            if ceiling.is_none() {
+                app.try_acquire_work(WorkClass::SmallProbe)
+                    .expect("the plan of the next one");
+            }
+            let slowed = [0, 1_100, 2_200].map(|at| refusals.next_moment(&mut app, at, 1).1);
+            assert_eq!(slowed, [false, false, true], "{ceiling:?}");
+            assert_eq!(app.take_lane_narrowing(), None, "no lane was in use");
+        }
+    }
+
+    #[test]
+    fn a_refused_transfer_is_no_sign_that_the_cloud_takes_more() {
+        let ended_with = |error| ProviderJobOutcome::TransferFailed {
+            error,
+            phase: TransferPhase::Begin,
+        };
+        let refused = ProviderError::rate_limited(None, "too many");
+        assert!(!the_cloud_took_the_requests_of(&ended_with(
+            refused.clone()
+        )));
+        let deletion = ProviderJobOutcome::RemoteDelete(Err(refused));
+        assert!(!the_cloud_took_the_requests_of(&deletion));
+        let other = ProviderError::transient("a server error");
+        assert!(the_cloud_took_the_requests_of(&ended_with(other)));
+    }
+
     /// Each place of the lanes ends one job in half a second, as with Google
     /// Drive.
     #[test]
@@ -19800,11 +19918,14 @@ mod tests {
 
     /// The filesystem provider, with the lanes of a provider whose
     /// requests count against a rate limit of its account.
-    struct PacedFilesystem(FilesystemProvider);
+    struct PacedFilesystem(FilesystemProvider, u64);
 
     impl vapor_providers::Provider for PacedFilesystem {
         fn name(&self) -> &'static str {
             self.0.name()
+        }
+        fn rate_limit_moments(&self) -> u64 {
+            self.1
         }
         fn capabilities(&self) -> vapor_providers::ProviderCapabilities {
             vapor_providers::ProviderCapabilities {
@@ -19872,6 +19993,7 @@ mod tests {
         let mut fixture = Fixture::with_provider(|cloud_root| {
             Box::new(PacedFilesystem(
                 FilesystemProvider::with_root(cloud_root).expect("provider"),
+                0,
             ))
         });
         let slots = fixture.app.workgate_snapshot().caps.upload_concurrency;
@@ -19890,6 +20012,35 @@ mod tests {
             Some(slots + 2),
             "the probe and the transfer"
         );
+    }
+
+    /// The account had a rate-limit answer. One place takes four uploads for each
+    /// slot, and each upload has a probe.
+    #[test]
+    fn after_a_refusal_a_paced_lane_grows_by_the_uploads_and_not_by_their_probes() {
+        let mut fixture = Fixture::with_provider(|cloud_root| {
+            Box::new(PacedFilesystem(
+                FilesystemProvider::with_root(cloud_root).expect("provider"),
+                1,
+            ))
+        });
+        let slots = fixture.app.workgate_snapshot().caps.upload_concurrency;
+        let widths: Vec<_> = (0..4 * slots)
+            .map(|number| {
+                let name = format!("{number}.txt");
+                std::fs::write(fixture.local_root.join(&name), name.as_bytes()).expect("seed");
+                let report = run_one(&mut fixture, &name, PendingIntentKind::Upload);
+                assert_eq!((report.completed, report.failed), (1, 0));
+                fixture.app.refresh_workgate_caps(fixture_now());
+                fixture.app.small_lane_width().map(|lanes| lanes.width)
+            })
+            .collect();
+        let (last, before) = widths.split_last().expect("a width");
+        assert!(
+            before.iter().all(|width| *width == Some(slots)),
+            "{widths:?}"
+        );
+        assert_eq!(*last, Some(slots + 1));
     }
 
     fn fixture_now() -> SystemTime {

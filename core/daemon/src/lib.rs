@@ -7,8 +7,8 @@ use vapor_providers::{Provider, inert_stub_provider};
 use vapor_shared::{RunState, StatusSnapshot, ThrottleState};
 
 use crate::clock::{SharedClock, SystemClock};
-use crate::event_intents::BoundedEventIntentMaps;
-use crate::lane_pace::{LanePace, LaneWidth};
+use crate::event_intents::{BoundedEventIntentMaps, PendingIntentKind};
+use crate::lane_pace::{LanePace, LaneWidth, LaneWork};
 use crate::reconcile::{ReconcileCompletion, ReconcileController, ReconcilePause};
 use crate::retry::{RetryDecision, RetryFailureKind};
 use crate::scheduler::KeyedSupersedingScheduler;
@@ -145,7 +145,6 @@ pub struct DaemonApp {
     /// share of this profile.
     paced_lanes: Option<PacedLanes>,
     failed_tries: statistics::FailedTries,
-    clock: SharedClock,
 }
 
 /// What a profile with paced lanes holds and has done.
@@ -156,8 +155,9 @@ struct PacedLanes {
     /// order of [`paced_lane`].
     held: [usize; 3],
     /// The jobs that sent requests and ended since the last
-    /// observation.
+    /// observation, with the probes apart.
     ended: usize,
+    probes: usize,
     /// The width after the last halving, until the runtime logs it.
     narrowed: Option<LaneWidth>,
 }
@@ -254,13 +254,12 @@ impl DaemonApp {
             recent_refusals: crate::retry::RecentRefusals::default(),
             resource_cpu_ceiling_percent: None,
             concurrent_transfers: None,
-            reconcile_controller: ReconcileController::with_clock(clock.clone()),
+            reconcile_controller: ReconcileController::with_clock(clock),
             workgate,
             cpu_regulator: crate::throttle::CpuRegulator::default(),
             logged_poll_permission: std::cell::Cell::new(None),
             paced_lanes,
             failed_tries: statistics::FailedTries::default(),
-            clock,
         }
     }
 
@@ -487,13 +486,20 @@ impl DaemonApp {
         released
     }
 
-    /// Notes that a job that sent requests to the cloud ended. The
-    /// paced lanes grow from these jobs only: a plan that sent no
-    /// request, and a place given back, are no sign that the account
-    /// takes more.
+    /// Notes that a job that sent requests to the cloud ended, and that the
+    /// cloud did not refuse them. The paced lanes grow from these jobs only: a
+    /// plan that sent no request, and a place given back, are no sign that the
+    /// account takes more.
     pub fn note_a_job_that_sent_requests(&mut self) {
         if let Some(paced) = &mut self.paced_lanes {
             paced.ended += 1;
+        }
+    }
+
+    /// [`Self::note_a_job_that_sent_requests`] for a probe.
+    pub fn note_a_probe_that_sent_requests(&mut self) {
+        if let Some(paced) = &mut self.paced_lanes {
+            paced.probes += 1;
         }
     }
 
@@ -632,10 +638,22 @@ impl DaemonApp {
         now: SystemTime,
     ) -> Result<ScheduledRetryRecord, StateDbError> {
         let names_no_time = failure_kind == RetryFailureKind::RateLimited { retry_after: None };
+        if names_no_time {
+            // The lanes answer the refusal first.
+            self.refresh_workgate_caps(now);
+        }
+        let lanes_gave_way = (self.paced_lanes.as_ref()).is_some_and(|lanes| lanes.pace.gave_way());
         let refusals = &mut self.recent_refusals;
         let scheduled = state_db
-            .schedule_retry_unless(id, failure_kind, last_error, now, |tries| {
-                names_no_time && !refusals.note(now, tries)
+            .schedule_retry_unless(id, failure_kind, last_error, now, |kind, tries| {
+                if !names_no_time {
+                    return false;
+                }
+                // A listing of a scan goes in no lane.
+                if lanes_gave_way && kind != PendingIntentKind::ReconcileSubtree {
+                    return !refusals.goes_on_for(now, tries);
+                }
+                !refusals.note(now, tries)
             })?
             .ok_or_else(|| {
                 StateDbError::InvalidIntentState(format!(
@@ -873,11 +891,15 @@ impl DaemonApp {
         // or of the CPU regulator: those narrow the lanes for a time
         // through the caps, and the pace keeps what it learned.
         let slots = self.base_throttle_caps().upload_concurrency;
-        let answers = self.provider.rate_limit_answers();
-        let at = self.clock.now();
+        let moments = self.provider.rate_limit_moments();
         if let Some(paced) = &mut self.paced_lanes {
-            let ended = std::mem::take(&mut paced.ended);
-            if let Some(width) = paced.pace.observe(at, slots, answers, ended) {
+            let work = LaneWork {
+                ended: std::mem::take(&mut paced.ended),
+                probes: std::mem::take(&mut paced.probes),
+                // Not those of the probes: the plan of a large file has one too.
+                held: paced.held[1] + paced.held[2],
+            };
+            if let Some(width) = paced.pace.observe(slots, moments, work) {
                 paced.narrowed = Some(width);
             }
         }
@@ -1342,7 +1364,7 @@ mod tests {
         let again = refuse_the_next_at(&mut app, 2_300);
         let paths = one_time.iter().map(|file| &file.path);
         assert!(paths.into_iter().all(|path| *path != again.path));
-        assert_eq!(again.attempt_count, 1);
+        assert_eq!(again.tries(), 1);
         assert_eq!(app.retry_slowdown_until(), Some(again.available_at));
         assert_eq!(app.throttle_caps().upload_concurrency, 1);
         assert_eq!(app.throttle_caps().planner_workers, 1);

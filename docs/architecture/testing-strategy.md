@@ -470,9 +470,9 @@ Properties that exist:
 - **Paced lanes**: whatever the throttle state, the ended jobs, and
   the rate-limit answers of the account do, the lane of small work of
   a paced provider stays between the slots of the state and six times
-  the slots. An answer never widens it, a halving comes only with a
-  new answer after the first look, and two halvings are at least a
-  second apart.
+  the slots. A moment with an answer never widens it and takes at most
+  half of it, and a halving comes only with a new moment after the first
+  look.
 - **Orders around an ignore rule**
   (`core/daemon/src/runtime_rule_order_tests.rs`): a rule comes and
   goes, the user removes, moves, and writes files, another device does

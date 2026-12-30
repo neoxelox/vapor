@@ -7079,7 +7079,7 @@ fn a_check_of_the_root_reads_the_account_of_the_sign_in_one_time() {
 }
 
 #[test]
-fn the_providers_of_one_account_share_its_rate_limit_answers() {
+fn the_providers_of_one_account_share_its_rate_limit_moments() {
     let (first_transport, first) = provider_of_account(Ok("account-shared-by-two"));
     let (second_transport, second) = provider_of_account(Ok("account-shared-by-two"));
     let (_, other) = provider_of_account(Ok("account-of-someone-else"));
@@ -7089,15 +7089,70 @@ fn the_providers_of_one_account_share_its_rate_limit_answers() {
     second
         .enumerate(&RemotePath::root())
         .expect_err("a rate limit");
-    assert_eq!(first.rate_limit_answers(), 2);
-    assert_eq!(second.rate_limit_answers(), 2);
-    assert_eq!(other.rate_limit_answers(), 0);
+    assert_eq!(first.rate_limit_moments(), 2);
+    assert_eq!(second.rate_limit_moments(), 2);
+    assert_eq!(other.rate_limit_moments(), 0);
     // Another failure is no rate limit.
     first_transport.push_response(500, "");
     first
         .enumerate(&RemotePath::root())
         .expect_err("a server error");
-    assert_eq!(second.rate_limit_answers(), 2);
+    assert_eq!(second.rate_limit_moments(), 2);
+}
+
+/// The first request goes out, and the second one goes out and is refused while
+/// it is under way.
+#[test]
+fn the_requests_that_were_under_way_together_are_refused_in_one_moment() {
+    const REFUSED: &str = r#"{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}"#;
+    let inner = Arc::new(ScriptedHttpTransport::new());
+    let transport = Arc::new(HookedTransport {
+        inner: inner.clone(),
+        hook: Mutex::new(None),
+    });
+    let provider = Arc::new(provider_with(transport.clone()));
+    inner.push_response(200, ROOT_LISTING);
+    provider.ensure_cloud_root("/Vapor").expect("the root");
+    let list = |provider: &GoogleDriveProvider| {
+        inner.push_response(403, REFUSED);
+        let listed = provider.enumerate(&RemotePath::root());
+        listed.expect_err("a rate limit");
+        provider.rate_limit_moments()
+    };
+
+    let second = Arc::downgrade(&provider);
+    let answers = inner.clone();
+    *transport.hook.lock().expect("the hook") = Some(Box::new(move || {
+        let provider = second.upgrade().expect("the provider");
+        answers.push_response(403, REFUSED);
+        let listed = provider.enumerate(&RemotePath::root());
+        listed.expect_err("a rate limit");
+        assert_eq!(provider.rate_limit_moments(), 1);
+    }));
+    assert_eq!(list(&provider), 1, "refused later, and under way before");
+    assert_eq!(list(&provider), 2, "it went out after that moment began");
+}
+
+/// As an upload that looks for its folder and then sends the file.
+#[test]
+fn the_second_request_of_a_job_that_was_under_way_begins_no_other_moment() {
+    let (transport, provider) = provider_of_account(Ok("account-of-jobs"));
+    let (other_transport, other) = provider_of_account(Ok("account-of-jobs"));
+    let list_is_refused = || {
+        answer_with_a_rate_limit(&transport, &provider);
+        provider.rate_limit_moments()
+    };
+    provider.a_job_begins();
+    transport.push_response(200, r#"{"files":[]}"#);
+    provider.enumerate(&RemotePath::root()).expect("a listing");
+    std::thread::scope(|scope| {
+        scope.spawn(|| answer_with_a_rate_limit(&other_transport, &other));
+    });
+    assert_eq!(provider.rate_limit_moments(), 1);
+
+    assert_eq!(list_is_refused(), 1, "the job began before");
+    provider.a_job_begins();
+    assert_eq!(list_is_refused(), 2, "the next job began after");
 }
 
 #[test]
@@ -7106,8 +7161,8 @@ fn a_provider_that_could_not_read_its_account_counts_alone_and_reads_it_at_the_n
     let (transport, late) = provider_of_account(Err(500));
     answer_with_a_rate_limit(&transport, &late);
     answer_with_a_rate_limit(&transport, &late);
-    assert_eq!(late.rate_limit_answers(), 2);
-    assert_eq!(already.rate_limit_answers(), 0, "not of the account yet");
+    assert_eq!(late.rate_limit_moments(), 2);
+    assert_eq!(already.rate_limit_moments(), 0, "not of the account yet");
 
     transport.push_response(
         200,
@@ -7116,11 +7171,11 @@ fn a_provider_that_could_not_read_its_account_counts_alone_and_reads_it_at_the_n
     transport.push_response(200, r#"{"user":{"permissionId":"account-joined-late"}}"#);
     late.root_identity("/Vapor").expect("the next check");
     // The count goes on from its own: the join takes nothing back.
-    assert_eq!(late.rate_limit_answers(), 2);
+    assert_eq!(late.rate_limit_moments(), 2);
     let (other_transport, other) = provider_of_account(Ok("account-joined-late"));
     answer_with_a_rate_limit(&other_transport, &other);
-    assert_eq!(late.rate_limit_answers(), 3);
-    assert_eq!(already.rate_limit_answers(), 1);
+    assert_eq!(late.rate_limit_moments(), 3);
+    assert_eq!(already.rate_limit_moments(), 1);
 }
 
 #[test]
@@ -7140,10 +7195,11 @@ fn a_new_sign_in_counts_alone_until_the_next_check_of_the_root_reads_its_account
         .expect("the check of the root");
     let (other_transport, other) = provider_of_account(Ok("account-before-a-new-sign-in"));
     answer_with_a_rate_limit(&other_transport, &other);
-    assert_eq!(provider.rate_limit_answers(), 1);
+    assert_eq!(provider.rate_limit_moments(), 1);
 
     // `vapor auth login` stores the sign-in of another account, and the
-    // next call takes it.
+    // next call takes it, also in the middle of a job.
+    provider.a_job_begins();
     secrets
         .set(
             "auth.default.gdrive.token",
@@ -7156,13 +7212,13 @@ fn a_new_sign_in_counts_alone_until_the_next_check_of_the_root_reads_its_account
     look_at_the_store_now(&provider, Duration::ZERO);
     answer_with_a_rate_limit(&transport, &provider);
     assert_eq!(
-        provider.rate_limit_answers(),
+        provider.rate_limit_moments(),
         2,
         "its own answer, after the ones that it reported"
     );
     answer_with_a_rate_limit(&other_transport, &other);
     assert_eq!(
-        provider.rate_limit_answers(),
+        provider.rate_limit_moments(),
         2,
         "the old account is not its account any more"
     );

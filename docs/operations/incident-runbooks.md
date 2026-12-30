@@ -124,7 +124,7 @@ What the daemon does by itself:
 
 - An item that is refused now and then waits about 2 seconds, and only
   the lanes of small work get narrower. When the provider refuses again
-  and again (`docs/architecture/data-flow.md` §One refusal and many), a
+  and again, also with these lanes at their narrowest (`docs/architecture/data-flow.md` §One refusal and many), a
   slowdown begins, and each item that is refused then waits 15 seconds,
   doubled up to 15 minutes. A `Retry-After` from the provider is honoured
   up to 1 hour, and begins a slowdown at once.
@@ -146,8 +146,8 @@ Mitigation:
 
 User-visible state:
 
-- Sync goes on at a low rate. No file is lost and no item fails: an
-  item fails for good only after 10 000 attempts.
+- Sync goes on at a low rate. No file is lost, no item fails, and none
+  counts as blocked: a refusal for a rate limit costs no attempt.
 
 Recovery verification:
 

@@ -1658,6 +1658,7 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
     } = job;
     #[cfg(test)]
     vapor_providers::time::run_ahead_by(ahead);
+    context.provider.a_job_begins();
     // Counted before the look at the generation, so a stop that saw
     // none running knows that none starts after it.
     let compared_deletion = match &kind {
@@ -2999,6 +3000,7 @@ mod tests {
     }
 
     struct StubProvider {
+        jobs_begun: AtomicUsize,
         delete_calls: AtomicUsize,
         upload_calls: AtomicUsize,
         panic_on_delete: bool,
@@ -3017,6 +3019,7 @@ mod tests {
     impl StubProvider {
         fn new() -> Self {
             Self {
+                jobs_begun: AtomicUsize::new(0),
                 delete_calls: AtomicUsize::new(0),
                 upload_calls: AtomicUsize::new(0),
                 panic_on_delete: false,
@@ -3036,6 +3039,9 @@ mod tests {
     impl Provider for StubProvider {
         fn name(&self) -> &'static str {
             "stub"
+        }
+        fn a_job_begins(&self) {
+            self.jobs_begun.fetch_add(1, Ordering::SeqCst);
         }
         fn capabilities(&self) -> vapor_providers::ProviderCapabilities {
             vapor_providers::ProviderCapabilities::FILESYSTEM
@@ -3455,11 +3461,11 @@ mod tests {
 
     #[test]
     fn inline_pool_completes_jobs_at_dispatch() {
-        let provider: Arc<dyn Provider> = Arc::new(StubProvider::new());
+        let provider = Arc::new(StubProvider::new());
         let mut pool = ProviderJobPool::inline();
         pool.dispatch(
             7,
-            context(provider),
+            context(provider.clone()),
             ProviderJobKind::RemoteDelete {
                 remote_path: RemotePath::root().join("a.txt").expect("path"),
                 op_id: "op".to_string(),
@@ -3473,6 +3479,7 @@ mod tests {
             completed[0].outcome,
             ProviderJobOutcome::RemoteDelete(Ok(vapor_providers::DeleteOutcome::Removed))
         ));
+        assert_eq!(provider.jobs_begun.load(Ordering::SeqCst), 1);
     }
 
     #[test]

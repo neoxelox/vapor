@@ -2427,6 +2427,10 @@ pub mod engine {
     /// while it was read. The queue row is the record of the wait: a new
     /// event for its path makes it due at once, with no grace.
     pub const SOURCE_CHANGED_WAIT_PREFIX: &str = "waits for its file to stay the same: ";
+    /// How the stored error of work starts that the cloud refused for a rate
+    /// limit. It says nothing of the file, so it is no failed try, however often
+    /// it comes. How many times in a row follows from the second time on.
+    pub const RATE_LIMIT_WAIT_PREFIX: &str = "the cloud asked for fewer requests";
     /// After a path-scoped decision is applied, the reconcile walk gives
     /// the answer this long to land before it may ask about the same
     /// path again.
@@ -2719,9 +2723,11 @@ pub mod engine {
     pub const RETRY_BASE_DELAY_MILLIS: u64 = 2_000;
     pub const RETRY_RATE_LIMIT_BASE_DELAY_MILLIS: u64 = 15_000;
     /// So many refusals for a rate limit with no time named, or refusals in so
-    /// many moments, within this window are a provider that wants a pause. So is
-    /// a refusal at that number of tries of one piece of work, and one in a
-    /// slowdown. Any other one says that the requests of a moment were too many.
+    /// many moments, within this window are a provider that wants a pause. Those
+    /// that made a paced lane narrower do not count: that is the answer to them.
+    /// So is a refusal at that number of refusals in a row of one piece of work,
+    /// and one in a slowdown. Any other one says that the requests of a moment
+    /// were too many.
     pub const REFUSALS_THAT_SLOW: usize = 10;
     pub const REFUSED_MOMENTS_THAT_SLOW: usize = 3;
     pub const REFUSALS_WINDOW_MILLIS: u64 = 10_000;

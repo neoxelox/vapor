@@ -60,3 +60,14 @@ is not counted as open work (`README.md`).
 - [ ] LT-1 `insta` snapshots for the `--json` shape locks, one per
       command with a fixed fixture (`core.md` CT-4). Explicit
       field-by-field tests lock the shapes today.
+- [ ] P-393 (fault) `vapor init --token -` keeps a sign-in in the keychain
+      that the daemon of this build cannot read, and drops the new token
+      without a word. The setup asks only whether the store holds a sign-in,
+      and says that the step is done. The daemon then holds the profile and
+      asks for a sign-in. It takes a build with no signature, another build
+      that wrote the entry before it, and a `~/.vapor` that somebody removed
+      by hand. One `vapor auth login`, or Sign In in the app, repairs it. A
+      token that a person gives on purpose should win: the setup stores it
+      also when the store holds a sign-in. Done when a test starts the setup
+      with a token next to an entry of another build, and the daemon reads the
+      new one. 2026-12-30.
