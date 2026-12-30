@@ -4490,8 +4490,9 @@ say which reading is right. The rules:
   this device can refuse a name too: it is too long, or it has a letter
   that the system does not know yet
   (`FilesystemCapabilities::refuses_name`). The walk asks the disk about
-  each name that only the cloud has, before anything is downloaded. The
-  evidence lists each name with its side, its key at the provider or its
+  each name that only the cloud has, before anything is downloaded. A
+  download of such a name, and a removal of it here, end with nothing done:
+  no file here can have it. The evidence lists each name with its side, its key at the provider or its
   bytes here, and the new name (`core/shared/src/new_name.rs`): a `-` for
   each sign that cannot be saved, a cut between whole letters for a name
   that is too long, and a number before the ending for a name that the
