@@ -381,7 +381,7 @@ impl Driver {
     }
 
     /// What the daemon wrote since `since_ms`.
-    fn log_since(&mut self, since_ms: u64) -> String {
+    pub(super) fn log_since(&mut self, since_ms: u64) -> String {
         let files = self.logs_since(since_ms);
         let texts = files.iter().filter_map(|file| logs::text_of(file).ok());
         let is_since = |line: &&str| {

@@ -57,6 +57,10 @@ pub struct Expected {
     pub executable: bool,
     /// Which side wrote this version.
     pub writer: Side,
+    /// The SHA-256 of each text that the file had before, from the one at the end of the
+    /// last phase that ended right.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<String>,
 }
 
 impl Expected {
@@ -69,7 +73,21 @@ impl Expected {
             md5: vapor_providers::gdrive::md5_hex_of_bytes(bytes),
             executable,
             writer,
+            before: Vec::new(),
         }
+    }
+}
+
+/// What the model expects of a file that it takes as the daemon left it.
+fn adopted(facts: &FileFacts) -> Expected {
+    Expected {
+        version: 0,
+        size: facts.size,
+        sha256: facts.sha256.clone(),
+        md5: String::new(),
+        executable: facts.executable,
+        writer: Side::Local,
+        before: Vec::new(),
     }
 }
 
@@ -319,8 +337,12 @@ impl Model {
             | Op::SameSizeEdit { path }
             | Op::Append { path, .. }
             | Op::Chmod { path, .. } => {
-                if let Some(expected) = written {
+                if let Some(mut expected) = written {
                     self.know(&expected);
+                    if let Some(old) = self.files.get(path) {
+                        expected.before.clone_from(&old.before);
+                        expected.before.push(old.sha256.clone());
+                    }
                     if counts {
                         self.files.insert(path.clone(), expected);
                     } else {
@@ -473,6 +495,25 @@ impl Model {
         self.files.len()
     }
 
+    /// What the model expects at `path`.
+    pub fn expected(&self, path: &str) -> Option<&Expected> {
+        self.files.get(path)
+    }
+
+    /// A phase ended right: both sides have the newest text of each file, so no text from
+    /// before can be right at its name any more.
+    pub fn forget_the_texts_before(&mut self) {
+        for file in self.files.values_mut() {
+            file.before.clear();
+        }
+    }
+
+    /// The file at `path` keeps what it holds now. A known fault of the product put it
+    /// there, and the newest text is in another file.
+    pub fn take_as_it_is(&mut self, path: &str, facts: &FileFacts) {
+        self.files.insert(path.to_string(), adopted(facts));
+    }
+
     /// After the daemon has converged and every conflict copy has
     /// replicated, promotes the contested paths back into the plain
     /// model: whichever version holds the canonical name is the model's
@@ -497,17 +538,7 @@ impl Model {
                 && !self.files.contains_key(path)
                 && self.known_hashes.contains(&facts.sha256)
             {
-                self.files.insert(
-                    path.clone(),
-                    Expected {
-                        version: 0,
-                        size: facts.size,
-                        sha256: facts.sha256.clone(),
-                        md5: String::new(),
-                        executable: facts.executable,
-                        writer: Side::Local,
-                    },
-                );
+                self.files.insert(path.clone(), adopted(facts));
             }
         }
     }
@@ -519,17 +550,7 @@ impl Model {
     pub fn adopt_known_content(&mut self, local_tree: &BTreeMap<String, FileFacts>) {
         for (path, facts) in local_tree {
             if !self.files.contains_key(path) && self.known_hashes.contains(&facts.sha256) {
-                self.files.insert(
-                    path.clone(),
-                    Expected {
-                        version: 0,
-                        size: facts.size,
-                        sha256: facts.sha256.clone(),
-                        md5: String::new(),
-                        executable: facts.executable,
-                        writer: Side::Local,
-                    },
-                );
+                self.files.insert(path.clone(), adopted(facts));
             }
         }
     }
@@ -939,6 +960,35 @@ mod tests {
             Some(facts),
         );
         bytes
+    }
+
+    #[test]
+    fn a_file_keeps_its_texts_since_the_last_phase_that_ended_right() {
+        let mut model = Model::new(1, SyncMode::TwoWay);
+        let texts = |versions: &[u64]| -> Vec<String> {
+            let of = |version: &u64| expected("a.txt", *version, 100, Side::Local).1.sha256;
+            versions.iter().map(of).collect()
+        };
+        let before = |model: &Model| model.expected("a.txt").expect("a file").before.clone();
+        create(&mut model, Side::Local, "a.txt", 1);
+        assert!(before(&model).is_empty());
+        let save = |model: &mut Model, version: u64| {
+            let path = "a.txt".to_string();
+            let (_, facts) = expected("a.txt", version, 100, Side::Local);
+            model.record(Side::Local, &Op::SameSizeEdit { path }, Some(facts));
+        };
+        for version in 2..=8 {
+            save(&mut model, version);
+        }
+        assert_eq!(before(&model), texts(&[1, 2, 3, 4, 5, 6, 7]));
+        model.forget_the_texts_before();
+        assert!(before(&model).is_empty());
+        save(&mut model, 9);
+        assert_eq!(before(&model), texts(&[8]));
+        let path = "a.txt".to_string();
+        model.record(Side::Local, &Op::Delete { path }, None);
+        create(&mut model, Side::Local, "a.txt", 10);
+        assert!(before(&model).is_empty(), "another file has the name");
     }
 
     #[test]

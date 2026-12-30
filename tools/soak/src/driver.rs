@@ -5,6 +5,7 @@
 //! operations or around a phase. The first violation freezes the run
 //! unless told otherwise.
 
+mod cut_moves;
 mod rounds;
 
 use std::fs;
@@ -1003,8 +1004,18 @@ impl Driver {
                 self.state = RunState::Finished;
                 let storms = StormSummary::of(&self.storms);
                 let rounds = (!self.rounds.is_empty()).then(|| summary_of_rounds(&self.rounds));
+                let known = self.phases.iter().flat_map(|phase| &phase.known);
+                let known: Vec<&str> = known.map(|one| one.path.as_str()).collect();
+                let known = match known.len() {
+                    0 => String::new(),
+                    count => format!(
+                        "; excused as known, files: {count} ({}): {}",
+                        known.join(", "),
+                        cut_moves::SAVE_IN_A_COPY
+                    ),
+                };
                 self.message = rounds.unwrap_or_else(|| format!(
-                    "finished: {} phases in {} cycles, {} ops, {} faults, {} storms ({} with a rewrite during a transfer), {} violations",
+                    "finished: {} phases in {} cycles, {} ops, {} faults, {} storms ({} with a rewrite during a transfer), {} violations{known}",
                     self.phases.len(),
                     self.cycles_done,
                     self.ops_done,
@@ -1203,6 +1214,7 @@ impl Driver {
         self.phase_name = kind.name().to_string();
         let index = self.phase_index;
         let started = Instant::now();
+        let began_ms = unix_ms();
         let mut faults_this_phase = Vec::new();
         // A violation with no path, other than one about the daemon log,
         // means that the trees did not converge or were not compared.
@@ -1364,6 +1376,7 @@ impl Driver {
                 detail: error.message,
             }),
         }
+        let known = self.excuse_saves_in_a_copy(&mut violations, began_ms);
         let (errors, unexpected) = self.scan_daemon_log();
         if let Some((_, end @ None)) = self.full_cloud_spans.last_mut() {
             *end = Some(unix_ms());
@@ -1410,6 +1423,7 @@ impl Driver {
             self.model.absorb_conflicts(&local_tree);
             self.model.adopt_known_content(&local_tree);
             self.model.settle_removals(&local_tree);
+            self.model.forget_the_texts_before();
         }
 
         let seconds = started.elapsed().as_secs_f64();
@@ -1438,6 +1452,7 @@ impl Driver {
             drive_requests,
             drive_minutes,
             violations: violations.clone(),
+            known,
             came_back,
             faults: faults_this_phase,
             unexpected_warnings: unexpected,
@@ -1480,6 +1495,49 @@ impl Driver {
             }
         }
         Ok(())
+    }
+
+    /// Takes out of `violations` what a known fault of the product explains
+    /// ([`cut_moves`]), and gives it back for the report. Without the whole log and both
+    /// trees nothing is known, and each violation stays.
+    fn excuse_saves_in_a_copy(
+        &mut self,
+        violations: &mut Vec<Violation>,
+        began_ms: u64,
+    ) -> Vec<Violation> {
+        let can_be = self.drive.is_none() && self.cfg.mode == SyncMode::TwoWay;
+        if !can_be || !violations.iter().any(|one| one.kind == "wrong-content") {
+            return Vec::new();
+        }
+        let log = self.log_since(began_ms);
+        if self.set_aside_logs.one_can_be_missing {
+            return Vec::new();
+        }
+        let options = OracleOptions {
+            extra_ignore_rules: Vec::new(),
+            compare_mode: cfg!(unix),
+        };
+        let trees = TreeOracle::new(&options).and_then(|oracle| {
+            let of = |root: &Path| oracle.snapshot(root).map(|(tree, _)| tree);
+            Ok((of(&self.home.local)?, of(&self.home.cloud)?))
+        });
+        let (here, there) = match trees {
+            Ok(trees) => trees,
+            Err(error) => {
+                self.note(format!("no look for a known fault: {error}"));
+                return Vec::new();
+            }
+        };
+        let known = cut_moves::excuse(&mut self.model, [&here, &there], violations, &log);
+        for one in &known {
+            self.note(format!(
+                "known: {}: `{}`, {}",
+                cut_moves::SAVE_IN_A_COPY,
+                one.path,
+                one.detail
+            ));
+        }
+        known
     }
 
     // ----- workload -----
@@ -2338,6 +2396,7 @@ impl Driver {
 
     fn keep_set_aside_logs(&mut self) {
         if !self.set_aside_logs.keep(&self.home.daemon_log()) {
+            self.set_aside_logs.one_can_be_missing = true;
             self.note(
                 "every log file set aside is new since the last look: an older part of the \
                  daemon log can be missing",
@@ -3040,6 +3099,8 @@ struct SetAsideLogs {
     folder: PathBuf,
     /// Not searched for errors yet, the oldest first.
     unread: std::collections::BTreeSet<PathBuf>,
+    /// A look came too late once ([`Self::keep`]).
+    one_can_be_missing: bool,
 }
 
 impl SetAsideLogs {
@@ -3048,6 +3109,7 @@ impl SetAsideLogs {
         Ok(Self {
             folder,
             unread: Default::default(),
+            one_can_be_missing: false,
         })
     }
 

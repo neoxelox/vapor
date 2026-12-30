@@ -158,6 +158,21 @@ order:
    the queued intent survive a kill. Once a phase ends clean with the
    path on neither side, any later return of it is a violation.
 
+One fault of the product that has a task is **known** here, for a
+`two-way` run on a disk: a kill cuts off the move of a folder, a save in
+that folder ends in a conflict copy, and the file has its text from
+before. No text is lost. `tools/soak/src/driver/cut_moves.rs` tells it by
+its proof, all of it. The daemon log of the phase has these lines, in this
+order: the move, a new start with no stop in order before it, the line that
+gives the move up because the folder changed since, and, from the same
+start, the line that keeps both versions of exactly this file and this
+copy. The copy holds the newest text on both sides. The file has one text
+on both sides, and it had that text since the last phase that ended right.
+With any part missing the phase is red, also when a log file can be
+missing. The
+phase report lists such a file under `known`, and the last line of the run
+counts and names it. The rule goes when the fault is repaired.
+
 Plus, per phase: no `[ERROR]` line in the daemon log (a violation),
 and any warning outside the expected set is listed in the report for
 triage (never a violation by itself). The executable bit is not part
