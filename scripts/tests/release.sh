@@ -209,7 +209,7 @@ again() {
 
 # The legs in their order: first those that need a good link.
 PERF="perf --provider gdrive --budgets maintainer-mac-gdrive --no-skip"
-SOAK="soak --provider gdrive --duration 30m --seed 7 --mode two-way --load steady --throttle walk --no-skip"
+SOAK="soak --provider gdrive --duration 30m --seed 6 --mode two-way --load steady --throttle walk --no-skip"
 SOAK+=" --faults crash,crash-mid-transfer,freeze,pause-resume,throttle-walk,config-reload,network-cut"
 PERSON="soak --load person --people 2 --provider gdrive --duration 15m --seed 7 --no-skip"
 WITH_A_LINK=("$PERF" "e2e --provider gdrive" "vm --drive" "$SOAK" "$PERSON")

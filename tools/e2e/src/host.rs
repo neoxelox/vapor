@@ -139,29 +139,35 @@ impl Host {
     /// filesystem the sandbox lives on) with the run's flags.
     pub fn detect(sandbox_root: &Path, full: bool, provider: Provider) -> Self {
         let unix = cfg!(unix);
+        // Runs that start together on one machine share this folder, and one
+        // must not remove the probe of another one.
+        let probes = sandbox_root.join(format!(".probes-{}", std::process::id()));
+        let _ = fs::create_dir_all(&probes);
         let (launchd, launchd_blocker) = detect_launchd(full, vapor_virtual_mac::refusal());
-        Self {
+        let host = Self {
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
             // FSEvents on macOS, inotify on Linux; the Windows stub
             // refuses to start until its implementation lands.
             native_watcher: cfg!(any(target_os = "macos", target_os = "linux")),
             unix,
-            fifo: unix && probe_fifo(sandbox_root),
-            posix_mode: unix && probe_posix_mode(sandbox_root),
-            xattr: probe_xattr(sandbox_root),
+            fifo: unix && probe_fifo(&probes),
+            posix_mode: unix && probe_posix_mode(&probes),
+            xattr: probe_xattr(&probes),
             launchd,
             launchd_blocker,
-            case_insensitive_fs: probe_case_insensitive(sandbox_root),
+            case_insensitive_fs: probe_case_insensitive(&probes),
             disk_image_blocker: DiskImage::blocker(),
             disk_blocker: DiskImage::blocker_of(ImageFs::Plain),
             btrfs_blocker: DiskImage::blocker_of(ImageFs::Btrfs),
             share_blocker: Share::blocker(),
-            non_utf8_names: probe_non_utf8_names(sandbox_root),
+            non_utf8_names: probe_non_utf8_names(&probes),
             secret_store: probe_secret_store(),
             full,
             provider,
-        }
+        };
+        let _ = fs::remove_dir_all(&probes);
+        host
     }
 
     /// `Err(reason)` when the host cannot meet `need`.

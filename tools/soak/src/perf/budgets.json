@@ -5,6 +5,7 @@
     "noisy_factor": 1.8,
     "floors": {
       "%": 0.5,
+      "KiB/min": 800.0,
       "KiB/s": 16.0,
       "MiB": 8.0,
       "ms": 1.0,
@@ -21,7 +22,7 @@
     "queued-p95": 2.0,
     "quiet-cpu-avg": 1.0,
     "quiet-cpu-p95": 3.0,
-    "quiet-disk-p95": 1536.0,
+    "quiet-disk-minute": 92160.0,
     "replay-95": 300.0,
     "replay-begins": 30.0,
     "storm-drained": 900.0,
@@ -63,7 +64,7 @@
           "date": "2026-11-30",
           "commit": "126b6fa",
           "rounds": 3,
-          "note": "The three idle figures are left out: this run read an idle window of 90 seconds. new-file-down, edit-down, file-5mb-down, rename-down, delete-down, in-use-new-file-down, catch-up-pause, remote-apply-8k, large-file-down left the file: the changes feed of a cloud folder on a disk reports a file when it stays the same since 2026-12-05, about one second later. busy-neighbour-first left the file: since 2026-12-06 a storm of writes is compacted in its own folder, so the first save next to it reaches the cloud folder in about 1.6 s, not 25 s."
+          "note": "The three idle figures are left out: this run read an idle window of 90 seconds. new-file-down, edit-down, file-5mb-down, rename-down, delete-down, in-use-new-file-down, catch-up-pause, remote-apply-8k, large-file-down left the file: the changes feed of a cloud folder on a disk reports a file when it stays the same since 2026-12-05, about one second later. busy-neighbour-first left the file: since 2026-12-06 a storm of writes is compacted in its own folder, so the first save next to it reaches the cloud folder in about 1.6 s, not 25 s. quiet-disk-p95 left the file: it was the largest reading of a phase of 20 seconds, and since 2026-12-26 the daemon writes its statistics once in each minute, so the second in which a phase began decided the figure. quiet-disk-minute takes its place."
         },
         {
           "id": "47513924146",
@@ -71,7 +72,7 @@
           "date": "2026-12-05",
           "commit": "e546d61",
           "rounds": 3,
-          "note": "new-file-down, edit-down, file-5mb-down, rename-down, delete-down, in-use-new-file-down, catch-up-pause, remote-apply-8k, large-file-down, large-file-down-ratio left the file: the changes feed of a cloud folder on a disk reports a file when it stays the same since 2026-12-05, about one second later. supervisor-restart left the file: the supervisor now ticks soon after a restart, so a daemon that crashes again is restarted in seconds, not at the next 30 s tick. busy-neighbour-first left the file: since 2026-12-06 a storm of writes is compacted in its own folder, so the first save next to it reaches the cloud folder in about 1.6 s, not 25 s."
+          "note": "new-file-down, edit-down, file-5mb-down, rename-down, delete-down, in-use-new-file-down, catch-up-pause, remote-apply-8k, large-file-down, large-file-down-ratio left the file: the changes feed of a cloud folder on a disk reports a file when it stays the same since 2026-12-05, about one second later. supervisor-restart left the file: the supervisor now ticks soon after a restart, so a daemon that crashes again is restarted in seconds, not at the next 30 s tick. busy-neighbour-first left the file: since 2026-12-06 a storm of writes is compacted in its own folder, so the first save next to it reaches the cloud folder in about 1.6 s, not 25 s. quiet-disk-p95 left the file: it was the largest reading of a phase of 20 seconds, and since 2026-12-26 the daemon writes its statistics once in each minute, so the second in which a phase began decided the figure. quiet-disk-minute takes its place."
         },
         {
           "id": "47690682516",
@@ -79,7 +80,7 @@
           "date": "2026-12-06",
           "commit": "7a1e506",
           "rounds": 3,
-          "note": "remote-apply-growth is left out: all six rounds of the two runs of 2026-12-06 read 1.28 to 1.67, where the rounds before read 0.83 to 1.38, and the reports do not say which quarter of a batch moved."
+          "note": "remote-apply-growth is left out: all six rounds of the two runs of 2026-12-06 read 1.28 to 1.67, where the rounds before read 0.83 to 1.38, and the reports do not say which quarter of a batch moved. quiet-disk-p95 left the file: it was the largest reading of a phase of 20 seconds, and since 2026-12-26 the daemon writes its statistics once in each minute, so the second in which a phase began decided the figure. quiet-disk-minute takes its place."
         },
         {
           "id": "47690691855",
@@ -87,7 +88,15 @@
           "date": "2026-12-06",
           "commit": "7a1e506",
           "rounds": 3,
-          "note": "remote-apply-growth is left out: all six rounds of the two runs of 2026-12-06 read 1.28 to 1.67, where the rounds before read 0.83 to 1.38, and the reports do not say which quarter of a batch moved."
+          "note": "remote-apply-growth is left out: all six rounds of the two runs of 2026-12-06 read 1.28 to 1.67, where the rounds before read 0.83 to 1.38, and the reports do not say which quarter of a batch moved. quiet-disk-p95 left the file: it was the largest reading of a phase of 20 seconds, and since 2026-12-26 the daemon writes its statistics once in each minute, so the second in which a phase began decided the figure. quiet-disk-minute takes its place."
+        },
+        {
+          "id": "52714764864",
+          "url": "https://github.com/neoxelox/vapor/actions/runs/52714764864",
+          "date": "2026-12-30",
+          "commit": "673b886",
+          "rounds": 3,
+          "note": "Only the four figures of the soak cell. The run belongs to the change that made its quiet phase longer, and the other figures are the ones of the suite as it was."
         }
       ],
       "figures": {
@@ -503,6 +512,14 @@
               3.422,
               3.593,
               4.083
+            ]
+          },
+          {
+            "run": "52714764864",
+            "values": [
+              3.281,
+              3.178,
+              3.326
             ]
           }
         ],
@@ -1457,6 +1474,14 @@
               0.213,
               0.234
             ]
+          },
+          {
+            "run": "52714764864",
+            "values": [
+              0.132,
+              0.192,
+              0.195
+            ]
           }
         ],
         "quiet-cpu-p95": [
@@ -1491,38 +1516,22 @@
               0.434,
               0.655
             ]
+          },
+          {
+            "run": "52714764864",
+            "values": [
+              0.432,
+              0.457,
+              0.473
+            ]
           }
         ],
-        "quiet-disk-p95": [
+        "quiet-disk-minute": [
           {
-            "run": "46386631597",
+            "run": "52714764864",
             "values": [
-              0.0,
-              0.0,
-              0.0
-            ]
-          },
-          {
-            "run": "47513924146",
-            "values": [
-              0.0,
-              0.0,
-              0.0
-            ]
-          },
-          {
-            "run": "47690682516",
-            "values": [
-              0.0,
-              0.0,
-              0.0
-            ]
-          },
-          {
-            "run": "47690691855",
-            "values": [
-              0.0,
-              0.0,
+              264.944,
+              26.974,
               0.0
             ]
           }

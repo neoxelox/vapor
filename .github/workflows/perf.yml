@@ -28,7 +28,7 @@ on:
       seed:
         description: "Workload seed"
         type: string
-        default: "11"
+        default: "10"
   workflow_dispatch:
     inputs:
       duration:
@@ -38,7 +38,7 @@ on:
       seed:
         description: "Workload seed"
         type: string
-        default: "11"
+        default: "10"
       rounds:
         description: "Rounds of the soak cell and the latency suite. More than 1 measures budgets and gates no latency figure"
         type: string
@@ -123,7 +123,7 @@ jobs:
         shell: bash
         env:
           VAPOR_PERF_SOAK_DURATION: ${{ inputs.duration || '12m' }}
-          VAPOR_PERF_SOAK_SEED: ${{ inputs.seed || '11' }}
+          VAPOR_PERF_SOAK_SEED: ${{ inputs.seed || '10' }}
           PERF_ROUNDS: ${{ inputs.rounds || '1' }}
           PERF_BUDGETS: ${{ matrix.budgets }}
           PERF_SUPERVISOR: ${{ matrix.supervisor || false }}

@@ -348,7 +348,7 @@ tests is the tree that merges, and the tag step checks it.
      guest (`./scripts/vm.sh --drive`,
      `docs/development/vm-verification.md`, "Google Drive").
      Then one soak cell runs against a folder of the same test
-     account: two-way mode, steady load, seed 7, 30 minutes, the
+     account: two-way mode, steady load, seed 6, 30 minutes, the
      throttle inputs on a walk (`--throttle walk`), and the faults
      `crash`, `crash-mid-transfer`, `freeze`, `pause-resume`,
      `throttle-walk`, `config-reload`, and `network-cut`, which cuts the
@@ -435,7 +435,7 @@ tests is the tree that merges, and the tag step checks it.
      (the script prints the full command).
    - Start the tests of GitHub on the branch:
      `gh workflow run prove.yml --ref release/v$(cat VERSION)`. They take
-     about two hours and can run next to the gate on the Mac. **No tag goes
+     a little over an hour and can run next to the gate on the Mac. **No tag goes
      out before this run is green.** `perf`, the fuzz targets, and the soak
      cells of GitHub run nowhere else before a tag, and a pushed tag does
      not move: `v1.0.0-alpha.1` has no release, because its `perf` was red
@@ -486,7 +486,7 @@ tests is the tree that merges, and the tag step checks it.
 
 6. Workflow execution (`.github/workflows/release.yml`)
      - Triggered on `push.tags: ["v*"]`.
-     - Preflight looks for a run of `prove.yml` on the tree of the tag (`./scripts/proof.sh`). With none, and for now with one too (`COUNTS` is `false`), the workflow calls `prove.yml`, which runs `lint.yml`, `test.yml`, `perf.yml`, and `soak.yml`, about two hours. The summary of the job says which one it is, and why.
+     - Preflight looks for a run of `prove.yml` on the tree of the tag (`./scripts/proof.sh`). With none, and for now with one too (`COUNTS` is `false`), the workflow calls `prove.yml`, which runs `lint.yml`, `test.yml`, `perf.yml`, and `soak.yml`, a little over an hour. The summary of the job says which one it is, and why.
      - Preflight verifies the tag ref is valid, exactly matches `VERSION`, the tag commit is reachable from `origin/main`, the tag commit is the release commit (`./scripts/version.sh check-release`: its subject is `release: v<version>`, with or without ` (#N)`; a later commit of `main` holds the same `VERSION` and fails here), `CHANGELOG.md` holds the tag's section, no file is left under `.changelogs/`, and every published release still holds its installers (`./scripts/rollback.sh`, see "Rollback and corrective release policy").
      - `package (<platform>)` runs once per shipping platform (`macos` on `macos-latest` under the `release-macos` environment today; Windows and Linux entries join the matrix when those surfaces ship, each under its own environment) and declares `needs: [preflight, prove]`, so packaging does not begin unless ref validation and every test pass, here or in the run that preflight found.
      - The macOS entry imports the Developer ID certificate into a temporary keychain and creates the `notarytool` profile on-runner when signing/notarization is configured, verifies the imported keychain actually contains `VAPOR_SIGN_IDENTITY` and `VAPOR_INSTALLER_SIGN_IDENTITY` before packaging begins, and passes the temporary keychain path into packaging so `notarytool submit` resolves the stored profile explicitly.

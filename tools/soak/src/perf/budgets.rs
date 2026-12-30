@@ -598,6 +598,39 @@ mod tests {
         }
     }
 
+    /// The statistics of the daemon write 48 KiB once in a minute with work, and
+    /// what came before a quiet phase still flows to the disk in it: 36 soak cells
+    /// on macOS runners had up to 563 KiB in a minute. A daemon that writes all the
+    /// time is red, also with a write each two seconds.
+    #[test]
+    fn a_quiet_daemon_may_write_its_statistics_and_no_more() {
+        let file = BudgetFile::parse(include_str!("budgets.json")).expect("budgets.json");
+        let spec = spec("quiet-disk-minute").expect("spec");
+        for rounds in [[0.0, 24.0, 48.0], [265.0, 27.0, 0.0]] {
+            let limit = file.limit(spec, &rounds).expect("a limit");
+            let holds =
+                |writes_in_a_minute: f64| limit.holds(spec.better, writes_in_a_minute * 48.0);
+            assert!(holds(0.0) && holds(1.0) && holds(563.0 / 48.0), "{limit:?}");
+            assert!(!holds(30.0) && !holds(60.0), "{limit:?}");
+        }
+    }
+
+    /// A figure with no budget is printed and judges nothing, and the gate is green.
+    #[test]
+    fn each_figure_of_the_soak_cell_has_a_budget_on_the_runner() {
+        let file = BudgetFile::parse(include_str!("budgets.json")).expect("budgets.json");
+        let runner = file.class("github-macos-arm64").expect("the runner");
+        let limits = file.limits(runner);
+        for id in [
+            "cell-cpu-p95",
+            "quiet-cpu-avg",
+            "quiet-cpu-p95",
+            "quiet-disk-minute",
+        ] {
+            assert!(limits.contains_key(id), "{id} has no budget");
+        }
+    }
+
     #[test]
     fn forgetting_a_figure_removes_its_rounds_from_every_run_and_says_why() {
         let mut file = BudgetFile {

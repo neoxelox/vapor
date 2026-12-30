@@ -108,6 +108,11 @@ vapor_parts_of() {
   case "$file" in
     # The test of the lock reads every shell script.
     *.sh) echo "script heavy" ;;
+    # These two compare the workflows with their lists of jobs and steps.
+    .github/workflows/*.yml) echo "script proof"; echo "script scope" ;;
+  esac
+  case "$file" in
+    .github/workflows/soak.yml) echo "script soak" ;;
   esac
   case "$file" in
     # The test of this file searches them for one that reads a file of
@@ -137,7 +142,7 @@ vapor_parts_of() {
     scripts/release.sh) echo "script release"; known=true ;;
     scripts/rollback.sh) echo "script release"; echo "script rollback"; known=true ;;
     scripts/heavy.sh | scripts/dotenv.sh | scripts/notes.sh | scripts/proof.sh | scripts/scope.sh | \
-      scripts/titles.sh | scripts/try.sh)
+      scripts/soak.sh | scripts/titles.sh | scripts/try.sh)
       name="${file##*/}"; echo "script ${name%.sh}"; known=true
       ;;
     scripts/changelog.sh) echo "script changelog"; echo "script version"; known=true ;;
@@ -145,7 +150,7 @@ vapor_parts_of() {
     scripts/words.sh) echo "script words"; echo "script try"; known=true ;;
     # The test of the lock is the only one that they have.
     scripts/build.sh | scripts/cards.sh | scripts/clean.sh | scripts/e2e.sh | scripts/format.sh | scripts/fuzz.sh | \
-      scripts/perf.sh | scripts/resources.sh | scripts/service-contract.sh | scripts/soak.sh | \
+      scripts/perf.sh | scripts/resources.sh | scripts/service-contract.sh | \
       scripts/vm.sh | scripts/rust/build.sh | scripts/rust/shipping.sh | scripts/swift/build.sh | \
       scripts/swift/format.sh)
       known=true

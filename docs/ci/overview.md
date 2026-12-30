@@ -68,19 +68,23 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   run by hand may give each target more time (`fuzz_seconds`); a
   release cannot pass it. The job installs no action that the
   others do not use.
-- `soak.yml`: Tier S, a release gate and on demand, never a PR gate: a
-  matrix of soak cells (mode, load, faults, throttle) over
-  `macos-latest` and `ubuntu-latest`, each uploading its report,
-  status, op log, model, and every part of the daemon log as the
-  `soak-<os>-<cell>` artifact. It has no concurrency group: a group keeps
+- `soak.yml`: Tier S, a release gate and on demand, never a PR gate: soak
+  cells (mode, load, faults, throttle) on `macos-latest` and
+  `ubuntu-latest`, many side by side on each machine. The job `plan` names
+  the machines: one `long` machine for each system runs each cell for 45
+  minutes, and the `short` ones run cells of 15 minutes with other seeds.
+  Each machine uploads the report,
+  status, op log, model, and every part of the daemon log of its cells as the
+  `soak-<os>-<machine>` artifact. It has no concurrency group: a group keeps
   one waiting run and cancels the others, so a run by hand could cancel
   the soak of a release. The disk-full fault is macOS-only (its image comes from
-  `hdiutil`), so Linux runs that cell without it. Each cell runs with `--no-skip`. The cells that a runner
-  cannot run are excluded from the matrix, so a skip means that a runner
+  `hdiutil`), so Linux runs that cell without it. A cell that is skipped makes its
+  machine red. The plan gives no runner a cell that it cannot run, so a skip means that a runner
   changed, for example that the driver no longer knows it as a virtual
   Mac, and the gate must not pass with a cell that did not run.
   `prove.yml` calls it through `workflow_call`;
-  `workflow_dispatch` takes a duration and a seed for a run by hand.
+  `workflow_dispatch` takes the length of the cells, the number of short
+  machines, and a seed for a run by hand.
 - `search.yml`: hours of random work of real tools against a Google Drive in
   memory (`./scripts/perf.sh --search`), on up to 18 `ubuntu-latest` machines
   with other seeds each. With `red_again` they share the list of all programs that
@@ -123,8 +127,9 @@ GitHub Actions workflows are defined in `.github/workflows/`:
 - `prove.yml`: every test of a release that GitHub runs: `lint.yml`,
   `test.yml`, `perf.yml`, and `soak.yml`, with no cache. A person starts it
   on the release branch, and `release.yml` calls it at a tag whose tree no
-  such run tested ("A tag of a tree that was tested"). The soak takes three
-  of the five macOS runners at most, so a red test shows early.
+  such run tested ("A tag of a tree that was tested"). It has six
+  macOS jobs, and GitHub runs five at one time. So one of them waits for the
+  end of `lint`, about six minutes, when no pull request needs a macOS runner.
 - `release.yml`: the tag-driven pipeline: preflight, `prove.yml` when it is
   needed,
   one `package (<platform>)` job per shipping platform under that
@@ -501,7 +506,7 @@ starts `prove.yml` on the release branch. The squash of the release pull
 request keeps the tree, as long as `main` did not move. At the tag,
 `preflight` asks `scripts/proof.sh` for a run on exactly the tree of the tag.
 With one, the package starts at once. Without one, `release.yml` calls
-`prove.yml` and waits for it, about two hours.
+`prove.yml` and waits for it, a little over an hour.
 
 A wrong yes would ship code that nobody tested. So each of these has to
 hold, and whatever is not known is a no:
@@ -665,7 +670,7 @@ Pull requests from forks do not start these workflows until a maintainer approve
 
 The files and the tag of a published release are locked (repository setting *Immutable releases*, on since 2026-12-11). Inspect it with `gh api repos/neoxelox/vapor/immutable-releases`, as an admin of the repository. `./scripts/release.sh` reads it at its start, because the token of a workflow cannot. What it means for a release: `docs/operations/release-process.md`, "Immutable releases".
 
-`perf.yml` and `soak.yml` have no schedule and no PR trigger: `prove.yml` calls both through `workflow_call` for a release, and `workflow_dispatch` runs either by hand with a duration and a seed (`perf.yml` also with `rounds`, `soak.yml` with the `systems` to run on, `all`, `macos`, or `linux`, one `cell`, and `at_once`, the number of cells that run at the same time).
+`perf.yml` and `soak.yml` have no schedule and no PR trigger: `prove.yml` calls both through `workflow_call` for a release, and `workflow_dispatch` runs either by hand with a duration and a seed (`perf.yml` also with `rounds`, `soak.yml` with the `systems` to run on, `all`, `macos`, or `linux`, one `cell`, and the number and the time of the short machines).
 
 `release.yml` runs on pushed tags matching `v*`. Preflight validates that the tag exactly matches `VERSION`, that the tagged commit is on `main` and is the release commit that the release pull request merged (`./scripts/version.sh check-release`), that `CHANGELOG.md` has the tag's section, that no line is left under `.changelogs/`, and that every published release still holds its installers (`./scripts/rollback.sh`, read only, with the workflow token); then it looks for a run of `prove.yml` on the tree of the tag, and calls that workflow when there is none ("A tag of a tree that was tested"). After that, `package (<platform>)` runs once per shipping platform, on that platform's runner and under its protected environment (`release-macos` in the matrix today; `release-windows` and `release-linux` exist with the same protection and join the matrix when those surfaces ship), and uploads its assets as the `release-<platform>` artifact (`Vapor-macos-arm64.pkg` on macOS, after the same install check as the `build` job); `./scripts/build.sh package` stays the source of truth. The `publish` job then downloads every platform's assets, writes one `Checksums.txt` over all of them, creates or updates the draft GitHub Release, and compares the files of the draft with `Checksums.txt` (`./scripts/rollback.sh --draft <tag>`, read only). A person publishes the draft. Preflight and `publish` run on `ubuntu-latest`: nothing in them is platform work.
 

@@ -136,6 +136,10 @@ pub struct Config {
     pub local_image_fs: ImageFs,
     /// Longest a phase may take to converge.
     pub converge_deadline: Duration,
+    /// How many full cycles of churn phases the run has to end, or rounds with
+    /// the `person` load. One with fewer is red: a machine that is too slow
+    /// checks less than the run is for.
+    pub least_cycles: usize,
     /// The cloud root is a folder of the Google Drive test account,
     /// in a run folder whose name starts with this prefix.
     pub drive_prefix: Option<String>,
@@ -313,6 +317,10 @@ pub struct Driver {
 /// How the daemon's run reason starts while uploads wait for room in
 /// the cloud.
 const UPLOADS_WAIT_REASON: &str = "uploads wait";
+
+/// Most starts take less than half a second, also with eleven cells next to each
+/// other on one Mac.
+const SLOW_START: Duration = Duration::from_secs(5);
 
 impl Driver {
     /// Provisions the sandbox and starts the daemon. Nothing is written
@@ -567,8 +575,17 @@ impl Driver {
         )?;
         self.daemon = Some(Reaped::new(daemon));
         self.health.reset_process();
+        let began = Instant::now();
         self.confirm_one_way_mode()?;
-        self.wait_started(STARTUP_TIMEOUT)
+        self.wait_started(STARTUP_TIMEOUT)?;
+        // The limit grows with the runs on the host, and a slow start is worth
+        // a look also when it is within it. The log of the daemon says which
+        // step it waited for.
+        if began.elapsed() > SLOW_START {
+            let seconds = began.elapsed().as_secs_f64();
+            self.note(format!("slow start: the daemon needed {seconds:.0} s"));
+        }
+        Ok(())
     }
 
     /// Waits for a daemon that just started, or that a fault just let
@@ -665,7 +682,7 @@ impl Driver {
                 self.one_way_confirmed = true;
                 return Ok(());
             }
-            if started.elapsed() > STARTUP_TIMEOUT {
+            if started.elapsed() > wait::scaled(STARTUP_TIMEOUT) {
                 return Err(Failure::new(if answered {
                     "the profile does not run after its one-way mode was confirmed"
                 } else {
@@ -947,6 +964,14 @@ impl Driver {
         Ok(report)
     }
 
+    /// The line in the log says why a run with no other fault is red.
+    fn judge_the_work(&mut self, done: usize, what: &str) {
+        if let Some(violation) = too_little_work(self.cfg.least_cycles, done, what) {
+            self.note(violation.detail.clone());
+            self.violations.push(violation);
+        }
+    }
+
     fn note(&mut self, text: impl Into<String>) {
         self.message = self.scrubbed(text.into(), "the output of the driver");
         println!(
@@ -1054,7 +1079,10 @@ impl Driver {
         } else if !preserve {
             // The report outlives the sandbox it describes.
             let kept = runner::e2e_root(&self.cfg.repo_root).join("soak-last-report.json");
-            let _ = fs::copy(&self.report_path, &kept);
+            // Runs side by side can end together, and each one keeps its report
+            // here. The last one stays, and it is whole.
+            let own = kept.with_extension(format!("{}.json", std::process::id()));
+            fs::copy(&self.report_path, &own).and_then(|_| fs::rename(&own, &kept))?;
             println!("[soak] report kept at {}", kept.display());
         }
         if !preserve {
@@ -1082,6 +1110,7 @@ impl Driver {
             return self.run_rounds();
         }
         self.run_phases_until_the_end()?;
+        self.judge_the_work(self.cycles_done, "full cycle(s) of phases");
         let unjudged: Vec<usize> = self
             .cuts
             .iter()
@@ -1137,6 +1166,16 @@ impl Driver {
             }
         }
         Ok(())
+    }
+
+    /// How long the daemon has nothing to do in a `quiet` phase. The perf
+    /// gate judges what the daemon reads and writes there in its cell, with the
+    /// `steady` load and the cloud folder on the disk. Some of it comes at the
+    /// start of a minute, so that phase is longer than two minutes. A cell on
+    /// Google Drive has no such figure, and it keeps the time for its work.
+    fn quiet_time(load_name: &str, on_drive: bool) -> Duration {
+        let judged = load_name == "steady" && !on_drive;
+        Duration::from_secs(if judged { 125 } else { 20 })
     }
 
     /// The operations of one churn phase of this load.
@@ -1279,7 +1318,8 @@ impl Driver {
                 // Each window starts from a reading of its own, so what
                 // the daemon did before the window is in no rate.
                 self.quiet_health.reset_process();
-                let until = Instant::now() + Duration::from_secs(20);
+                let until =
+                    Instant::now() + Self::quiet_time(&self.cfg.load.name, self.drive.is_some());
                 while Instant::now() < until {
                     if let Some(pid) = self.daemon_pid() {
                         self.quiet_health.sample(pid, false);
@@ -2216,7 +2256,7 @@ impl Driver {
             let waits_for_route = run.as_ref().is_some_and(|run| self.waits_for_route(run));
             if !waits_for_room
                 && !waits_for_route
-                && (Instant::now() >= deadline || started.elapsed() > STARTUP_TIMEOUT)
+                && (Instant::now() >= deadline || started.elapsed() > wait::scaled(STARTUP_TIMEOUT))
             {
                 return Err(Failure::new(format!(
                     "daemon never returned to {expected} (state {:?})",
@@ -2906,6 +2946,20 @@ fn a_cut_fires(
     }
 }
 
+/// A run that has to end `least` full cycles or rounds (`what`) and ended fewer. The
+/// phases at the end of a cycle never ran then, so a run with no other violation says
+/// little.
+fn too_little_work(least: usize, done: usize, what: &str) -> Option<Violation> {
+    (done < least).then(|| Violation {
+        kind: "too-little-work".to_string(),
+        path: String::new(),
+        detail: format!(
+            "{done} {what} ended in the time of the run, and it has to end \
+             {least}: this machine is too slow for the cell, or too much runs next to it"
+        ),
+    })
+}
+
 /// A run whose plan cuts the route (`planned`) and that judged none of
 /// its cuts has no verdict for SLO-4. A later cut that the end of the
 /// run left unjudged is only a note: an earlier one gave the verdict.
@@ -3175,6 +3229,16 @@ mod tests {
         assert!(!a_cut_fires(PhaseKind::Conflicts, room, Some(true), || {
             false
         }));
+    }
+
+    #[test]
+    fn a_run_that_ends_too_few_cycles_is_red() {
+        let red = |least, done| too_little_work(least, done, "round(s)");
+        assert!(red(0, 0).is_none(), "nobody asked for one");
+        assert!(red(1, 1).is_none() && red(1, 3).is_none());
+        let red = red(3, 2).expect("too few");
+        assert_eq!(red.kind, "too-little-work");
+        assert!(red.detail.starts_with("2 round(s) ended"), "{}", red.detail);
     }
 
     #[test]

@@ -3,6 +3,8 @@
 //! stream is not part of its contract. xorshift64* is enough: the soak
 //! needs spread, not cryptographic quality.
 
+const SEED_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+
 #[derive(Clone, Debug)]
 pub struct Rng {
     state: u64,
@@ -10,9 +12,14 @@ pub struct Rng {
 
 impl Rng {
     pub fn new(seed: u64) -> Self {
-        // A zero state would stay zero forever.
+        // A zero state would stay zero forever, so the one seed that gives it
+        // takes the state of seed 0. Two seeds next to each other never share
+        // one: a soak of the next seed must be another soak.
         Self {
-            state: seed ^ 0x9E37_79B9_7F4A_7C15 | 1,
+            state: match seed ^ SEED_MIX {
+                0 => SEED_MIX,
+                state => state,
+            },
         }
     }
 
@@ -63,6 +70,18 @@ mod tests {
         }
         let mut c = Rng::new(8);
         assert_ne!(Rng::new(7).next_u64(), c.next_u64());
+    }
+
+    #[test]
+    fn two_seeds_next_to_each_other_yield_two_streams() {
+        let first_numbers = |seed: u64| {
+            let mut rng = Rng::new(seed);
+            [(); 8].map(|()| rng.next_u64())
+        };
+        for seed in (0..2_000).chain(SEED_MIX - 2..SEED_MIX + 2) {
+            assert_ne!(first_numbers(seed), first_numbers(seed + 1), "{seed}");
+        }
+        assert!(first_numbers(SEED_MIX).iter().all(|number| *number != 0));
     }
 
     #[test]

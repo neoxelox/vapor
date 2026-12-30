@@ -42,17 +42,8 @@ jobs:
     with:
       fresh: true
 
-  soak-linux:
+  # One call for both systems: it gives each cell a seed of its own.
+  soak:
     uses: ./.github/workflows/soak.yml
     with:
       fresh: true
-      systems: linux
-
-  # GitHub runs five macOS jobs at one time. The limit leaves two of them
-  # to the jobs above, so a red test shows early.
-  soak-macos:
-    uses: ./.github/workflows/soak.yml
-    with:
-      fresh: true
-      systems: macos
-      at_once: "3"

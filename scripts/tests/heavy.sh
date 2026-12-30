@@ -1105,6 +1105,7 @@ STAND_IN
   entry scripts/e2e.sh --sandbox-stop
   [[ "$said" == "harness: "*sandbox-stop ]] || fail "e2e.sh --sandbox-stop: $said"
   entry scripts/soak.sh --duration 1m; is_a_job "guest build" "<--duration><1m>"
+  entry scripts/soak.sh --cells person:2; is_a_job "guest build" "<--cells><person:2>"
   entry scripts/soak.sh --status status.json
   [[ "$said" == "harness: "*"status status.json" ]] || fail "soak.sh --status: $said"
   if [[ "$(uname -sm)" == "Darwin arm64" ]]; then

@@ -42,6 +42,7 @@ Process doc: `docs/development/soak-testing.md`. Driver:
 ./scripts/soak.sh --duration 30m --load large --faults crash
 ./scripts/soak.sh --seed 42 --duration 20m --continue-on-violation   # collect everything
 ./scripts/soak.sh --load person --people 8 --rounds 50 --seed 3      # short stories of a person
+./scripts/soak.sh --cells two-way-coding-crash:4,person --seed 100 --duration 15m --release   # cells of the gate, side by side
 ./scripts/soak.sh --provider gdrive --duration 10m --load steady \
   --faults crash,crash-mid-transfer,freeze,pause-resume,config-reload
 ```

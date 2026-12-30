@@ -127,6 +127,14 @@ enum Cmd {
         /// Longest a phase may take to converge, e.g. `20m`.
         #[arg(long, default_value = "20m")]
         converge_deadline: String,
+        /// How many runs share this host. Each wait for a daemon gets longer
+        /// with it, as in the e2e suite.
+        #[arg(long, default_value_t = 1)]
+        side_by_side: usize,
+        /// Red when fewer full cycles of churn phases ended in the time, or
+        /// fewer rounds of one person.
+        #[arg(long, default_value_t = 0)]
+        least_cycles: usize,
         /// Where the cloud root is. `gdrive` uses the dedicated test
         /// account; `./scripts/soak.sh` gives the run its sign-in.
         #[arg(long, value_enum, default_value_t = ProviderArg::Filesystem)]
@@ -483,6 +491,8 @@ fn main() -> ExitCode {
             keep,
             continue_on_violation,
             converge_deadline,
+            side_by_side,
+            least_cycles,
             provider,
             drive_prefix,
             rounds,
@@ -492,6 +502,9 @@ fn main() -> ExitCode {
             share,
             report_of_a_person,
         } => {
+            vapor_e2e::wait::set_deadline_scale_percent(runner::deadline_scale_percent(
+                side_by_side,
+            ));
             let for_a_person = rounds.is_some() || round.is_some() || people != 1 || one_device;
             if for_a_person && load != PERSON {
                 eprintln!(
@@ -599,6 +612,7 @@ fn main() -> ExitCode {
                 local_image_mb,
                 local_image_fs: local_image_fs.into(),
                 converge_deadline,
+                least_cycles,
                 drive_prefix,
                 rounds: RoundPlan {
                     share: share.unwrap_or((1, 1)),
@@ -627,7 +641,10 @@ fn main() -> ExitCode {
             match driver.run() {
                 Ok(report) if report.violations.is_empty() => ExitCode::SUCCESS,
                 Ok(_) => ExitCode::from(1),
-                Err(_) => ExitCode::from(1),
+                Err(error) => {
+                    eprintln!("[soak] {error}");
+                    ExitCode::from(1)
+                }
             }
         }
         Cmd::Perf {

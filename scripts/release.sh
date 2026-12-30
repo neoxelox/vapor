@@ -243,12 +243,12 @@ leg "vm --drive (the app against Google Drive, in a guest)" "$ROOT_DIR/scripts/v
 # The same cell each release, so a change in what it costs or finds is
 # the change of the release: two-way, steady load, every fault that
 # Google Drive takes, the throttle inputs on a walk (the throttle-walk
-# fault moves them), seed 7. A violation or a busy account fails it.
+# fault moves them), seed 6. A violation or a busy account fails it.
 # The network-cut fault judges SLO-4: the rate of failed attempts of
 # the daemon after its route to Google Drive comes back. A leg that this
 # host cannot run fails the gate (--no-skip), here and in perf.
 leg "soak --provider gdrive (30 minutes)" \
-  "$ROOT_DIR/scripts/soak.sh" --provider gdrive --duration 30m --seed 7 \
+  "$ROOT_DIR/scripts/soak.sh" --provider gdrive --duration 30m --seed 6 \
   --mode two-way --load steady --throttle walk --no-skip \
   --faults crash,crash-mid-transfer,freeze,pause-resume,throttle-walk,config-reload,network-cut
 

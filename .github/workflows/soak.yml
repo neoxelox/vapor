@@ -2,11 +2,16 @@ name: soak
 
 # Tier S: the real vapor + vapord under hours of seeded file churn with
 # faults, checked by the model-based oracle after every phase. A
-# release gate: release.yml calls it next to lint, test, and perf, so a
-# tag ships only after every cell passed on every runner. Runs on
+# release gate: prove.yml calls it next to lint, test, and perf, so a
+# release ships only after every cell passed on every runner. Runs on
 # demand through workflow_dispatch; never on a schedule, never a PR
 # gate. Each cell is one (mode, load, faults, throttle) combination
-# from docs/development/soak-testing.md.
+# (`cell_arguments` in scripts/soak.sh).
+#
+# A cell waits most of its time, so each machine runs many side by side.
+# The `long` machine of a system runs each cell one time for `duration`:
+# two of the loads and the check of the memory need that time. The `short`
+# machines run the other cells with many seeds.
 on:
   workflow_call:
     inputs:
@@ -15,11 +20,19 @@ on:
         type: boolean
         default: false
       duration:
-        description: "Planned length per cell (e.g. 45m, 2h)"
+        description: "Planned length of each cell of the long machine (e.g. 45m, 2h; 0 = no long machine)"
         type: string
         default: "45m"
+      short_duration:
+        description: "Planned length of each cell of a short machine"
+        type: string
+        default: "15m"
+      short_machines:
+        description: "How many short machines (empty = 8 of Linux and 1 of macOS)"
+        type: string
+        default: ""
       seed:
-        description: "Workload seed (0 = derive from the run number)"
+        description: "The first seed. Each cell takes one of its own (0 = from the id of the run)"
         type: string
         default: "0"
       systems:
@@ -27,21 +40,25 @@ on:
         type: string
         default: all
       cell:
-        description: "One cell by its name, or all"
+        description: "One cell by its name, with this seed, or all"
         type: string
         default: all
-      at_once:
-        description: "How many cells run at the same time. Empty is no limit"
-        type: string
-        default: ""
   workflow_dispatch:
     inputs:
       duration:
-        description: "Planned length per cell (e.g. 45m, 2h)"
+        description: "Planned length of each cell of the long machine (e.g. 45m, 2h; 0 = no long machine)"
         type: string
         default: "45m"
+      short_duration:
+        description: "Planned length of each cell of a short machine"
+        type: string
+        default: "15m"
+      short_machines:
+        description: "How many short machines (empty = 8 of Linux and 1 of macOS)"
+        type: string
+        default: ""
       seed:
-        description: "Workload seed (0 = derive from the run number)"
+        description: "The first seed. Each cell takes one of its own (0 = from the id of the run)"
         type: string
         default: "0"
       systems:
@@ -50,13 +67,9 @@ on:
         options: [all, macos, linux]
         default: all
       cell:
-        description: "One cell by its name, or all"
+        description: "One cell by its name, with this seed, or all"
         type: string
         default: all
-      at_once:
-        description: "How many cells run at the same time. Empty is no limit"
-        type: string
-        default: ""
 
 # No concurrency group: a group keeps one waiting run and cancels the
 # others, so a run by hand could cancel the soak of a release.
@@ -64,44 +77,90 @@ permissions:
   contents: read
 
 jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      machines: ${{ steps.plan.outputs.machines }}
+    steps:
+      # The disk image behind the disk-full fault comes from hdiutil, macOS
+      # only; a tmpfs-backed image for Linux is open work. Until then Linux
+      # runs the same cell without that fault. Windows joins when its native
+      # watcher ships.
+      - name: Name the machines and their cells
+        id: plan
+        shell: bash
+        env:
+          DURATION: ${{ inputs.duration || '45m' }}
+          SHORT: ${{ inputs.short_duration || '15m' }}
+          SHORT_MACHINES: ${{ inputs.short_machines }}
+          SEED: ${{ inputs.seed || '0' }}
+          SYSTEMS: ${{ inputs.systems || 'all' }}
+          CELL: ${{ inputs.cell || 'all' }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$SEED" =~ ^(0|[1-9][0-9]{0,15})$ || ! "$SHORT_MACHINES" =~ ^(0|[1-9][0-9]?)?$ ]]; then
+            echo "the seed and the number of machines are plain numbers" >&2
+            exit 1
+          fi
+          # A run has a hundred times a hundred seeds, for two systems.
+          if [[ "${SHORT_MACHINES:-0}" -gt 49 ]]; then
+            echo "49 short machines are the most" >&2
+            exit 1
+          fi
+          if [[ "$DURATION" == "0" && "$CELL" != "all" ]]; then
+            echo "one cell by its name needs a time" >&2
+            exit 1
+          fi
+          # A machine takes its seeds from its own hundred. The id of a run is
+          # its own in the whole of GitHub. The number of a run is not: a run of
+          # prove.yml and one of release.yml can have the same one.
+          next="$SEED"
+          [[ "$next" != "0" ]] || next=$((${GITHUB_RUN_ID:?} * 10000))
+          machines=()
+          machine() { # <runner> <name> <duration> <cells>
+            machines+=("$(jq -nc --arg os "$1" --arg name "$2" --arg duration "$3" --arg cells "$4" --arg seed "$next" \
+              '{$os, $name, $duration, $cells, $seed}')")
+            next=$((next + 100))
+          }
+          system() { # <runner> <short machines> <the mixed cell of this system>
+            local n mixed="$3:4" first="$next"
+            if [[ "$CELL" != "all" ]]; then
+              # The mixed cell of the other system does not run here.
+              [[ "$CELL" == two-way-mixed-* && "$CELL" != "$3" ]] || machine "$1" "$CELL" "$DURATION" "$CELL"
+              # Both systems run the seed that was asked for.
+              next="$first"
+              return
+            fi
+            [[ "$DURATION" == "0" ]] || machine "$1" long "$DURATION" \
+              "$3,two-way-coding-crash,two-way-large-crash,pull-only-bulk,push-only-mixed,person"
+            # Two disk images at a time on one machine can take each other's number.
+            [[ "$3" != two-way-mixed-all-faults ]] || mixed="$3,two-way-mixed-no-disk-full:3"
+            for ((n = 1; n <= $2; n++)); do
+              machine "$1" "short-$n" "$SHORT" "$mixed,two-way-coding-crash:4,push-only-mixed:2,person"
+            done
+          }
+          [[ "$SYSTEMS" == "linux" ]] || system macos-latest "${SHORT_MACHINES:-1}" two-way-mixed-all-faults
+          [[ "$SYSTEMS" == "macos" ]] || system ubuntu-latest "${SHORT_MACHINES:-8}" two-way-mixed-no-disk-full
+          if [[ ${#machines[@]} -eq 0 ]]; then
+            echo "no system of this run can run the cell $CELL" >&2
+            exit 1
+          fi
+          echo "machines=[$(IFS=,; echo "${machines[*]}")]" | tee -a "$GITHUB_OUTPUT"
+
   soak:
-    name: soak (${{ matrix.os }}, ${{ matrix.cell }})
-    runs-on: ${{ matrix.os }}
+    name: soak (${{ matrix.machine.os }}, ${{ matrix.machine.name }})
+    needs: plan
+    runs-on: ${{ matrix.machine.os }}
     # A cell runs for its duration plus build, provisioning, and up to
     # one converge deadline per phase.
     timeout-minutes: 300
 
     strategy:
       fail-fast: false
-      # GitHub runs five macOS jobs at one time. A caller that has other
-      # jobs for them leaves them a place with this limit.
-      max-parallel: ${{ fromJSON(inputs.at_once || '256') }}
       matrix:
-        # macOS is the shipping OS; Linux runs the daemon on inotify
-        # since its native traits landed. Windows joins when its native
-        # watcher ships (docs/tasks/core.md): until then the driver
-        # would skip every cell by name, so it stays out of the matrix.
-        # A run by hand can choose one of the two. A release gives no
-        # choice, and every value but `macos` and `linux` runs both.
-        os: >-
-          ${{ fromJSON(inputs.systems == 'macos' && '["macos-latest"]'
-          || inputs.systems == 'linux' && '["ubuntu-latest"]'
-          || '["macos-latest", "ubuntu-latest"]') }}
-        # What each cell runs is in the step below. An `include` entry
-        # with it would become a job with no runner when `exclude` takes
-        # the cell out for the one system of the run.
-        cell: >-
-          ${{ fromJSON(inputs.cell && inputs.cell != 'all' && format('["{0}"]', inputs.cell)
-          || '["two-way-mixed-all-faults", "two-way-mixed-no-disk-full", "two-way-coding-crash",
-          "two-way-large-crash", "pull-only-bulk", "push-only-mixed", "person"]') }}
-        exclude:
-          # The disk image behind the disk-full fault comes from hdiutil,
-          # macOS only; a tmpfs-backed image for Linux is open work. Until
-          # then Linux runs the same cell without that fault.
-          - os: ubuntu-latest
-            cell: two-way-mixed-all-faults
-          - os: macos-latest
-            cell: two-way-mixed-no-disk-full
+        machine: ${{ fromJSON(needs.plan.outputs.machines) }}
 
     steps:
       - name: Checkout
@@ -128,49 +187,21 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-soak-
 
-      - name: Run soak cell
+      # A cell that this runner cannot run is red, not skipped: a skip would
+      # be a gate that ran nothing.
+      - name: Run the soak cells of this machine
         shell: bash
         env:
-          DURATION: ${{ inputs.duration || '45m' }}
-          SEED_INPUT: ${{ inputs.seed || '0' }}
-          CELL: ${{ matrix.cell }}
-        run: |
-          set -euo pipefail
-          case "$CELL" in
-            two-way-mixed-all-faults)
-              cell=(--mode two-way --load mixed --faults all --throttle walk --cloud-image-mb 512) ;;
-            two-way-mixed-no-disk-full)
-              faults=crash,crash-mid-transfer,freeze,pause-resume,config-reload
-              faults+=,cloud-root-vanish,cloud-root-permissions,throttle-walk
-              cell=(--mode two-way --load mixed --faults "$faults" --throttle walk) ;;
-            two-way-coding-crash)
-              cell=(--mode two-way --load coding --faults crash) ;;
-            two-way-large-crash)
-              cell=(--mode two-way --load large --faults crash-mid-transfer,freeze) ;;
-            pull-only-bulk)
-              cell=(--mode pull-only --load bulk --faults pause-resume,config-reload) ;;
-            push-only-mixed)
-              cell=(--mode push-only --load mixed --faults crash,cloud-root-vanish) ;;
-            person)
-              cell=(--load person --people 4) ;;
-            *)
-              echo "no arguments for the cell $CELL" >&2
-              exit 1 ;;
-          esac
-          seed="$SEED_INPUT"
-          if [[ "$seed" == "0" ]]; then
-            seed="$GITHUB_RUN_NUMBER"
-          fi
-          # No cell of this matrix may skip: the ones that a runner cannot
-          # run are excluded above. A skip would be a gate that ran nothing.
-          ./scripts/soak.sh --duration "$DURATION" --seed "$seed" --release --keep --no-skip \
-            "${cell[@]}"
+          DURATION: ${{ matrix.machine.duration }}
+          SEED: ${{ matrix.machine.seed }}
+          CELLS: ${{ matrix.machine.cells }}
+        run: ./scripts/soak.sh --cells "$CELLS" --seed "$SEED" --duration "$DURATION" --release --keep
 
       - name: Upload soak artifacts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: soak-${{ matrix.os }}-${{ matrix.cell }}
+          name: soak-${{ matrix.machine.os }}-${{ matrix.machine.name }}
           path: |
             .vapor/e2e/soak-*/soak-report.json
             .vapor/e2e/soak-*/soak-status.json
