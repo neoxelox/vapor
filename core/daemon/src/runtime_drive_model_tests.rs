@@ -7150,6 +7150,76 @@ fn a_removed_folder_goes_when_a_long_removal_in_it_ends() {
     assert_eq!(run.drive.book().at("box"), None);
 }
 
+/// A new object of git goes up, and the look at its folder after that is slow. In that time the
+/// changes feed names the object, and git puts it into a pack and removes it here. Its removal
+/// in the cloud waits for the pack. The report brings nothing back, as for each other file.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn a_late_report_brings_no_object_back_that_git_removed() {
+    let object = "code/.git/objects/81/302d5876b653484b503e8ea00b10629524a427";
+    for (file, goes) in [
+        (object, "code/.git/objects/81"),
+        ("src/new.txt", "src/new.txt"),
+    ] {
+        let mut run = Run::in_sync();
+        let is_of_git = file == object;
+        if is_of_git {
+            for folder in [
+                "",
+                "/objects",
+                "/objects/pack",
+                "/objects/81",
+                "/refs",
+                "/refs/heads",
+            ] {
+                let folder = format!("code/.git{folder}");
+                run.step(Who::Here, &Step::MakeFolder(folder));
+            }
+            run.step(
+                Who::Here,
+                &write("code/.git/HEAD", "ref: refs/heads/main\n"),
+            );
+            run.rest("the repository");
+        }
+        run.step(Who::Here, &write(file, "own h00001"));
+        let upload = format!(
+            "POST files name {}",
+            file.rsplit('/').next().unwrap_or(file)
+        );
+        run.reaches(&upload, None, 250);
+        run.let_go(run.waiting(&upload), Fault::None);
+        let id = run.drive.book().at(file).expect("the object");
+        let waits = [
+            format!("PATCH files/{id}"),
+            "POST files name pack-1".to_string(),
+            "GET files trashed = false and (".to_string(),
+        ];
+        assert_eq!(run.all_waiting(&waits[2]).len(), 1, "{file}: the slow look");
+        if is_of_git {
+            for (name, text) in [("pack-1.pack", "own h00002"), ("pack-1.idx", "own h00003")] {
+                run.step(
+                    Who::Here,
+                    &write(&format!("code/.git/objects/pack/{name}"), text),
+                );
+            }
+        }
+        run.step(Who::Here, &Step::Remove(goes.to_string()));
+        // First all three wait, and then the look has its answer.
+        for (kept, steps) in [(&waits[..], 40), (&waits[..2], 160)] {
+            for _ in 0..steps {
+                run.passes(250, &|_, words| {
+                    kept.iter().any(|kept| words.starts_with(kept.as_str()))
+                });
+            }
+        }
+        assert!(!run.device.local(file).exists(), "{file} came down again");
+        run.rest(file);
+        let (here, there) = run.both_sides();
+        let has_it = |side: &Files| side.iter().any(|(name, _)| name == file);
+        assert_eq!((has_it(&here), has_it(&there)), (false, false), "{file}");
+    }
+}
+
 /// This device makes a file, and another device removes it, or gives it another name,
 /// before the feed has told of it. The feed names the file one time, with its last
 /// state. It goes here too, and no scan has to find it.

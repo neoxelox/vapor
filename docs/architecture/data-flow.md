@@ -252,7 +252,10 @@ Two rules of git do not fit a sync of files (`core/daemon/src/repository_removal
   row in the index stays too and says that it was sent, so nobody sends it back.
   When git here uses it again it renews its date, and then it goes up one more
   time. git on this device throws it away in its own time. When another device makes
-  the same object again after that, it comes down as a new one. A pack that lacks its
+  the same object again after that, it comes down as a new one. A report of the object
+  that the row knows is no such case, and nothing comes down: the feed can name an
+  upload of this device before its row is written. The id tells the two apart, and in a
+  cloud folder on a disk the time and the tag together. A pack that lacks its
   `.pack` or its `.idx` goes: it left the cloud before both came down, git reads nothing
   of it, and `git gc` leaves it there for ever.
 - **The data of a linked worktree** in `.git/worktrees/<name>` stays while this device
