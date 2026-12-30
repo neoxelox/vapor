@@ -9131,8 +9131,9 @@ fn plan_intent(
             }
             // Two-way deletion guard: "data preservation wins
             // over deletion". A remote deletion only applies when the
-            // local copy is exactly what was last synced AND the sync
-            // happened before the deletion was observed. A modified (or
+            // local copy is exactly what was last synced. When it synced
+            // after the deletion was observed, the cloud is asked again a
+            // minute later. A modified (or
             // unknown-provenance) local file survives; the pending
             // upload restores it remotely. One-way pull mirrors delete
             // unconditionally, that is their contract.
@@ -13006,8 +13007,14 @@ fn continue_apply_remote_delete(
     // Read before the comparison: a file that a program saves from here
     // on is another one than the file that is compared.
     let judged = size_and_time(&intent.path);
-    match deletion_loses_to_local_state(state_db, intent, &probe.local_hashes) {
-        Ok(Some(reason)) => {
+    match deletion_loses_to_local_state(state_db, intent, &probe.local_hashes, asked_at) {
+        Ok(Some(FileStays::ForNow(delay))) => {
+            return PlanOutcome::Hold {
+                delay,
+                reason: constants::engine::CLOUD_REMOVAL_WAIT_REASON,
+            };
+        }
+        Ok(Some(FileStays::ForGood(reason))) => {
             // The file that stays can have the name of a synced folder
             // that the cloud removed.
             if !cloud_holds_a_folder {
@@ -13962,14 +13969,22 @@ fn rename_to_the_conflict_name(
     );
 }
 
-/// Deletion guard: returns the preservation reason when a remote
-/// deletion must NOT apply to the local file, `None` when the deletion
-/// may proceed.
+/// Why a deletion in the cloud does not remove the file here.
+enum FileStays {
+    ForGood(&'static str),
+    /// Until the cloud is asked again, this much later.
+    ForNow(Duration),
+}
+
+/// Deletion guard: says how the file here stays when a remote deletion must
+/// NOT apply to it, `None` when the deletion may proceed. The cloud was asked
+/// at `asked_at`, and has no object at the path.
 fn deletion_loses_to_local_state(
     state_db: &mut DurableStateDb,
     intent: &DurableIntentRecord,
     local_hashes: &LocalHashes,
-) -> Result<Option<&'static str>, String> {
+    asked_at: SystemTime,
+) -> Result<Option<FileStays>, String> {
     let metadata = match fs::symlink_metadata(&intent.path) {
         Ok(metadata) if metadata.is_file() => metadata,
         // Directories and absent paths have no unsynced content to
@@ -13980,19 +13995,26 @@ fn deletion_loses_to_local_state(
         .row_behind_a_cloud_removal(&intent.path)
         .map_err(|error| format!("cannot read sync index: {error}"))?
     else {
-        return Ok(Some(
+        return Ok(Some(FileStays::ForGood(
             "preserving local file of unknown provenance over a remote deletion",
-        ));
+        )));
     };
-    if index.updated_at > intent.enqueued_at {
-        return Ok(Some(
-            "remote deletion is older than the last sync of this path",
-        ));
-    }
     if differs_from_indexed_content(&intent.path, &metadata, &index, local_hashes) {
-        return Ok(Some(
+        return Ok(Some(FileStays::ForGood(
             "local file was modified after the last sync; modification wins over deletion",
-        ));
+        )));
+    }
+    // The file synced after the removal. It came down, and left the cloud meanwhile. Or it is
+    // a newer file with the name, and a list of the cloud can miss a new file for some
+    // moments. An answer that is a good deal younger than the row says which.
+    if index.updated_at > intent.enqueued_at {
+        let longest = Duration::from_secs(constants::engine::CLOUD_REMOVAL_SETTLE_MAX_SECONDS);
+        let later = asked_at.duration_since(index.updated_at);
+        if let Some(left) = longest.checked_sub(later.unwrap_or_default())
+            && !left.is_zero()
+        {
+            return Ok(Some(FileStays::ForNow(left)));
+        }
     }
     Ok(None)
 }
@@ -39491,6 +39513,147 @@ mod tests {
                 .requeue_leased(walk.id, later(fixture), Some("no walk in this test"))
                 .expect("back in the queue");
         }
+    }
+
+    /// Runs the one intent that is due, which is of `kind`.
+    fn run_what_is_due(fixture: &mut Fixture, kind: PendingIntentKind) {
+        let leased = fixture
+            .state_db
+            .lease_next_ready(fixture.now)
+            .expect("lease");
+        let leased = leased.expect("work that is due");
+        assert_eq!(leased.kind, kind);
+        (fixture.executor).try_start(&mut fixture.app, leased, timestamp_ms(0));
+        fixture.run_on_worker_threads();
+    }
+
+    /// Somebody removes a file in the cloud while it comes down here. The feed tells it before
+    /// the landing or after it, with the time of the removal, so the row of the file is newer.
+    /// The object can carry the tag of this device, when it sent the file at an earlier time.
+    #[test]
+    fn a_file_that_left_the_cloud_during_its_download_leaves_this_device_too() {
+        const FIRST: &str = "the first one";
+        const MINUTE: u64 = constants::engine::CLOUD_REMOVAL_SETTLE_MAX_SECONDS;
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        enum Then {
+            ItStaysAway,
+            /// Somebody makes another file with the name.
+            AnotherOneComes,
+            /// The user changes the file here right after it came.
+            TheUserEditsIt,
+        }
+        for (then, is_left) in [
+            (Then::ItStaysAway, None),
+            (Then::AnotherOneComes, Some("another one")),
+            (Then::TheUserEditsIt, Some("the other one")),
+        ] {
+            for (is_told_before, is_of_this_device) in
+                [(true, false), (false, false), (true, true), (false, true)]
+            {
+                let case =
+                    format!("{then:?}, told before: {is_told_before}, own: {is_of_this_device}");
+                let mut fixture = Fixture::new();
+                let here = fixture.local_root.join("film.mov");
+                let there = fixture.cloud_root.join("film.mov");
+                std::fs::write(&there, FIRST).expect("write");
+                if is_of_this_device {
+                    let own = own_op_id_prefix(fixture.device_id, fixture.profile_id);
+                    (fixture.tags.write_op_id(&there, &format!("{own}7"))).expect("a tag");
+                }
+                let (removal, download) = (
+                    PendingIntentKind::ApplyRemoteDelete,
+                    PendingIntentKind::Download,
+                );
+                let began = fixture.now;
+                (fixture.state_db.enqueue_intent(&here, download, began)).expect("enqueue");
+                let object = there.clone();
+                hooks::set(
+                    &hooks::AT_THE_END_OF_A_TRANSFER,
+                    one_time(move || {
+                        std::fs::remove_file(&object).expect("somebody removes it");
+                        if then == Then::AnotherOneComes {
+                            std::fs::write(&object, "another one").expect("a new file");
+                        }
+                    }),
+                );
+                fixture.now += Duration::from_secs(5);
+                let coming = fixture
+                    .state_db
+                    .lease_next_ready(fixture.now)
+                    .expect("lease");
+                if is_told_before {
+                    (fixture.state_db.enqueue_intent(&here, removal, began)).expect("enqueue");
+                }
+                (fixture.executor).try_start(
+                    &mut fixture.app,
+                    coming.expect("the download"),
+                    timestamp_ms(0),
+                );
+                fixture.run_on_worker_threads();
+                let text = |path: &Path| std::fs::read_to_string(path).ok();
+                assert_eq!(text(&here).as_deref(), Some(FIRST), "{case}");
+
+                if !is_told_before {
+                    (fixture.state_db.enqueue_intent(&here, removal, began)).expect("enqueue");
+                }
+                let news = match then {
+                    Then::ItStaysAway => None,
+                    Then::AnotherOneComes => Some(download),
+                    Then::TheUserEditsIt => {
+                        std::fs::write(&here, "the other one").expect("an edit of the same size");
+                        Some(PendingIntentKind::Upload)
+                    }
+                };
+                if let Some(kind) = news {
+                    let source = crate::safeguards::IntentSource::Fresh;
+                    (fixture.state_db)
+                        .enqueue_intents_coalesced(&[(here.clone(), kind, fixture.now)], source)
+                        .expect("enqueue");
+                } else {
+                    // The first answer is too young. The next question comes when the row is a
+                    // minute old.
+                    let minute = Duration::from_secs(MINUTE);
+                    let landed = fixture.now;
+                    fixture.now += Duration::from_secs(1);
+                    run_what_is_due(&mut fixture, removal);
+                    assert_eq!(text(&here).as_deref(), Some(FIRST), "{case}");
+                    let soon = landed + minute - Duration::from_secs(1);
+                    let due = fixture.state_db.lease_next_ready(soon).expect("lease");
+                    assert_eq!(due, None, "{case}");
+                    fixture.now = landed + minute;
+                    run_what_is_due(&mut fixture, removal);
+                    assert_eq!(text(&here), None, "{case}");
+                }
+                run_the_queue_to_its_end(&mut fixture);
+                assert_eq!(text(&here).as_deref(), is_left, "here: {case}");
+                assert_eq!(text(&there).as_deref(), is_left, "in the cloud: {case}");
+            }
+        }
+    }
+
+    /// Somebody removed a file, and this device sent a new one with the name right after. The
+    /// cloud does not show it at the first look. It stays here, and in the cloud.
+    #[test]
+    fn a_file_that_the_cloud_shows_late_stays_on_this_device() {
+        let mut fixture = Fixture::new();
+        let here = fixture.local_root.join("film.mov");
+        let there = fixture.cloud_root.join("film.mov");
+        let text = b"sent after the removal";
+        std::fs::write(&here, text).expect("write");
+        let own = own_op_id_prefix(fixture.device_id, fixture.profile_id);
+        let (hash, size) = (hash_hex_of_bytes(text), text.len() as u64);
+        let removal = PendingIntentKind::ApplyRemoteDelete;
+        (fixture.state_db.enqueue_intent(&here, removal, fixture.now)).expect("enqueue");
+        fixture.now += Duration::from_secs(10);
+        (fixture.state_db)
+            .record_synced_version(&here, &hash, size, None, None, &own, fixture.now)
+            .expect("its row");
+        fixture.now += Duration::from_secs(1);
+        run_what_is_due(&mut fixture, removal);
+        assert!(here.exists(), "the first answer is too young");
+        std::fs::write(&there, text).expect("the cloud shows it");
+        run_the_queue_to_its_end(&mut fixture);
+        assert!(here.exists() && there.exists());
     }
 
     /// Ignore rules of the profile, read from every ignore file, with

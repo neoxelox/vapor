@@ -168,9 +168,13 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    the folder holds then. An event of an object that is gone by then
    becomes a removal. Only a removal event carries the time of the
    removal: a create or a write that is read after the object went
-   gets the time of the poll that found it gone, because the engine
-   drops a removal that is older than the last sync of its path and
-   the object was there at the time of that older event. The watcher
+   gets the time of the poll that found it gone, because the object
+   was there at the time of that older event. A removal can still be
+   older than the last sync of its path: somebody removed the file
+   while it came down here, or there is a newer file with the name.
+   Vapor then asks the cloud again when the row is a minute old. The
+   file here goes only when it is still not there and nobody changed it
+   here. The watcher
    can fold a write and the removal after it into one event, and then
    no later event carries the time of the removal.
 2. Changes are mapped into durable intents with operation IDs. A change
