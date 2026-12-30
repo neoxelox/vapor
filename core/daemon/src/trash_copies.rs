@@ -15,7 +15,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use vapor_platform::read_only_copy;
+use vapor_platform::read_only_copy::{self, Content};
 use vapor_platform::volume_space::{VolumeSpace, VolumeSpaceReading};
 use vapor_shared::constants;
 
@@ -24,6 +24,16 @@ use crate::trash::mark_of;
 
 #[derive(Clone, Debug)]
 pub struct TrashCopies {
+    folder: PathBuf,
+}
+
+/// A copy, by the name of its folder: the item, when the copy was made, and
+/// what the file held then.
+#[derive(Debug)]
+struct Kept {
+    key: String,
+    made: SystemTime,
+    was: Content,
     folder: PathBuf,
 }
 
@@ -87,21 +97,23 @@ impl TrashCopies {
             _ => {}
         }
         let key = key_of(of);
-        let before = self.entries().find_map(|(found, folder, _)| {
-            (key_in(&found) == Some(&key))
-                .then(|| read_only_copy::made_before(file, &folder, name))
-                .flatten()
-        });
+        let before = self
+            .kept()
+            .filter(|kept| kept.key == key)
+            .find_map(|kept| read_only_copy::made_before(file, &kept.folder, name));
         if let Some(copy) = before {
             return Ok(copy);
         }
-        let size = std::fs::symlink_metadata(file)?.len();
+        let was = Content::of(&std::fs::symlink_metadata(file)?);
+        let size = was.size;
         let missing = || missing_for(size, space.reading(&self.folder).ok()?);
         let moment = now
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        let folder = self.folder.join(format!("{key}-{moment}"));
+        let folder = self
+            .folder
+            .join(format!("{key}-{moment}-{}-{size}", was.modified_ms));
         let has_room = || match missing() {
             Some(_) => Err(io::ErrorKind::StorageFull.into()),
             None => Ok(()),
@@ -119,29 +131,26 @@ impl TrashCopies {
         std::fs::symlink_metadata(&self.folder).is_ok_and(|found| found.is_dir())
     }
 
-    /// The folder of each copy, with its name and with the time that is in it.
-    fn entries(&self) -> impl Iterator<Item = (String, PathBuf, SystemTime)> + use<> {
+    /// The copies that are there. A folder with a name that is none of Vapor is
+    /// none, and nothing removes it.
+    fn kept(&self) -> impl Iterator<Item = Kept> + use<> {
         let listed = self.is_there().then(|| std::fs::read_dir(&self.folder));
         listed
             .into_iter()
             .flatten()
             .flatten()
             .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name().into_string().ok()?;
-                let made = made_at(&name)?;
-                Some((name, entry.path(), made))
-            })
+            .filter_map(|entry| Kept::read(&entry.path()))
     }
 
     /// The item left the trash.
     pub fn remove_of(&self, of: CopyOf<'_>) {
         let key = key_of(of);
-        self.remove_where(|name, _| key_in(name) == Some(&key));
+        self.remove_where(|kept| kept.key == key);
     }
 
     pub fn remove_all(&self) {
-        self.remove_where(|_, _| true);
+        self.remove_where(|_| true);
         if !self.is_there() {
             return;
         }
@@ -156,26 +165,42 @@ impl TrashCopies {
 
     pub fn remove_old(&self, now: SystemTime) {
         let day = Duration::from_secs(constants::trash::COPY_SECONDS);
-        self.remove_where(|_, made| now.duration_since(made).is_ok_and(|age| age > day));
+        self.remove_where(|kept| now.duration_since(kept.made).is_ok_and(|age| age > day));
     }
 
-    /// Removes the copies that `goes` names by the name of their folder and by
-    /// the time that is in it.
-    fn remove_where(&self, goes: impl Fn(&str, SystemTime) -> bool) {
-        for (name, folder, made) in self.entries() {
-            if !goes(&name, made) {
-                continue;
-            }
-            match read_only_copy::remove(&folder) {
+    /// Removes the copies that `goes` names. One with an edit stays: somebody
+    /// forced it into the copy, and it is nowhere else.
+    fn remove_where(&self, goes: impl Fn(&Kept) -> bool) {
+        for kept in self.kept().filter(goes) {
+            match read_only_copy::remove(&kept.folder, kept.was) {
+                Ok(true) => {}
+                Ok(false) => {
+                    logging::debug("Kept a copy of a file of the trash that was edited", &[])
+                }
                 // Another process was faster.
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => logging::warning(
                     "A copy of a file of the trash could not be removed; it is tried again later",
                     &[("error", error.kind().to_string())],
                 ),
-                Ok(()) => {}
             }
         }
+    }
+}
+
+impl Kept {
+    fn read(folder: &Path) -> Option<Self> {
+        let mut parts = folder.file_name()?.to_str()?.split('-');
+        let key = parts.next()?;
+        let is_key = key.len() == 16 && key.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let mut number = || parts.next()?.parse::<u64>().ok();
+        let (moment, modified_ms, size) = (number()?, number()?, number()?);
+        (is_key && parts.next().is_none()).then(|| Self {
+            key: key.to_string(),
+            made: SystemTime::UNIX_EPOCH + Duration::from_millis(moment),
+            was: Content { size, modified_ms },
+            folder: folder.to_path_buf(),
+        })
     }
 }
 
@@ -194,20 +219,6 @@ fn missing_for(size: u64, room: VolumeSpaceReading) -> Option<u64> {
     needed
         .checked_sub(room.available_bytes)
         .filter(|missing| *missing > 0)
-}
-
-/// The item that the folder of a copy is for.
-fn key_in(name: &str) -> Option<&str> {
-    name.split_once('-').map(|(key, _)| key)
-}
-
-/// When the copy in a folder of this name was made. `None` for a name that is
-/// none of Vapor: nothing removes that one.
-fn made_at(name: &str) -> Option<SystemTime> {
-    let (key, moment) = name.split_once('-')?;
-    let is_key = key.len() == 16 && key.bytes().all(|byte| byte.is_ascii_hexdigit());
-    let moment: u64 = moment.parse().ok()?;
-    is_key.then(|| SystemTime::UNIX_EPOCH + Duration::from_millis(moment))
 }
 
 /// Whether a person may open a copy of the item `stored`, which had the name
@@ -402,26 +413,53 @@ mod tests {
     fn a_link_among_the_copies_leads_to_no_change_of_a_file() {
         let fixture = Fixture::new();
         let copy = fixture.copy(PLAN, at(1));
-        let folder = copy.ancestors().nth(2).expect("the folder");
-        let mine = fixture.temp.path().join("mine");
-        std::fs::create_dir(&mine).expect("folder");
-        std::fs::write(mine.join("a.txt"), b"x").expect("write");
-        let read_only = |path: &Path| std::fs::metadata(path).expect("mode").permissions();
-        let before = read_only(&mine.join("a.txt"));
-        let name = format!("{}-7", key_of(PLAN));
+        let (of_the_copy, folder) = (
+            copy.parent().expect("its folder"),
+            copy.ancestors().nth(2).expect("the folder"),
+        );
+        // A folder of a person that looks like one of a copy.
+        let elsewhere = fixture.temp.path().join("elsewhere");
+        let mine = elsewhere.join(of_the_copy.file_name().expect("a name"));
+        std::fs::create_dir_all(&mine).expect("folder");
+        let file = mine.join("a.txt");
+        std::fs::write(&file, b"x").expect("write");
+        let rights = || std::fs::metadata(&file).expect("mode").permissions();
+        let before = rights();
+        let name = format!("{}-7-7-1", key_of(PLAN));
         std::os::unix::fs::symlink(&mine, folder.join(name)).expect("link");
         fixture.copies.remove_all();
         assert!(!copy.exists());
-        assert_eq!(read_only(&mine.join("a.txt")), before);
-        assert_eq!(std::fs::read(mine.join("a.txt")).expect("read"), b"x");
+        assert_eq!(rights(), before);
+        assert_eq!(std::fs::read(&file).expect("read"), b"x");
 
         // The folder of the copies itself is a link: nothing goes in or out.
         let other = tempfile::TempDir::new().expect("temp");
-        std::os::unix::fs::symlink(&mine, other.path().join("trash-copies")).expect("link");
+        std::os::unix::fs::symlink(&elsewhere, other.path().join("trash-copies")).expect("link");
         let copies = TrashCopies::in_directory(other.path());
         let made = copies.make(PLAN, &fixture.file, OsStr::new("a"), &room(u64::MAX), at(1));
         assert!(matches!(made, Err(CopyRefusal::Failed(_))));
         copies.remove_all();
-        assert_eq!(std::fs::read_dir(&mine).expect("list").count(), 1);
+        assert_eq!(std::fs::read(&file).expect("read"), b"x");
+        assert_eq!(std::fs::read_dir(&elsewhere).expect("list").count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_that_was_forced_into_a_copy_stays_and_the_next_look_gets_a_new_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Fixture::new();
+        let copy = fixture.copy(PLAN, at(1));
+        let set = |mode| {
+            let rights = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&copy, rights).expect("mode");
+        };
+        set(0o600);
+        std::fs::write(&copy, b"an edit").expect("write");
+        set(0o400);
+        let next = fixture.copy(PLAN, at(2));
+        assert_ne!(next, copy);
+        fixture.copies.remove_all();
+        assert!(!next.exists());
+        assert_eq!(std::fs::read(&copy).expect("read"), b"an edit");
     }
 }

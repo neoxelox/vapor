@@ -7,6 +7,25 @@ use std::ffi::OsStr;
 use std::fs::{self, File, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+/// What a file holds, as far as its size and its date tell.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Content {
+    pub size: u64,
+    pub modified_ms: u64,
+}
+
+impl Content {
+    pub fn of(found: &Metadata) -> Self {
+        let modified = found.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let since = modified.duration_since(SystemTime::UNIX_EPOCH);
+        Self {
+            size: found.len(),
+            modified_ms: since.unwrap_or_default().as_millis() as u64,
+        }
+    }
+}
 
 /// Copies the file `from` to `<folder>/<name>` and makes `folder`, which must
 /// not be there yet, in a folder that is. On a volume that can share the blocks
@@ -31,7 +50,7 @@ pub fn make(
     match made {
         Ok(()) => Ok(copy),
         Err(error) => {
-            let _ = remove(folder);
+            let _ = clear(folder);
             Err(error)
         }
     }
@@ -46,39 +65,62 @@ pub fn made_before(from: &Path, folder: &Path, name: &OsStr) -> Option<PathBuf> 
         fs::symlink_metadata(&copy).ok()?,
     );
     // Nobody can write into it only once all of it is there.
-    let is_whole = found.is_file()
+    let is_whole = fs::symlink_metadata(folder).ok()?.is_dir()
+        && found.is_file()
         && found.permissions().readonly()
-        && found.len() == original.len()
-        && found.modified().ok()? == original.modified().ok()?;
+        && Content::of(&found) == Content::of(&original);
     (is_whole && finish(folder, &copy).is_ok()).then_some(copy)
 }
 
-/// Removes the folder of a copy with the copy in it, also a part of a copy that
-/// was stopped. A link and a disk in its place are refused, and nothing behind
-/// them changes.
-pub fn remove(folder: &Path) -> io::Result<()> {
+/// Removes the folder of a copy of `was` with the copy in it, also a part of a
+/// copy that was stopped. A program can force an edit into the copy. That one
+/// stays, and so does a folder with anything else in it, and the answer is
+/// `false`. A link and a disk in the place of the folder are refused, and
+/// nothing behind them changes.
+pub fn remove(folder: &Path, was: Content) -> io::Result<bool> {
+    refuse_another_place(folder)?;
+    if is_finished(folder)? && !holds_only(folder, was)? {
+        return Ok(false);
+    }
+    // The copy can come into the folder after the first look into it.
+    match clear(folder) {
+        Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => clear(folder)?,
+        result => result?,
+    }
+    Ok(true)
+}
+
+fn refuse_another_place(folder: &Path) -> io::Result<()> {
     if !fs::symlink_metadata(folder)?.is_dir() {
         return Err(refused(folder, "is not the folder of a copy"));
     }
-    if let Some(parent) = folder.parent()
-        && !crate::fs_ops::same_volume(folder, parent)?
-    {
-        return Err(refused(folder, "is on another volume"));
-    }
-    let clear = || -> io::Result<()> {
-        let_the_user_write(folder)?;
-        for entry in fs::read_dir(folder)?.flatten() {
-            if entry.file_type().is_ok_and(|kind| kind.is_file()) {
-                let _ = let_the_user_write(&entry.path());
-            }
+    match folder.parent() {
+        Some(parent) if !crate::fs_ops::same_volume(folder, parent)? => {
+            Err(refused(folder, "is on another volume"))
         }
-        crate::fs_ops::remove_on_one_volume(folder)
-    };
-    // The copy can come into the folder after the first look into it.
-    match clear() {
-        Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => clear(),
-        result => result,
+        _ => Ok(()),
     }
+}
+
+/// Whether the folder has nothing but one file that is as it was copied.
+fn holds_only(folder: &Path, was: Content) -> io::Result<bool> {
+    let mut entries = fs::read_dir(folder)?;
+    let Some(first) = entries.next().transpose()? else {
+        return Ok(true);
+    };
+    let found = fs::symlink_metadata(first.path())?;
+    Ok(entries.next().is_none() && found.is_file() && Content::of(&found) == was)
+}
+
+fn clear(folder: &Path) -> io::Result<()> {
+    refuse_another_place(folder)?;
+    let_the_user_write(folder)?;
+    for entry in fs::read_dir(folder)?.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            let _ = let_the_user_write(&entry.path());
+        }
+    }
+    crate::fs_ops::remove_on_one_volume(folder)
 }
 
 /// Makes the folder `path` for this user alone. One that is there is an error.
@@ -177,61 +219,72 @@ fn finish(folder: &Path, copy: &Path) -> io::Result<()> {
     let_nobody_write(folder)
 }
 
+/// Whether [`make`] came to its end: the folder of the copy is closed last.
+#[cfg(unix)]
+fn is_finished(folder: &Path) -> io::Result<bool> {
+    Ok(fs::symlink_metadata(folder)?.permissions().readonly())
+}
+
 #[cfg(unix)]
 fn let_nobody_write(path: &Path) -> io::Result<()> {
     let is_folder = fs::symlink_metadata(path)?.is_dir();
-    // A lock of the Finder comes along with a copy on the same blocks, and
-    // would hold the rights as they are.
-    unlock(path);
     set_mode(path, if is_folder { 0o500 } else { 0o400 })
 }
 
 #[cfg(unix)]
 fn let_the_user_write(path: &Path) -> io::Result<()> {
-    unlock(path);
     set_mode(path, 0o700)
 }
 
+/// Sets the rights of a file or a folder, and takes a lock of the Finder away,
+/// which comes along with a copy on the same blocks and would hold them. A link
+/// is refused.
 #[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-}
-
-#[cfg(target_os = "macos")]
-fn unlock(path: &Path) {
-    let _ = change_flags(path, |flags| {
+    let file = open_no_link(path)?;
+    #[cfg(target_os = "macos")]
+    let _ = change_flags(&file, |flags| {
         flags & !(libc::UF_IMMUTABLE | libc::UF_APPEND)
     });
+    file.set_permissions(fs::Permissions::from_mode(mode))
 }
 
-/// Changes the flags of a file or a folder. A link is refused. Every other flag
-/// has to stay: the one of a file that macOS keeps compressed says how to read
-/// it.
-#[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
-fn change_flags(path: &Path, change: impl Fn(u32) -> u32) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    use std::os::macos::fs::MetadataExt;
+#[cfg(unix)]
+fn open_no_link(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
-    let file = fs::OpenOptions::new()
+    fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
+        .open(path)
+}
+
+/// Every flag that `change` does not name has to stay: the one of a file that
+/// macOS keeps compressed says how to read it.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn change_flags(file: &File, change: impl Fn(u32) -> u32) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::macos::fs::MetadataExt;
     let before = file.metadata()?.st_flags();
     let after = change(before);
     if after == before {
         return Ok(());
     }
-    // SAFETY: the descriptor belongs to `file`, which lives for the call.
+    // SAFETY: the descriptor belongs to `file`, which outlives the call.
     match unsafe { libc::fchflags(file.as_raw_fd(), after) } {
         0 => Ok(()),
         _ => Err(io::Error::last_os_error()),
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
-fn unlock(_path: &Path) {}
+/// There the file is closed last.
+#[cfg(not(unix))]
+fn is_finished(folder: &Path) -> io::Result<bool> {
+    let first = fs::read_dir(folder)?.flatten().next();
+    let found = first.and_then(|entry| entry.metadata().ok());
+    Ok(found.is_some_and(|found| found.permissions().readonly()))
+}
 
 /// Windows has no such right for a folder, and it needs none: a program there
 /// saves into the file itself or replaces it, and both fail for a file that is
@@ -265,6 +318,16 @@ mod tests {
         make(from, folder, OsStr::new(name), || Ok(()))
     }
 
+    fn content(path: &Path) -> Content {
+        Content::of(&fs::symlink_metadata(path).expect("metadata"))
+    }
+
+    /// Removes a copy that is as it was made.
+    fn remove_the_copy(folder: &Path, copy: &Path) {
+        assert!(remove(folder, content(copy)).expect("remove"));
+        assert!(!folder.exists());
+    }
+
     #[test]
     fn a_program_can_read_the_copy_and_cannot_save_into_it() {
         let temp = tempfile::TempDir::new().expect("temp");
@@ -286,8 +349,7 @@ mod tests {
         assert!(fs::write(folder.join("other.txt"), b"x").is_err());
         assert_eq!(fs::read(&copy).expect("read"), b"the text");
 
-        remove(&folder).expect("remove");
-        assert!(!folder.exists());
+        remove_the_copy(&folder, &copy);
         let after = fs::metadata(&original).expect("metadata");
         assert_eq!(fs::read(&original).expect("read"), b"the text");
         assert_eq!(after.modified().ok(), before.modified().ok());
@@ -329,7 +391,7 @@ mod tests {
         assert_eq!(fs::read(&copy).expect("read"), b"the text");
         fs::write(&original, b"another").expect("write");
         assert_eq!(made_before(&original, &folder, name), None);
-        remove(&folder).expect("remove");
+        remove_the_copy(&folder, &copy);
 
         #[cfg(not(target_os = "macos"))]
         {
@@ -361,8 +423,44 @@ mod tests {
 
         let copy = copy_of(&secret, &folder, "secret").expect("a copy");
         assert_eq!((mode(&folder), mode(&copy)), (0o500, 0o400));
-        remove(&folder).expect("remove");
+        remove_the_copy(&folder, &copy);
         assert_eq!(mode(&secret), 0o755);
+    }
+
+    /// Some editors save with force: they give themselves the right to write.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_with_an_edit_and_a_folder_with_another_file_stay() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let original = temp.path().join("plan.txt");
+        fs::write(&original, b"the text").expect("write");
+        let was = content(&original);
+        for adds_a_file in [false, true] {
+            let folder = temp.path().join("copy");
+            let copy = copy_of(&original, &folder, "plan.txt").expect("a copy");
+            let changed = if adds_a_file {
+                set_mode(&folder, 0o700).expect("mode");
+                let mine = folder.join("mine.txt");
+                fs::write(&mine, b"an edit").expect("write");
+                set_mode(&folder, 0o500).expect("mode");
+                mine
+            } else {
+                set_mode(&copy, 0o600).expect("mode");
+                fs::write(&copy, b"an edit").expect("write");
+                set_mode(&copy, 0o400).expect("mode");
+                copy
+            };
+            assert!(!remove(&folder, was).expect("the look"));
+            assert_eq!(fs::read(&changed).expect("read"), b"an edit");
+            clear(&folder).expect("clear");
+        }
+
+        // A copy that was stopped is no edit.
+        let folder = temp.path().join("copy");
+        make_private_folder(&folder).expect("folder");
+        fs::write(folder.join("plan.txt"), b"the").expect("write");
+        assert!(remove(&folder, was).expect("remove"));
+        assert!(!folder.exists());
     }
 
     #[cfg(unix)]
@@ -376,14 +474,16 @@ mod tests {
         set_mode(&file, 0o444).expect("mode");
         let link = temp.path().join("link");
         std::os::unix::fs::symlink(&mine, &link).expect("link");
-        assert!(remove(&link).is_err());
+        assert!(remove(&link, content(&file)).is_err());
+        assert_eq!(made_before(&file, &link, OsStr::new("a.txt")), None);
         assert_eq!(mode(&file), 0o444);
 
         // A link in the folder of a copy goes alone.
         let folder = temp.path().join("copy");
         fs::create_dir(&folder).expect("folder");
         std::os::unix::fs::symlink(&file, folder.join("a.txt")).expect("link");
-        remove(&folder).expect("remove");
+        assert!(set_mode(&folder.join("a.txt"), 0o700).is_err());
+        assert!(remove(&folder, content(&file)).expect("remove"));
         assert_eq!(mode(&file), 0o444);
         assert_eq!(fs::read(&file).expect("read"), b"x");
     }
@@ -396,15 +496,16 @@ mod tests {
         let locked = temp.path().join("locked");
         fs::write(&locked, b"x").expect("write");
         // A flag that is no lock stays on the copy.
-        change_flags(&locked, |_| libc::UF_IMMUTABLE | libc::UF_HIDDEN).expect("lock");
+        let file = open_no_link(&locked).expect("open");
+        change_flags(&file, |_| libc::UF_IMMUTABLE | libc::UF_HIDDEN).expect("lock");
         assert!(fs::write(&locked, b"y").is_err());
         let folder = temp.path().join("copy");
         let copy = copy_of(&locked, &folder, "locked").expect("a copy");
         let flags = |path: &Path| fs::metadata(path).expect("metadata").st_flags();
         assert_eq!(flags(&copy), libc::UF_HIDDEN);
-        remove(&folder).expect("remove");
+        remove_the_copy(&folder, &copy);
         assert_eq!(flags(&locked), libc::UF_IMMUTABLE | libc::UF_HIDDEN);
-        unlock(&locked);
+        change_flags(&file, |_| 0).expect("unlock");
     }
 
     #[cfg(target_os = "macos")]

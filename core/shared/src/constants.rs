@@ -938,9 +938,11 @@ pub mod trash {
     /// programs, scripts, and installers. Vapor never opens one.
     pub const PROGRAM_EXTENSIONS: &[&str] = &[
         "action",
+        "afploc",
         "app",
         "appimage",
         "applescript",
+        "atloc",
         "bash",
         "bat",
         "cmd",
@@ -990,6 +992,7 @@ pub mod trash {
         "url",
         "vbe",
         "vbs",
+        "vncloc",
         "webloc",
         "workflow",
         "wsf",

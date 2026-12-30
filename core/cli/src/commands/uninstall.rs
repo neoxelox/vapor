@@ -1177,11 +1177,13 @@ impl Found {
                 .map_err(|error| format!("cannot read {}: {error}", folder.display()))
         };
         let lock_file = target.lock_file();
-        // They can only be read, so the walk below could not remove them.
+        // They can only be read, so the walk below could not remove them. What
+        // is left has an edit of the user in it.
         vapor_daemon::trash_copies::TrashCopies::in_directory(directory).remove_all();
+        let edited = directory.join(constants::runtime::TRASH_COPIES_DIRECTORY_NAME);
         for name in read(directory)?.own {
             let path = directory.join(name);
-            if path != lock_file {
+            if path != lock_file && path != edited {
                 fs_ops::remove_on_one_volume(&path)
                     .map_err(|error| cannot_remove(&path, &error))?;
             }
@@ -1191,7 +1193,10 @@ impl Found {
         if is_there(&lock_file) {
             std::fs::remove_file(&lock_file).map_err(|error| cannot_remove(&lock_file, &error))?;
         }
-        let left = read(directory)?;
+        let mut left = read(directory)?;
+        if is_there(&edited) {
+            left.others.push(edited);
+        }
         if !left.others.is_empty()
             || std::fs::read_dir(directory).is_ok_and(|mut e| e.next().is_some())
         {
@@ -2659,6 +2664,46 @@ mod tests {
                 (words::KEPT_OTHER, directory.join("vapor.json.bak")),
             ]
         );
+    }
+
+    /// A person forced an edit into the copy of a file of the trash.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_of_the_trash_goes_and_one_with_an_edit_stays() {
+        use std::os::unix::fs::PermissionsExt;
+        use vapor_daemon::trash_copies::{CopyOf, TrashCopies};
+        for is_edited in [false, true] {
+            let device = Device::new(Scope::Install);
+            let directory = device.directory();
+            let file = directory.join("logs/plan.txt");
+            std::fs::create_dir_all(directory.join("logs")).expect("folder");
+            std::fs::write(&file, b"the plan").expect("file");
+            let of = CopyOf {
+                profile_id: "default",
+                place: "device",
+                id: "1-0000",
+            };
+            let name = std::ffi::OsStr::new("plan.txt");
+            let now = std::time::SystemTime::now();
+            let copy = TrashCopies::in_directory(&directory)
+                .make(of, &file, name, &vapor_platform::NativeVolumeSpace, now)
+                .expect("a copy");
+            if is_edited {
+                let set = |mode| {
+                    let rights = std::fs::Permissions::from_mode(mode);
+                    std::fs::set_permissions(&copy, rights).expect("mode");
+                };
+                set(0o600);
+                std::fs::write(&copy, b"an edit").expect("write");
+                set(0o400);
+            }
+            let report = device.run(YES);
+            assert!(report.uninstalled, "{:?}", report.message);
+            assert_eq!(copy.exists(), is_edited);
+            let copies = directory.join("trash-copies");
+            let stays = kept(&report).contains(&(words::KEPT_OTHER, copies));
+            assert_eq!(stays, is_edited);
+        }
     }
 
     /// `vapor.json` can be gone, damaged, or name other folders than the

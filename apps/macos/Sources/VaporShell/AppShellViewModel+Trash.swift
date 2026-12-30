@@ -197,6 +197,8 @@ extension AppShellViewModel {
         self.copiesOnTheirWay[id] = nil
         self.trash.opening.remove(id)
         switch result {
+        case .success where cancellation.isCancelled:
+          break
         case .success(let path) where open(URL(filePath: path)):
           break
         case .success:

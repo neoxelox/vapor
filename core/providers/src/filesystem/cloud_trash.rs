@@ -832,10 +832,9 @@ impl TrashEdge {
         fs_ops::remove_on_volume(day, &self.volume).is_ok()
     }
 
-    /// The regular files under `folder`, at any depth, but Vapor's own,
-    /// the ones on a disk, and the ones that the OS writes when a person
-    /// looks into the folder. A link is no file and no folder here, and is
-    /// not followed.
+    /// The regular files under `folder`, at any depth, but Vapor's own
+    /// and the ones on a disk. A link is no file and no folder here,
+    /// and is not followed.
     fn files_under(&self, folder: &Path, failure: &mut FirstFailure) -> Vec<PathBuf> {
         let mut files = Vec::new();
         let mut folders: Vec<PathBuf> = self.folders_to_walk(folder, failure).into_iter().collect();
@@ -846,14 +845,10 @@ impl TrashEdge {
                 };
                 if kind.is_dir() {
                     folders.extend(self.folders_to_walk(&child.path(), failure));
-                } else if kind.is_file() {
-                    let name = child.file_name();
-                    let name = name.to_string_lossy();
-                    if !is_internal_file_name(&name)
-                        && !constants::filtering::is_os_folder_file(&name)
-                    {
-                        files.push(child.path());
-                    }
+                } else if kind.is_file()
+                    && !is_internal_file_name(&child.file_name().to_string_lossy())
+                {
+                    files.push(child.path());
                 }
             }
         }
@@ -1014,8 +1009,6 @@ mod tests {
             b"t",
         );
         cloud.discarded("notes/x.txt", b"x");
-        // What the Finder writes when a person looks into the folder.
-        cloud.discarded("2026-12-06/docs/.DS_Store", b"f");
 
         let entries = cloud.listed().entries();
 
