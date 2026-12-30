@@ -597,6 +597,24 @@ Vapor's trash off, such a file is gone at once.
       in the same functions, and its repair needs this one.
       From reading the code: nobody reproduced it, and it needs a rare order. Done when a
       test with eight such uploads ends the join. 2026-12-30.
+- [ ] P-389 (improvement) Read the changes of a busy Google Drive with fewer questions. Google
+      Drive has one feed for the whole account. For each changed object that Vapor does not
+      know, `path_for_changed_file` in `core/providers/src/gdrive/mod.rs` asks for the folder
+      above it, and for each one above that, until it knows whether the object is in the
+      synced folder. While it asks, the news of the synced folder waits.
+      Measured one time, on 2026-12-30, on a test account with several runs at the same
+      time: one daemon sent 2 674 questions by id in 91 reads of the feed, and another one
+      712 in 41 reads. One earlier run read the feed only every 23 seconds. No answer was a
+      refusal. Three scenarios ran out of time then, with two different programs.
+      Only thought: that a person whose Google Drive changes a lot outside of the synced
+      folder sees the same, and that the questions are the cause of the slow reads.
+      From reading the code: the memory of what is outside (`out_of_scope`) is for each
+      object, so many new files in one foreign folder cost the same walk for each file.
+      The first step is a measurement with such an account and one daemon. Then see
+      whether the entry of the feed can carry what Vapor asks for, and whether one answer
+      for a foreign folder can count for all files in it. A folder that moves into the
+      synced folder must still be found. Done when the questions for many files in one
+      foreign folder do not grow with the files, and a test holds that. 2026-12-30.
 - [ ] P-372 (fault) Watch every folder of a new tree on Linux, also when a folder in it goes
       at once. When a folder appears, `notify` 8.2.0 walks it by itself to add the watches
       (`src/inotify.rs`, `handle_inotify`). A folder in it that goes during that walk ends

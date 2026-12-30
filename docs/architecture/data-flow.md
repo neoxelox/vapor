@@ -1052,7 +1052,12 @@ cloud still has it. So is the folder of a download that ends because
 its cloud object is gone. The staging file of the download has no index
 row, so a removal of the folder that ran while it was there (after a
 crash cut the download, or while the download was in flight) kept the
-folder for it. A folder that holds only files which an OS writes into a
+folder for it. Such a download can also land: the transfer had all of the
+file, or the provider goes on by the id of the object. The executor
+remembers the folder (`removed_during_a_download`, in memory only,
+because a start scans everything), and queues one more removal of it when
+no download runs in it any more, however the last one ended. The other files of the folder do not wait
+for that. A folder that holds only files which an OS writes into a
 folder by itself (`.DS_Store`, `Thumbs.db`, `desktop.ini`, `.directory`;
 the list is `OS_FOLDER_FILES` in `core/shared/src/constants.rs`) is asked
 about like an empty one. So is one with the `._<name>` files of macOS

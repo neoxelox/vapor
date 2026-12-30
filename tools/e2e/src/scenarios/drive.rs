@@ -500,6 +500,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(the_first_folder_goes_in_a_join(ctx)),
         },
+        Scenario {
+            id: "S371",
+            name: "drive-folder-removed-during-a-download",
+            proves: "with Google Drive, somebody puts a folder in the trash while a large file of it comes down: the other file of the folder leaves this device at once, while the large one still comes down, and the folder and the large file leave it after the end of the download, with no scan",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(folder_removed_during_a_download(ctx)),
+        },
     ]
 }
 
@@ -1387,6 +1395,57 @@ fn both_stay_when_the_older_one_gets_the_name(
         "{name} is not in the cloud any more"
     );
     ctx.settle(TO_THE_CLOUD)
+}
+
+fn folder_removed_during_a_download(ctx: &mut Ctx) -> Result<(), Failure> {
+    const SLOW: &str = r#"{"bandwidthPercent": 1}"#;
+    const FAST: &str = r#"{"bandwidthPercent": 100}"#;
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let cli = ctx.cli_for(&home);
+    let [photo, film, stays] =
+        ["trip/photo.jpg", "trip/film.mov", "stays.txt"].map(|name| home.local.join(name));
+    cloud.write("trip/photo.jpg", &document("a photo"))?;
+    cloud.write("stays.txt", &document("stays"))?;
+    ctx.wait_until(FROM_THE_CLOUD, "both files on this device", || {
+        file_holds(&photo, &document("a photo")) && file_holds(&stays, &document("stays"))
+    })?;
+    ctx.settle(FROM_THE_CLOUD)?;
+    let folder = cloud
+        .id_of("trip")?
+        .ok_or_else(|| Failure::new("the folder has no id in the cloud"))?;
+
+    cli.config_set("resourceLimits", SLOW)?;
+    let large: Vec<u8> = (0..LARGE_FILE_BYTES)
+        .map(|index| (index as u8).wrapping_mul(31).wrapping_add(5))
+        .collect();
+    cloud.write("trip/film.mov", &large)?;
+    let comes_down =
+        || stage_of(&cli, "film.mov").as_deref() == Some(constants::intent::STAGE_DOWNLOADING);
+    ctx.wait_until(
+        FROM_THE_CLOUD,
+        "the large file to be on its way",
+        comes_down,
+    )?;
+
+    let started = Instant::now();
+    ctx.drive()?.trash(&folder)?;
+    ctx.wait_absent(&photo, FROM_THE_CLOUD)?;
+    measured(ctx, "a removed folder, to its other file here", started);
+    ensure!(
+        comes_down(),
+        "the large file was down before the other one left, so the run proves nothing"
+    );
+
+    let started = Instant::now();
+    cli.config_set("resourceLimits", FAST)?;
+    ctx.wait_absent(&home.local.join("trip"), LARGE_UPLOAD + FROM_THE_CLOUD)?;
+    measured(ctx, "the end of the download, to the folder here", started);
+    ctx.settle(FROM_THE_CLOUD)?;
+    ensure!(
+        !film.exists() && file_holds(&stays, &document("stays")),
+        "the large file is back, or a file outside of the folder is gone"
+    );
+    Ok(())
 }
 
 /// The save lands in the backup. Two states are right while the backup is
