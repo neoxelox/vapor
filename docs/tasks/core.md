@@ -2267,6 +2267,44 @@ Vapor's trash off, such a file is gone at once.
       first release. Done when a `push-only` profile removes such a file, when a
       `two-way` deletion of a folder that holds one ends with the file still in the
       cloud, and when neither shows a file that failed. 2026-12-30.
+- [ ] P-399 (fault) Take a file off its old name when it gets the name of a new file with
+      the same text. Google Drive only. The order, which needs no luck:
+      1. `old.md` is in sync. The user saves `new.md` with the same text.
+      2. A few seconds later, another device gives `old.md` the name `new.md`.
+      3. A look of this device at `new.md` comes before the entry of the rename: the look of
+         the upload, or the one that checks the new file after it. The file that was
+         `old.md` has the name, because Google Drive made it first.
+      4. The entry of the rename comes after that. The provider knows the file under
+         `new.md` already, so the entry says nothing of `old.md`.
+      What a user sees: `old.md` stays on this device with no file in the cloud, until the
+      next whole scan, up to a day later, or until Sync Now. No text is lost, and nothing
+      goes to the cloud. With the model of Google Drive, where the upload lands 4 seconds after
+      the save, the old name stays when the rename comes from 1.25 to 6 seconds after the save
+      (36 of 40 runs), and it goes with an earlier or a later one. 1.0.0-alpha.2 does the
+      same. S375 holds it as a known gap.
+      The cause, from reading the code: the row of `new.md` takes the id of the file
+      (`record_remote_id` in `core/daemon/src/executor.rs`), and the row of `old.md` loses it
+      (`set_sync_index_remote_id`). `look_at_the_old_place` runs next and asks only for rows
+      that an earlier look marked (`files_displaced_from`). This row has no mark.
+      The plan, about 25 lines:
+      1. Read which file has the id in the index before the row takes it. Then ask for the
+         look at that old name too, while a file is still there.
+      2. That look is the removal of today (`ApplyRemoteDelete`) with each of its checks:
+         the cloud has nothing under the old name, and the file here is the one of its row.
+         A file with an edit stays. So there is no new rule for which file wins.
+      3. Do it where a download ends and where a download finds the same text here. Both call
+         that function today. Do it too where an upload finds the same text in the cloud
+         ("Identical content converges silently"), which does not. The walk gives a row
+         another id too (`settle_moves` in `core/daemon/src/reconcile_walk.rs`): test first
+         whether an old name in another folder stays there, and leave the walk alone when it
+         does not.
+      4. The forced order is the direct test: the rename comes at some moments before the
+         upload and after it, for an old file with a tag of Vapor and one without.
+      The repair removes files on this device where two files have one text, so it needs the
+      long random search again. That is why it does not hold the release (coordinator,
+      2026-12-30). Done when that test is green, and red without the repair, when an edited
+      `old.md` stays, and when S375 has no marker and no check for a look that failed.
+      2026-12-30.
 
 ### A change comes late, waits, or goes file by file
 
