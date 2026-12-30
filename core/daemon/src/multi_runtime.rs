@@ -14338,6 +14338,15 @@ mod tests {
                 profile.open_questions()
             );
 
+            // No watcher tells of the rename below, and a scan that is on its way
+            // when a folder goes leaves the empty one in the cloud.
+            assert!(
+                tick_until(&mut profile, &|profile| {
+                    profile.database().queue_depth().expect("depth") == 0
+                }),
+                "workers: {workers}, the scan of the new root ends"
+            );
+
             // The folder of the root before is a folder of the root now:
             // other capitals of its name go to the cloud as a rename.
             std::fs::rename(profile.path("Vapor/Work"), profile.path("Vapor/work"))

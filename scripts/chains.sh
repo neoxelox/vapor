@@ -49,9 +49,11 @@ vapor_side_by_side() {
     [[ -z "$stopped" ]] || break
     (
       SECONDS=0
-      trap 'vapor_say_end "$?" "$step" "$part" >&4' EXIT
-      # A part that a signal stopped did not pass, and says nothing.
+      # A part that a signal stopped did not pass, and says nothing. The signal can come
+      # right after the first line here. It goes to each process of the part, and the one
+      # that this shell waits for can end first.
       trap 'trap - EXIT; exit 143' TERM
+      trap 'status=$?; [[ "$status" -eq 143 ]] || vapor_say_end "$status" "$step" "$part" >&4' EXIT
       # What a part leaves behind must not hold the output of the script.
       ("${step}_$part") 4>&-
     ) >"$logs/$step-$part.log" 2>&1 </dev/null &

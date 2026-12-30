@@ -2523,6 +2523,37 @@ Vapor's trash off, such a file is gone at once.
       upload read its file (`folders_here` of its plan), because the user can have replaced a
       folder since. Done when a test with a cloud that names only the lowest folder is green,
       and red without the repair. 2026-12-30.
+- [ ] P-421 (fault) Remove the cloud folder too when a folder goes in the middle of a scan.
+      The order:
+      1. A scan compares the folder that holds `Work`. Both sides have `Work`, so the scan
+         goes into it later.
+      2. The user renames or removes `Work` on this device in that moment, and the watcher
+         does not tell of it.
+      3. The scan comes to `Work`. The folder is gone here, so the scan asks for the removal
+         of each file in it, and not for the one of the folder.
+      What a user sees: an empty folder `Work` stays in the cloud, for good. Each file is right
+      on both sides then, and nothing is lost. The index has no file under `Work` any more, and
+      the walk asks for nothing else (`sync_index_has_unhidden_rows_under`). The row of the
+      folder in `sync_folders` stays, with its cloud id.
+      Forced on 2026-12-30 on `main` (f5a9fe914), on 30ce9a8ac, and on `1.0.0-alpha.2`, with
+      the same result: a rename, a removal, and a move into another folder, each before one
+      of the first four lists of a scan. With the word of the watcher all 12 orders are
+      right. Without it 7 of 12 are wrong after the scan. In 5 of these a file and an empty
+      folder stay under the old name until the next scan. In the other 2 the folder had left
+      right before the list of itself, and it stays, empty, for good.
+      Found by a test with transfer workers and no watcher, red one time in about 750 runs on
+      Linux (`a_folder_that_was_the_local_root_takes_other_capitals_in_the_cloud_after_a_move_to_its_parent`).
+      It waits for the end of the scan now.
+      Two ideas, not tried. A walk that finds its folder gone here, with rows under it and no
+      other folder at its place, asks for the removal of the folder, as the walk of the folder
+      above does (`PendingIntentKind::Delete` for a folder in
+      `core/daemon/src/reconcile_walk.rs`), before the removals of the files take the rows
+      away. Or the walk of the folder above takes the row in `sync_folders` as evidence that
+      this device had the folder, when the cloud folder has the same id and is empty. The
+      removal of a folder decides about files in the cloud, so the repair needs the forced
+      orders of a removal and the random search. Done when the forced table has no folder left
+      behind, and when a folder that came back or that has a file of another device stays.
+      2026-12-30.
 
 ### A change comes late, waits, or goes file by file
 
