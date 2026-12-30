@@ -108,7 +108,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S291",
             name: "sync-folder-copied-to-a-disk-that-joins-capitals",
-            proves: "A.txt and a.txt sync between two disks that keep capitals apart, and the user copies the folder of one side, with its root marker, to a disk that takes the two for one name, at the same path: the copy holds one file with the name of one and the content of the other. The profile starts from an empty index with no question about the folder. Both contents stay on both sides, and nothing goes to the trash of this device; once with the folder of this device and once with the cloud folder. Before, the missing name counted as a removal and the other content as an edit",
+            proves: "A.txt and a.txt sync between two disks that keep capitals apart, and the user copies the folder of one side, with its root marker, to a disk that takes the two for one name, at the same path: the copy holds one file with the name of one and the content of the other. The profile starts from an empty index with no question about the folder itself, and asks about the name of the second file when the folder of this device holds one name. Both contents stay on both sides, and nothing goes to the trash of this device; once with the folder of this device and once with the cloud folder. Before, the missing name counted as a removal and the other content as an edit",
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
             expect: Expect::Pass,
             run: sync_folder_copied_to_a_disk_that_joins_capitals,
@@ -646,6 +646,7 @@ fn sync_folder_copied_to_a_disk_that_joins_capitals(ctx: &mut Ctx) -> Result<(),
     ctx.allow_warning("differ only by case");
     ctx.allow_warning("collides with a differently-cased local file");
     ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
+    ctx.allow_warning("has names that one side cannot hold");
     ctx.set_oracle(OracleMode::Skip(
         "one side holds two names that are one name on the other side".to_string(),
     ));
@@ -713,22 +714,44 @@ fn sync_folder_copied_to_a_disk_that_joins_capitals(ctx: &mut Ctx) -> Result<(),
             both_are_on(&home.local) && both_are_on(&home.cloud)
         })?;
         ctx.settle_home(&home, Duration::from_secs(3), CONVERGE_TIMEOUT)?;
+        let cli = ctx.cli_for(&home);
+        let open = || crate::scenarios::modes::open_decisions(&cli);
+        // Questions about the two files are right: one name holds both.
+        let mut about_the_files = vec![
+            constants::decision::KIND_CONFLICT,
+            constants::decision::KIND_UNSYNCABLE_NAME,
+        ];
+        if copied == "local" {
+            // The second file is here as a copy, and the daemon looks for one every five seconds.
+            about_the_files.push(constants::decision::KIND_FOLDER_NAMES);
+            let [capital, small] = files.map(|(name, _)| name);
+            let asks_about_it = |asked: &serde_json::Value| {
+                let names = &asked["evidence"]["names"];
+                let is_it = |name: &str, next_to: &str| {
+                    let it = &names[0];
+                    it["name"] == name && it["nextTo"] == next_to && it["why"] == "spelling"
+                };
+                asked["kind"] == constants::decision::KIND_FOLDER_NAMES
+                    && names.as_array().is_some_and(|names| names.len() == 1)
+                    && names[0]["side"] == "local"
+                    && (is_it(capital, small) || is_it(small, capital))
+            };
+            ctx.wait_until(
+                CONVERGE_TIMEOUT,
+                "the question about the second file",
+                || open().is_ok_and(|open| open.iter().any(asks_about_it)),
+            )?;
+        }
         ensure!(
             both_are_on(&home.local) && both_are_on(&home.cloud),
             "a content left with the {copied} folder on another disk"
         );
-        let cli = ctx.cli_for(&home);
         let trash = cli.json(&["trash", "list", "--json"])?;
         ensure!(
             trash["entries"].as_array().is_some_and(Vec::is_empty),
             "a file of this device went to the trash: {trash}"
         );
-        // Questions about the two files are right: one name holds both.
-        let about_the_files = [
-            constants::decision::KIND_CONFLICT,
-            constants::decision::KIND_UNSYNCABLE_NAME,
-        ];
-        let asked = crate::scenarios::modes::open_decisions(&cli)?;
+        let asked = open()?;
         ensure!(
             asked
                 .iter()

@@ -4024,6 +4024,18 @@ Vapor's trash off, such a file is gone at once.
       Done when `./scripts/release.sh` runs a prerelease from start to end with no other
       script, and a stable version still runs each leg. 2026-12-30.
 
+- [ ] P-420 (fault) Write no warning when a file that just came down is gone before its tag.
+      After a download lands, Vapor puts its tag on the file (`env.tags.write_op_id` in
+      `core/daemon/src/executor.rs`). When another program removes the file in that instant,
+      the log has a WARNING, "Applied downloaded payload but could not record its op-id
+      tag", with "No such file or directory". `git gc` does that to an object that came down
+      while it runs. Nothing is lost: the removal is what the program wanted, and it goes to
+      the cloud like each other one. A warning is for what a user may need to act on, so
+      this case is an INFO line, or none. Each other error of the tag stays a warning.
+      Seen one time in S350 next to an old copy, on a Mac (`main` c5a8cab9d, seed 198739936).
+      Done when a test removes the file between the landing and the tag, and the log has no
+      warning. The hook `AFTER_THE_LANDING` is at that place. 2026-12-30.
+
 ## Backlog
 
 Ideas that may be done: an entry here never holds work back, and it
