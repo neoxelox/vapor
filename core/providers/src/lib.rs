@@ -151,6 +151,27 @@ impl ProviderError {
         ))
     }
 
+    /// The local file of an upload does not open. One that is not there is
+    /// [`ProviderErrorKind::SourceChanged`] and never `NotFound`, which is a
+    /// word about the cloud: a program can remove a file and make it again in
+    /// one moment, so the engine looks at the path and decides.
+    pub fn upload_source(source: &Path, error: &std::io::Error) -> Self {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        if matches!(error.kind(), NotFound | NotADirectory) {
+            return Self::new(
+                ProviderErrorKind::SourceChanged,
+                format!(
+                    "{} was gone when its upload began; it is sent when it is there again",
+                    source.display()
+                ),
+            );
+        }
+        Self::transient(format!(
+            "cannot open upload source {}: {error}",
+            source.display()
+        ))
+    }
+
     /// The refusal of a write to `path`: the cloud has no folder at
     /// `folder`, which the engine knows ([`UploadRequest::folder_known`]).
     pub fn folder_gone(folder: &RemotePath, path: &RemotePath) -> Self {

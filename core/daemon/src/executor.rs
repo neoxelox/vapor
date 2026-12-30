@@ -4463,9 +4463,18 @@ impl StagedExecutor {
                         self.finish_as_conflict(app, state_db, env, (&intent, None), now, report)?;
                         return Ok(None);
                     }
+                    // Only `SourceChanged` says that the local file was gone.
+                    // With a file here again it waits below, as for any other
+                    // change. `NotFound` is about the cloud, and with a file
+                    // here it is a failure: a wait would never end.
                     if intent.kind != PendingIntentKind::Delete
-                        && error.kind == vapor_shared::ProviderErrorKind::NotFound
-                        && fs::symlink_metadata(&intent.path).is_err()
+                        && matches!(
+                            error.kind,
+                            vapor_shared::ProviderErrorKind::NotFound
+                                | vapor_shared::ProviderErrorKind::SourceChanged
+                        )
+                        && fs::symlink_metadata(&intent.path)
+                            .is_err_and(|error| nothing_is_there(&error))
                     {
                         // The local source went away between planning
                         // and the transfer (a save followed by a rename or
@@ -19825,6 +19834,7 @@ mod tests {
             let local_root = cloud_root.with_file_name("local");
             Box::new(LeavingAtBeginProvider {
                 inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                first_upload: None.into(),
                 before_a_download: Box::new(move || {
                     std::fs::rename(local_root.join("docs"), local_root.join("papers"))
                         .expect("rename the folder");
@@ -19860,6 +19870,7 @@ mod tests {
             let local_root = cloud_root.with_file_name("local");
             Box::new(LeavingAtBeginProvider {
                 inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                first_upload: None.into(),
                 before_a_download: Box::new(move || {
                     if comes.load(Ordering::SeqCst) {
                         std::fs::write(local_root.join("docs/sub/mine.txt"), b"the user's")
@@ -19915,6 +19926,7 @@ mod tests {
             let begun = AtomicUsize::new(0);
             Box::new(LeavingAtBeginProvider {
                 inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                first_upload: None.into(),
                 before_a_download: Box::new(move || {
                     if begun.fetch_add(1, Ordering::SeqCst) < fails {
                         return Err(vapor_providers::ProviderError::transient("no answer"));
@@ -19971,6 +19983,7 @@ mod tests {
         let mut fixture = Fixture::with_provider(move |cloud_root| {
             Box::new(LeavingAtBeginProvider {
                 inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                first_upload: None.into(),
                 before_a_download: Box::new(move || {
                     let answer = answers.lock().expect("lock").pop();
                     begins.fetch_add(1, Ordering::SeqCst);
@@ -27319,6 +27332,15 @@ mod tests {
     struct LeavingAtBeginProvider {
         inner: FilesystemProvider,
         before_a_download: BeforeADownload,
+        /// What the first upload meets. The others meet nothing.
+        first_upload: std::sync::Mutex<Option<AtAnUpload>>,
+    }
+
+    enum AtAnUpload {
+        FileLeaves,
+        /// A program makes the file again, right after the upload found nothing.
+        FileIsMadeAgain(&'static [u8]),
+        CloudFindsNothing,
     }
 
     type BeforeADownload =
@@ -27364,8 +27386,23 @@ mod tests {
             request: vapor_providers::UploadRequest,
         ) -> Result<Box<dyn vapor_providers::TransferSession>, vapor_providers::ProviderError>
         {
-            let _ = std::fs::remove_file(&request.local_source);
-            self.inner.begin_upload(request)
+            let source = request.local_source.clone();
+            match self.first_upload.lock().expect("the first upload").take() {
+                None => self.inner.begin_upload(request),
+                Some(AtAnUpload::FileLeaves) => {
+                    std::fs::remove_file(&source).expect("the file leaves");
+                    self.inner.begin_upload(request)
+                }
+                Some(AtAnUpload::FileIsMadeAgain(body)) => {
+                    std::fs::remove_file(&source).expect("the file leaves");
+                    let answer = self.inner.begin_upload(request);
+                    std::fs::write(&source, body).expect("the file is there again");
+                    answer
+                }
+                Some(AtAnUpload::CloudFindsNothing) => {
+                    Err(vapor_providers::ProviderError::not_found("no such object"))
+                }
+            }
         }
         fn begin_download(
             &self,
@@ -27402,6 +27439,7 @@ mod tests {
             Box::new(LeavingAtBeginProvider {
                 inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
                 before_a_download: Box::new(|| Ok(())),
+                first_upload: Some(AtAnUpload::FileLeaves).into(),
             })
         });
         let local_file = fixture.local_root.join("moving.txt");
@@ -27422,6 +27460,56 @@ mod tests {
         assert_eq!(report.completed, 1);
         assert_eq!(fixture.state_db.failed_depth().expect("failed"), 0);
         assert!(!fixture.cloud_root.join("moving.txt").exists());
+    }
+
+    /// `git checkout` removes a file and makes it again in one moment. The
+    /// upload finds nothing, and the file is there when its answer is read. It
+    /// waits with no try spent and goes up, also with no event of the new file.
+    #[test]
+    fn an_upload_whose_file_is_made_again_as_it_begins_waits_and_goes_up() {
+        let mut fixture = Fixture::with_provider(|cloud_root| {
+            Box::new(LeavingAtBeginProvider {
+                inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                before_a_download: Box::new(|| Ok(())),
+                first_upload: Some(AtAnUpload::FileIsMadeAgain(b"the other branch")).into(),
+            })
+        });
+        let local = fixture.local_root.join("main.rs");
+        std::fs::write(&local, b"one branch").expect("seed");
+        let intent = fixture.enqueue_and_lease(&local, PendingIntentKind::Upload);
+        let started = (fixture.executor).try_start(&mut fixture.app, intent, timestamp_ms(0));
+        assert_eq!(started, StartDecision::Started);
+        let report = fixture.run_to_quiescence(8);
+        assert_eq!((report.failed, report.retried, report.completed), (0, 1, 0));
+        assert_eq!(fixture.state_db.failed_depth().expect("failed"), 0);
+        let rows = upload_rows(&fixture, &local);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].attempt_count, 0, "it costs no try");
+
+        run_due_intent_at(&mut fixture, rows[0].available_at);
+        let there = std::fs::read(fixture.cloud_root.join("main.rs")).expect("the object");
+        assert_eq!(there, b"the other branch");
+        assert!(upload_rows(&fixture, &local).is_empty());
+    }
+
+    /// The cloud can say that it finds nothing too, and the file is here all the
+    /// time. That is no change of the file, and a wait for one would never end.
+    #[test]
+    fn an_upload_that_the_cloud_finds_nothing_for_fails_and_does_not_wait_for_its_file() {
+        let mut fixture = Fixture::with_provider(|cloud_root| {
+            Box::new(LeavingAtBeginProvider {
+                inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                before_a_download: Box::new(|| Ok(())),
+                first_upload: Some(AtAnUpload::CloudFindsNothing).into(),
+            })
+        });
+        let local = fixture.local_root.join("main.rs");
+        std::fs::write(&local, b"one branch").expect("seed");
+        let intent = fixture.enqueue_and_lease(&local, PendingIntentKind::Upload);
+        let started = (fixture.executor).try_start(&mut fixture.app, intent, timestamp_ms(0));
+        assert_eq!(started, StartDecision::Started);
+        let report = fixture.run_to_quiescence(8);
+        assert_eq!((report.failed, report.retried, report.completed), (1, 0, 0));
     }
 
     #[test]

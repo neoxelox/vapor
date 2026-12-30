@@ -2667,19 +2667,8 @@ impl Provider for FilesystemProvider {
                     self.still_in_scope(&request.remote_path, &root)?;
                     return Err(refusal);
                 }
-                let source = fs::File::open(&request.local_source).map_err(|error| {
-                    if error.kind() == io::ErrorKind::NotFound {
-                        ProviderError::not_found(format!(
-                            "upload source {} disappeared",
-                            request.local_source.display()
-                        ))
-                    } else {
-                        ProviderError::transient(format!(
-                            "cannot open upload source {}: {error}",
-                            request.local_source.display()
-                        ))
-                    }
-                })?;
+                let source = fs::File::open(&request.local_source)
+                    .map_err(|error| ProviderError::upload_source(&request.local_source, &error))?;
 
                 // The folder of the target, and the same folder under the root.
                 let (folder, parent) = target

@@ -279,8 +279,9 @@ pub enum ProviderErrorKind {
     /// file: the download waits, with no try spent, and comes down when
     /// the volume has room. Uploads go on.
     DeviceFull,
-    /// The file of a transfer changed while it was read, or a program
-    /// still writes it. Nothing is wrong with the transfer: it waits,
+    /// The file of a transfer changed while it was read, a program still
+    /// writes it, or the file of an upload was gone when the upload
+    /// opened it. Nothing is wrong with the transfer: it waits,
     /// with no try spent, and the event of the file when it stays the
     /// same starts it again.
     SourceChanged,
