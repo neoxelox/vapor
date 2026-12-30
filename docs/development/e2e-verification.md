@@ -1088,7 +1088,7 @@ Discipline rules:
 | Tier 1 | `./scripts/test.sh` | every PR | module + composed correctness, in-process |
 | Tier E2E | `./scripts/e2e.sh` | every PR (all three OS jobs; `--full` on macOS) + locally the scenarios of a runtime-affecting change, by name | the shipped binaries work black-box, end to end |
 | Tier 2 | `./scripts/perf.sh` | release pipeline + on demand | the property tests at 4 000 cases each, one soak cell with the SLO checks asserted on its report, and what a user waits for, each figure against a measured budget |
-| Tier S | `./scripts/soak.sh` | release pipeline + on demand | six cells: five of churn with faults, and the rounds of a person; nothing lost, both trees converged (`soak-testing.md`) |
+| Tier S | `./scripts/soak.sh` | release pipeline + on demand | six cells of 45 minutes, five of churn with faults and the rounds of a person, and many short ones with other seeds; nothing lost, both trees converged (`soak-testing.md`) |
 
 Tier E2E complements Tier 1; it never replaces the Tier 1 tests that
 `AGENTS.md §9.2` requires.

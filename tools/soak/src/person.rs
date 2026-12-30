@@ -1044,7 +1044,9 @@ fn scenes(seed: u64, round: u64, setting: Setting) -> Planner {
     let digest = Sha256::digest(format!("a round of a person, {seed}, {round}"));
     let start = u64::from_le_bytes(digest[..8].try_into().expect("8 bytes"));
     let mut planner = Planner {
-        rng: Rng::new(start),
+        // Without the lowest bit, a round that was red once is the same story
+        // when it runs again by its seed and its number.
+        rng: Rng::new(start & !1),
         desk: Desk::default(),
         steps: Vec::new(),
         actions: 0,

@@ -60,7 +60,7 @@ chmod +x "$fake_gh"
 # another name there is another one here too.
 jobs_of_the_workflows() {
   python3 -I - "$ROOT_DIR/.github/workflows" <<'PY'
-import json, pathlib, re, sys, time
+import json, os, pathlib, re, subprocess, sys, tempfile, textwrap, time
 
 folder = pathlib.Path(sys.argv[1])
 read = lambda name: (folder / name).read_text(encoding="utf-8")
@@ -69,6 +69,18 @@ read = lambda name: (folder / name).read_text(encoding="utf-8")
 def blocks(text):
     parts = re.split(r"^  ([\w-]+):\n", text[text.index("\njobs:\n") + 7 :], flags=re.M)
     return dict(zip(parts[1::2], parts[2::2]))
+
+
+def machines_of_the_soak(text):
+    """The plan of soak.yml, run as GitHub runs it for a release."""
+    start = text.index("        run: |\n", text.index("id: plan")) + len("        run: |\n")
+    script = textwrap.dedent(text[start : text.index("\n  soak:\n", start)])
+    with tempfile.TemporaryDirectory() as here:
+        output = pathlib.Path(here, "output")
+        given = {"DURATION": "45m", "SHORT": "15m", "SHORT_MACHINES": "", "SEED": "0", "SYSTEMS": "all", "CELL": "all"}
+        given |= {"GITHUB_RUN_ID": "1", "GITHUB_OUTPUT": str(output)}
+        subprocess.run(["bash", "-c", script], env=os.environ | given, check=True, stdout=subprocess.DEVNULL)
+        return json.loads(output.read_text().removeprefix("machines="))
 
 
 def steps(block, system, cell):
@@ -111,13 +123,10 @@ for call, block in blocks(read("prove.yml")).items():
         parts = re.search(r"^        part: \[(.+)\]$", body, re.M)
         if parts:
             legs = [{"part": part, "os": "windows-latest"} for part in parts[1].split(", ")]
-        if workflow == "soak":
-            system = {"macos": "macos-latest", "linux": "ubuntu-latest"}[re.search(r"systems: (\w+)", block)[1]]
-            cells = json.loads(re.search(r"\|\| '(\[\"two-way[^']*\])'\)", body)[1])
-            out = re.findall(r"^          - os: (\S+)\n            cell: (\S+)$", body, re.M)
-            legs = [{"os": system, "cell": cell} for cell in cells if (system, cell) not in out]
+        if "matrix.machine" in name:
+            legs = machines_of_the_soak(read(f"{workflow}.yml"))
         for leg in legs:
-            shown = re.sub(r"\$\{\{ matrix\.(\w+) \}\}", lambda found: leg[found[1]], name)
+            shown = re.sub(r"\$\{\{ matrix\.(?:machine\.)?(\w+) \}\}", lambda found: leg[found[1]], name)
             jobs.append(
                 {
                     "name": f"{call} / {shown}",
@@ -310,7 +319,7 @@ wrong_arguments_are_no_proof() {
 the_list_is_the_one_of_the_workflows() {
   local listed name workflow system work in_the_file
   listed="$(bash "$checkout/scripts/proof.sh" --jobs)"
-  [[ "$(cut -d'|' -f1 <<<"$listed" | sort)" == "$(jq -r '.jobs[].name | select(endswith("/ scope") | not)' "$GOOD_JOBS" | sort)" ]] ||
+  [[ "$(cut -d'|' -f1 <<<"$listed" | sort)" == "$(jq -r '.jobs[].name | select(test("/ (scope|plan)$") | not)' "$GOOD_JOBS" | sort)" ]] ||
     fail "scripts/proof.sh and the workflows do not have the same jobs: $listed"
   while IFS='|' read -r name workflow system; do
     case "$name|$workflow|$system" in
@@ -319,7 +328,7 @@ the_list_is_the_one_of_the_workflows() {
       "test / daemon (macos-"*"|daemon|macos" | "test / others (macos-"*"|others|macos" | "test / test (macos-"*"|total|macos") ;;
       "test / daemon (windows-"*"|daemon|windows" | "test / others (windows-"*"|others|windows" | "test / test (windows-"*"|total|windows") ;;
       "perf / perf (macos-"*"|perf|macos" | "perf / fuzz|fuzz|linux") ;;
-      "soak-macos / soak (macos-"*"|soak|macos" | "soak-linux / soak (ubuntu-"*"|soak|linux") ;;
+      "soak / soak (macos-"*"|soak|macos" | "soak / soak (ubuntu-"*"|soak|linux") ;;
       *) fail "$name is not a job of $workflow on $system" ;;
     esac
   done <<<"$listed"
@@ -350,8 +359,7 @@ want = {
     "lint": ["fresh: true"],
     "test": ["fresh: true"],
     "perf": ["fresh: true"],
-    "soak-linux": ["fresh: true", "systems: linux"],
-    "soak-macos": ["fresh: true", "systems: macos", 'at_once: "3"'],
+    "soak": ["fresh: true"],
 }
 assert {name: [line.strip() for line in values.splitlines()] for name, _, values in calls} == want, "prove.yml gives another value to a workflow"
 for workflow in {workflow for _, workflow, _ in calls}:

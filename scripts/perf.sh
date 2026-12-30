@@ -70,7 +70,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export VAPOR_ENV="dev"
 
 DURATION="${VAPOR_PERF_SOAK_DURATION:-12m}"
-SEED="${VAPOR_PERF_SOAK_SEED:-11}"
+SEED="${VAPOR_PERF_SOAK_SEED:-10}"
 
 # A bad invocation exits 2, never 1: exit 1 says that a part was red.
 needs_value() {
@@ -303,7 +303,7 @@ if [[ -z "$only" && "$provider" == "filesystem" ]]; then
       soak_skip=(--no-skip)
     fi
     "$ROOT_DIR/scripts/soak.sh" --duration "$DURATION" --seed "$SEED" --release \
-      --mode two-way --load steady --faults crash --throttle walk \
+      --mode two-way --load steady --faults crash --throttle walk --least-cycles 1 \
       ${soak_skip[@]+"${soak_skip[@]}"}
 
     if [[ ! -f "$report" ]]; then

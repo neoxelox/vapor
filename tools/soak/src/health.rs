@@ -19,6 +19,9 @@ pub struct HealthSample {
     /// them for a process.
     #[serde(default)]
     pub disk_bytes_per_second: Option<f64>,
+    /// How long that interval was. Zero for a reading with no rate.
+    #[serde(default)]
+    pub rated_seconds: f64,
     /// A reading with no rate, which counts in no average: the first
     /// reading of a process, or one taken less than a second after the
     /// reading that the next rate starts from.
@@ -41,6 +44,13 @@ pub struct HealthSummary {
     pub cpu_p95_percent: f64,
     #[serde(default)]
     pub disk_p95_bytes_per_second: Option<f64>,
+    /// All bytes of the rated readings over all of their time. A daemon
+    /// that writes once in a minute shows here as what it costs, and not as
+    /// the one second in which it wrote.
+    #[serde(default)]
+    pub disk_avg_bytes_per_second: Option<f64>,
+    #[serde(default)]
+    pub disk_max_bytes_per_second: Option<f64>,
     pub threads_max: u64,
     pub open_files_max: Option<u64>,
 }
@@ -223,6 +233,7 @@ impl HealthMonitor {
             rss_bytes: rss_kib * 1024,
             cpu_percent,
             disk_bytes_per_second,
+            rated_seconds: rated.map_or(0.0, |(wall, _)| wall),
             base: rated.is_none(),
             threads,
             open_files,
@@ -279,6 +290,9 @@ impl HealthMonitor {
         cpu_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let mut disk: Vec<f64> = rated().filter_map(|s| s.disk_bytes_per_second).collect();
         disk.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let (bytes, seconds) = rated()
+            .filter_map(|s| Some((s.disk_bytes_per_second? * s.rated_seconds, s.rated_seconds)))
+            .fold((0.0, 0.0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
         let p95 =
             |sorted_len: usize| ((sorted_len as f64 * 0.95).ceil() as usize).saturating_sub(1);
         HealthSummary {
@@ -296,6 +310,8 @@ impl HealthMonitor {
                 .copied()
                 .unwrap_or(0.0),
             disk_p95_bytes_per_second: disk.get(p95(disk.len())).copied(),
+            disk_avg_bytes_per_second: (seconds > 0.0).then(|| bytes / seconds),
+            disk_max_bytes_per_second: disk.last().copied(),
             threads_max: self.samples.iter().map(|s| s.threads).max().unwrap_or(0),
             open_files_max: self.samples.iter().filter_map(|s| s.open_files).max(),
         }
@@ -506,6 +522,7 @@ mod tests {
                     rss_bytes: mib_at(at) * MIB,
                     cpu_percent: 0.0,
                     disk_bytes_per_second: None,
+                    rated_seconds: 0.0,
                     base: false,
                     threads: 1,
                     open_files: None,
@@ -581,6 +598,7 @@ mod tests {
                 rss_bytes: index * 1000,
                 cpu_percent: index as f64,
                 disk_bytes_per_second: Some(index as f64 * 10.0),
+                rated_seconds: 1.0,
                 base: false,
                 threads: index,
                 open_files: Some(index),
@@ -594,6 +612,32 @@ mod tests {
         assert_eq!(summary.cpu_avg_percent, 10.5);
         assert_eq!(summary.cpu_p95_percent, 19.0);
         assert_eq!(summary.disk_p95_bytes_per_second, Some(190.0));
+        assert_eq!(summary.disk_avg_bytes_per_second, Some(105.0));
+        assert_eq!(summary.disk_max_bytes_per_second, Some(200.0));
+    }
+
+    #[test]
+    fn the_average_of_the_disk_counts_each_reading_for_its_time() {
+        let mut monitor = HealthMonitor::new();
+        for (bytes, seconds) in [(0.0, 3.0), (48_000.0, 1.0)] {
+            monitor.samples.push(HealthSample {
+                disk_bytes_per_second: Some(bytes / seconds),
+                rated_seconds: seconds,
+                ..HealthSample::default()
+            });
+        }
+        // The first reading of a process has no rate, and its time is no time.
+        monitor.samples.push(HealthSample {
+            base: true,
+            ..HealthSample::default()
+        });
+        let summary = monitor.summary();
+        assert_eq!(summary.disk_avg_bytes_per_second, Some(12_000.0));
+        assert_eq!(summary.disk_max_bytes_per_second, Some(48_000.0));
+        assert_eq!(
+            HealthMonitor::new().summary().disk_avg_bytes_per_second,
+            None
+        );
     }
 
     // A reading needs `ps`, which the hosts of the soak have.

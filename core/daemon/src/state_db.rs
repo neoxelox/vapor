@@ -487,14 +487,18 @@ impl DurableStateDb {
         // state; they surface as ordinary startup failures so the
         // crash-loop guard retries instead.
         let reason = match Self::open_carried_over(&path, now, schema) {
-            Ok(database) => match finding_of_the_page_check(&database.connection) {
-                Ok(None) => return Ok(database),
-                Ok(Some(finding)) => QuarantineReason::Corrupt(finding),
-                Err(StateDbError::Sql(error)) if is_corruption_error(&error) => {
-                    QuarantineReason::Corrupt(error.to_string())
+            Ok(database) => {
+                // It reads the whole file, and a start waits for it.
+                crate::logging::debug("Checking each page of the state DB", &[]);
+                match finding_of_the_page_check(&database.connection) {
+                    Ok(None) => return Ok(database),
+                    Ok(Some(finding)) => QuarantineReason::Corrupt(finding),
+                    Err(StateDbError::Sql(error)) if is_corruption_error(&error) => {
+                        QuarantineReason::Corrupt(error.to_string())
+                    }
+                    Err(error) => return Err(error),
                 }
-                Err(error) => return Err(error),
-            },
+            }
             Err(StateDbError::Sql(error)) if is_corruption_error(&error) => {
                 QuarantineReason::Corrupt(error.to_string())
             }

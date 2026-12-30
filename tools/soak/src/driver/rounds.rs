@@ -153,6 +153,7 @@ impl Driver {
         for (number, desk) in days {
             self.look_at_a_day_again(number, &desk)?;
         }
+        self.judge_the_work(self.rounds.len(), "round(s) of one person");
         // The rounds of people side by side are counted together at the end.
         if (self.cfg.rounds.share.1 == 1 || self.cfg.rounds.only.is_some())
             && let Some(detail) = too_many_beside(&self.rounds)

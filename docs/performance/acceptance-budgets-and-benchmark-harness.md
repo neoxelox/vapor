@@ -32,7 +32,7 @@ target is a finding, with a task in `docs/tasks/core.md`.
 |---|---|
 | Daemon CPU average <= 1.0% | gated: `idle-10k-cpu-avg`, and `quiet-cpu-avg` |
 | Daemon CPU p95 <= 3.0% | gated: `idle-10k-cpu-p95`, and `quiet-cpu-p95` |
-| Disk read+write throughput p95 <= 1.5 MB/s | gated: `idle-10k-disk-p95`, and `quiet-disk-p95` |
+| Disk read+write throughput p95 <= 1.5 MB/s | gated: `idle-10k-disk-p95`, and the average `quiet-disk-minute` in KiB for each minute |
 | Throttle state stays out of `Suspended` for >= 99% of sampled intervals | gated: `idle-suspended` |
 
 The `idle-10k` figures and `idle-suspended` are one window of ten
@@ -204,8 +204,20 @@ keeps that stream as it was. `perf.sh` asserts on its report:
 Those five checks are targets, the same on every host. The latency
 suite reads four more figures from the same report and checks them
 against measured budgets: `cell-cpu-p95`, `quiet-cpu-avg`,
-`quiet-cpu-p95`, and `quiet-disk-p95`. The soak driver, its model, and
+`quiet-cpu-p95`, and `quiet-disk-minute`. The soak driver, its model, and
 how to read its report are in `docs/development/soak-testing.md`.
+
+`quiet-disk-minute` is what the daemon reads from and writes to the disk
+in one minute with nothing to sync, as an average over a phase of 125
+seconds. A daemon writes its statistics once at the start of a minute that
+follows one with work, about 48 KiB. A phase of that length holds the start
+of a minute at least two times, so the second in which it begins does not
+decide the figure. What the daemon wrote before the phase still flows to the
+disk in it, so the figure moves a lot: 36 soak cells on macOS runners had
+0 to 563 KiB in a minute of their quiet phases (2026-12-30). The margin of the
+budget is therefore 800 KiB at least. The largest reading of one second is
+printed next to it and judges nothing. A daemon that writes all the time is
+over the budget, also with one such write each two seconds.
 
 ## The latency suite
 
@@ -447,10 +459,10 @@ to get a runner of the class.
 | `adapter-upload` | one small upload through the provider | 7 | 21 | 1.33 ms | 2.15 ms | 1.38 ms | at most 3.53 ms (noisy) |
 | `adapter-overhead` | that upload against a plain durable write of the same bytes | 7 | 21 | 1.25 x | 1.47 x | 0.42 x | at most 1.89 x |
 | `supervisor-restart` | a daemon killed under the supervisor of an install answers as running again | 2 | 6 | 7.65 s | 7.82 s | 1.95 s | at most 9.77 s |
-| `cell-cpu-p95` | CPU of the daemon across the soak cell, 95th percentile | 4 | 12 | 3.73 % | 4.14 % | 1.04 % | at most 5.18 % |
-| `quiet-cpu-avg` | CPU of the daemon in the quiet phases of the soak cell, average | 4 | 12 | 0.23 % | 0.29 % | 0.50 % | at most 0.79 % |
-| `quiet-cpu-p95` | CPU of the daemon in the quiet phases, 95th percentile | 4 | 12 | 0.59 % | 1.08 % | 0.70 % | at most 1.77 % (noisy) |
-| `quiet-disk-p95` | disk reads and writes of the daemon in the quiet phases, 95th percentile | 4 | 12 | 0.00 KiB/s | 0.00 KiB/s | 16.0 KiB/s | at most 16.0 KiB/s |
+| `cell-cpu-p95` | CPU of the daemon across the soak cell, 95th percentile | 5 | 15 | 3.59 % | 4.14 % | 1.04 % | at most 5.18 % |
+| `quiet-cpu-avg` | CPU of the daemon in the quiet phases of the soak cell, average | 5 | 15 | 0.23 % | 0.29 % | 0.50 % | at most 0.79 % |
+| `quiet-cpu-p95` | CPU of the daemon in the quiet phases, 95th percentile | 5 | 15 | 0.58 % | 1.08 % | 0.70 % | at most 1.77 % (noisy) |
+| `quiet-disk-minute` | disk reads and writes of the daemon in one minute of the quiet phases, average | 1 | 3 | 27.0 KiB/min | 265 KiB/min | 800 KiB/min | at most 1065 KiB/min |
 | `host-timer-delay` | how late a 20 ms sleep of the tool ends, 95th percentile | 7 | 21 | 153 ms | 154 ms | 38.6 ms | at most 193 ms (host control) |
 | `host-fsync` | a 4 KiB write with a flush to the drive, median | 7 | 21 | 3.03 ms | 3.47 ms | 1.00 ms | at most 4.47 ms (host control) |
 | `host-disk-write` | a 128 MiB write with a flush to the drive, median | 3 | 9 | 943 MiB/s | 568 MiB/s | 194 MiB/s | at least 375 MiB/s (host control) |
@@ -467,6 +479,7 @@ The runs that the figures come from:
 | [47513924146](https://github.com/neoxelox/vapor/actions/runs/47513924146) | 2026-12-05 | `e546d61` | 3 | The ten figures that the feed of the cloud folder moved, `supervisor-restart`, and `busy-neighbour-first` left the file later. |
 | [47690682516](https://github.com/neoxelox/vapor/actions/runs/47690682516) | 2026-12-06 | `7a1e506` | 3 | `remote-apply-growth`, for the reason below. |
 | [47690691855](https://github.com/neoxelox/vapor/actions/runs/47690691855) | 2026-12-06 | `7a1e506` | 3 | `remote-apply-growth`, for the reason below. |
+| [52714764864](https://github.com/neoxelox/vapor/actions/runs/52714764864) | 2026-12-30 | `673b886` | 3 | Every figure but the four of the soak cell: it is the first run with the longer quiet phase of that cell. |
 
 Twelve of the thirteen figures with two runs in the column "Runs",
 all but `remote-apply-growth`, rest on the two runs of 2026-12-06. Each one
@@ -563,7 +576,7 @@ case after 180 seconds.
 | `replay-begins` | 1.27 s | at most 2.33 s | 1.8 times |
 | `remote-apply-growth` | 0.95 x | at most 1.93 x | 2.0 times |
 | `adapter-upload` | 1.33 ms | at most 3.53 ms | 2.7 times |
-| `quiet-cpu-p95` | 0.59 % | at most 1.77 % | 3.0 times |
+| `quiet-cpu-p95` | 0.58 % | at most 1.77 % | 3.1 times |
 
 - `small-files-rate` and `storm-drained` moved by up to 1.7 times
   between rounds on one runner while the timer and the flush stayed
@@ -595,7 +608,12 @@ case after 180 seconds.
 - `quiet-cpu-p95` read 1.08, 0.43, and 0.66 % in the three rounds of
   run 47690691855. Its neighbours in that run moved less:
   `quiet-cpu-avg` read 0.21 to 0.29 %, and `cell-cpu-p95` 3.4 to
-  4.1 %. Its other nine rounds read 0.38 to 0.80 %.
+  4.1 %. Its other twelve rounds read 0.38 to 0.80 %.
+
+- `quiet-disk-minute` read 265, 27, and 0 KiB in the three rounds of run
+  52714764864, the first one that measured it. It took the place of
+  `quiet-disk-p95`, whose phase of 20 seconds met the write of the
+  statistics by chance, in about one run of three.
 
 ### The budgets of `maintainer-mac-gdrive`
 

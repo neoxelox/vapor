@@ -56,7 +56,7 @@ vapor_work_of() {
     # a run that measures budgets gives that step another name.
     perf:macos) printf '%s\n' "Run performance gate" ;;
     fuzz:linux) printf '%s\n' "Run the fuzz targets" ;;
-    soak:macos | soak:linux) printf '%s\n' "Run soak cell" ;;
+    soak:macos | soak:linux) printf '%s\n' "Run the soak cells of this machine" ;;
     *) return 1 ;;
   esac
 }

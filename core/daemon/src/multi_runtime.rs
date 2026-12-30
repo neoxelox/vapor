@@ -753,6 +753,9 @@ impl MultiProfileRuntime {
             .collect();
         let local_roots = local_roots_of(&profiles);
         let cloud_folders = cloud_folders_to_purge(&profiles);
+        // On a busy disk a start can wait for half a minute. These lines say
+        // for what.
+        logging::debug("Looking at the version of each state DB", &[]);
         crate::state_migrations::carry_over_every_database(
             &composer.state_directory(),
             now,
@@ -3716,8 +3719,12 @@ fn compose_slot_next_to(
     // Per-profile startup failures suspend that profile, never the
     // whole daemon (which would stop every healthy profile and feed
     // the crash-loop guard).
+    logging::debug("Opening the state DB of a profile", &[]);
     let mut state_db = match DurableStateDb::open_with_corruption_recovery(&database_path, now) {
-        Ok(state_db) => state_db,
+        Ok(state_db) => {
+            logging::debug("Opened the state DB of a profile", &[]);
+            state_db
+        }
         Err(error) => {
             logging::error(
                 "Suspending profile whose durable state DB could not be opened",

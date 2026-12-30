@@ -606,12 +606,24 @@ fn soak_cell_figures(path: &Path, round: &mut Round) -> Result<(), Failure> {
         );
         return Ok(());
     }
+    quiet_figures(quiet, round);
+    Ok(())
+}
+
+/// What a daemon with nothing to sync costs.
+fn quiet_figures(quiet: &crate::health::HealthSummary, round: &mut Round) {
     round.value("quiet-cpu-avg", quiet.cpu_avg_percent, Vec::new());
     round.value("quiet-cpu-p95", quiet.cpu_p95_percent, Vec::new());
-    if let Some(bytes) = quiet.disk_p95_bytes_per_second {
-        round.value("quiet-disk-p95", bytes / 1024.0, Vec::new());
+    if let Some(bytes) = quiet.disk_avg_bytes_per_second {
+        round.value("quiet-disk-minute", bytes * 60.0 / 1024.0, Vec::new());
     }
-    Ok(())
+    if let Some(bytes) = quiet.disk_max_bytes_per_second {
+        round.notes.push(format!(
+            "quiet-disk-minute: the largest reading of the quiet phases was {:.1} KiB in a \
+             second. It is shown and not judged: a daemon that writes once in a minute has one.",
+            bytes / 1024.0
+        ));
+    }
 }
 
 /// The group whose run takes the figure `spec`: the probes of the disk
@@ -1073,6 +1085,34 @@ mod tests {
             &[Group::Changes, Group::Supervisor],
             false
         ));
+    }
+
+    /// A second in which the daemon wrote, in a quiet phase of 125 readings, is
+    /// what it costs in a minute. A write in each second is 60 times that.
+    #[test]
+    fn the_disk_of_the_quiet_phases_is_judged_by_the_minute() {
+        let figure = |writes: usize| {
+            let mut monitor = crate::health::HealthMonitor::new();
+            for second in 0..125 {
+                let bytes = if second < writes { 49_152.0 } else { 0.0 };
+                monitor.samples.push(crate::health::HealthSample {
+                    disk_bytes_per_second: Some(bytes),
+                    rated_seconds: 1.0,
+                    ..crate::health::HealthSample::default()
+                });
+            }
+            let mut round = Round::default();
+            quiet_figures(&monitor.summary(), &mut round);
+            (
+                round.figure("quiet-disk-minute").expect("figure").value,
+                round.notes.join(" "),
+            )
+        };
+        let (once, shown) = figure(1);
+        assert!((once - 48.0 * 60.0 / 125.0).abs() < 0.01, "{once}");
+        assert!(shown.contains("48.0 KiB in a second"), "{shown}");
+        let (always, _) = figure(125);
+        assert!((always - 2_880.0).abs() < 0.01, "{always}");
     }
 
     #[test]

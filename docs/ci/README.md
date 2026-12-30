@@ -54,7 +54,9 @@ Testing runs in five tiers. Authoritative definition:
   **Not a PR gate.**
 - **Tier S**: `soak.yml` (release gate, invoked by `prove.yml`, and
   `workflow_dispatch` for a run by hand; no schedule). Six soak cells on
-  macOS and Linux, each 45 minutes against the real binaries. Five are
+  macOS and Linux, each 45 minutes against the real binaries, side by side on
+  one machine for each system, and the four of them that need less time again
+  with many seeds, 15 minutes each. Five are
   seeded churn across sync modes, loads, faults, and throttle walks (the
   disk-full fault on macOS only), with the no-loss oracle after every
   phase. The sixth runs short stories of a person on two devices.

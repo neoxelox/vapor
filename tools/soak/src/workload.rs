@@ -1089,17 +1089,17 @@ mod tests {
         // with this stream.
         let steady = LoadShape::named("steady").expect("shape");
         assert_eq!(
-            stream_digest(&steady, 7, 3_000),
+            stream_digest(&steady, 6, 3_000),
             "29326c7dfe2bad34934b9f65d0c2b637b9e4ad7f30dfbcb92d70bc523769cfd8"
         );
         let seed_phase = "a8f7f9e9a728213a7c9255d341610cc2ea1e3018b935410d3b643714d45fbac5";
-        assert_eq!(stream_digest(&steady.seeding(), 7, 3_000), seed_phase);
+        assert_eq!(stream_digest(&steady.seeding(), 6, 3_000), seed_phase);
         // The seed phase of `mixed` (120 operations, under either cap
         // on files) makes the same tree as before.
         let mixed = LoadShape::named("mixed").expect("shape");
         assert_eq!(
-            stream_digest(&mixed.seeding(), 7, 120),
-            stream_digest(&steady.seeding(), 7, 120)
+            stream_digest(&mixed.seeding(), 6, 120),
+            stream_digest(&steady.seeding(), 6, 120)
         );
         assert!(!steady.moves_folders() && steady.storm_files == 0);
         assert!(mixed.moves_folders() && mixed.storm_files > 0);

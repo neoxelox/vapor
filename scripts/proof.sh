@@ -6,7 +6,7 @@
 #
 # release.yml asks this at the tag. On a yes it builds the package with no
 # second test, so a wrong yes ships code that nobody tested, and a wrong no
-# costs two hours. Whatever is not known is a no. It ends with status 1
+# costs an hour. Whatever is not known is a no. It ends with status 1
 # then, and the reason is on stderr.
 #
 # The proof is GitHub's own entry of a run of prove.yml. A person can start
@@ -30,7 +30,7 @@ LONGEST_SECONDS=$((24 * 60 * 60))
 # One line for each job of a run of prove.yml:
 #   <name in the entry of the run>|<what vapor_work_of calls it>|<system>
 jobs_of_a_proof() {
-  local label system cell
+  local label system n
   for label in macos-latest:macos ubuntu-latest:linux windows-latest:windows; do
     system="${label#*:}"
     label="${label%:*}"
@@ -45,12 +45,13 @@ jobs_of_a_proof() {
   done
   echo "perf / perf (macos-latest)|perf|macos"
   echo "perf / fuzz|fuzz|linux"
-  for cell in two-way-coding-crash two-way-large-crash pull-only-bulk push-only-mixed person; do
-    echo "soak-macos / soak (macos-latest, $cell)|soak|macos"
-    echo "soak-linux / soak (ubuntu-latest, $cell)|soak|linux"
+  # The machines that soak.yml plans for a release.
+  echo "soak / soak (macos-latest, long)|soak|macos"
+  echo "soak / soak (macos-latest, short-1)|soak|macos"
+  echo "soak / soak (ubuntu-latest, long)|soak|linux"
+  for ((n = 1; n <= 8; n++)); do
+    echo "soak / soak (ubuntu-latest, short-$n)|soak|linux"
   done
-  echo "soak-macos / soak (macos-latest, two-way-mixed-all-faults)|soak|macos"
-  echo "soak-linux / soak (ubuntu-latest, two-way-mixed-no-disk-full)|soak|linux"
 }
 
 say() { echo "[proof] $1" >&2; }

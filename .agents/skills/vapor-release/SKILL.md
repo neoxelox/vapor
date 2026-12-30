@@ -60,7 +60,7 @@ form; the runbook wins on any disagreement.
    client, exported or in `.env`. The gate asks Google before it runs a leg, and
    `./scripts/e2e.sh --drive-sign-in` renews a sign-in that is over.
    The soak cell runs after it in the same account (two-way, steady
-   load, seed 7, `--throttle walk`, every fault that Google Drive
+   load, seed 6, `--throttle walk`, every fault that Google Drive
    takes). A violation in
    it is a finding: triage it with `vapor-soak` before anything else.
    The stories of a person follow it (`--load person`), and a red one
@@ -123,7 +123,7 @@ pull request, like every other commit (owner, 2026-12-05).
    stopped, on the same tree and within 12 hours.
 3. `git push origin refs/heads/release/v<version>:refs/heads/release/v<version>`,
    then `gh workflow run prove.yml --ref release/v<version>`: every test of
-   GitHub, about two hours. It has to be green before the tag.
+   GitHub, a little over an hour. It has to be green before the tag.
 4. The pull request, title `release: v<version>`, label `release`. The
    nine checks run on it. A red check stops the release as a red gate
    does: close the pull request and delete the branch. It merges as a
@@ -159,9 +159,9 @@ yes of `proof.sh` leaves them out. For now it is only written down
 platform, each of which pauses for its environment's required reviewer
 before the signing certificate is imported, then `publish`, which
 assembles the draft release from every platform's assets and compares it
-with its `Checksums.txt`. A person publishes the draft. The soak is the
-long leg: six cells of 45 minutes on macOS, three at one time, and six on
-Linux, so the tests take about two hours. A paused run is not a broken
+with its `Checksums.txt`. A person publishes the draft. The long jobs are
+`perf`, about an hour, and the machine of each system that runs six soak
+cells of 45 minutes side by side. A paused run is not a broken
 run. Signing follows the tag on every platform: a stable tag refuses to
 package without the platform's signing secrets, a prerelease tag ships
 unsigned when none is configured. On macOS the material is two

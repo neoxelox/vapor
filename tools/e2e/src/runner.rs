@@ -77,7 +77,7 @@ pub fn default_jobs_for(provider: Provider) -> usize {
 }
 
 /// Deadlines grow by half per extra sandbox sharing the host.
-fn deadline_scale_percent(jobs: usize) -> u32 {
+pub fn deadline_scale_percent(jobs: usize) -> u32 {
     let extra = u32::try_from(jobs.saturating_sub(1)).unwrap_or(u32::MAX);
     100u32.saturating_add(extra.saturating_mul(50)).min(400)
 }

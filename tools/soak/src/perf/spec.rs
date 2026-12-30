@@ -17,6 +17,7 @@ pub enum Unit {
     Mebibytes,
     MebibytesPerSecond,
     KibibytesPerSecond,
+    KibibytesPerMinute,
     FilesPerSecond,
     Ratio,
 }
@@ -30,6 +31,7 @@ impl Unit {
             Unit::Mebibytes => "MiB",
             Unit::MebibytesPerSecond => "MiB/s",
             Unit::KibibytesPerSecond => "KiB/s",
+            Unit::KibibytesPerMinute => "KiB/min",
             Unit::FilesPerSecond => "files/s",
             Unit::Ratio => "x",
         }
@@ -476,10 +478,10 @@ pub const SPECS: &[Spec] = &[
         "CPU of the daemon in the quiet phases, 95th percentile",
     ),
     lower(
-        "quiet-disk-p95",
+        "quiet-disk-minute",
         Group::SoakCell,
-        Unit::KibibytesPerSecond,
-        "disk reads and writes of the daemon in the quiet phases, 95th percentile",
+        Unit::KibibytesPerMinute,
+        "disk reads and writes of the daemon in one minute of the quiet phases, average",
     ),
     lower(
         "host-timer-delay",

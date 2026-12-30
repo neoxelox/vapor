@@ -212,14 +212,14 @@ to scripts.
 - Perf workflow (`.github/workflows/perf.yml`)
   - triggers: `workflow_call` from `.github/workflows/prove.yml`, `workflow_dispatch`
   - runner matrix: `macos-latest` with the host class `github-macos-arm64` (a platform joins when its class has measured budgets)
-  - cell shape via env: `VAPOR_PERF_SOAK_DURATION` (default `12m`), `VAPOR_PERF_SOAK_SEED` (default `11`)
+  - cell shape via env: `VAPOR_PERF_SOAK_DURATION` (default `12m`), `VAPOR_PERF_SOAK_SEED` (default `10`)
   - cases for each property via env: `VAPOR_PERF_PROPERTY_CASES` (default `4000`)
   - input `rounds` (default `1`): more than one measures budgets and gates no latency figure
   - `./scripts/perf.sh --budgets <host class> --rounds <rounds>`, with `--supervisor` from the macOS entry of the matrix (the supervisor case installs a real service, which only a GitHub-hosted runner may do)
 - Soak workflow (`.github/workflows/soak.yml`)
   - triggers: `workflow_call` from `.github/workflows/prove.yml`, `workflow_dispatch`
-  - runner matrix: `macos-latest` × six cells, `ubuntu-latest` × six (the `mixed` cell without the disk-full fault, which needs a disk image); a run by hand can choose one system with the input `systems`, and one cell with `cell`
-  - `./scripts/soak.sh`, one cell per matrix entry
+  - runner matrix, from the job `plan`: on `macos-latest` one long machine and one short one, on `ubuntu-latest` one long and eight short ones (the `mixed` cell without the disk-full fault, which needs a disk image); a run by hand can choose one system with the input `systems`, one cell with `cell`, and the number of short machines
+  - `./scripts/soak.sh --cells <list>`, the cells of one machine side by side
 - Search workflow (`.github/workflows/search.yml`)
   - trigger: `workflow_dispatch` only; no gate
   - up to 18 `ubuntu-latest` machines at the same time, up to 300 minutes each
@@ -232,7 +232,7 @@ to scripts.
   - `./scripts/vm.sh --build-only`, then `vapor-vm run --here`
 - Prove workflow (`.github/workflows/prove.yml`)
   - triggers: `workflow_dispatch` with no inputs, `workflow_call` from `.github/workflows/release.yml`
-  - calls `lint`, `test`, `perf`, and `soak` (once for Linux, once for macOS with three cells at one time) in parallel, each with `fresh`: no cache
+  - calls `lint`, `test`, `perf`, and `soak` in parallel, each with `fresh`: no cache
 - Release workflow (`.github/workflows/release.yml`)
   - trigger: pushed `v*` tags
   - `preflight` validates tag format, `VERSION` match, tag ancestry on `main`, that the tag commit is the release commit (`./scripts/version.sh check-release`), the changelog section, that no file is left under `.changelogs/`, and the assets of every published release (`./scripts/rollback.sh`), and looks for a run of `prove.yml` on this tree (`./scripts/proof.sh`)

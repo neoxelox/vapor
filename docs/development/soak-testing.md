@@ -30,7 +30,7 @@ the planned duration elapses:
 | `cloud-churn` | the same, on the cloud root (another device, the web UI) |
 | `both-churn` | both sides at once, on disjoint halves of the files, interleaved (see "Two writers in one phase") |
 | `conflicts` | the same paths edited on both sides at once (two-way only) |
-| `quiet` | nothing, so idle health can be sampled |
+| `quiet` | nothing, so idle health can be sampled: 20 seconds, and 125 in the cell of the perf gate (`--load steady` with the cloud folder on the disk), whose figures count by the minute |
 
 The cycle repeats. Every operation is seeded: the same `--seed` replays
 the same operations in the same order, and every file's content is
@@ -682,26 +682,54 @@ on a virtual Mac only, and detached by the driver or by `clean.sh`.
 ## Where the long runs happen
 
 Locally, a run of a few minutes is a smoke check; the runs that find
-things are long. The `soak.yml` workflow runs six cells on
-`macos-latest` and six on `ubuntu-latest`. Five are the same. The
-sixth is `two-way` with the `mixed` load: on macOS with every fault, and
-on Linux with every fault but `disk-full`, which needs the `hdiutil`
-image (a `tmpfs`-backed image for Linux is open work). They run 45
-minutes each, as a gate of the release pipeline:
-`release.yml` calls it next to `lint`, `test`, and `perf`, and a tag
-ships only after every cell passed on every runner. The seed is the
-run number. A macOS cell has its local root on the runner's default
-volume, which folds case, and an Ubuntu cell on one that does not, so
-a change of capitals in a name is another operation on each runner.
-The workflow also runs by
-hand through `workflow_dispatch`, with a duration, a seed, the systems
-(`all`, `macos`, or `linux`), and one cell or all; it never runs on a
-schedule. `at_once` limits how many cells run at the same time, so that a
-caller keeps macOS runners for its other jobs. A release always runs every cell. The cell with `disk-full`
-runs on macOS only, and the one without it on Linux only: choose the
-system that has it. `linux` alone leaves the
-macOS runners to the open pull requests, and one cell replays a seed that
-found something:
+things take hours of cells. The `soak.yml` workflow is a gate of the
+release pipeline: `prove.yml` calls it next to `lint`, `test`, and
+`perf`, and a release ships only after every cell passed on every runner.
+
+A cell waits most of its time for its own daemon, so ten of them side by
+side leave most of a machine free. `./scripts/soak.sh --cells <list>` runs
+them so; the names of the cells are in that script. The workflow has two
+kinds of machine:
+
+- **`long`**, one on `macos-latest` and one on `ubuntu-latest`: each of the
+  six cells one time, 45 minutes. The `large` load needs up to 35
+  minutes for its first cycle of phases, and `bulk` up to 19, and the
+  check of the memory judges nothing under 40 minutes.
+- **`short`**, one on macOS and eight on Ubuntu: eleven cells of 15
+  minutes each, of the four kinds that finish a cycle in that time. Only
+  one cell with a disk image runs on a machine at a time, so three of the
+  four `mixed` ones on macOS run without the full disk. Most
+  faults that a soak found needed two events close to each other and no
+  old tree, and cells side by side bring many seeds in the same time.
+  With more cells on one machine each wait for a daemon gets longer, by the
+  rule of the e2e suite (`--side-by-side`): 30 s for a start become 120 s
+  with eleven cells. A start of more than 5 s has a line `slow start` in the
+  log of the cell, and the DEBUG lines of the daemon log say which step it
+  waited for.
+  On 2026-12-30, 5 of 70 starts of eleven cells on one macOS runner took
+  7, 8, 18, 19, and 34 s, each after a kill, and the wait was in the opening
+  of the state database. The check of its pages is not the reason: it took
+  1.4 s at most there, and 11 ms for the 20 MB of 20,000 files on a quiet
+  Mac.
+
+Five of the six cells are the same on both systems. The sixth is
+`two-way` with the `mixed` load: on macOS with every fault, and on Linux
+with every fault but `disk-full`, which needs the `hdiutil` image (a
+`tmpfs`-backed image for Linux is open work). A macOS cell has its local
+root on the runner's default volume, which folds case, and an Ubuntu
+cell on one that does not, so a change of capitals in a name is another
+operation on each runner.
+
+The first seed comes from the id of the run, and each cell of a run takes
+one of its own. The name and the seed of a cell stand at the start of
+each line that it prints, and the last lines of a job say which cells
+are red.
+
+The workflow also runs by hand through `workflow_dispatch`, with the
+length of the cells, the number of short machines, a first seed, the
+systems (`all`, `macos`, or `linux`), and one cell or all. It never runs
+on a schedule. `linux` alone leaves the macOS runners to the open pull
+requests, and one cell replays a seed that found something:
 
 ```
 gh workflow run soak.yml --ref <branch> -f systems=linux -f duration=2h -f seed=42
@@ -717,7 +745,7 @@ Windows joins
 the matrix when the daemon's native watcher ships there.
 
 The Google Drive cell runs in `./scripts/release.sh`, by hand on the
-release commit and never in CI: two-way mode, steady load, seed 7, 30
+release commit and never in CI: two-way mode, steady load, seed 6, 30
 minutes, `--throttle walk`, and the faults `crash`,
 `crash-mid-transfer`, `freeze`, `pause-resume`, `throttle-walk`,
 `config-reload`, and `network-cut`, which judges SLO-4. The gate checks
