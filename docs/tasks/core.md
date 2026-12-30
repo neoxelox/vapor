@@ -1359,6 +1359,24 @@ Vapor's trash off, such a file is gone at once.
       Done when a test does the steps with a removal and with a save of the other
       device, the file that got the name stays on both sides, and the three cases
       above end as today. 2026-12-26.
+- [ ] P-411 (fault) Let a removal leave the file that another device put at the name. A removal
+      compares the cloud object with the id of the row, and a scan can have given the row another
+      id (`continue_plan_delete` in `core/daemon/src/executor.rs`). The order:
+      1. A file is in sync. Another device removes its object in the cloud and puts a file with
+         the same content at the name.
+      2. A scan on this device finds that, and the row takes the id of the new object.
+      3. The user removes the file here before the next transfer of it. The ids are equal, so
+         the file of the other device goes to the trash of the cloud.
+      Two readings, and the repair has to choose:
+      - A normal file: it can be what the user meant. They removed the file that they saw, and
+        it has this content.
+      - An object of git: `git gc` removes it here because nothing here names it, and the commit
+        of the other device can need it. That device still has it, and sends it again only when
+        git there renews its date.
+      `displaced_object` in `core/daemon/src/state_db.rs` has the id from before the scan. From
+      the review of a repair for objects of git and from reading the code, not forced. After the
+      first release. Done when a test forces the order for both kinds of files, and each one
+      ends as its reading says. 2026-12-30.
 
 ### A file or a folder comes back, stays, or gets a second copy
 

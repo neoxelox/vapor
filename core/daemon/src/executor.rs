@@ -13344,8 +13344,9 @@ fn keep_local_file_of_unchanged_remote(
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
     // The cloud can report the upload of this device late, and that is no object that somebody
     // made again. A file on a disk has no id: its time and its tag together say that it is the
-    // same one.
-    let is_the_one_of_the_row = match (index.remote_id.as_deref(), remote.id.as_deref()) {
+    // same one. A scan can have given the row the id of the new object already.
+    let synced_with = state_db.displaced_object(&plan.local_path).ok().flatten();
+    let is_the_one_of_the_row = match (synced_with.as_deref(), remote.id.as_deref()) {
         (Some(known), Some(there)) => known == there,
         _ => {
             index.matches_remote(remote.size_bytes, remote.modified_at)

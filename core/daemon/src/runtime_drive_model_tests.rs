@@ -7150,6 +7150,76 @@ fn a_removed_folder_goes_when_a_long_removal_in_it_ends() {
     assert_eq!(run.drive.book().at("box"), None);
 }
 
+/// A repository that is in sync, with a folder for its objects of `81`.
+fn a_repository_in_sync() -> Run {
+    let mut run = Run::in_sync();
+    for folder in [
+        "",
+        "/objects",
+        "/objects/pack",
+        "/objects/81",
+        "/refs",
+        "/refs/heads",
+    ] {
+        let folder = format!("code/.git{folder}");
+        run.step(Who::Here, &Step::MakeFolder(folder));
+    }
+    run.step(
+        Who::Here,
+        &write("code/.git/HEAD", "ref: refs/heads/main\n"),
+    );
+    run.rest("the repository");
+    run
+}
+
+/// An object left the cloud, and it stayed here. Another device makes the same one again, and
+/// git throws it away here: before that, or after a scan saw the new object and before its
+/// download. It comes down, because the commit of the other device can need it.
+#[test]
+#[cfg_attr(windows, ignore = "no number and no change time of a file there yet")]
+fn an_object_that_another_device_makes_again_comes_down() {
+    let object = "code/.git/objects/81/302d5876b653484b503e8ea00b10629524a427";
+    for a_scan_saw_it in [false, true] {
+        let case = format!("a scan saw it: {a_scan_saw_it}");
+        let mut run = a_repository_in_sync();
+        run.step(Who::Here, &write(object, "own h00001"));
+        run.rest("the object");
+        let first = run.drive.book().at(object).expect("the object");
+        run.step(Who::Cloud, &Step::Remove(object.to_string()));
+        run.rest("it left the cloud");
+        assert!(run.device.local(object).exists(), "{case}: it stays here");
+        if a_scan_saw_it {
+            run.step(Who::Cloud, &write(object, "own h00001"));
+            let again = run.drive.book().at(object).expect("the new object");
+            assert_ne!(first, again, "{case}");
+            // The feed is slow, so the scan is the one that finds it.
+            run.asks_for_a_scan();
+            let waits = |words: &str| words.starts_with("GET changes") || words.contains(&again);
+            let mut looks = 0;
+            while run.all_waiting(&again).is_empty() && looks < 200 {
+                run.passes(250, &|_, words| waits(words));
+                looks += 1;
+            }
+            assert!(
+                !run.all_waiting(&again).is_empty(),
+                "{case}: no download is planned"
+            );
+            run.step(Who::Here, &Step::Remove(object.to_string()));
+            for _ in 0..8 {
+                run.passes(250, &|_, words| waits(words));
+            }
+        } else {
+            run.step(Who::Here, &Step::Remove(object.to_string()));
+            run.rest("git threw it away here");
+            run.step(Who::Cloud, &write(object, "own h00001"));
+        }
+        run.rest(&case);
+        let text = std::fs::read(run.device.local(object)).ok();
+        assert_eq!(text.as_deref(), Some(&b"own h00001"[..]), "{case}");
+        assert!(run.cloud_has(object, "own h00001"), "{case}");
+    }
+}
+
 /// A new object of git goes up, and the look at its folder after that is slow. In that time the
 /// changes feed names the object, and git puts it into a pack and removes it here. Its removal
 /// in the cloud waits for the pack. The report brings nothing back, as for each other file.
@@ -7161,26 +7231,12 @@ fn a_late_report_brings_no_object_back_that_git_removed() {
         (object, "code/.git/objects/81"),
         ("src/new.txt", "src/new.txt"),
     ] {
-        let mut run = Run::in_sync();
         let is_of_git = file == object;
-        if is_of_git {
-            for folder in [
-                "",
-                "/objects",
-                "/objects/pack",
-                "/objects/81",
-                "/refs",
-                "/refs/heads",
-            ] {
-                let folder = format!("code/.git{folder}");
-                run.step(Who::Here, &Step::MakeFolder(folder));
-            }
-            run.step(
-                Who::Here,
-                &write("code/.git/HEAD", "ref: refs/heads/main\n"),
-            );
-            run.rest("the repository");
-        }
+        let mut run = if is_of_git {
+            a_repository_in_sync()
+        } else {
+            Run::in_sync()
+        };
         run.step(Who::Here, &write(file, "own h00001"));
         let upload = format!(
             "POST files name {}",
