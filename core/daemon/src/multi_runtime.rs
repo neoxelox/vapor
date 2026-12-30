@@ -1885,6 +1885,8 @@ impl MultiProfileRuntime {
             return;
         }
         let waker = self.tick_waker.clone();
+        #[cfg(test)]
+        let at_work = crate::runtime::WorkerAtWork::begins(&waker);
         let ended = std::thread::Builder::new()
             .name("vapor-profile-retire".to_string())
             .spawn(move || {
@@ -1897,6 +1899,8 @@ impl MultiProfileRuntime {
                 }
                 drop(slot);
                 waker.notify();
+                #[cfg(test)]
+                drop(at_work);
             });
         match ended {
             Ok(handle) => self.retiring.push((profile, handle)),
@@ -3284,11 +3288,15 @@ fn suspend_profile(slot: &mut ProfileSlot, reason: String, waker: &Arc<TickWaker
         ],
     );
     let waker = waker.clone();
+    #[cfg(test)]
+    let at_work = crate::runtime::WorkerAtWork::begins(&waker);
     let ended = std::thread::Builder::new()
         .name("vapor-profile-suspended".to_string())
         .spawn(move || {
             workers.end(&profile_id);
             waker.notify();
+            #[cfg(test)]
+            drop(at_work);
         });
     match ended {
         Ok(handle) => slot.workers_end = Some(handle),

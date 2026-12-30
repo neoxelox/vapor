@@ -1016,8 +1016,8 @@ impl TickWaker {
         WAKER_OF_THIS_WORKER.set(Some(self.clone()));
     }
 
-    /// How many workers run or wait for their turn: the jobs of the pool, and each call
-    /// with a thread of its own.
+    /// How many workers run or wait for their turn: the jobs of the pool, each call with a
+    /// thread of its own, and each thread that ends a runtime.
     pub(crate) fn workers_at_work(&self) -> usize {
         self.workers.load(Ordering::SeqCst)
     }
