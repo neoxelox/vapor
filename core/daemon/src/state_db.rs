@@ -1991,7 +1991,7 @@ impl DurableStateDb {
             params![id, STATE_LEASED],
         )?;
         transaction.commit()?;
-        self.tally.went(id);
+        self.tally.handed_over(id, queued);
         Ok(true)
     }
 
@@ -11035,6 +11035,75 @@ mod tests {
         assert_eq!(count(&mut db), (2, 2, 0));
     }
 
+    /// The sizes live in memory. A start leases many files before its scan
+    /// comes to them, and in a small sync these are all of them.
+    #[test]
+    fn a_file_that_runs_since_the_start_gets_its_size_from_the_scan() {
+        let folder = tempfile::tempdir().expect("folder");
+        let path = folder.path().join("vapor.sqlite");
+        let large = Path::new("/v/large").to_path_buf();
+        let found = [(large.clone(), PendingIntentKind::Upload, timestamp_ms(1))];
+        let scan = |db: &mut DurableStateDb, size: u64| {
+            db.with_sizes([(large.clone(), size)], |db| {
+                db.enqueue_intents_coalesced(
+                    &found,
+                    crate::safeguards::IntentSource::ReconcileBacklog,
+                )
+            })
+            .expect("queue");
+        };
+        let mut db = DurableStateDb::open(&path).expect("open");
+        scan(&mut db, 10_000);
+        assert_eq!(count_at(&mut db, 3).bytes, 10_000);
+        drop(db);
+
+        let mut db = DurableStateDb::open(&path).expect("open");
+        let leased = db
+            .lease_ready_batch(timestamp_ms(3), 1, timestamp_ms(0))
+            .expect("lease");
+        assert_eq!(count_at(&mut db, 3).bytes, 0);
+        scan(&mut db, 10_000);
+        let count = count_at(&mut db, 3);
+        assert_eq!((count.files, count.waiting, count.bytes), (1, 1, 10_000));
+        // The next scan finds a file whose size is known.
+        scan(&mut db, 20_000);
+        assert_eq!(count_at(&mut db, 3).bytes, 10_000);
+        assert!(db.complete_leased(leased[0].id).expect("complete"));
+        assert_eq!(count_at(&mut db, 3).bytes, 0);
+    }
+
+    /// The user removed a file and put it back. The removal runs or waits
+    /// again, and the bytes are those of the upload, one time.
+    #[test]
+    fn a_removal_takes_no_size_of_the_file_that_is_there_again() {
+        let mut db = DurableStateDb::open_in_memory().expect("open");
+        let path = Path::new("/v/large").to_path_buf();
+        db.enqueue_intent(&path, PendingIntentKind::Delete, timestamp_ms(1))
+            .expect("queue");
+        let removal = db
+            .lease_ready_batch(timestamp_ms(3), 1, timestamp_ms(0))
+            .expect("lease")[0]
+            .id;
+        let back = [(path.clone(), PendingIntentKind::Upload, timestamp_ms(2))];
+        let is_back = |db: &mut DurableStateDb| {
+            db.with_sizes([(path.clone(), 10_000)], |db| {
+                db.enqueue_intents_coalesced(&back, crate::safeguards::IntentSource::Fresh)
+            })
+            .expect("queue");
+            count_at(db, 3).bytes
+        };
+        assert_eq!(is_back(&mut db), 10_000, "while the removal runs");
+        db.defer_leased(removal, timestamp_ms(4), "it waits")
+            .expect("wait");
+        assert_eq!(is_back(&mut db), 10_000, "while it waits again");
+        let leased = db
+            .lease_ready_batch(timestamp_ms(5), 5, timestamp_ms(0))
+            .expect("lease");
+        assert!(leased.iter().any(|row| row.id == removal));
+        assert!(db.complete_leased(removal).expect("complete"));
+        assert_eq!(count_at(&mut db, 5).bytes, 10_000, "after it");
+    }
+
     /// What the status asks: all the rows, and the blocked ones of them.
     fn count_at(db: &mut DurableStateDb, soon: u64) -> crate::queue_tally::QueueCount {
         let depth = db.queue_depth().expect("depth") as u64;
@@ -11047,27 +11116,28 @@ mod tests {
     #[test]
     fn the_size_of_a_file_goes_with_it_whatever_way_it_leaves() {
         type Leave = fn(&mut DurableStateDb, i64);
-        let ways: [(&str, Leave); 4] = [
-            ("done", |db, id| {
+        // The file that is handed over still waits, in another row.
+        let ways: [(&str, u64, Leave); 4] = [
+            ("done", 0, |db, id| {
                 assert!(db.complete_leased(id).expect("complete"));
             }),
-            ("refused for good", |db, id| {
+            ("refused for good", 0, |db, id| {
                 db.finalize_leased_failure(id, RetryFailureKind::Permanent, "no", timestamp_ms(3))
                     .expect("fail");
             }),
-            ("handed over", |db, id| {
+            ("handed over", 10_000, |db, id| {
                 let path = Path::new("/v/large");
                 db.enqueue_intent(path, PendingIntentKind::Upload, timestamp_ms(3))
                     .expect("queue");
                 assert!(db.hand_over_leased_to_queued(id).expect("hand over"));
             }),
-            ("many at a time", |db, id| {
+            ("many at a time", 0, |db, id| {
                 db.connection
                     .execute("DELETE FROM queue_intents WHERE id = ?", params![id])
                     .expect("delete");
             }),
         ];
-        for (way, leave) in ways {
+        for (way, left, leave) in ways {
             let mut db = DurableStateDb::open_in_memory().expect("open");
             let large = PathBuf::from("/v/large");
             let upload = PendingIntentKind::Upload;
@@ -11086,7 +11156,7 @@ mod tests {
                 .expect("lease");
             assert_eq!(leased[0].path, large);
             leave(&mut db, leased[0].id);
-            assert_eq!(count_at(&mut db, 3).bytes, 0, "{way}");
+            assert_eq!(count_at(&mut db, 3).bytes, left, "{way}");
         }
     }
 

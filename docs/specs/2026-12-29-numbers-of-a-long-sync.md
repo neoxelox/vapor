@@ -60,5 +60,9 @@ done, how much is left, about how long it takes, and whether it moves.
   `bytesLeft` can be too small for some seconds. A scan knows its size.
 - When a user gives a synced folder another name, its files count with their
   bytes until the folder has the new name in the cloud, although no byte moves.
+- After a restart a file has no size until a scan finds it or its transfer
+  begins.
+- A download that ended and has to wait again, for example because an ignore file
+  cannot be read, counts nothing until its transfer begins again.
 - After a restart in a round that is not the first sync, the numbers begin
   again with the files that still wait.
