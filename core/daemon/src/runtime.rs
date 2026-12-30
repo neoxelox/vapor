@@ -39864,6 +39864,96 @@ mod tests {
         assert!(git.join("refs/heads/foo").is_file());
     }
 
+    /// A folder is emptied here and made anew, as `git pack-refs` does with the one of the
+    /// branches and a program with its exports. Nothing goes up from it, so the index still
+    /// knows the old one. What another device then puts there, changes, and removes is no file
+    /// of the user.
+    #[test]
+    fn a_folder_that_was_made_anew_here_follows_another_device() {
+        use vapor_platform::fs_watch::WatchEventKind::{Created, Modified, Removed};
+        let id = crate::repository_work::tests::id;
+        let run = |fixture: &mut BidirectionalFixture, seconds: usize| {
+            for _ in 0..seconds {
+                fixture.tick(1_000);
+                fixture.runtime.wait_for_the_workers();
+            }
+        };
+        for (folder, is_of_git) in [("exports", false), ("app/.git/refs/heads/work", true)] {
+            for last in [Modified, Removed] {
+                let what = format!("{folder}, {last:?}");
+                let mut fixture = BidirectionalFixture::new();
+                fixture.converge(10);
+                let [here, there] =
+                    [&fixture.watch_root, &fixture.cloud_root].map(|root| root.join(folder));
+                std::fs::create_dir_all(&here).expect("folder");
+                let text = |letter: char| format!("{}\n", id(letter));
+                if is_of_git {
+                    let git = fixture.watch_root.join("app/.git");
+                    for letter in ['a', 'b', 'c'] {
+                        let objects = git.join("objects").join(&id(letter)[..2]);
+                        std::fs::create_dir_all(&objects).expect("folder");
+                        crate::git_objects::for_tests::write_commit(&git, &id(letter), &[]);
+                        for object in files_and_folders_in(&objects) {
+                            fixture.record_local_event(
+                                &object,
+                                FsEventKind::Created,
+                                fixture.now_ms,
+                            );
+                        }
+                    }
+                    fixture.write_local("app/.git/HEAD", b"ref: refs/heads/work/old\n");
+                }
+                fixture.write_local(&format!("{folder}/old"), text('a').as_bytes());
+                assert!(fixture.tick_until(1_000, |_| there.join("old").is_file()));
+                run(&mut fixture, 30);
+
+                // The old folder is still there while the new one gets its number.
+                fixture.remove_local(&format!("{folder}/old"));
+                let aside = fixture._temp.path().join("aside");
+                std::fs::rename(&here, &aside).expect("the folder goes");
+                std::fs::create_dir(&here).expect("a new one");
+                vapor_platform::fs_ops::remove_empty_folder(&aside).expect("the old one was empty");
+                fixture.record_local_event(&here, FsEventKind::Created, fixture.now_ms);
+                run(&mut fixture, 60);
+                // A volume that numbers no folder tells the index nothing.
+                let known = fixture.runtime.state_db.is_the_folder_of_the_index(&here);
+                assert_ne!(
+                    known.expect("read"),
+                    Some(true),
+                    "{what}: the old one is known"
+                );
+
+                let caps = vapor_platform::NativeFilesystemCapabilities::for_current_host();
+                let tags = vapor_providers::tags::OpIdTagStore::new(Arc::new(caps));
+                let [mine, other] = [&here, &there].map(|folder| folder.join("new"));
+                for (number, kind, letter) in [(1, Created, 'b'), (2, last, 'c')] {
+                    let at = timestamp_ms(fixture.now_ms);
+                    if kind == Removed {
+                        std::fs::remove_file(&other).expect("it goes");
+                        fixture.feed.emit_removed(other.clone(), at);
+                    } else {
+                        std::fs::create_dir_all(&there).expect("folder");
+                        std::fs::write(&other, text(letter)).expect("write");
+                        let tag = format!("desktop-p01020304-op{number}-a0-t1");
+                        tags.write_op_id(&other, &tag).expect("tag");
+                        fixture.feed.emit_modified(other.clone(), at);
+                    }
+                    run(&mut fixture, 180);
+                    let right = (kind != Removed).then(|| text(letter));
+                    for (side, file) in [("here", &mine), ("in the cloud", &other)] {
+                        let found = std::fs::read_to_string(file).ok();
+                        assert_eq!(found, right, "{what}: {kind:?}, {side}");
+                    }
+                }
+                let side_file = constants::provider::OP_ID_SIDE_FILE_SUFFIX;
+                let copies = files_and_folders_in(&here)
+                    .into_iter()
+                    .filter(|path| *path != mine && !path.to_string_lossy().ends_with(side_file));
+                assert_eq!(copies.collect::<Vec<_>>(), [] as [PathBuf; 0], "{what}");
+            }
+        }
+    }
+
     /// Outside of a git repository a folder here and a file of the cloud whose names differ in
     /// their capitals are two entries. The folder keeps its name, and the file gets one of its
     /// own.

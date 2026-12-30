@@ -5105,6 +5105,12 @@ impl StagedExecutor {
                                 None,
                                 now,
                             );
+                            record_the_folders_of_a_landing(
+                                state_db,
+                                env.local_root,
+                                &plan.local_path,
+                                now,
+                            )?;
                             look_at_the_old_place(state_db, outcome.remote_id.as_deref(), now)?;
                             self.complete(state_db, &intent, report)?;
                             Ok(None)
@@ -16333,9 +16339,30 @@ pub(crate) fn record_the_folders_of_a_move(
     count_the_row_of_a_transfer(state_db, moved, now)
 }
 
-/// The transfer of `path` from this device ended, and the folders above it are on
-/// record as they are now. Its row is one of the file in these folders. It can
-/// have the very time of that record, and would count as an older one.
+/// The end of a download says, as the end of an upload does, which folder of this
+/// device the cloud folder holds the files of. A program can empty a folder and make
+/// it anew, as `git pack-refs` does with the one of the branches, and nothing goes up
+/// from it for a long time. A cloud can name the lowest folder alone, so each one
+/// above the file counts.
+fn record_the_folders_of_a_landing(
+    state_db: &mut DurableStateDb,
+    local_root: Option<&Path>,
+    landed: &Path,
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    let mut made_anew = Vec::new();
+    for (folder, told) in what_tells_the_folders_above(local_root, landed) {
+        let known = state_db.folder_mark(&folder)?;
+        if known.is_some_and(|known| known != told) {
+            made_anew.push((folder, told));
+        }
+    }
+    record_the_folders_of_a_move(state_db, landed, &made_anew, now)
+}
+
+/// The transfer of `path` ended, and the folders above it are on record as they are
+/// now. Its row is one of the file in these folders. It can have the very time of
+/// that record, and would count as an older one.
 fn count_the_row_of_a_transfer(
     state_db: &mut DurableStateDb,
     path: &Path,
@@ -39820,6 +39847,61 @@ mod tests {
                         .expect("a later record");
                 }
                 assert!(has_row(db, &new), "{case}");
+            }
+        }
+    }
+
+    /// The first download into folders that were made anew here records each of them
+    /// and asks for their scan. A later one finds them on record.
+    #[test]
+    #[cfg_attr(windows, ignore = "no number of a folder there yet")]
+    fn only_the_first_download_into_a_new_folder_asks_for_its_scan() {
+        for has_ids in [true, false] {
+            let mut fixture = Fixture::new();
+            let root = fixture.local_root.clone();
+            let (above, folder) = (root.join("Photos"), root.join("Photos/2026"));
+            let db = &mut fixture.state_db;
+            std::fs::create_dir_all(&folder).expect("the folders");
+            for known in [&above, &folder] {
+                let told = crate::root_identity::what_tells_a_folder_inside(known);
+                let (told, id) = (told.expect("it is told"), format!("id of {known:?}"));
+                let recorded = match has_ids {
+                    true => db.record_synced_folder_as(known, &id, Some(told), timestamp_ms(1)),
+                    false => db.record_synced_folder_with_no_id(known, &told, timestamp_ms(1)),
+                };
+                recorded.expect("its record");
+            }
+            let old = folder.join("old.txt");
+            let before = timestamp_ms(1);
+            (db.set_sync_index(&old, "hash", 3, Some(before), None, "op", before))
+                .expect("the row of an older file");
+            std::fs::rename(&above, root.join("Before")).expect("they leave");
+            std::fs::create_dir_all(&folder).expect("other folders");
+
+            for number in 5..8 {
+                let new = folder.join(format!("{number}.txt"));
+                let at = timestamp_ms(number);
+                (db.set_sync_index(&new, "hash", 3, Some(at), None, "op", at))
+                    .expect("the row of the download");
+                record_the_folders_of_a_landing(db, Some(&root), &new, at).expect("recorded");
+
+                let what = format!("ids: {has_ids}, {number}");
+                for known in [&above, &folder] {
+                    let is_known = db.is_the_folder_of_the_index(known).expect("read");
+                    assert_eq!(is_known, Some(true), "{what}");
+                    let since = db.another_folder_at_or_above_since(known).expect("read");
+                    assert_eq!(since, Some(5), "{what}");
+                }
+                let mut scans = Vec::new();
+                while let Some(scan) = db.lease_next_ready(timestamp_ms(9)).expect("queue") {
+                    assert_eq!(scan.kind, PendingIntentKind::ReconcileSubtree, "{what}");
+                    db.complete_leased(scan.id).expect("it is over");
+                    scans.push(scan.path);
+                }
+                let asked = [folder.clone(), above.clone()];
+                assert_eq!(scans, asked[..if number == 5 { 2 } else { 0 }], "{what}");
+                let speaks = |file: &Path| db.row_behind_a_cloud_removal(file).expect("read");
+                assert!(speaks(&new).is_some() && speaks(&old).is_none(), "{what}");
             }
         }
     }
