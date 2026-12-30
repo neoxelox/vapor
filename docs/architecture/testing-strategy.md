@@ -374,6 +374,9 @@ the original again. Two files with one text swap their names: nothing changed at
 name. A removal explains the loss of its file until Vapor carried it, however long that
 takes, and of no other file after that. A save over an equal file of another device is
 a loss when Vapor itself took the old file away from that name before.
+When this device has the newer file and Vapor keeps the older version of the cloud as a
+conflict copy, the user has that version there from then on, also when another file has the
+same text. A save at the name takes nothing from the copy.
 
 Next to the seeds, the file forces the orders in which a file was once lost. Tier 1
 runs a part of its longer tables, and the release gate all of them.
