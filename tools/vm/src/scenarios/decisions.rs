@@ -779,7 +779,6 @@ fn stop_daemon(ctx: &Ctx) -> Result<(), Failure> {
 }
 
 fn questions_not_read(ctx: &mut Ctx) -> Result<(), Failure> {
-    const RECORDS: &str = "~/.vapor/state/vapor.sqlite";
     const CONFIGURATION: &str = "~/.vapor/vapor.json";
     // Review is there while a question is.
     let question = make_conflicts(ctx, &["plan.txt"])?.remove(0);
@@ -788,16 +787,18 @@ fn questions_not_read(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.app().click(SIDEBAR_OVERVIEW, Some(MAIN_WINDOW))?;
     stop_daemon(ctx)?;
     // The CLI gives the file its mode back, so only another content
-    // keeps the records from opening.
-    ctx.guest.sh_ok(&format!(
-        "mv {RECORDS} {RECORDS}.good && echo damaged > {RECORDS}"
-    ))?;
+    // keeps the records from opening. The files next to it can hold all
+    // that the daemon wrote, so they go too.
+    ctx.guest.sh_ok(
+        "cd ~/.vapor/state && mkdir good && mv vapor.sqlite* good && echo damaged > vapor.sqlite",
+    )?;
 
     ctx.app().click(SIDEBAR_DECISIONS, Some(MAIN_WINDOW))?;
     wait_message(ctx, "decisions_unreadable_title")?;
     ctx.shot("not-read")?;
 
-    ctx.guest.sh_ok(&format!("mv {RECORDS}.good {RECORDS}"))?;
+    ctx.guest
+        .sh_ok("cd ~/.vapor/state && rm -f vapor.sqlite* && mv good/* . && rmdir good")?;
     ctx.app().click(TRY_AGAIN, Some(MAIN_WINDOW))?;
     wait_row(ctx, &question)?;
 

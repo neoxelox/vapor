@@ -315,10 +315,11 @@ def compare(old_name, new_name):
              [[one["profileId"], [option["key"] for option in one["options"]], one["choice"],
                "with\\backslash.txt" in one["question"]] for one in came])
     same("the crashes that the service counts", 0, new["crashes"])
-    lost = [entry["originalPath"] for entry in old["trash"] if entry not in new["trash"]]
-    same("the entries that left the trash", [], lost)
-    same("new entries in the trash", [],
-         [entry["originalPath"] for entry in new["trash"] if entry not in old["trash"]][:10])
+    # A newer version can say more of an entry. What the older one said is still so.
+    said = {"originalPath"}.union(*old["trash"])
+    before, after = ([{key: entry.get(key) for key in said} for entry in side["trash"]] for side in (old, new))
+    same("the entries that left the trash", [], [entry["originalPath"] for entry in before if entry not in after])
+    same("new entries in the trash", [], [entry["originalPath"] for entry in after if entry not in before][:10])
     wrote = json.load(open(f"{OUT}/burst.json")) if os.path.exists(f"{OUT}/burst.json") else {}
     for profile in PROFILES:
         before, after = old["index"][profile], new["index"][profile]

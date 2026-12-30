@@ -169,7 +169,7 @@ fn idle(ctx: &mut Ctx) -> Result<(), Failure> {
 fn says_work(ctx: &Ctx, node: &Node, is_gentle: bool) -> Result<bool, Failure> {
     let work = ctx.copy.get("sync_state_syncing_label")?;
     let pace = ctx.copy.get("headline_going_easy")?;
-    Ok(node.text().starts_with(work) && node.text().ends_with(pace) == is_gentle)
+    Ok(node.text().starts_with(work) && node.text().contains(pace) == is_gentle)
 }
 
 /// The size of the file that keeps a daemon on the real inputs of a

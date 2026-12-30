@@ -156,7 +156,8 @@ pub fn wait_switcher_state(ctx: &Ctx, key: &str) -> Result<(), Failure> {
             Some(MAIN_WINDOW),
             STATUS_TIMEOUT,
             &format!("the switcher to say \"{state}\""),
-            |node| node.label().ends_with(&state),
+            // A second sentence has the full stop of `as_paragraph`.
+            |node| node.label().trim_end_matches('.').ends_with(&state),
         )
         .map(drop)
 }

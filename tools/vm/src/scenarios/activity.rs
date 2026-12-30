@@ -653,19 +653,38 @@ fn commands(ctx: &Ctx, command: &str) -> Result<usize, Failure> {
 
 const TIMELINE: &str = "timeline --json";
 
+/// A read of the daemon, by the timer of the app or after a message of the
+/// daemon. Only the timer asks for the status of the service before it.
+const LOOK: &str = "arguments=status --json";
+
+/// The most reads of the daemon in the time of two reads by the timer. The
+/// clicks of a scenario change what the daemon says, and each change is a read.
+const MOST_LOOKS: usize = 6;
+
+/// How many times the app read the daemon, and how many times it asked for the
+/// timeline, both by one read of its log.
+fn looks_and_timelines(ctx: &Ctx) -> Result<[usize; 2], Failure> {
+    let log = ctx
+        .guest
+        .sh_ok("grep 'Running vapor CLI command' ~/.vapor/logs/vapor.log; true")?;
+    Ok([LOOK, TIMELINE].map(|command| log.lines().filter(|line| line.contains(command)).count()))
+}
+
 /// Waits for two more reads of the daemon by the timer of the app, and
-/// gives how many times the app asked for the timeline meanwhile. The
-/// second read starts after everything that the first one caused.
-fn timelines_in_two_reads(ctx: &Ctx, place: &str) -> Result<usize, Failure> {
+/// gives how many times the app read the daemon meanwhile, and how many
+/// times it asked for the timeline. The second read starts after everything
+/// that the first one caused.
+fn in_two_reads(ctx: &Ctx, place: &str) -> Result<[usize; 2], Failure> {
     const READ: &str = "service status --json";
     let reads = commands(ctx, READ)?;
-    let timelines = commands(ctx, TIMELINE)?;
+    let before = looks_and_timelines(ctx)?;
     wait_until(
         STATUS_TIMEOUT * 2,
         &format!("two reads of the daemon {place}"),
         || commands(ctx, READ).is_ok_and(|count| count >= reads + 2),
     )?;
-    Ok(commands(ctx, TIMELINE)? - timelines)
+    let after = looks_and_timelines(ctx)?;
+    Ok([after[0] - before[0], after[1] - before[1]])
 }
 
 fn activity_off_the_screen(ctx: &mut Ctx) -> Result<(), Failure> {
@@ -682,7 +701,7 @@ fn activity_off_the_screen(ctx: &mut Ctx) -> Result<(), Failure> {
     // Home and the menu show the last files, so they read it too.
     ctx.open_settings(SettingsPage::First)?;
     let expect_none = |ctx: &Ctx, place: &str| {
-        let count = timelines_in_two_reads(ctx, place)?;
+        let [_, count] = in_two_reads(ctx, place)?;
         ensure!(
             count == 0,
             "the app read the timeline {count} time(s) {place}"
@@ -694,13 +713,18 @@ fn activity_off_the_screen(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.app().click(SIDEBAR_ACTIVITY, Some(MAIN_WINDOW))?;
     show_everything(ctx)?;
     wait_list(ctx, DEFAULT)?;
-    let count = timelines_in_two_reads(ctx, "with the pane on the screen")?;
+    let [looks, count] = in_two_reads(ctx, "with the pane on the screen")?;
     ensure!(
-        (1..=2).contains(&count),
-        "two reads of the daemon gave {count} reads of the timeline"
+        looks <= MOST_LOOKS,
+        "the app read the daemon {looks} times in two reads by its timer"
+    );
+    // The read that brought the pane to the screen can end in this time.
+    ensure!(
+        (1..=looks + 1).contains(&count),
+        "{looks} reads of the daemon gave {count} reads of the timeline"
     );
     ctx.note(format!(
-        "with the pane on the screen, two reads of the daemon gave {count} of the timeline"
+        "with the pane on the screen, {looks} reads of the daemon gave {count} of the timeline"
     ));
 
     ctx.app().click(MINIMIZE_BUTTON, Some(MAIN_WINDOW))?;
