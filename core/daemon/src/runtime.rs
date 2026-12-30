@@ -2047,6 +2047,15 @@ pub struct DaemonRuntime {
     stale_temp_folders: Vec<PathBuf>,
     stale_temp_reap: Option<crate::provider_jobs::ProviderCall<()>>,
     last_conflict_sync_inst: Option<Instant>,
+    /// The rename of conflict copies of git refs that a worker runs.
+    copies_of_refs: Option<crate::provider_jobs::ProviderCall<crate::repository_copies::Named>>,
+    /// The copies of refs that got no new name at the last try. They have their question.
+    copies_of_refs_refused: std::collections::BTreeSet<PathBuf>,
+    /// The copies whose commits were looked at, each with the version that was read, and when
+    /// to look again when a commit is not here yet.
+    commits_of_copies: std::collections::BTreeMap<PathBuf, (String, Option<SystemTime>)>,
+    /// Since when each copy of a ref waits for its new name.
+    copies_of_refs_since: std::collections::BTreeMap<PathBuf, SystemTime>,
     /// Bumped whenever this runtime opens or closes a decision, so the
     /// status publisher knows the open count moved without querying it
     /// on every idle tick.
@@ -4223,9 +4232,9 @@ impl DaemonRuntime {
         }
         self.last_conflict_sync_inst = Some(now_inst);
 
-        let originals: std::collections::BTreeSet<PathBuf> = self
-            .state_db
-            .conflict_copy_paths()?
+        let copies = self.state_db.conflict_copy_paths()?;
+        let copies = self.without_the_copies_of_refs(copies, now)?;
+        let originals: std::collections::BTreeSet<PathBuf> = copies
             .iter()
             .filter(|copy| copy.is_file())
             .filter_map(|copy| crate::conflict::original_path(copy))
@@ -4346,6 +4355,179 @@ impl DaemonRuntime {
             self.announce_decisions(&opened, now);
         }
         Ok(())
+    }
+
+    /// Lets a worker give the conflict copies of git refs a name that git takes, and
+    /// returns the copies that get a question. Only a copy that synced and did not change
+    /// since is one of Vapor, and a new one goes up first. One that waits for git or for
+    /// the cloud gets its question when that lasts, and so does one that no name takes.
+    /// The worker also gives a ref to each commit that only another copy in a `.git` names.
+    fn without_the_copies_of_refs(
+        &mut self,
+        copies: Vec<PathBuf>,
+        now: SystemTime,
+    ) -> Result<Vec<PathBuf>, DaemonRuntimeError> {
+        use crate::repository_copies::{Around, CopyOfARef, CopyWithCommits, give_names};
+        let Some(local_root) = self.sync_scope.local_root.clone() else {
+            return Ok(copies);
+        };
+        if let Some(named) = self.copies_of_refs.as_mut().and_then(|call| call.take()) {
+            self.copies_of_refs = None;
+            self.note_the_named_copies(named, now);
+        }
+        let scanned_from_the_start = self.folder_scanned_from_the_start()?;
+        let not_queued = crate::executor::ChangesNotQueued {
+            recorder: self.recorder.as_deref(),
+            scheduler: Some(&self.scheduler),
+            walk: self.reconcile_walker.as_ref(),
+            root_with_no_unknown_change: (!self.walk_looks_for_unknown_changes)
+                .then_some(local_root.as_path()),
+            scanned_from_the_start: scanned_from_the_start.as_deref(),
+            walk_began: self.whole_scan_began,
+        };
+        let own_op_ids = crate::executor::own_op_id_prefix(&self.device_id, &self.profile_id);
+        let asker = crate::git_at_work::Asker {
+            state_db: &self.state_db,
+            own_op_ids: &own_op_ids,
+        };
+        let filter = self.path_filter.clone();
+        let is_hidden = move |path: &Path| {
+            (filter.as_ref()).is_some_and(|filter| filter.should_ignore_kind(path, false))
+        };
+        let is_two_way = self.sync_scope.sync_mode == vapor_shared::SyncMode::TwoWay;
+        let lasts = Duration::from_secs(constants::engine::GIT_WAIT_SHOWN_AFTER_SECONDS);
+        let mut waiting = std::collections::BTreeMap::new();
+        let mut open = std::collections::BTreeMap::new();
+        let mut is_open = |git: &Path| -> Result<bool, StateDbError> {
+            if let Some(is_open) = open.get(git) {
+                return Ok(*is_open);
+            }
+            let comes = crate::repository_order::a_name_comes_down;
+            let is_open = !comes(&self.state_db, &not_queued, git, now)?;
+            open.insert(git.to_path_buf(), is_open);
+            Ok(is_open)
+        };
+        let (mut asked, mut ready, mut with_commits) = (Vec::new(), Vec::new(), Vec::new());
+        for path in copies {
+            let may_be_one = is_two_way && !is_hidden(&path);
+            let is_the_file = |row: &crate::state_db::SyncIndexEntry| {
+                row.remote_modified_at.is_some()
+                    && (path.symlink_metadata())
+                        .is_ok_and(|found| found.is_file() && row.is_the_file(&found))
+            };
+            let row = self.state_db.sync_index(&path)?.filter(is_the_file);
+            let is_queued = !self.state_db.queued_kinds_at(&path)?.is_empty();
+            let Some(copy) = may_be_one.then(|| CopyOfARef::at(&path)).flatten() else {
+                asked.push(path.clone());
+                let copy = may_be_one.then(|| CopyWithCommits::at(&path)).flatten();
+                if let Some((copy, row)) = copy.zip(row.filter(|_| !is_queued)) {
+                    let look = self.commits_of_copies.get(&path);
+                    let look = look.filter(|(hash, _)| *hash == row.content_hash);
+                    let is_due = look.is_none_or(|(_, next)| next.is_some_and(|next| now >= next));
+                    if is_due && is_open(copy.git())? && asker.at_work(&path)?.is_none() {
+                        with_commits.push((path, copy, row));
+                    }
+                }
+                continue;
+            };
+            if row.is_none() && !is_queued {
+                asked.push(path);
+                continue;
+            }
+            let since = self.copies_of_refs_since.get(&path).copied();
+            let since = *waiting.entry(path.clone()).or_insert(since.unwrap_or(now));
+            if self.copies_of_refs_refused.contains(&path)
+                || now.duration_since(since).is_ok_and(|age| age >= lasts)
+            {
+                asked.push(path.clone());
+            }
+            let Some(row) = row.filter(|_| !is_queued) else {
+                continue;
+            };
+            if is_open(copy.git())? && asker.at_work(&path)?.is_none() {
+                ready.push((path, copy, row));
+            }
+        }
+        self.copies_of_refs_refused
+            .retain(|path| waiting.contains_key(path));
+        self.copies_of_refs_since = waiting;
+        let may_work = !self.admits_no_work() && self.no_answer.is_none();
+        let has_work = !ready.is_empty() || !with_commits.is_empty();
+        if has_work && self.copies_of_refs.is_none() && may_work {
+            let adopted =
+                crate::root_identity::AdoptedLocalRoot::recorded(&self.state_db, &local_root)?;
+            let around = Around {
+                local_root,
+                adopted,
+                is_hidden: Box::new(is_hidden),
+            };
+            self.copies_of_refs = Some(crate::provider_jobs::ProviderCall::start(
+                &self.provider_call_mode,
+                "copies-of-refs",
+                move || give_names(&around, ready, with_commits),
+            ));
+        }
+        Ok(asked)
+    }
+
+    fn note_the_named_copies(
+        &mut self,
+        named: Result<crate::repository_copies::Named, String>,
+        now: SystemTime,
+    ) {
+        let named = named.unwrap_or_else(|panic| {
+            logging::warning(
+                "The rename of the conflict copies in a git repository failed; it runs again",
+                &[("error", panic)],
+            );
+            Default::default()
+        });
+        for (from, to) in named.renamed {
+            logging::info(
+                "Gave a conflict copy of a git branch a name that git takes",
+                &[
+                    ("conflict_copy", from.display().to_string()),
+                    ("path", to.display().to_string()),
+                ],
+            );
+            self.copies_of_refs_refused.remove(&from);
+        }
+        for (path, error) in named.refused {
+            // Each look tries again, and one line says it.
+            if self.copies_of_refs_refused.insert(path.clone()) {
+                logging::warning(
+                    "Cannot rename a conflict copy of a git branch; git reports an error for its repository",
+                    &[("path", path.display().to_string()), ("error", error)],
+                );
+            }
+        }
+        let again = now + Duration::from_secs(constants::engine::GIT_WAIT_SHOWN_AFTER_SECONDS);
+        for kept in named.kept {
+            let copy = || ("conflict_copy", kept.path.display().to_string());
+            if kept.new > 0 {
+                logging::info(
+                    "Gave the commits that only a conflict copy named a branch",
+                    &[copy(), ("commits", kept.new.to_string())],
+                );
+            }
+            let is_open = kept.missing > 0 || kept.error.is_some();
+            let entry = (kept.content_hash.clone(), is_open.then_some(again));
+            let before = self.commits_of_copies.insert(kept.path.clone(), entry);
+            // Each later look finds the same, and one line says it.
+            if !is_open || before.is_some_and(|(hash, _)| hash == kept.content_hash) {
+                continue;
+            }
+            match &kept.error {
+                Some(error) => logging::warning(
+                    "Cannot give the commits of a conflict copy a branch",
+                    &[copy(), ("error", error.clone())],
+                ),
+                None => logging::info(
+                    "A conflict copy names commits that are not on this device; they get no branch",
+                    &[copy(), ("commits", kept.missing.to_string())],
+                ),
+            }
+        }
     }
 
     /// The conflict over `original` as the adopted local folder has it,
@@ -5198,6 +5380,10 @@ impl DaemonRuntime {
             stale_temp_folders: Vec::new(),
             stale_temp_reap: None,
             last_conflict_sync_inst: None,
+            copies_of_refs: None,
+            copies_of_refs_refused: Default::default(),
+            commits_of_copies: Default::default(),
+            copies_of_refs_since: Default::default(),
             decision_changes: 0,
             decision_retries: std::collections::HashMap::new(),
             decision_discards: std::collections::HashMap::new(),

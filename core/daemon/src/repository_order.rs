@@ -46,21 +46,28 @@ pub(crate) enum Part {
     PackedRefs,
     /// A branch, a tag, or another ref in a file of its own.
     Ref,
+    /// The old conflict copy of a ref ([`crate::repository_copies`]). Its commit gets a
+    /// ref with another name.
+    CopyOfARef,
     /// A reflog, and all the rest.
     Other,
     /// `HEAD`, which names a branch.
     Head,
 }
 
-const PARTS: [Part; 7] = [
+const PARTS: [Part; 8] = [
     Part::Object,
     Part::OfAPack,
     Part::Index,
     Part::PackedRefs,
     Part::Ref,
+    Part::CopyOfARef,
     Part::Other,
     Part::Head,
 ];
+
+/// What is in a folder of refs.
+const ONLY_REFS: &[Part] = &[Part::Ref, Part::CopyOfARef];
 
 /// What is in a folder of objects.
 const ONLY_OBJECTS: &[Part] = &[Part::Object, Part::OfAPack];
@@ -110,7 +117,7 @@ impl Place {
                 let folder = match in_it {
                     ["objects", _, _, ..] => Some(ONLY_OBJECTS),
                     ["lfs", "objects", _, ..] => Some(&[Part::Object][..]),
-                    ["refs", "heads" | "tags" | "remotes", _, ..] => Some(&[Part::Ref][..]),
+                    ["refs", "heads" | "tags" | "remotes", _, ..] => Some(ONLY_REFS),
                     _ => None,
                 };
                 Self {
@@ -132,7 +139,7 @@ impl Place {
                     ["modules", ..] => place.folder,
                     _ => Some(Folder {
                         depth: 2,
-                        parts: &[Part::Ref, Part::Other, Part::Head],
+                        parts: &[Part::Ref, Part::CopyOfARef, Part::Other, Part::Head],
                         has_submodules: true,
                     }),
                 };
@@ -154,7 +161,10 @@ impl Place {
             // The other way to keep refs: a list, and the tables that it names.
             ["reftable", "tables.list"] => alone(Part::Ref),
             ["reftable", table] if table.ends_with(".ref") => alone(Part::OfAPack),
-            ["refs", _, ..] => inside(Part::Ref, &[Part::Ref]),
+            ["refs", .., name] if crate::conflict::parse_conflict_copy_name(name).is_some() => {
+                inside(Part::CopyOfARef, ONLY_REFS)
+            }
+            ["refs", _, ..] => inside(Part::Ref, ONLY_REFS),
             ["logs", _, ..] => inside(Part::Other, &[Part::Other]),
             ["index" | "shallow"] => alone(Part::Index),
             ["packed-refs"] => alone(Part::PackedRefs),
@@ -277,6 +287,9 @@ enum Who {
     /// The removal of a ref. It waits for the file that took its place, and for
     /// nothing else: a ref `a/x` can need the place of the removed ref `a`.
     OldRef,
+    /// The removal of the old copy of a ref. It waits for the one ref that has its commit
+    /// now ([`the_new_name_comes_first`]).
+    OldCopy,
     /// The removal of an object: something on its way can still name it.
     OldObject,
 }
@@ -306,6 +319,7 @@ impl Work {
             (false, _) => Some(Who::Name),
             (true, Part::Object | Part::OfAPack) => Some(Who::OldObject),
             (true, Part::Ref) => Some(Who::OldRef),
+            (true, Part::CopyOfARef) => Some(Who::OldCopy),
             (true, _) => None,
         }
     }
@@ -318,10 +332,11 @@ impl Work {
             Some(Who::OldObject) => !other.is_a_removal || other.part > Part::OfAPack,
             Some(_) if other.is_a_removal || other.comes_down != self.comes_down => false,
             Some(Who::OldRef) => other.part == Part::PackedRefs,
+            Some(Who::OldCopy) => matches!(other.part, Part::PackedRefs | Part::Ref),
             Some(Who::Name) => match self.part {
                 Part::Object => false,
                 Part::OfAPack => other.part == Part::Object,
-                Part::Index | Part::Other => other.part <= Part::OfAPack,
+                Part::Index | Part::Other | Part::CopyOfARef => other.part <= Part::OfAPack,
                 Part::PackedRefs | Part::Ref => other.part <= Part::Index,
                 Part::Head => other.part <= Part::Ref,
             },
@@ -576,6 +591,10 @@ impl Waits {
             let waits = engine::REPOSITORY_ORDER_WAIT_REASON.to_string();
             return Ok(Some((now + LOOK_AGAIN, waits)));
         }
+        if who == Who::OldCopy {
+            let found = the_new_name_comes_first(state_db, not_queued, intent, work, now)?;
+            return Ok(found.map(|found| (found.until, found.reason(shown))));
+        }
         let age = |since: SystemTime| now.duration_since(since).ok();
         // The time in which git held it back is none of this wait. A commit can have come
         // meanwhile, so the last minute of it begins anew.
@@ -661,10 +680,7 @@ impl Waits {
         let Some(found) = found else {
             return Ok(None);
         };
-        let reason = match found.file.as_ref().filter(|_| found.is_blocked) {
-            Some(file) => format!("{}{}", engine::REPOSITORY_BLOCKED_PREFIX, shown(file)),
-            None => engine::REPOSITORY_ORDER_WAIT_REASON.to_string(),
-        };
+        let reason = found.reason(shown);
         let mut wait = Wait {
             for_part: found.part,
             file: found.file,
@@ -856,6 +872,64 @@ fn a_head_comes_first(
     Ok(!below.iter().any(brings_a_file))
 }
 
+/// What the removal `intent` of the old copy of a ref waits for: the ref that has the commit
+/// of the copy now, in a file of its own or in `packed-refs`. A program that commits all the
+/// time always has a ref on its way, so no other one counts.
+fn the_new_name_comes_first(
+    state_db: &DurableStateDb,
+    not_queued: &ChangesNotQueued<'_>,
+    intent: &DurableIntentRecord,
+    work: Work,
+    now: SystemTime,
+) -> Result<Option<Found>, StateDbError> {
+    let Some(copy) = crate::repository_copies::CopyOfARef::at(&intent.path) else {
+        return Ok(None);
+    };
+    let look = |folder: &Path, parts: &[Part], waits_apart: &dyn Fn(&Path) -> bool| {
+        let look = Look {
+            git_folder: folder,
+            besides: Some(&intent.path),
+            counts: &|other| parts.contains(&other.part) && work.waits_for(other),
+            waits_apart,
+            waited_since: None,
+            written_at: None,
+            now,
+        };
+        look.finds(state_db, not_queued)
+    };
+    let is_another = |file: &Path| !copy.can_have_become(file);
+    match look(&copy.remotes(), &[Part::Ref], &is_another)? {
+        None => look(copy.git(), &[Part::PackedRefs], &|_| false),
+        found => Ok(found),
+    }
+}
+
+/// Whether a name that the old copy of a ref in `git` could get is still on its way down, or a
+/// scan has still to look for one. A name that looks free here can be taken in the cloud, in
+/// its `packed-refs` too, and a file with that name would hide the commit there.
+pub(crate) fn a_name_comes_down(
+    state_db: &DurableStateDb,
+    not_queued: &ChangesNotQueued<'_>,
+    git: &Path,
+    now: SystemTime,
+) -> Result<bool, StateDbError> {
+    let comes = |folder: &Path, parts: &[Part]| {
+        let look = Look {
+            git_folder: folder,
+            besides: None,
+            counts: &|other| parts.contains(&other.part) && other.comes_down && !other.is_a_removal,
+            waits_apart: &|_| false,
+            waited_since: None,
+            written_at: None,
+            now,
+        };
+        look.finds(state_db, not_queued)
+    };
+    let remotes = git.join("refs").join("remotes");
+    Ok(comes(git, &[Part::PackedRefs, Part::CopyOfARef])?.is_some()
+        || comes(&remotes, &[Part::Ref])?.is_some())
+}
+
 /// A look at what is on its way in a repository.
 struct Look<'a> {
     git_folder: &'a Path,
@@ -884,6 +958,16 @@ struct Found {
     file: Option<PathBuf>,
     /// It cannot go on by itself.
     is_blocked: bool,
+}
+
+impl Found {
+    /// Why the work waits, with the path of a file as the user knows it.
+    fn reason(&self, shown: &dyn Fn(&Path) -> String) -> String {
+        match self.file.as_ref().filter(|_| self.is_blocked) {
+            Some(file) => format!("{}{}", engine::REPOSITORY_BLOCKED_PREFIX, shown(file)),
+            None => engine::REPOSITORY_ORDER_WAIT_REASON.to_string(),
+        }
+    }
 }
 
 impl Look<'_> {
@@ -924,6 +1008,7 @@ impl Look<'_> {
         while let Some(path) = not_queued.next_written(self.git_folder, &after) {
             if let Some((_, part)) = in_a_repository(&path)
                 && counts(part)
+                && !(self.waits_apart)(&path)
             {
                 return Ok(Some(found(part, NOT_QUEUED)));
             }
@@ -1006,6 +1091,7 @@ impl Look<'_> {
                 && let Some((_, part)) = in_a_repository(path)
                 && let Some(work) = Work::of(part, kind)
                 && (self.counts)(work)
+                && !(self.waits_apart)(path)
                 && (work.is_a_removal || work.comes_down || path.symlink_metadata().is_ok())
                 && !is_of_a_folder()
             {
@@ -1105,6 +1191,15 @@ mod tests {
             ("packed-refs", Part::PackedRefs),
             ("modules/libs/one/packed-refs", Part::PackedRefs),
             ("refs/heads/main", Part::Ref),
+            (
+                "refs/heads/main~conflict-mac-1766000000000",
+                Part::CopyOfARef,
+            ),
+            (
+                "modules/one/refs/tags/v1~conflict-mac-1766000000000.2",
+                Part::CopyOfARef,
+            ),
+            ("refs/heads/main~conflict-mac", Part::Ref),
             ("refs/remotes/origin/HEAD", Part::Ref),
             ("modules/libs/one/refs/heads/main", Part::Ref),
             ("worktrees/wt/refs/bisect/bad", Part::Ref),
@@ -1276,6 +1371,7 @@ mod tests {
             "modules/services/refs/config",
             "modules/services/refs/objects/ab/1",
             "modules/services/refs/refs/heads/one",
+            "modules/services/refs/refs/heads/one~conflict-mac-1766000000000",
             "modules/terraform/modules/objects/ab/1",
             "modules/terraform/modules/refs/heads/one",
             "objects",
@@ -1286,6 +1382,7 @@ mod tests {
             "objects/pack/pack-1.pack",
             "packed-refs",
             "refs/heads/one",
+            "refs/heads/one~conflict-mac-1766000000000",
             "refs/tags/one",
             "reftable/0x01-0x02-ab.ref",
             "reftable/tables.list",
@@ -1296,6 +1393,7 @@ mod tests {
             "worktrees/a/modules/lib/index",
             "worktrees/a/modules/lib/objects/ab/1",
             "worktrees/a/modules/lib/refs/heads/one",
+            "worktrees/a/modules/lib/refs/heads/one~conflict-mac-1766000000000",
             "worktrees/a/refs/bisect/bad",
             "worktrees/b/index",
         ];
@@ -1660,6 +1758,93 @@ mod tests {
                 let started = queue.start();
                 assert_eq!(queue.names(&started), ["objects/ab/1", old.as_str()]);
             }
+        }
+    }
+
+    /// A program that commits all the time always has a branch on its way.
+    #[test]
+    fn the_old_copy_of_a_ref_waits_for_its_new_name_and_for_no_other_ref() {
+        const COPY: &str = "refs/heads/feature/x~conflict-mac-1766000000000";
+        for (transfer, removal) in [
+            (PendingIntentKind::Upload, PendingIntentKind::Delete),
+            (
+                PendingIntentKind::Download,
+                PendingIntentKind::ApplyRemoteDelete,
+            ),
+        ] {
+            for new in [
+                None,
+                Some("packed-refs"),
+                Some("refs/remotes/mac/feature/x"),
+                Some("refs/remotes/mac-vapor/feature-x-2"),
+            ] {
+                let mut queue = Queue::new();
+                std::fs::write(queue.path("HEAD"), "ref: refs/heads/main").expect("a repository");
+                queue.add(removal, &[COPY]);
+                let mut others = vec![
+                    "refs/heads/feature/x",
+                    "refs/remotes/mac/other",
+                    "refs/remotes/nas/feature/x",
+                ];
+                others.extend(new);
+                queue.add(transfer, &others);
+                queue.later(3);
+                let started = queue.start();
+                let goes = queue.names(&started);
+                assert_eq!(goes.contains(&COPY.to_string()), new.is_none(), "{new:?}");
+                assert_eq!(goes.len(), 4, "{new:?}: {goes:?}");
+                let Some(new) = new else {
+                    continue;
+                };
+                queue.later(engine::REPOSITORY_LONGEST_WAIT_SECONDS);
+                assert_eq!(queue.start(), [], "{new}");
+                let new = started.iter().find(|one| one.path == queue.path(new));
+                queue.end(new.expect("the new name"));
+                queue.later(engine::REPOSITORY_LOOK_AGAIN_SECONDS);
+                queue.goes(&[COPY]);
+            }
+        }
+    }
+
+    /// Another ref failed for good, and one more was written a moment ago.
+    #[test]
+    fn the_old_copy_of_a_ref_waits_for_no_other_ref_that_failed_or_is_new() {
+        const COPY: &str = "refs/heads/main~conflict-mac-1766000000000";
+        for (name, waits) in [
+            ("refs/remotes/origin/main", false),
+            ("refs/remotes/mac/main", true),
+        ] {
+            let mut queue = Queue::new();
+            std::fs::write(queue.path("HEAD"), "ref: refs/heads/main").expect("a repository");
+            let other = queue.path(name);
+            std::fs::create_dir_all(other.parent().expect("a folder")).expect("make the folder");
+            std::fs::write(&other, "a commit").expect("write");
+            queue.add(PendingIntentKind::Upload, &[name]);
+            queue.later(3);
+            let failed = queue.start();
+            (queue.state_db)
+                .finalize_leased_failure(
+                    failed[0].id,
+                    crate::retry::RetryFailureKind::Permanent,
+                    "the cloud refused it",
+                    queue.now,
+                )
+                .expect("fail");
+            queue.add(PendingIntentKind::Delete, &[COPY]);
+            assert_eq!(queue.start().is_empty(), waits, "{name} failed");
+
+            let mut queue = Queue::new();
+            std::fs::write(queue.path("HEAD"), "ref: refs/heads/main").expect("a repository");
+            let mut scheduler = crate::scheduler::KeyedSupersedingScheduler::default();
+            scheduler.upsert_intent(queue.path(name), PendingIntentKind::Upload, queue.now);
+            queue.add(PendingIntentKind::Delete, &[COPY]);
+            let removal = queue.state_db.lease_next_ready(queue.now).expect("lease");
+            let not_queued = ChangesNotQueued {
+                scheduler: Some(&scheduler),
+                ..Default::default()
+            };
+            let held = queue.hold_next_to(&not_queued, &removal.expect("the removal"));
+            assert_eq!(held.is_some(), waits, "{name} is not in the queue yet");
         }
     }
 

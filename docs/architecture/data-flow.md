@@ -43,6 +43,7 @@ downloads, and only the last row looks at both directions:
 | all other files, such as a reflog or the index of a linked worktree | objects and packs |
 | `HEAD` | all rows above but the last one |
 | the removal of a ref | `packed-refs` |
+| the removal of the old conflict copy of a ref (see below) | the ref that has its commit now, and `packed-refs` |
 | the removal of any other file | nothing |
 | the removal of an object or a pack | all other work in the repository, up and down, but for the removal of a folder that waits for the files in it. When the whole `.git` left this device, nothing that comes down |
 
@@ -63,7 +64,8 @@ here.
   waited for lands. A look each 30 seconds is the fallback, and each 5 seconds
   while something is not in the queue yet. The removal of an object has only that
   look: a repository in use rests for a moment again and again, and there can be
-  tens of thousands of these rows.
+  tens of thousands of these rows. So has the removal of an old conflict copy, of which
+  there are few. Its look goes through the refs of remotes that are on their way.
 - A look costs the same in a small repository and in one with 30,000 rows: it is a
   few steps in an index of the queue, and passes a folder in which nothing counts
   in one of them. A long list of waiting rows is put off, and made due again, in
@@ -216,6 +218,53 @@ in a linked worktree or in a submodule holds only the one ref after the first mi
   that is only packed here, and that a linked worktree rebases at that moment, the
   end of that rebase says "cannot lock ref". Its commits are there, and
   `git rebase --abort` ends it.
+
+### The old conflict copy of a branch
+
+`1.0.0-alpha.2` made a conflict copy of each file of a `.git` that differed on two
+devices, and a device still does when two of them moved one branch. git takes no `~` in
+the name of a ref. With one such file under `refs/`, `git gc`, `git fetch`, and
+`git log --all` end with an error, and the commit in it is on no branch. So Vapor gives
+such a copy a name that git takes (`core/daemon/src/repository_copies.rs`):
+
+- `refs/heads/main~conflict-mac-1766000000000` becomes `refs/remotes/mac/main`, which
+  git shows as `mac/main`. A tag, the stash, and a ref of a remote go the same way:
+  `mac/tags/v1`, `mac/stash`, and `mac/origin/main`. `git merge mac/main` brings the
+  work of both together.
+- It is one rename. The commit has a name at each moment, and the question about that
+  copy closes because no copy is left. The rename goes to the cloud as each change of a
+  ref does: the new name comes, and the old one goes to the trash there. The old one goes
+  only when the new one is there, so the cloud and each other device with this rule have
+  the commit under one of the two names at each moment. No other ref holds it: a program
+  that commits all the time always has one on its way.
+- A name that is taken, by a file or in `packed-refs`, stays with its commit. The copy
+  gets the next number (`mac/main-2`). When the repository has a remote with the name
+  of the device, the copies go under `mac-vapor`.
+- **What counts as such a copy:** the name has the form that Vapor writes, the file is
+  under `refs/` of the project or of a submodule, and it is exactly the version that the
+  sync index has for it. A file that did not sync yet goes up first. A copy among the refs
+  of a linked worktree (`worktrees/<name>/refs/`) stays, and so does the copy of a lock.
+- **When it gets the name:** not while git works there, and not while a ref or
+  `packed-refs` is on its way down, or a scan that can find one has not passed the
+  repository. A name that looks free here can be taken in the cloud, and a file with that
+  name would hide the commit that has it. After 10 minutes the copy gets its question, so
+  the user sees that it waits, and the question goes with the new name.
+- When the disk refuses the new name, or an ignore rule hides it, the copy stays and has
+  its question. Each look tries again.
+- A one-way profile renames nothing.
+- **A limit.** A `git fetch --prune` from a remote whose refs go to `refs/remotes/mac/`
+  removes the branches there that this remote does not have. That needs a remote with
+  such a `fetch` line, or one that gets the name `mac` later.
+
+The copies of the index, of `HEAD`, of a reflog, of `packed-refs`, and of an object make no
+command of git fail. They stay, each with its question. Some of them name commits that
+nothing else names, and `git gc` throws away what no ref leads to. So each commit in the
+copy of a `packed-refs`, of a `HEAD` that was on no branch, and of the reflog of the stash
+gets a ref too: `mac/topic`, `mac/detached`, `mac/stash-0`. A commit gets none when a ref of
+this device leads to it already, or when it is not on this device: git fails over a ref to a
+commit that it does not have. Vapor looks again after 10 minutes then, and the log says how
+many are missing. A branch such as `mac/topic` that the user removes comes back at the next
+start, for as long as the copy is there.
 
 ## Remote to local (bidirectional MVP)
 

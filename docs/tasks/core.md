@@ -2654,6 +2654,28 @@ Vapor's trash off, such a file is gone at once.
 
 ### A question, the status, or an ignore rule is not right
 
+- [ ] P-387 (improvement) Take the other old conflict copies out of a `.git`. `1.0.0-alpha.2`
+      made one for each file of a `.git` that differed on two devices, and each has a question.
+      The ones under `refs/` got another name, and each commit that a copy names has a ref.
+      These are left: the index, `HEAD` (also of a linked worktree), `packed-refs`, the
+      reflogs, `ORIG_HEAD`, `COMMIT_EDITMSG`, the refs of a linked worktree, and objects. No
+      command of git was seen to fail over one (git 2.54). With the copy of an object `git gc`
+      says "bad sha1 file" each time.
+      What a user sees: up to four questions for each repository, about files that nobody
+      knows.
+      A way to do it, one repository at a time, on the worker that names the commits:
+      1. Take a file only when its name has the form that Vapor writes, its place is in the
+         state of a repository or in `objects/`, and it is exactly the version in its row of
+         the sync index. `config`, `hooks/`, and `info/` are files of the user and stay.
+      2. Go on when the ref of each commit that it names is in the cloud. Look again then, with
+         the locks of git.
+      3. Put the copies into the trash, as one folder for the repository. Their questions
+         close by themselves. A copy of an object goes only when the object is there.
+      With the trash off, only what a ref keeps whole goes, and the rest stays with its
+      question. A one-way profile does nothing.
+      Done when a repository with a copy of each kind has no question left, `git gc
+      --prune=now` keeps each commit, and a test covers one device, two, only one of them with
+      the update, a git that works at that moment, and a stop after each step. 2026-12-30.
 - [ ] P-319 (fault) End a question about a file against a folder when the file has come
       down. Seen on the model of Google Drive. A file in the cloud takes the name of the
       folder `lib/b`, and the folder goes there. The order:

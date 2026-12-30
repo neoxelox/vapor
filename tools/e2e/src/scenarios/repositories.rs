@@ -101,12 +101,20 @@ pub fn scenarios() -> Vec<Scenario> {
             run: the_end_of_a_rebase_comes_to_the_other_device,
         },
         Scenario {
+            id: "S372",
+            name: "an-old-copy-of-a-branch-gets-a-name-that-git-takes",
+            proves: "conflict copies of a branch, of a tag, and of a ref of a remote are in a `.git`, as `1.0.0-alpha.2` left them, and `git gc` ends with an error: after the start each has a name under the one of its device (`mac/main`), here and in the cloud, git works on both sides, and `git gc --prune=now` keeps the commits; the commits that only the copies of `packed-refs`, of `HEAD`, and of the reflog of the stash name get a branch too; these copies and the one of the index stay",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: an_old_copy_of_a_branch_gets_a_name_that_git_takes,
+        },
+        Scenario {
             id: "S338",
             name: "both-sides-had-a-commit",
             proves: "both sides had a commit on one branch: git works here (`fsck`, `gc`, `log --all`), a ref leads to each of the two commits, no conflict copy is in the `.git`, and there is at most one question for the repository",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::KnownGap(
-                "files of a `.git` that differ on both sides get a conflict copy each, and git refuses the ones in `refs/`",
+                "files of a `.git` that differ on both sides get a conflict copy each, and each asks for itself",
             ),
             run: both_sides_had_a_commit,
         },
@@ -116,7 +124,7 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "two devices with one cloud commit on one branch while Vapor is stopped: on each device a ref leads to all six commits, and git works",
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::KnownGap(
-                "the device that syncs second loses its commits from every branch",
+                "the files of a `.git` that differ get a conflict copy each, and only the ones in `refs/` get another name",
             ),
             run: two_devices_commit_offline,
         },
@@ -1050,6 +1058,85 @@ fn both_sides_had_a_commit(ctx: &mut Ctx) -> Result<(), Failure> {
     ensure!(
         asked <= 1,
         "{asked} questions for one repository: {questions}"
+    );
+    Ok(())
+}
+
+fn an_old_copy_of_a_branch_gets_a_name_that_git_takes(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    let (here, copy) = project_and_copy(&home)?;
+    let mark = format!("{}mac-1766000000000", constants::conflict::COPY_MARKER);
+    let mut commits = Vec::new();
+    for (name, new) in [
+        ("refs/heads/main", "refs/remotes/mac/main"),
+        ("refs/tags/v1", "refs/remotes/mac/tags/v1"),
+        ("refs/remotes/origin/main", "refs/remotes/mac/origin/main"),
+    ] {
+        here.git(&["update-ref", name, "HEAD"])?;
+        let id = here.git(&["commit-tree", "-m", name, "HEAD^{tree}", "-p", "HEAD"])?;
+        let id = id.trim().to_string();
+        write_file(
+            &here.folder.join(format!(".git/{name}{mark}")),
+            format!("{id}\n"),
+        )?;
+        commits.push((new, id));
+    }
+    let to = here.folder.join(format!(".git/index{mark}"));
+    let to = to.to_string_lossy();
+    here.git_with(&[("GIT_INDEX_FILE", &to)], &["read-tree", "--empty"])?;
+    let mut stay = vec![format!("index{mark}")];
+    for (name, new) in [
+        ("HEAD", "refs/remotes/mac/detached"),
+        ("logs/refs/stash", "refs/remotes/mac/stash-0"),
+        ("packed-refs", "refs/remotes/mac/topic"),
+    ] {
+        let id = here.git(&["commit-tree", "-m", name, "HEAD^{tree}", "-p", "HEAD"])?;
+        let id = id.trim().to_string();
+        let text = match name {
+            "HEAD" => format!("{id}\n"),
+            "packed-refs" => format!("{id} refs/heads/topic\n"),
+            _ => format!(
+                "{} {id} Test <test@example.com> 1 +0000\tWIP\n",
+                "0".repeat(40)
+            ),
+        };
+        write_file(&here.folder.join(format!(".git/{name}{mark}")), text)?;
+        stay.push(format!("{name}{mark}"));
+        commits.push((new, id));
+    }
+    stay.sort();
+    let (works, said) = here.asked(&["gc", "--quiet"])?;
+    ensure!(!works, "the copies disturb nothing: {said}");
+
+    ctx.start_daemon()?;
+    for (new, _) in &commits {
+        for repository in [&here, &copy] {
+            ctx.wait_exists(&repository.folder.join(".git").join(new), CONVERGE_TIMEOUT)?;
+        }
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let ids: Vec<String> = commits.iter().map(|(_, id)| id.clone()).collect();
+    for repository in [&here, &copy] {
+        let left = repository.conflict_copies()?;
+        ensure!(left == stay, "in {}: {left:?}", repository.folder.display());
+        repository.git(&["fsck"])?;
+        for (new, id) in &commits {
+            let is = repository.git(&["rev-parse", new])?;
+            ensure!(is.trim() == id, "{new} is at {}", is.trim());
+        }
+    }
+    here.git(&["log", "--all", "--oneline"])?;
+    here.git(&["gc", "--quiet", "--prune=now"])?;
+    let lost = here.unreachable(&ids)?;
+    ensure!(lost.is_empty(), "no ref leads to {lost:?}");
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let questions = ctx.cli().json(&["decisions", "list", "--json"])?;
+    let asked = questions["decisions"].as_array().into_iter().flatten();
+    let refs = asked.filter(|one| one["path"].to_string().contains("refs/heads"));
+    ensure!(
+        refs.count() == 0,
+        "a copy of a branch still asks: {questions}"
     );
     Ok(())
 }

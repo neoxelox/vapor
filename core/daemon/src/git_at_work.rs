@@ -602,7 +602,7 @@ pub(crate) fn is_a_lock(path: &Path) -> bool {
 
 /// The folder in which git keeps the `HEAD` and the index for the file at
 /// `path`: a `.git`, or the folder of a submodule or a linked worktree in it.
-fn git_dir_of(path: &Path) -> Option<PathBuf> {
+pub(crate) fn git_dir_of(path: &Path) -> Option<PathBuf> {
     let is_git = |name: Option<&OsStr>| name.is_some_and(|name| name.eq_ignore_ascii_case(".git"));
     let above: Vec<&Path> = path.ancestors().skip(1).collect();
     let git = above

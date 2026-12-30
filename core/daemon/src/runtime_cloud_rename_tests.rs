@@ -25,6 +25,8 @@ use vapor_shared::SyncMode;
 
 #[path = "runtime_change_time_tests.rs"]
 mod change_times;
+#[path = "runtime_copies_of_refs_tests.rs"]
+mod copies_of_refs;
 #[path = "runtime_cloud_rename_down_tests.rs"]
 mod down;
 #[path = "runtime_drive_model_tests.rs"]
