@@ -878,55 +878,58 @@ fn a_mirror_with_two_spellings_offers_what_its_mode_allows() {
     }
 }
 
+/// The question that `1.0.0-alpha.2` asked about a copy of `original` next to a file that has the
+/// name in other capitals. `files` are the names of that file and of the copy.
+pub(super) fn asks_as_alpha_2(
+    database: &mut DurableStateDb,
+    original: &Path,
+    files: [&str; 2],
+    now: SystemTime,
+) -> i64 {
+    use crate::state_db::{DecisionOption, DecisionScope};
+    let [holds, _] = files;
+    let versions = files.map(|file| {
+        let size = std::fs::metadata(original.with_file_name(file)).expect("the file");
+        let device = crate::conflict::parse_conflict_copy_name(file).map(|copy| copy.device_id);
+        json!({"file": file, "device": device, "sizeBytes": size.len(), "modifiedAtMs": 1})
+    });
+    let asked = database.create_decision(
+        vapor_shared::constants::decision::KIND_CONFLICT,
+        DecisionScope::Path,
+        Some(original),
+        &format!(
+            "The cloud has 2 files named like {} that differ only in case or accents. This \
+             device can hold one of them, {}, so the others are here as conflict copies. Keep \
+             only {holds}? The copies go to the trash and their cloud files are deleted.",
+            original.display(),
+            original.with_file_name(holds).display(),
+        ),
+        &[DecisionOption {
+            key: holds.to_string(),
+            label: format!("Keep Only {holds}"),
+        }],
+        &json!({ "versions": versions }),
+        now,
+    );
+    asked.expect("the old question")
+}
+
 /// `1.0.0-alpha.2` asked about the copy as about a version, and its one answer removed it. That
 /// question goes, also with the answer given and not carried out. No file does.
 #[test]
 fn a_question_of_an_older_version_that_would_remove_the_second_file_goes() {
-    use crate::state_db::{DecisionOption, DecisionScope};
-    use vapor_shared::constants::decision::KIND_CONFLICT;
     for answered in [false, true] {
         let Some((mut run, ids)) = with_second_spellings(&["start.s"]) else {
             return;
         };
         let (now, original) = (run.now(), run.device.local("Code/start.s"));
-        let run_root = run.device.watch_root.clone();
         let copy = files_here(&run, "Code");
         let database = run.device.running().runtime.state_db_mut();
         let open = database.decisions(false).expect("the questions");
         database
             .withdraw_decision(open[0].id, now)
             .expect("the state of before");
-        let versions: Vec<Value> = ["start.S", copy[1].as_str()]
-            .iter()
-            .map(|file| {
-                let path = run_root.join("Code").join(file);
-                let size = std::fs::metadata(path).expect("the file").len();
-                let device =
-                    crate::conflict::parse_conflict_copy_name(file).map(|copy| copy.device_id);
-                json!({"file": file, "device": device, "sizeBytes": size, "modifiedAtMs": 1})
-            })
-            .collect();
-        let old = database
-            .create_decision(
-                KIND_CONFLICT,
-                DecisionScope::Path,
-                Some(&original),
-                &format!(
-                    "The cloud has 2 files named like {} that differ only in case or accents. \
-                     This device can hold one of them, {}, so the others are here as conflict \
-                     copies. Keep only start.S? The copies go to the trash and their cloud files \
-                     are deleted.",
-                    original.display(),
-                    run_root.join("Code/start.S").display(),
-                ),
-                &[DecisionOption {
-                    key: "start.S".to_string(),
-                    label: "Keep Only start.S".to_string(),
-                }],
-                &json!({ "versions": versions }),
-                now,
-            )
-            .expect("the old question");
+        let old = asks_as_alpha_2(database, &original, ["start.S", copy[1].as_str()], now);
         if answered {
             database
                 .resolve_decision(old, "start.S", now)

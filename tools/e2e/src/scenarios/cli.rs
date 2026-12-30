@@ -192,6 +192,18 @@ pub fn scenarios() -> Vec<Scenario> {
             run: an_answer_is_for_the_question_that_was_read,
         },
         Scenario {
+            id: "S378",
+            name: "a-conflict-stays-one-in-other-capitals",
+            proves: "a file with a conflict copy gets other capitals, first in the cloud folder and then on this device, and then the copy does: the question about the two versions keeps its number and offers both, nobody asks about a second file, also after a scan, and the version that the user chose syncs under the name of now",
+            needs: &[
+                Need::NativeWatcher,
+                Need::Filesystem,
+                Need::CaseInsensitiveFs,
+            ],
+            expect: Expect::Pass,
+            run: a_conflict_stays_one_in_other_capitals,
+        },
+        Scenario {
             id: "S252",
             name: "a-conflict-question-waits-for-its-folder",
             proves: "while another folder with versions of its own is at the path of the local folder, a conflict question stays in vapor decisions list with its number and its mark, also with the daemon stopped and after a restart; an answer to it is refused with the reason, and no file moves in either folder; when the folder is back, the question is the same one, and the answer with the first mark is taken and syncs",
@@ -2002,6 +2014,77 @@ fn an_answer_is_for_the_question_that_was_read(ctx: &mut Ctx) -> Result<(), Fail
         })?;
     }
     ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+fn a_conflict_stays_one_in_other_capitals(ctx: &mut Ctx) -> Result<(), Failure> {
+    use crate::scenarios::modes::open_decisions;
+    use crate::scenarios::structure::stored_names;
+
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let cli = ctx.cli();
+    let copy = a_second_version(ctx, "doc")?;
+    // Each question with its number, its kind, and the names that it offers.
+    let asked = || -> Result<Vec<serde_json::Value>, Failure> {
+        let open = open_decisions(&cli)?;
+        let with_names = open.iter().map(|one| {
+            let options = one["options"].as_array().into_iter().flatten();
+            let names: Vec<_> = options.map(|option| option["key"].clone()).collect();
+            serde_json::json!([one["id"], one["kind"], names])
+        });
+        Ok(with_names.collect())
+    };
+    ctx.wait_until(CONVERGE_TIMEOUT, "the question", || {
+        asked().is_ok_and(|open| !open.is_empty())
+    })?;
+    let id = asked()?[0][0].clone();
+
+    // The file and its copy, and what gets which name.
+    let new_copy = copy.replacen("doc", "Doc", 1);
+    let mut both = ["doc.txt".to_string(), copy];
+    for (root, renamed, new_name) in [
+        (&home.cloud, 0, "Doc.txt"),
+        (&home.local, 0, "DOC.txt"),
+        (&home.local, 1, new_copy.as_str()),
+    ] {
+        fs::rename(root.join(&both[renamed]), root.join(new_name))?;
+        both[renamed] = new_name.to_string();
+        let mut names = both.to_vec();
+        names.sort();
+        ctx.wait_until(CONVERGE_TIMEOUT, "the new name on both sides", || {
+            stored_names(&home.local) == names && stored_names(&home.cloud) == names
+        })?;
+        let expected = [serde_json::json!([id, "conflict", both])];
+        for scan in [false, true] {
+            if scan {
+                cli.reconcile()?;
+            }
+            ctx.settle(CONVERGE_TIMEOUT)?;
+            ctx.wait_until(CONVERGE_TIMEOUT, "the new name in the question", || {
+                asked().is_ok_and(|open| open == expected)
+            })
+            .map_err(|failure| Failure::new(format!("{}: {:?}", failure.message, asked())))?;
+            // The daemon looks at the copies every five seconds.
+            wait::hold_for(Duration::from_secs(7), "one question stays", || {
+                asked().is_ok_and(|open| open == expected)
+            })?;
+        }
+    }
+
+    let question = open_decisions(&cli)?.remove(0);
+    let answer = answer_with_its_mark(&cli, &question, &new_copy)?;
+    ensure!(answer.success(), "the answer: {}", answer.combined());
+    for root in [&home.local, &home.cloud] {
+        ctx.wait_until(CONVERGE_TIMEOUT, "the chosen version on each side", || {
+            stored_names(root) == ["DOC.txt"]
+                && read_string(&root.join("DOC.txt"))
+                    .is_ok_and(|text| text == "the edit that was replaced\n")
+        })?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let open = open_decisions(&cli)?;
+    ensure!(open.is_empty(), "a question is left: {open:?}");
     Ok(())
 }
 

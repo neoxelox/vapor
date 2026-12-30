@@ -260,6 +260,10 @@ thread_local! {
     /// the rename to it, with that name.
     pub(crate) static BEFORE_THE_RENAME_TO_A_COPY: CopyHook =
         const { std::cell::RefCell::new(None) };
+    /// Runs one time on this thread, after [`Conflict::with_its_question`] looked for the
+    /// versions and before it reads them, with the path of the file.
+    pub(crate) static AFTER_THE_LOOK_AT_A_CONFLICT: CopyHook =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// A conflict-copy file name decomposed back into its parts: the
@@ -359,11 +363,39 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// The files that are here as conflict copies and are no versions of a file: each one stands in
+/// for a cloud file whose name this device cannot hold next to another one. Vapor wrote that
+/// down when it compared the two. The name of a copy says nothing about it.
+#[derive(Clone, Debug, Default)]
+pub struct SecondFiles {
+    copies: std::collections::HashSet<PathBuf>,
+    /// The paths that the cloud files would have here.
+    names: std::collections::HashSet<PathBuf>,
+}
+
+impl SecondFiles {
+    pub fn of(
+        state_db: &crate::state_db::DurableStateDb,
+        local_root: Option<&Path>,
+    ) -> Result<Self, crate::state_db::StateDbError> {
+        let mut found = Self::default();
+        for (copy, remote) in state_db.every_name_alias()? {
+            let name =
+                local_root.and_then(|root| crate::executor::own_name_of(&remote, root, &copy));
+            found.names.extend(name);
+            found.copies.insert(copy);
+        }
+        Ok(found)
+    }
+}
+
 /// Every version of one conflicted file, as found on disk.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Conflict {
     /// The path every version competes for.
     pub original: PathBuf,
+    /// The same path in the capitals and the accents that the file has here now, or had last.
+    pub here: PathBuf,
     /// The file under the name first, when there is one, then the
     /// copies, oldest first.
     pub versions: Vec<PathBuf>,
@@ -373,24 +405,66 @@ impl Conflict {
     /// The conflict over `original`, or `None` while no copy of it
     /// exists. A folder is never in conflict: a copy next to one is the
     /// `keep-both` answer to a file/folder clash, not a question. Nor is
-    /// a name that this volume takes for the one of another file
-    /// (`readme.md` for a cloud `Readme.md`): the copies are other files
-    /// then, and [`crate::folder_names`] asks about them. A
+    /// the name of one of the `second` files (a cloud `Readme.md` next to
+    /// `readme.md`), and no copy that stands in for one is a version:
+    /// [`crate::folder_names`] asks about them. A
     /// folder that cannot be listed (an unplugged drive, a permission
     /// error) is an error, never "no copy left". A link is no version,
     /// and a folder of `local_root` that is behind a link is not
     /// listed: its files are no part of the sync.
-    pub fn find_in(local_root: Option<&Path>, original: &Path) -> io::Result<Option<Self>> {
+    ///
+    /// `asked` is the question that is open about it. A copy whose name
+    /// has other capitals than the file can stand for another file, and an
+    /// answer would remove one of the two. So such a pair is a conflict
+    /// only when that question saw both of them ([`saw`]), and never a new
+    /// one.
+    pub fn find_in(
+        local_root: Option<&Path>,
+        original: &Path,
+        second: &SecondFiles,
+        asked: Option<&crate::state_db::DecisionRecord>,
+    ) -> io::Result<Option<Self>> {
         if let Some(root) = local_root
             && vapor_shared::paths::link_above(root, original)?.is_some()
         {
             return Ok(None);
         }
-        Self::find(original)
+        Self::find(original, second, asked)
     }
 
-    fn find(original: &Path) -> io::Result<Option<Self>> {
-        if fs::symlink_metadata(original).is_ok_and(|metadata| metadata.is_dir()) {
+    /// [`Self::find_in`], with the question about what it found. The name
+    /// is read again at the end. A file that comes to it in other capitals
+    /// during the look would give its size and its time to the one that was
+    /// there, and the next look would take the two for one file.
+    pub fn with_its_question(
+        local_root: Option<&Path>,
+        original: &Path,
+        second: &SecondFiles,
+        asked: Option<&crate::state_db::DecisionRecord>,
+        this_device: &str,
+        trash_enabled: bool,
+    ) -> io::Result<Option<(Self, ConflictQuestion)>> {
+        let Some(found) = Self::find_in(local_root, original, second, asked)? else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        AFTER_THE_LOOK_AT_A_CONFLICT
+            .with(|hook| hook.borrow_mut().take().map(|hook| hook(&found.here)));
+        let question = question(&found, this_device, trash_enabled);
+        if name_here(original, asked) != found.here {
+            return Err(io::Error::other("the name of the file changed"));
+        }
+        Ok(Some((found, question)))
+    }
+
+    fn find(
+        original: &Path,
+        second: &SecondFiles,
+        asked: Option<&crate::state_db::DecisionRecord>,
+    ) -> io::Result<Option<Self>> {
+        if second.names.contains(original)
+            || fs::symlink_metadata(original).is_ok_and(|metadata| metadata.is_dir())
+        {
             return Ok(None);
         }
         let (Some(parent), Some(wanted)) = (
@@ -404,13 +478,29 @@ impl Conflict {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
+        let here = name_here(original, asked);
+        let name_of_now = file_name(&here);
+        let was_seen = |path: &Path| asked.is_some_and(|asked| saw(asked, path));
+        if here != original
+            && last_name(original, asked).as_ref() != Some(&here)
+            && !was_seen(&here)
+        {
+            return Ok(None);
+        }
+        let folded = crate::name_collision::widest_fold(wanted);
+        let is_in_other_capitals =
+            |name: &str| asked.is_some() && crate::name_collision::widest_fold(name) == folded;
         let mut copies: Vec<(u64, u64, PathBuf)> = entries
             .flatten()
             .filter_map(|entry| {
                 let name = entry.file_name();
                 let parsed = parse_conflict_copy_name(name.to_str()?)?;
-                let is_a_file = entry.file_type().is_ok_and(|kind| kind.is_file());
-                (parsed.canonical_file_name == wanted && is_a_file).then(|| {
+                let is_a_version = entry.file_type().is_ok_and(|kind| kind.is_file())
+                    && !second.copies.contains(&entry.path());
+                let name = &parsed.canonical_file_name;
+                let is_of_the_file =
+                    *name == name_of_now || (is_in_other_capitals(name) && was_seen(&entry.path()));
+                (is_of_the_file && is_a_version).then(|| {
                     (
                         parsed.timestamp_ms,
                         parsed.sequence.unwrap_or(1),
@@ -422,19 +512,17 @@ impl Conflict {
         if copies.is_empty() {
             return Ok(None);
         }
-        if crate::name_collision::colliding_local_path(original).is_some() {
-            return Ok(None);
-        }
         copies.sort();
-        let under_the_name = fs::symlink_metadata(original)
+        let under_the_name = fs::symlink_metadata(&here)
             .is_ok_and(|metadata| metadata.is_file())
-            .then(|| original.to_path_buf());
+            .then(|| here.clone());
         let versions = under_the_name
             .into_iter()
             .chain(copies.into_iter().map(|(_, _, path)| path))
             .collect();
         Ok(Some(Self {
             original: original.to_path_buf(),
+            here,
             versions,
         }))
     }
@@ -527,7 +615,7 @@ fn keep_with(
                     .join(", ")
             ))
         })?;
-    let destination = &conflict.original;
+    let destination = &conflict.here;
     let mut discard_one = |version: &Path, recorded: &Path| match discard(version, recorded) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -727,30 +815,90 @@ pub struct ConflictQuestion {
     pub evidence: serde_json::Value,
 }
 
+/// The device in the name of the conflict copy `path`. `None` for any other file.
+fn device_of(path: &Path) -> Option<String> {
+    parse_conflict_copy_name(&file_name(path)).map(|name| name.device_id)
+}
+
+/// What the evidence of a question says of one version.
+fn as_evidence(version: &Path) -> serde_json::Value {
+    let metadata = fs::metadata(version).ok();
+    serde_json::json!({
+        "file": file_name(version),
+        "device": device_of(version),
+        "sizeBytes": metadata.as_ref().map(fs::Metadata::len),
+        "modifiedAtMs": metadata
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|age| age.as_millis() as u64),
+    })
+}
+
+/// The path of the file that `original` names, in the capitals that it has here. While no file
+/// has the name, as when Vapor took one aside and the next one is on its way, it is the one that
+/// the open question `asked` saw last.
+fn name_here(original: &Path, asked: Option<&crate::state_db::DecisionRecord>) -> PathBuf {
+    let is_away = || fs::symlink_metadata(original).is_err();
+    crate::name_collision::colliding_local_path(original)
+        .or_else(|| last_name(original, asked).filter(|_| is_away()))
+        .unwrap_or_else(|| original.to_path_buf())
+}
+
+/// The path with other capitals than `original` that the question `asked` has as the one of its
+/// file.
+fn last_name(original: &Path, asked: Option<&crate::state_db::DecisionRecord>) -> Option<PathBuf> {
+    let name = asked?.evidence["name"].as_str()?;
+    Some(original.with_file_name(name))
+}
+
+/// The paths that a question about `original` with this `evidence` covers: that one in each
+/// spelling that the file has here and that a copy has in its own name. Nobody asks about one of
+/// them at the same time.
+pub fn paths_covered(original: &Path, evidence: &serde_json::Value) -> Vec<PathBuf> {
+    use crate::name_collision::{colliding_local_path, folded_path};
+    let folded = folded_path(original);
+    let versions = evidence["versions"].as_array().into_iter().flatten();
+    let copies = versions.filter_map(|version| version["file"].as_str());
+    copies
+        .filter_map(|file| original_path(&original.with_file_name(file)))
+        // The file itself can be a copy of another one, which has its own question.
+        .filter(|of_the_copy| folded_path(of_the_copy) == folded)
+        .chain(colliding_local_path(original))
+        .chain([original.to_path_buf()])
+        .collect()
+}
+
+/// Whether the open question `asked` saw the file at `path`: under this name, or under one that
+/// the disk takes for it, with the same size and the same time, which a rename keeps. A question
+/// of `1.0.0-alpha.2` about two different files has one answer for all that it lists, so it is no
+/// evidence.
+fn saw(asked: &crate::state_db::DecisionRecord, path: &Path) -> bool {
+    let now = as_evidence(path);
+    let is_it = |seen: &serde_json::Value| {
+        let has_the_same = |key: &str| !now[key].is_null() && seen[key] == now[key];
+        let was_under = |name: &str| {
+            let before = crate::name_collision::colliding_local_path(&path.with_file_name(name));
+            before.as_deref() == Some(path)
+        };
+        has_the_same("file")
+            || (has_the_same("sizeBytes")
+                && has_the_same("modifiedAtMs")
+                && seen["file"].as_str().is_some_and(was_under))
+    };
+    (asked.evidence["versions"].as_array())
+        .is_some_and(|seen| seen.len() == asked.options.len() && seen.iter().any(is_it))
+}
+
 /// The question for `conflict`. One option per version that can be
 /// kept, keyed by its file name. `this_device` is the local
 /// `deviceId`, so a label can say "this device's edit";
 /// `trash_enabled` says where the other versions go.
 pub fn question(conflict: &Conflict, this_device: &str, trash_enabled: bool) -> ConflictQuestion {
-    let device_of = |path: &Path| parse_conflict_copy_name(&file_name(path)).map(|p| p.device_id);
-    let evidence = serde_json::json!({
-        "versions": conflict
-            .versions
-            .iter()
-            .map(|version| {
-                let metadata = fs::metadata(version).ok();
-                serde_json::json!({
-                    "file": file_name(version),
-                    "device": device_of(version),
-                    "sizeBytes": metadata.as_ref().map(fs::Metadata::len),
-                    "modifiedAtMs": metadata
-                        .and_then(|metadata| metadata.modified().ok())
-                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|age| age.as_millis() as u64),
-                })
-            })
-            .collect::<Vec<_>>(),
-    });
+    let versions = conflict.versions.iter().map(|version| as_evidence(version));
+    let mut evidence = serde_json::json!({ "versions": versions.collect::<Vec<_>>() });
+    if conflict.here != conflict.original {
+        evidence["name"] = file_name(&conflict.here).into();
+    }
     let is_older = |device: Option<&str>| device == Some(constants::conflict::OLDER_VERSION);
     // Any device can have made the newer version, so its age is what is true on each of
     // them. With a third version the two words say too little.
@@ -777,7 +925,7 @@ pub fn question(conflict: &Conflict, this_device: &str, trash_enabled: bool) -> 
             },
         })
         .collect();
-    let original = conflict.original.display();
+    let original = conflict.here.display();
     let total = conflict.versions.len();
     let others = if trash_enabled {
         "The others go to the trash."
@@ -866,20 +1014,26 @@ mod tests {
             &[THEIRS, MINE, "notes~conflict-x-1750000000999.md"],
         );
 
-        let conflict = Conflict::find(&original)
+        let conflict = Conflict::find(&original, &SecondFiles::default(), None)
             .expect("listable")
             .expect("a conflict");
         assert_eq!(names(&conflict.versions), vec!["report.md", MINE, THEIRS]);
         assert!(
-            Conflict::find(&original.with_file_name("plain.md"))
-                .expect("listable")
-                .is_none()
+            Conflict::find(
+                &original.with_file_name("plain.md"),
+                &SecondFiles::default(),
+                None
+            )
+            .expect("listable")
+            .is_none()
         );
 
         fs::remove_file(original.with_file_name(MINE)).expect("resolve by hand");
         fs::remove_file(original.with_file_name(THEIRS)).expect("resolve by hand");
         assert!(
-            Conflict::find(&original).expect("listable").is_none(),
+            Conflict::find(&original, &SecondFiles::default(), None)
+                .expect("listable")
+                .is_none(),
             "no copy, no conflict"
         );
     }
@@ -888,7 +1042,7 @@ mod tests {
     fn the_question_offers_every_version_and_says_whose_edit_each_holds() {
         let temp = TempDir::new().expect("temp");
         let original = seed(temp.path(), &[MINE, THEIRS]);
-        let conflict = Conflict::find(&original)
+        let conflict = Conflict::find(&original, &SecondFiles::default(), None)
             .expect("listable")
             .expect("a conflict");
 
@@ -931,7 +1085,7 @@ mod tests {
         let original = seed(temp.path(), &[OLDER]);
         let copy = original.with_file_name(OLDER);
         give_an_older_version_its_time(&copy, &copy);
-        let conflict = Conflict::find(&original).expect("listable");
+        let conflict = Conflict::find(&original, &SecondFiles::default(), None).expect("listable");
         let asked = question(&conflict.expect("a conflict"), "this-mac", true);
         let options = asked.options.iter();
         let options: Vec<_> = options
@@ -951,7 +1105,7 @@ mod tests {
 
         // Later two devices edited the file at one time.
         fs::write(original.with_file_name(MINE), "mine").expect("write");
-        let conflict = Conflict::find(&original).expect("listable");
+        let conflict = Conflict::find(&original, &SecondFiles::default(), None).expect("listable");
         let asked = question(&conflict.expect("a conflict"), "this-mac", true);
         let labels: Vec<_> = (asked.options.iter())
             .map(|one| one.label.as_str())
@@ -968,14 +1122,18 @@ mod tests {
         let temp = TempDir::new().expect("temp");
         let original = seed(temp.path(), &[MINE, THEIRS]);
         let bin = temp.path().join("bin");
-        let conflict = Conflict::find(&original)
+        let conflict = Conflict::find(&original, &SecondFiles::default(), None)
             .expect("listable")
             .expect("a conflict");
 
         keep(&conflict, THEIRS, trash_into(&bin)).expect("keep");
 
         assert_eq!(fs::read(&original).expect("read"), THEIRS.as_bytes());
-        assert!(Conflict::find(&original).expect("listable").is_none());
+        assert!(
+            Conflict::find(&original, &SecondFiles::default(), None)
+                .expect("listable")
+                .is_none()
+        );
         let mut trashed: Vec<_> = fs::read_dir(&bin)
             .expect("bin")
             .flatten()
@@ -1022,7 +1180,7 @@ mod tests {
             let original = seed(temp.path(), &[MINE, THEIRS]);
             let folder = original.parent().expect("folder").to_path_buf();
             let bin = temp.path().join("bin");
-            let conflict = Conflict::find(&original)
+            let conflict = Conflict::find(&original, &SecondFiles::default(), None)
                 .expect("listable")
                 .expect("a conflict");
             let mut into_the_bin = trash_into(&bin);
@@ -1053,7 +1211,7 @@ mod tests {
             let temp = TempDir::new().expect("temp");
             let original = seed(temp.path(), &[MINE, THEIRS]);
             let folder = original.parent().expect("folder").to_path_buf();
-            let conflict = Conflict::find(&original)
+            let conflict = Conflict::find(&original, &SecondFiles::default(), None)
                 .expect("listable")
                 .expect("a conflict");
             fs::remove_file(original.with_file_name(THEIRS)).expect("the copy leaves");
@@ -1083,7 +1241,7 @@ mod tests {
         let original = seed(temp.path(), &[MINE, THEIRS]);
         let folder = original.parent().expect("folder").to_path_buf();
         let kept = original.with_file_name(THEIRS);
-        let conflict = Conflict::find(&original)
+        let conflict = Conflict::find(&original, &SecondFiles::default(), None)
             .expect("listable")
             .expect("a conflict");
 
@@ -1115,7 +1273,7 @@ mod tests {
         let theirs = folder.join(format!("{stem}~conflict-other-mac-1750000000456.md"));
         fs::write(&original, b"mine").expect("seed");
         fs::write(&theirs, b"theirs").expect("seed");
-        let conflict = Conflict::find(&original)
+        let conflict = Conflict::find(&original, &SecondFiles::default(), None)
             .expect("listable")
             .expect("a conflict");
         let kept = theirs
@@ -1152,7 +1310,7 @@ mod tests {
         // With an exchange, the exchange is undone.
         let temp = TempDir::new().expect("temp");
         let original = seed(temp.path(), &[THEIRS]);
-        let conflict = Conflict::find(&original)
+        let conflict = Conflict::find(&original, &SecondFiles::default(), None)
             .expect("listable")
             .expect("a conflict");
         let refused = keep_with(&conflict, THEIRS, exchange, no_clobber, refuse);
@@ -1167,7 +1325,7 @@ mod tests {
         let temp = TempDir::new().expect("temp");
         let original = seed(temp.path(), &[THEIRS]);
         let folder = original.parent().expect("folder").to_path_buf();
-        let conflict = Conflict::find(&original)
+        let conflict = Conflict::find(&original, &SecondFiles::default(), None)
             .expect("listable")
             .expect("a conflict");
         let refused = keep_with(&conflict, THEIRS, no_exchange, no_clobber, refuse);
@@ -1181,7 +1339,7 @@ mod tests {
 
         // A file that takes the name in that moment keeps it, and the
         // replaced version waits under a name that the next walk reads.
-        let conflict = Conflict::find(&original)
+        let conflict = Conflict::find(&original, &SecondFiles::default(), None)
             .expect("listable")
             .expect("a conflict");
         let saves = std::cell::Cell::new(0);
@@ -1216,7 +1374,7 @@ mod tests {
         for kept in ["report.md", THEIRS] {
             let temp = TempDir::new().expect("temp");
             let original = seed(temp.path(), &[THEIRS]);
-            let conflict = Conflict::find(&original)
+            let conflict = Conflict::find(&original, &SecondFiles::default(), None)
                 .expect("listable")
                 .expect("a conflict");
 
@@ -1236,7 +1394,7 @@ mod tests {
         vapor_platform::fs_ops::a_share::pretend();
         let temp = TempDir::new().expect("temp");
         let original = seed(temp.path(), &[THEIRS]);
-        let conflict = Conflict::find(&original)
+        let conflict = Conflict::find(&original, &SecondFiles::default(), None)
             .expect("listable")
             .expect("a conflict");
 
@@ -1266,7 +1424,7 @@ mod tests {
         let temp = TempDir::new().expect("temp");
         let original = seed(temp.path(), &[THEIRS]);
         let folder = original.parent().expect("folder");
-        let conflict = Conflict::find(&original)
+        let conflict = Conflict::find(&original, &SecondFiles::default(), None)
             .expect("listable")
             .expect("a conflict");
 
@@ -1300,7 +1458,7 @@ mod tests {
         let temp = TempDir::new().expect("temp");
         let original = seed(temp.path(), &[THEIRS]);
         let folder = original.parent().expect("folder");
-        let conflict = Conflict::find(&original)
+        let conflict = Conflict::find(&original, &SecondFiles::default(), None)
             .expect("listable")
             .expect("a conflict");
 
@@ -1327,7 +1485,7 @@ mod tests {
             let original = seed(temp.path(), &[THEIRS]);
             let folder = original.parent().expect("folder");
             fs::remove_file(&original).expect("the user removed it");
-            let conflict = Conflict::find(&original)
+            let conflict = Conflict::find(&original, &SecondFiles::default(), None)
                 .expect("listable")
                 .expect("a conflict");
             if is_taken {
@@ -1371,7 +1529,7 @@ mod tests {
             let temp = TempDir::new().expect("temp");
             let original = seed(temp.path(), &[THEIRS]);
             let folder = original.parent().expect("folder").to_path_buf();
-            let conflict = Conflict::find(&original)
+            let conflict = Conflict::find(&original, &SecondFiles::default(), None)
                 .expect("listable")
                 .expect("a conflict");
             let refuse_after_a_save = |_: &Path, _: &Path| -> io::Result<()> {
@@ -1421,7 +1579,7 @@ mod tests {
             let temp = TempDir::new().expect("temp");
             let original = seed(temp.path(), &[THEIRS]);
             let folder = original.parent().expect("folder").to_path_buf();
-            let conflict = Conflict::find(&original)
+            let conflict = Conflict::find(&original, &SecondFiles::default(), None)
                 .expect("listable")
                 .expect("a conflict");
             let replaced = size_and_time(&original).expect("the replaced version");
@@ -1486,7 +1644,7 @@ mod tests {
         let temp = TempDir::new().expect("temp");
         let original = seed(temp.path(), &[MINE, THEIRS]);
         let bin = temp.path().join("bin");
-        let conflict = Conflict::find(&original)
+        let conflict = Conflict::find(&original, &SecondFiles::default(), None)
             .expect("listable")
             .expect("a conflict");
 
@@ -1502,7 +1660,7 @@ mod tests {
         let original = seed(temp.path(), &[MINE]);
         let bystander = original.with_file_name("precious.md");
         fs::write(&bystander, b"do not touch").expect("seed");
-        let conflict = Conflict::find(&original)
+        let conflict = Conflict::find(&original, &SecondFiles::default(), None)
             .expect("listable")
             .expect("a conflict");
 
@@ -1522,7 +1680,7 @@ mod tests {
         let temp = TempDir::new().expect("temp");
         let original = seed(temp.path(), &[THEIRS]);
         fs::remove_file(&original).expect("delete the original");
-        let conflict = Conflict::find(&original)
+        let conflict = Conflict::find(&original, &SecondFiles::default(), None)
             .expect("listable")
             .expect("a conflict");
 
@@ -1539,7 +1697,11 @@ mod tests {
         let folder = temp.path().join("report.md");
         fs::create_dir_all(&folder).expect("folder");
         fs::write(temp.path().join(MINE), b"file").expect("copy");
-        assert!(Conflict::find(&folder).expect("listable").is_none());
+        assert!(
+            Conflict::find(&folder, &SecondFiles::default(), None)
+                .expect("listable")
+                .is_none()
+        );
     }
 
     #[test]
@@ -1547,7 +1709,7 @@ mod tests {
         let temp = TempDir::new().expect("temp");
         let original = seed(temp.path(), &[THEIRS]);
         fs::remove_file(&original).expect("the name is free when asked");
-        let conflict = Conflict::find(&original)
+        let conflict = Conflict::find(&original, &SecondFiles::default(), None)
             .expect("listable")
             .expect("a conflict");
         fs::write(&original, b"a download that just landed").expect("lands");
@@ -1562,9 +1724,9 @@ mod tests {
     }
 
     /// The copy stands for another file of the cloud, so no answer about versions can remove
-    /// it. The names of the folder are asked about.
+    /// it. The names of the folder are asked about. Only the record of the copy says that.
     #[test]
-    fn two_names_that_differ_in_capitals_are_no_conflict() {
+    fn a_copy_that_stands_for_a_second_file_is_no_version() {
         let temp = TempDir::new().expect("temp");
         fs::write(temp.path().join("readme.md"), b"local readme").expect("seed");
         if !temp.path().join("README.MD").exists() {
@@ -1573,18 +1735,142 @@ mod tests {
         let copy = "Readme~conflict-dev-1750000000123.md";
         fs::write(temp.path().join(copy), b"the cloud's other Readme").expect("seed");
         let original = temp.path().join("Readme.md");
-        assert_eq!(Conflict::find(&original).expect("listable"), None);
+        let mut state_db = crate::state_db::DurableStateDb::open_in_memory().expect("open");
+        state_db
+            .record_name_alias(
+                "Readme.md",
+                &temp.path().join(copy),
+                "hash",
+                SystemTime::UNIX_EPOCH,
+            )
+            .expect("the record");
+        let second = SecondFiles::of(&state_db, Some(temp.path())).expect("the record");
+        assert_eq!(
+            Conflict::find(&original, &second, None).expect("listable"),
+            None
+        );
 
-        let bad = crate::folder_names::BadName::of_a_copy(temp.path(), copy.as_ref());
+        let name = || "Readme.md".to_string();
+        let bad = crate::folder_names::BadName::of_a_copy(temp.path(), copy.as_ref(), name());
         let bad = bad.expect("a second spelling");
         assert_eq!(bad.name, "Readme.md");
         assert_eq!(bad.next_to.as_deref(), Some("readme.md"));
 
         fs::remove_file(temp.path().join("readme.md")).expect("the other one goes");
-        let alone = Conflict::find(&original).expect("listable");
-        assert!(alone.is_some(), "the copy can take its name now");
-        let bad = crate::folder_names::BadName::of_a_copy(temp.path(), copy.as_ref());
+        let alone = Conflict::find(&original, &second, None).expect("listable");
+        assert_eq!(alone, None, "it is no version of a file that is gone");
+        let bad = crate::folder_names::BadName::of_a_copy(temp.path(), copy.as_ref(), name());
         assert_eq!(bad, None);
+    }
+
+    /// The open question `asked` about `original`.
+    fn as_open(asked: ConflictQuestion, original: &Path) -> crate::state_db::DecisionRecord {
+        crate::state_db::DecisionRecord {
+            id: 1,
+            kind: constants::decision::KIND_CONFLICT.to_string(),
+            scope: crate::state_db::DecisionScope::Path,
+            path: Some(original.to_path_buf()),
+            question: asked.question,
+            options: asked.options,
+            evidence: asked.evidence,
+            created_at: SystemTime::UNIX_EPOCH,
+            resolved_at: None,
+            choice: None,
+            applied_at: None,
+        }
+    }
+
+    /// The file goes, and another one comes under its name in other capitals, before the question
+    /// about them has its evidence. None gets the size and the time of that one under the old name.
+    #[test]
+    fn a_file_that_comes_in_other_capitals_during_the_look_is_no_version() {
+        let temp = TempDir::new().expect("temp");
+        let original = seed(temp.path(), &[MINE]);
+        let other = original.with_file_name("REPORT.md");
+        let comes = other.clone();
+        AFTER_THE_LOOK_AT_A_CONFLICT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |here: &Path| {
+                fs::remove_file(here).expect("it goes");
+                fs::write(comes, b"a file of its own").expect("another file");
+            }));
+        });
+        let second = SecondFiles::default();
+        let look = || Conflict::with_its_question(None, &original, &second, None, "this-mac", true);
+        let found = look();
+        if !original.exists() {
+            return; // a case-sensitive volume holds both names
+        }
+        found.expect_err("the next look decides");
+        assert_eq!(look().expect("listable").map(|(found, _)| found), None);
+        assert!(other.is_file());
+    }
+
+    /// The file goes, and one with other capitals has the size and the time of the copy. The
+    /// question saw that size and that time under another name, so it is no proof.
+    #[test]
+    fn a_file_that_equals_only_the_copy_is_not_the_one_that_was_seen() {
+        let temp = TempDir::new().expect("temp");
+        let original = seed(temp.path(), &[MINE]);
+        let copy = original.with_file_name(MINE);
+        let found = Conflict::find(&original, &SecondFiles::default(), None);
+        let found = found.expect("listable").expect("a conflict");
+        let asked = as_open(question(&found, "this-mac", true), &original);
+        fs::remove_file(&original).expect("it goes");
+        let other = original.with_file_name("REPORT.md");
+        fs::write(&other, fs::read(&copy).expect("read")).expect("another file");
+        let time = fs::metadata(&copy).and_then(|copy| copy.modified());
+        let opened = fs::File::options().write(true).open(&other);
+        (opened.expect("open").set_modified(time.expect("a time"))).expect("the same time");
+        if !original.exists() {
+            return; // a case-sensitive volume holds both names
+        }
+        let [now, of_the_copy] = [&other, &copy].map(|path| as_evidence(path));
+        assert_eq!(now["modifiedAtMs"], of_the_copy["modifiedAtMs"]);
+        let found = Conflict::find(&original, &SecondFiles::default(), Some(&asked));
+        assert_eq!(found.expect("listable"), None);
+    }
+
+    /// The file got other capitals after the copy was made. Both are versions, and the one that
+    /// stays has the name of now.
+    #[test]
+    fn a_file_with_other_capitals_than_its_copy_is_a_version() {
+        for choice in ["Report.md", MINE] {
+            let temp = TempDir::new().expect("temp");
+            let original = seed(temp.path(), &[MINE]);
+            let folder = original.parent().expect("parent");
+            let before = Conflict::find(&original, &SecondFiles::default(), None);
+            let before = before.expect("listable").expect("a conflict");
+            let asked = as_open(question(&before, "this-mac", true), &original);
+            let renamed = folder.join("Report.md");
+            fs::rename(&original, &renamed).expect("other capitals");
+            if !original.exists() {
+                return; // a case-sensitive volume holds both names
+            }
+            let none = SecondFiles::default();
+            let new = Conflict::find(&original, &none, None).expect("listable");
+            assert_eq!(new, None, "nobody saw the two together");
+            let conflict = Conflict::find(&original, &none, Some(&asked))
+                .expect("listable")
+                .expect("a conflict");
+            assert_eq!(conflict.original, original);
+            let asked = question(&conflict, "this-mac", true);
+            let keys: Vec<_> = asked.options.iter().map(|option| &*option.key).collect();
+            assert_eq!(keys, ["Report.md", MINE]);
+            assert!(
+                asked.question.contains("Report.md was changed"),
+                "{asked:?}"
+            );
+
+            let text = fs::read(folder.join(choice)).expect("the version");
+            let bin = temp.path().join("bin");
+            keep(&conflict, choice, trash_into(&bin)).expect("keep");
+            let left: Vec<_> = fs::read_dir(folder)
+                .expect("list")
+                .map(|entry| entry.expect("an entry").file_name())
+                .collect();
+            assert_eq!(left, ["Report.md"], "{choice}");
+            assert_eq!(fs::read(&renamed).expect("read"), text, "{choice}");
+        }
     }
 
     #[cfg(unix)]
@@ -1596,7 +1882,7 @@ mod tests {
         let folder = original.parent().expect("parent").to_path_buf();
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).expect("lock");
         let listable = fs::read_dir(&folder).is_ok(); // true for root
-        let found = Conflict::find(&original);
+        let found = Conflict::find(&original, &SecondFiles::default(), None);
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).expect("unlock");
         if !listable {
             assert!(found.is_err(), "{found:?}");
@@ -1614,7 +1900,7 @@ mod tests {
         let root = temp.path().join("root");
         let original = seed(&root, &[MINE]);
         assert!(
-            Conflict::find_in(Some(&root), &original)
+            Conflict::find_in(Some(&root), &original, &SecondFiles::default(), None)
                 .expect("listable")
                 .is_some()
         );
@@ -1622,7 +1908,7 @@ mod tests {
         symlink(root.join("docs"), root.join("linked")).expect("a link to the folder");
         let behind = root.join("linked").join("report.md");
         assert!(
-            Conflict::find_in(Some(&root), &behind)
+            Conflict::find_in(Some(&root), &behind, &SecondFiles::default(), None)
                 .expect("listable")
                 .is_none()
         );
@@ -1631,7 +1917,7 @@ mod tests {
         fs::remove_file(&copy).expect("the copy goes");
         symlink(&original, &copy).expect("a link with the name of a copy");
         assert!(
-            Conflict::find_in(Some(&root), &original)
+            Conflict::find_in(Some(&root), &original, &SecondFiles::default(), None)
                 .expect("listable")
                 .is_none()
         );
@@ -1639,7 +1925,7 @@ mod tests {
         fs::remove_file(&copy).expect("the link goes");
         fs::rename(&original, &copy).expect("only the copy is left");
         symlink(&copy, &original).expect("a link with the name of the file");
-        let found = Conflict::find_in(Some(&root), &original)
+        let found = Conflict::find_in(Some(&root), &original, &SecondFiles::default(), None)
             .expect("listable")
             .expect("the copy is in conflict");
         assert_eq!(found.versions, [copy], "the link is no version");

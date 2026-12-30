@@ -2558,6 +2558,7 @@ impl ReconcileWalker {
         directory: &Path,
         entries: &[RemoteEntry],
         unsyncable_there: &[vapor_providers::UnsyncableRemoteName],
+        second_spellings: &[BadName],
     ) -> Option<crate::folder_names::NamesOfAFolder> {
         // A pass over the name of nothing is a look at all names.
         let nothing = crate::name_collision::widest_fold(vapor_shared::new_name::NAME_OF_NOTHING);
@@ -2577,8 +2578,7 @@ impl ReconcileWalker {
             .iter()
             .filter_map(|one| self.bad_name_here(one))
             .collect();
-        let copies = here.iter().map(fs::DirEntry::file_name);
-        bad.extend(copies.filter_map(|copy| self.second_spelling(directory, &copy)));
+        bad.extend_from_slice(second_spellings);
         bad.extend(self.bad_names_there(directory, unsyncable_there));
         if sync_mode != SyncMode::PushOnly {
             bad.extend(entries.iter().filter_map(|entry| {
@@ -2608,14 +2608,21 @@ impl ReconcileWalker {
         BadName::new(name.to_string(), Side::Cloud, is_folder, Why::Disk, id)
     }
 
-    /// The file that is here as the conflict copy `copy` because `directory` cannot hold its
-    /// name next to another one, when no rule hides it.
-    fn second_spelling(&self, directory: &Path, copy: &std::ffi::OsStr) -> Option<BadName> {
-        let bad = BadName::of_a_copy(directory, copy)?;
-        // A rule can hide the copies alone.
-        let hidden = self.ignores(&directory.join(&bad.name), false)
-            || self.ignores(&directory.join(copy), false);
-        (!hidden).then_some(bad)
+    /// The files that are here as conflict copies because `directory` cannot hold their names
+    /// next to the ones of others, without those that a rule hides.
+    fn second_spellings(
+        &self,
+        directory: &Path,
+        aliases: &BTreeMap<String, String>,
+    ) -> Vec<BadName> {
+        let bad = aliases.iter().filter_map(|(name, copy)| {
+            let bad = BadName::of_a_copy(directory, copy.as_ref(), name.clone())?;
+            // A rule can hide the copies alone.
+            let hidden = self.ignores(&directory.join(&bad.name), false)
+                || self.ignores(&directory.join(copy), false);
+            (!hidden).then_some(bad)
+        });
+        bad.collect()
     }
 
     /// The names of `directory` that one of the two sides cannot hold, each with a new name
@@ -2922,14 +2929,20 @@ impl ReconcileWalker {
         // folder either.
         let mut links_here: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         // Told only when the folder is compared: what its rules hide has to be known.
+        let aliases: BTreeMap<String, String> =
+            state_db.name_aliases_in(directory)?.into_iter().collect();
+        let mut bad_names = self.second_spellings(directory, &aliases);
         let names_of_the_pass = match in_the_pass {
-            true => {
-                self.names_in_the_pass(sync_mode, directory, &remote_entries, &unsyncable_there)
-            }
+            true => self.names_in_the_pass(
+                sync_mode,
+                directory,
+                &remote_entries,
+                &unsyncable_there,
+                &bad_names,
+            ),
             false => None,
         };
         let twins_to_tell = self.twins_to_tell(directory, &twins, &remote_entries);
-        let mut bad_names: Vec<BadName> = Vec::new();
         match fs::read_dir(directory) {
             Ok(entries) => {
                 for entry in entries.flatten() {
@@ -2972,7 +2985,6 @@ impl ReconcileWalker {
                     {
                         continue;
                     }
-                    bad_names.extend(self.second_spelling(directory, &entry.file_name()));
                     if vapor_providers::filesystem::is_internal_file_name(&name) {
                         if let Some(original) = crate::conflict::set_aside_original_name(&name) {
                             // An old file that nobody needs. It holds no
@@ -3163,8 +3175,6 @@ impl ReconcileWalker {
 
         // A remote name materialized under an alias pairs with its
         // local copy, not with the name it cannot have here.
-        let aliases: BTreeMap<String, String> =
-            state_db.name_aliases_in(directory)?.into_iter().collect();
         let shown_in_part: BTreeSet<String> = (twins.into_iter())
             .map(|twins| aliases.get(&twins.name).cloned().unwrap_or(twins.name))
             .collect();

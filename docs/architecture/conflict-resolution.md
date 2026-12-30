@@ -127,6 +127,9 @@ none is left, whoever removed them.
   indexes over the marker cover the indexed and the still-queued
   copies); each conflicted file then costs one listing of its folder.
   The pass does not run while the throttle is `Suspended`.
+- An open question goes on when the file or a copy gets other capitals,
+  on a disk that takes the two names for one, and takes in no other file
+  (`data-flow.md` §Decisions).
 - Two cases wait while the name is still empty: a copy whose original
   is still landing (the cloud's version is being downloaded under the
   name) is asked about once it lands, and a copy made by answering a
@@ -151,6 +154,10 @@ enabled profile. A conflict reads `kind: "conflict"`, `scope: "path"`,
 | `device` | the `deviceId` whose edit a copy holds, `replaced` for a version that an upload replaced unseen, or `older` for the older version of a first contact; `null` for the file under the name |
 | `sizeBytes` | its size |
 | `modifiedAtMs` | its modification time. A copy of `older` gets the time in its name when it lands, on each device |
+
+`evidence.name` is there only after the file got other capitals than
+`path` has: the file name that it has now, or had last while no file is
+there.
 
 Option labels say whose version each one is: "Keep the Cloud's Version"
 for the file under the name, "Keep This Device's Version", "Keep the

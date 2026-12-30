@@ -97,10 +97,11 @@ impl BadName {
         }
     }
 
-    /// The file that is in `folder` as the conflict copy `copy`, when it is there under
-    /// that name only because `folder` cannot hold its own next to the one of another file.
-    pub fn of_a_copy(folder: &Path, copy: &std::ffi::OsStr) -> Option<Self> {
-        let name = crate::conflict::parse_conflict_copy_name(copy.to_str()?)?.canonical_file_name;
+    /// The file that is in `folder` as the conflict copy `copy` and stands in for the cloud
+    /// file `name`, while `folder` cannot hold that name next to the one of another file. The
+    /// record of the copy says so ([`DurableStateDb::name_aliases_in`]) and never its own
+    /// name: an ordinary copy keeps that one when its file gets other capitals.
+    pub fn of_a_copy(folder: &Path, copy: &std::ffi::OsStr, name: String) -> Option<Self> {
         let other = crate::name_collision::colliding_local_path(&folder.join(&name))?;
         let is_a_file =
             |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file());

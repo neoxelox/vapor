@@ -70,7 +70,9 @@ and HFS+.
   cloud by the key of each object.
 - `core/daemon/src/folder_names.rs` holds the question and its answer. A scan
   finds the names (`core/daemon/src/reconcile_walk.rs`). A second spelling of a
-  name is found by its conflict copy (`BadName::of_a_copy`).
+  name is found by the record of its conflict copy, `name_aliases`
+  (`BadName::of_a_copy`), and not by the name of the copy: an ordinary copy of a
+  file that got other capitals is no second file.
 - `DaemonRuntime::ask_about_real_names` finds the copies whose other file is gone,
   and takes the name that the user gave a copy.
 - `core/daemon/src/folder_twins.rs` holds the wait of equal files, the question
