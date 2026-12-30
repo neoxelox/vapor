@@ -80,6 +80,8 @@ extension AppShellViewModel {
       return switch kept.kind {
       case Words.keptTrash where kept.reason != nil:
         localized("uninstall_confirm_unread_format", place)
+      case Words.keptCopies where kept.reason != nil:
+        localized("uninstall_confirm_copies_left_format", place)
       case Words.keptCopies: localized("uninstall_confirm_copies_format", place)
       case Words.keptOther: localized("uninstall_confirm_other_format", place)
       default: nil

@@ -5,7 +5,7 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -55,7 +55,7 @@ pub fn make(
         .and_then(|()| {
             // The date is the one that the volume keeps, which can be rounded.
             let folder = finished(Content::of(&fs::symlink_metadata(&copy)?));
-            crate::fs_ops::atomic_noclobber_rename(unfinished, &folder)?;
+            crate::fs_ops::rename_to_a_name_of_vapor(unfinished, &folder)?;
             Ok(folder)
         });
     match made {
@@ -91,10 +91,8 @@ pub fn made_before(from: &Path, folder: &Path, name: &OsStr, was: Content) -> Op
 /// folder are refused, and nothing behind them changes.
 pub fn remove(folder: &Path, was: Option<Content>) -> io::Result<bool> {
     refuse_another_place(folder)?;
-    if let Some(was) = was
-        && !holds_only(folder, was)?
-    {
-        return Ok(false);
+    if let Some(was) = was {
+        return remove_after_a_look(folder, was, || {});
     }
     // The copy can come into the folder after the first look into it.
     match clear(folder) {
@@ -104,18 +102,78 @@ pub fn remove(folder: &Path, was: Option<Content>) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Whether the folder of a copy that held `was` has nothing of a person in it.
-pub fn holds_only(folder: &Path, was: Content) -> io::Result<bool> {
-    for entry in fs::read_dir(folder)? {
-        let entry = entry?;
-        // The Finder writes one into a folder that a person opened.
-        let is_of_the_os = entry.file_type()?.is_file()
-            && filtering::is_os_folder_file(&entry.file_name().to_string_lossy());
-        if !is_of_the_os && !is_as_it_was(&entry.path(), was)? {
+/// Removes the files that the look saw and no other one: what a program saves
+/// after it stays. `looked` runs between the two.
+fn remove_after_a_look(folder: &Path, was: Content, looked: impl FnOnce()) -> io::Result<bool> {
+    let files = match files_of_vapor(folder, was) {
+        // Somebody took the right to look into the folder away.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            let_the_user_write(folder)?;
+            files_of_vapor(folder, was)?
+        }
+        looked_into => looked_into?,
+    };
+    let Some(files) = files else {
+        return Ok(false);
+    };
+    looked();
+    let_the_user_write(folder)?;
+    for file in files {
+        if !file.is_of_the_os && !is_as_it_was(&file.path, was)? {
             return Ok(false);
         }
+        let gone = let_the_user_write(&file.path).and_then(|()| fs::remove_file(&file.path));
+        match gone {
+            // macOS takes the file with the attributes along by itself.
+            Err(error) if file.is_of_the_os && error.kind() == io::ErrorKind::NotFound => {}
+            gone => gone?,
+        }
     }
-    Ok(true)
+    match crate::fs_ops::remove_empty_folder(folder) {
+        Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(false),
+        removed => removed.map(|()| true),
+    }
+}
+
+/// Whether the folder of a copy that held `was` has nothing of a person in it.
+pub fn holds_only(folder: &Path, was: Content) -> io::Result<bool> {
+    Ok(files_of_vapor(folder, was)?.is_some())
+}
+
+struct InTheFolder {
+    path: PathBuf,
+    is_of_the_os: bool,
+}
+
+/// What is in the folder of a copy that held `was`, or `None` when something of
+/// a person is there.
+fn files_of_vapor(folder: &Path, was: Content) -> io::Result<Option<Vec<InTheFolder>>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let (path, is_of_the_os) = (entry.path(), is_of_the_os(&entry));
+        if !is_of_the_os && !is_as_it_was(&path, was)? {
+            return Ok(None);
+        }
+        files.push(InTheFolder { path, is_of_the_os });
+    }
+    Ok(Some(files))
+}
+
+/// A file that the OS writes by itself: into a folder that a person opened, or
+/// next to a file whose attributes the volume does not keep.
+pub fn is_of_the_os(entry: &fs::DirEntry) -> bool {
+    let name = entry.file_name();
+    let name = name.to_string_lossy();
+    entry.file_type().is_ok_and(|kind| kind.is_file())
+        && (filtering::is_os_folder_file(&name)
+            || filtering::is_apple_double(&name) && holds_attributes(&entry.path()))
+}
+
+fn holds_attributes(path: &Path) -> bool {
+    let mut start = [0; filtering::APPLE_DOUBLE_MAGIC.len()];
+    let read = File::open(path).and_then(|mut file| file.read_exact(&mut start));
+    read.is_ok() && start == filtering::APPLE_DOUBLE_MAGIC
 }
 
 fn is_as_it_was(copy: &Path, was: Content) -> io::Result<bool> {
@@ -234,7 +292,9 @@ fn copy_the_bytes(from: &Path, found: &Metadata, copy: &Path) -> io::Result<()> 
             let _ = xattr::set(copy, &name, &value);
         }
     }
-    file.set_modified(found.modified()?)
+    file.set_modified(found.modified()?)?;
+    // The name of the folder says next that all of it is there.
+    file.sync_all()
 }
 
 #[cfg(unix)]
@@ -497,6 +557,58 @@ mod tests {
         assert!(!fixture.folder.exists());
     }
 
+    /// On a volume that keeps no attributes, macOS writes them into a file next
+    /// to the copy. A person can have a file with such a name too.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_with_attributes_goes_with_its_copy_and_one_of_a_person_stays() {
+        for (text, goes) in [
+            (&b"\x00\x05\x16\x07 and more"[..], true),
+            (&b"my words"[..], false),
+        ] {
+            let fixture = Fixture::new();
+            let (_, was) = fixture.copy();
+            set_mode(&fixture.folder, 0o700).expect("mode");
+            let next_to_it = fixture.folder.join("._plan.txt");
+            fs::write(&next_to_it, text).expect("write");
+            assert_eq!(remove(&fixture.folder, Some(was)).expect("remove"), goes);
+            assert_eq!(next_to_it.exists(), !goes);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_is_saved_after_the_look_stays() {
+        for is_in_the_copy in [false, true] {
+            let fixture = Fixture::new();
+            let (copy, was) = fixture.copy();
+            let saved = if is_in_the_copy {
+                copy
+            } else {
+                fixture.folder.join("mine.txt")
+            };
+            let save = || {
+                set_mode(&fixture.folder, 0o700).expect("mode");
+                if is_in_the_copy {
+                    set_mode(&saved, 0o600).expect("mode");
+                }
+                fs::write(&saved, b"words of a person").expect("write");
+            };
+            assert!(!remove_after_a_look(&fixture.folder, was, save).expect("remove"));
+            assert_eq!(fs::read(&saved).expect("read"), b"words of a person");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_nobody_may_look_into_goes_all_the_same() {
+        let fixture = Fixture::new();
+        let (_, was) = fixture.copy();
+        set_mode(&fixture.folder, 0o600).expect("mode");
+        assert!(remove(&fixture.folder, Some(was)).expect("remove"));
+        assert!(!fixture.folder.exists());
+    }
+
     #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
@@ -572,7 +684,10 @@ mod tests {
         assert!(!is_an_alias(file));
         let mut info = [0_u8; 32];
         info[..8].copy_from_slice(b"alisMACS");
-        let _ = xattr::set(file, "com.apple.FinderInfo", &info);
+        xattr::set(file, "com.apple.FinderInfo", &info).expect("a type");
         assert!(!is_an_alias(file));
+        info[8] = 0x80;
+        xattr::set(file, "com.apple.FinderInfo", &info).expect("the mark");
+        assert!(is_an_alias(file));
     }
 }

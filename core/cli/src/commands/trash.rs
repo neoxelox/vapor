@@ -3138,6 +3138,28 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn to_clear_the_copies_takes_none_that_a_person_edited_and_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let disks = DiskProfiles::new(&["disk"]);
+        let ids = ["2026-12-06/a.txt", "2026-12-06/b.txt"];
+        let [first, second] = ids.map(|id| {
+            disks.discarded("disk", id, b"text");
+            disks.copy(id, None).expect("a copy")
+        });
+        let clear =
+            |id| clear_copies(&disks.config, &disks.copies(), id, &None, None).expect("clear");
+        assert!(!clear(Some(ids[0])));
+        assert!(!first.exists() && second.exists());
+
+        let rights = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(&second, rights).expect("mode");
+        std::fs::write(&second, b"an edit").expect("write");
+        assert!(clear(Some(ids[1])) && clear(None));
+        assert_eq!(std::fs::read(&second).expect("read"), b"an edit");
+    }
+
     #[test]
     fn a_folder_a_link_and_a_program_get_no_copy_and_say_where_they_are() {
         let disks = DiskProfiles::new(&["disk"]);

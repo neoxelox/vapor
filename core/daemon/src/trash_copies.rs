@@ -172,20 +172,33 @@ impl TrashCopies {
     }
 
     /// Whether something in the folder of the copies is of a person: an edit in
-    /// a copy, or a file or a folder that Vapor did not make.
-    pub fn hold_something_of_a_person(&self) -> bool {
-        let Ok(entries) = std::fs::read_dir(&self.folder) else {
-            return false;
-        };
-        self.is_there()
-            && entries
-                .flatten()
-                .any(|entry| match Kept::read(&entry.path()) {
-                    Some(kept) => kept.was.is_some_and(|was| {
-                        !read_only_copy::holds_only(&kept.folder, was).unwrap_or(true)
-                    }),
-                    None => !is_of_the_os(&entry),
-                })
+    /// a copy, or a file or a folder that Vapor did not make. An error is about
+    /// a copy that nobody can look at, and says no.
+    pub fn hold_something_of_a_person(&self) -> io::Result<bool> {
+        if !self.is_there() {
+            return Ok(false);
+        }
+        let mut unknown = None;
+        for entry in std::fs::read_dir(&self.folder)? {
+            let entry = entry?;
+            let Some(kept) = Kept::read(&entry.path()) else {
+                if read_only_copy::is_of_the_os(&entry) {
+                    continue;
+                }
+                return Ok(true);
+            };
+            match kept
+                .was
+                .map(|was| read_only_copy::holds_only(&kept.folder, was))
+            {
+                None | Some(Ok(true)) => {}
+                Some(Ok(false)) => return Ok(true),
+                // It went meanwhile.
+                Some(Err(_)) if !kept.folder.exists() => {}
+                Some(Err(error)) => unknown = Some(error),
+            }
+        }
+        unknown.map_or(Ok(false), Err)
     }
 
     /// The item left the trash.
@@ -209,7 +222,7 @@ impl TrashCopies {
             .flatten()
             .flatten()
         {
-            if is_of_the_os(&entry) {
+            if read_only_copy::is_of_the_os(&entry) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -229,12 +242,23 @@ impl TrashCopies {
 
     /// Removes the copies that `goes` names, and none with an edit in it.
     fn remove_where(&self, goes: impl Fn(&Kept) -> bool) -> Left {
-        let mut left = Left::default();
+        let (mut left, went) = self.remove_the_listed(&goes);
+        if went {
+            // Another process removed it, or finished it under another name.
+            let (again, _) = self.remove_the_listed(&goes);
+            left.has_an_edit |= again.has_an_edit;
+            left.failed = left.failed.or(again.failed);
+        }
+        left
+    }
+
+    /// One pass, and whether a copy of its list was not there any more.
+    fn remove_the_listed(&self, goes: impl Fn(&Kept) -> bool) -> (Left, bool) {
+        let (mut left, mut went) = (Left::default(), false);
         for kept in self.kept().filter(goes) {
             match read_only_copy::remove(&kept.folder, kept.was) {
                 Ok(is_gone) => left.has_an_edit |= !is_gone,
-                // Another process was faster.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => went = true,
                 Err(error) => {
                     logging::warning(
                         "A copy of a file of the trash could not be removed; it is tried again later",
@@ -244,7 +268,7 @@ impl TrashCopies {
                 }
             }
         }
-        left
+        (left, went)
     }
 }
 
@@ -273,13 +297,6 @@ impl Kept {
             folder: folder.to_path_buf(),
         })
     }
-}
-
-/// A file that the Finder or another program of the OS writes into a folder
-/// that a person opened.
-fn is_of_the_os(entry: &std::fs::DirEntry) -> bool {
-    constants::filtering::is_os_folder_file(&entry.file_name().to_string_lossy())
-        && entry.file_type().is_ok_and(|kind| kind.is_file())
 }
 
 fn key_of(of: CopyOf<'_>) -> String {
@@ -393,25 +410,48 @@ mod tests {
         assert!(copy.exists());
         fixture.copies.remove_old(at(1_002 + 86_400));
         assert!(!copy.exists());
-        assert!(fixture.copies.hold_something_of_a_person());
+        assert!(fixture.copies.hold_something_of_a_person().expect("a look"));
         fixture.copies.remove_all();
         assert!(mine.exists());
     }
 
     #[test]
-    fn a_copy_that_was_stopped_goes_and_so_does_a_file_of_the_finder() {
+    fn a_copy_that_was_stopped_is_none_and_goes_and_so_does_a_file_of_the_finder() {
         let fixture = Fixture::new();
-        let copy = fixture.copy(PLAN, at(1));
-        let folder = copy.ancestors().nth(2).expect("the folder");
+        let folder = fixture.temp.path().join("trash-copies");
         let part = folder.join(format!("part-{}-7", key_of(PLAN)));
-        std::fs::create_dir(&part).expect("folder");
-        std::fs::write(part.join("plan.txt"), b"the").expect("write");
+        std::fs::create_dir_all(&part).expect("folder");
+        std::fs::copy(&fixture.file, part.join("plan.txt")).expect("copy");
         std::fs::write(folder.join(".DS_Store"), b"f").expect("write");
-        // Half of a copy is none for a person who opens it.
-        assert_eq!(fixture.copy(PLAN, at(2)), copy);
-        assert!(!fixture.copies.hold_something_of_a_person());
+        // Nobody knows whether all of it is there.
+        let copy = fixture.copy(PLAN, at(2));
+        assert_ne!(copy.parent(), Some(part.as_path()));
+        assert!(!fixture.copies.hold_something_of_a_person().expect("a look"));
         fixture.copies.remove_all();
         assert!(!folder.exists());
+    }
+
+    /// Nobody can say what is in it, so nobody says that it is of Vapor.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_that_nobody_can_look_at_stays_and_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Fixture::new();
+        let copy = fixture.copy(PLAN, at(1));
+        let folder = copy.parent().expect("its folder");
+        let allow = |mode| {
+            let rights = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(folder, rights).expect("mode");
+        };
+        allow(0o000);
+        assert!(fixture.copies.hold_something_of_a_person().is_err());
+        let left = fixture.copies.remove_all();
+        assert!(!left.has_an_edit);
+        assert_eq!(left.failed.expect("a failure").0, folder);
+        allow(0o500);
+        assert!(copy.exists());
+        assert!(fixture.copies.remove_all().failed.is_none());
+        assert!(!copy.exists());
     }
 
     #[test]
@@ -520,13 +560,13 @@ mod tests {
         std::fs::write(&file, b"x").expect("write");
         let rights = || std::fs::metadata(&file).expect("mode").permissions();
         let before = rights();
-        let name = format!("{}-7-7-1", key_of(PLAN));
+        let name = format!("part-{}-7", key_of(PLAN));
         std::os::unix::fs::symlink(&mine, folder.join(name)).expect("link");
         fixture.copies.remove_all();
         assert!(!copy.exists());
         assert_eq!(rights(), before);
         assert_eq!(std::fs::read(&file).expect("read"), b"x");
-        assert!(fixture.copies.hold_something_of_a_person());
+        assert!(fixture.copies.hold_something_of_a_person().expect("a look"));
 
         // The folder of the copies itself is a link: nothing goes in or out.
         let other = tempfile::TempDir::new().expect("temp");
@@ -553,7 +593,7 @@ mod tests {
         std::fs::write(&copy, b"an edit").expect("write");
         let next = fixture.copy(PLAN, at(2));
         assert_ne!(next, copy);
-        assert!(fixture.copies.hold_something_of_a_person());
+        assert!(fixture.copies.hold_something_of_a_person().expect("a look"));
         assert!(fixture.copies.remove_of(PLAN).has_an_edit);
         assert!(!next.exists());
         assert!(fixture.copies.remove_all().has_an_edit);

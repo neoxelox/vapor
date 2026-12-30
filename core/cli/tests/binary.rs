@@ -1512,6 +1512,10 @@ fn a_sign_in_and_a_set_change_the_provider_of_a_profile() {
     assert_eq!(written(), before, "the profile keeps its provider");
     // The provider that the profile has, by its name, asks nobody.
     assert_eq!(
+        ok(&args("trash copy --clear --json"), None),
+        serde_json::json!({ "keptEdit": false })
+    );
+    assert_eq!(
         ok(&args("auth account --provider filesystem --json"), None),
         serde_json::json!({ "profileId": "work", "provider": "filesystem", "email": null })
     );

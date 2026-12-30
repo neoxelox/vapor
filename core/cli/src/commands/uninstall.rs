@@ -1182,12 +1182,11 @@ impl Found {
         let lock_file = target.lock_file();
         // They can only be read, so the walk below could not remove them.
         let copies = TrashCopies::in_directory(directory);
-        if let Some((path, error)) = self.of_vapor.then(|| copies.remove_all().failed).flatten() {
-            return Err(cannot_remove(&path, &error));
-        }
+        let failed = self.of_vapor.then(|| copies.remove_all().failed).flatten();
+        let copies = directory.join(constants::runtime::TRASH_COPIES_DIRECTORY_NAME);
         for name in read(directory)?.own {
             let path = directory.join(name);
-            if path != lock_file {
+            if path != lock_file && (failed.is_none() || path != copies) {
                 fs_ops::remove_on_one_volume(&path)
                     .map_err(|error| cannot_remove(&path, &error))?;
             }
@@ -1197,7 +1196,10 @@ impl Found {
         if is_there(&lock_file) {
             std::fs::remove_file(&lock_file).map_err(|error| cannot_remove(&lock_file, &error))?;
         }
-        let left = read(directory)?;
+        let mut left = read(directory)?;
+        if let Some((_, error)) = failed {
+            left.copies.get_or_insert((copies, Some(error.to_string())));
+        }
         if std::fs::read_dir(directory).is_ok_and(|mut e| e.next().is_some()) {
             return Ok(left);
         }
@@ -1326,16 +1328,17 @@ struct Entries {
     /// `vapor.json` does not name.
     others: Vec<PathBuf>,
     /// The folder with the copies of files of the trash, when something of a
-    /// person is in it.
-    edited_copies: Option<PathBuf>,
+    /// person is in it, or when a copy cannot go, with the reason.
+    copies: Option<(PathBuf, Option<String>)>,
 }
 
 impl Entries {
     /// What stays.
     fn kept(&self) -> impl Iterator<Item = Kept> {
-        let copies = self.edited_copies.iter().map(|path| Kept {
+        let copies = self.copies.iter().cloned().map(|(path, reason)| Kept {
             kind: words::KEPT_COPIES,
-            ..other(path.clone())
+            reason,
+            ..other(path)
         });
         copies.chain(self.others.iter().cloned().map(other))
     }
@@ -1365,11 +1368,13 @@ impl Entries {
                 entries.others.push(entry.path());
                 continue;
             }
-            if name == constants::runtime::TRASH_COPIES_DIRECTORY_NAME
-                && TrashCopies::in_directory(directory).hold_something_of_a_person()
-            {
-                entries.edited_copies = Some(entry.path());
-                continue;
+            if name == constants::runtime::TRASH_COPIES_DIRECTORY_NAME {
+                let looked = TrashCopies::in_directory(directory).hold_something_of_a_person();
+                if !matches!(looked, Ok(false)) {
+                    let reason = looked.err().map(|error| error.to_string());
+                    entries.copies = Some((entry.path(), reason));
+                    continue;
+                }
             }
             let roots = marked_roots(&entry.path());
             if roots.is_empty() {
@@ -1502,7 +1507,10 @@ fn kept_lines(kept: &[Kept]) -> Vec<String> {
                     vapor_shared::count_text(kept.items.unwrap_or_default() as u64),
                     vapor_shared::size_text(kept.size_bytes.unwrap_or_default())
                 ),
-                (words::KEPT_COPIES, _) => {
+                (words::KEPT_COPIES, Some(reason)) => {
+                    format!("copies of deleted files that cannot be removed, in {path}: {reason}")
+                }
+                (words::KEPT_COPIES, None) => {
                     format!("what you saved in the copies of deleted files, in {path}")
                 }
                 _ => format!("{path}, which is not a part of Vapor"),
@@ -2692,7 +2700,25 @@ mod tests {
     fn a_copy_of_the_trash_goes_and_one_with_an_edit_stays() {
         use std::os::unix::fs::PermissionsExt;
         use vapor_daemon::trash_copies::CopyOf;
-        for (is_edited, the_folder_is_a_link) in [(false, false), (true, false), (false, true)] {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Is {
+            AsItWas,
+            Edited,
+            /// The person opened the folder for it.
+            EditedInAnOpenFolder,
+            ALink,
+            Unreadable,
+        }
+        let all = [
+            Is::AsItWas,
+            Is::Edited,
+            Is::EditedInAnOpenFolder,
+            Is::ALink,
+            Is::Unreadable,
+        ];
+        for case in all {
+            let is_edited = matches!(case, Is::Edited | Is::EditedInAnOpenFolder);
+            let stays = is_edited || case == Is::Unreadable;
             let device = Device::new(Scope::Install);
             let directory = device.directory();
             let file = directory.join("logs/plan.txt");
@@ -2705,7 +2731,12 @@ mod tests {
             };
             let copies = directory.join("trash-copies");
             let elsewhere = device.temp.path().join("elsewhere");
-            if the_folder_is_a_link {
+            let mode = |path: &Path, mode| {
+                let rights = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(path, rights).expect("mode");
+            };
+            let mut folder = None;
+            if case == Is::ALink {
                 std::fs::create_dir(&elsewhere).expect("folder");
                 std::fs::write(elsewhere.join("mine.txt"), b"mine").expect("file");
                 std::os::unix::fs::symlink(&elsewhere, &copies).expect("link");
@@ -2716,15 +2747,27 @@ mod tests {
                     .make(of, &file, name, &vapor_platform::NativeVolumeSpace, now)
                     .expect("a copy");
                 std::fs::write(copies.join(".DS_Store"), b"f").expect("file");
+                let of_the_copy = copy.parent().expect("its folder");
+                if case == Is::EditedInAnOpenFolder {
+                    mode(of_the_copy, 0o700);
+                }
                 if is_edited {
-                    let rights = std::fs::Permissions::from_mode(0o600);
-                    std::fs::set_permissions(&copy, rights).expect("mode");
+                    mode(&copy, 0o600);
                     std::fs::write(&copy, b"an edit").expect("write");
                 }
+                if case == Is::Unreadable {
+                    mode(of_the_copy, 0o000);
+                }
+                folder = Some(of_the_copy.to_path_buf());
             }
+            let line = if is_edited {
+                "what you saved"
+            } else {
+                "cannot be removed"
+            };
             let has_line = |report: &Report| {
                 kept(report).contains(&(words::KEPT_COPIES, copies.clone()))
-                    && kept_lines(&report.kept).concat().contains("what you saved")
+                    && kept_lines(&report.kept).concat().contains(line)
             };
             // With no trash, nothing else keeps the folder.
             let options = |dry_run| Options {
@@ -2732,16 +2775,19 @@ mod tests {
                 dry_run,
                 ..YES
             };
-            assert_eq!(has_line(&device.run(options(true))), is_edited);
+            assert_eq!(has_line(&device.run(options(true))), stays, "{case:?}");
             // A second run has nothing left to remove.
             for _ in 0..2 {
                 let report = device.run(options(false));
-                assert!(report.uninstalled, "{:?}", report.message);
-                assert_eq!(has_line(&report), is_edited);
+                assert!(report.uninstalled, "{case:?}: {:?}", report.message);
+                assert_eq!(has_line(&report), stays, "{case:?}");
             }
-            assert_eq!(directory.exists(), is_edited);
-            assert_eq!(is_there(&copies), is_edited);
-            assert_eq!(elsewhere.join("mine.txt").exists(), the_folder_is_a_link);
+            assert_eq!(directory.exists(), stays, "{case:?}");
+            assert_eq!(is_there(&copies), stays, "{case:?}");
+            assert_eq!(elsewhere.join("mine.txt").exists(), case == Is::ALink);
+            if let Some(folder) = folder.filter(|_| case == Is::Unreadable) {
+                mode(&folder, 0o700);
+            }
         }
     }
 
