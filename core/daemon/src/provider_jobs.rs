@@ -950,9 +950,7 @@ impl<T: Send + 'static> ProviderCall<T> {
                 #[cfg(test)]
                 let ahead = vapor_providers::time::ahead();
                 #[cfg(test)]
-                if let Some(waker) = &waker {
-                    waker.a_worker_begins();
-                }
+                let at_work = waker.as_ref().map(crate::runtime::WorkerAtWork::begins);
                 let spawned = std::thread::Builder::new()
                     .name(format!("vapor-provider-{name}"))
                     .spawn(move || {
@@ -967,9 +965,9 @@ impl<T: Send + 'static> ProviderCall<T> {
                         let _ = tx.send(result);
                         if let Some(waker) = waker {
                             waker.notify();
-                            #[cfg(test)]
-                            waker.a_worker_ended();
                         }
+                        #[cfg(test)]
+                        drop(at_work);
                     });
                 match spawned {
                     Ok(_) => Self {
@@ -1056,6 +1054,8 @@ struct QueuedJob {
     /// The time of the thread that dispatched the job.
     #[cfg(test)]
     ahead: vapor_providers::time::Ahead,
+    #[cfg(test)]
+    at_work: Option<crate::runtime::WorkerAtWork>,
     /// The request of the job, when the state database has it on record.
     on_record: Option<RequestOut>,
 }
@@ -1288,6 +1288,8 @@ impl ProviderJobPool {
             kind,
             #[cfg(test)]
             ahead: vapor_providers::time::ahead(),
+            #[cfg(test)]
+            at_work: None,
             on_record,
         };
         if has_a_record && let Some(held) = &mut self.held {
@@ -1318,8 +1320,9 @@ impl ProviderJobPool {
             } => {
                 *in_flight += 1;
                 #[cfg(test)]
-                if let Some(waker) = &*waker {
-                    waker.a_worker_begins();
+                {
+                    let waker = waker.as_ref();
+                    job.at_work = waker.map(crate::runtime::WorkerAtWork::begins);
                 }
                 if job_tx.send(job).is_err() {
                     // Worker channel torn down (only on drop); nothing to do.
@@ -1428,6 +1431,11 @@ fn worker_main(
         let Ok(job) = job else {
             return;
         };
+        #[cfg(test)]
+        let (at_work, job) = {
+            let mut job = job;
+            (job.at_work.take(), job)
+        };
         let (intent_id, generation) = (job.intent_id, job.generation);
         let runs = gates.job_starts();
         let works = waits::begin(job.kind.name());
@@ -1448,9 +1456,9 @@ fn worker_main(
         }
         if let Some(waker) = &waker {
             waker.notify();
-            #[cfg(test)]
-            waker.a_worker_ended();
         }
+        #[cfg(test)]
+        drop(at_work);
     }
 }
 
@@ -1472,6 +1480,8 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
         kind,
         #[cfg(test)]
         ahead,
+        #[cfg(test)]
+            at_work: _,
         on_record: _,
     } = job;
     #[cfg(test)]

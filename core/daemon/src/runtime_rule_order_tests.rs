@@ -310,7 +310,7 @@ impl World {
         if let Some(waker) = &self.waker
             && report.staged_executor.active_total > 0
         {
-            waker.wait_for_a_worker(Duration::from_millis(3));
+            waker.wait_for_the_workers();
         }
         report
     }

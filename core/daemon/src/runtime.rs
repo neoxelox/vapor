@@ -959,21 +959,58 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// The wait of a test for a worker. Without the counts, each tick in which no
-/// worker can end would take the whole timeout.
+/// A worker in the count of its waker: from the moment that somebody starts it until it told
+/// the waker of its end, or until nobody runs it any more.
+#[cfg(test)]
+pub(crate) struct WorkerAtWork(Arc<TickWaker>);
+
+#[cfg(test)]
+impl WorkerAtWork {
+    pub(crate) fn begins(waker: &Arc<TickWaker>) -> Self {
+        waker.workers.fetch_add(1, Ordering::SeqCst);
+        Self(waker.clone())
+    }
+}
+
+#[cfg(test)]
+impl Drop for WorkerAtWork {
+    fn drop(&mut self) {
+        self.0.workers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The workers that a gate of a test holds. The gate names each one that begins to wait
+/// there, and lets all of them go when it opens: from then on each one can end.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct HeldWorkers(Vec<(std::thread::ThreadId, Arc<TickWaker>)>);
+
+#[cfg(test)]
+impl HeldWorkers {
+    /// Called on the thread of the worker, also again after a wait that ended too early.
+    pub(crate) fn holds_this_one(&mut self) {
+        let this = std::thread::current().id();
+        if self.0.iter().any(|(thread, _)| *thread == this) {
+            return;
+        }
+        if let Some(waker) = WAKER_OF_THIS_WORKER.with_borrow(Clone::clone) {
+            waker.held_workers.fetch_add(1, Ordering::SeqCst);
+            // The test need not wait for this one any more.
+            waker.notify();
+            self.0.push((this, waker));
+        }
+    }
+
+    pub(crate) fn lets_all_go(&mut self) {
+        for (_, waker) in self.0.drain(..) {
+            waker.held_workers.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The wait of a test for its workers.
 #[cfg(test)]
 impl TickWaker {
-    /// A worker begins: called where it is started, before it runs.
-    pub(crate) fn a_worker_begins(&self) {
-        self.workers.fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// It ended, and notified before this. A wait that counts no worker any more
-    /// finds the signal.
-    pub(crate) fn a_worker_ended(&self) {
-        self.workers.fetch_sub(1, Ordering::SeqCst);
-    }
-
     /// On the thread of the worker: a gate of a test knows whom it holds.
     pub(crate) fn is_told_by_this_thread(self: &Arc<Self>) {
         WAKER_OF_THIS_WORKER.set(Some(self.clone()));
@@ -985,12 +1022,33 @@ impl TickWaker {
         self.workers.load(Ordering::SeqCst)
     }
 
-    /// Blocks until a worker ends, `timeout` at most. It does not wait when no
-    /// worker runs, or when a test holds each one that does.
-    pub(crate) fn wait_for_a_worker(&self, timeout: Duration) {
-        let can_end =
-            self.workers.load(Ordering::SeqCst) > self.held_workers.load(Ordering::SeqCst);
-        self.wait_timeout(if can_end { timeout } else { Duration::ZERO });
+    /// Blocks until each worker has ended that can end, so that the next tick finds what
+    /// all of them did, however slow the machine is. A worker at a gate of the test cannot
+    /// end. Next to one at a gate, another one can wait for its turn or for a lock, so
+    /// there a short time in which none ends is enough.
+    pub(crate) fn wait_for_the_workers(&self) {
+        let counts = || {
+            let held = self.held_workers.load(Ordering::SeqCst);
+            (self.workers.load(Ordering::SeqCst), held)
+        };
+        let began = Instant::now();
+        let (mut last, mut since) = (counts(), began);
+        loop {
+            let now = counts();
+            let (at_work, held) = now;
+            if now != last {
+                (last, since) = (now, Instant::now());
+            }
+            if at_work <= held || (held > 0 && since.elapsed() >= Duration::from_millis(20)) {
+                return;
+            }
+            assert!(
+                began.elapsed() < Duration::from_secs(60),
+                "a worker does not end: a gate that holds one names it with `HeldWorkers`"
+            );
+            // A worker wakes this one first, and leaves the count after that.
+            self.wait_timeout(Duration::from_millis(1));
+        }
     }
 }
 
@@ -5161,15 +5219,18 @@ impl DaemonRuntime {
         self.provider_call_mode = crate::provider_jobs::ProviderCallMode::Threaded { waker };
     }
 
-    /// [`TickWaker::wait_for_a_worker`] for the workers of this runtime. With
+    /// [`TickWaker::wait_for_the_workers`] for the workers of this runtime. With
     /// calls that end in the tick there is nothing to wait for.
     #[cfg(test)]
-    fn wait_for_a_worker(&self, timeout: Duration) {
+    fn wait_for_the_workers(&self) {
         use crate::provider_jobs::ProviderCallMode;
         match &self.provider_call_mode {
             ProviderCallMode::Inline => {}
-            ProviderCallMode::Threaded { waker: Some(waker) } => waker.wait_for_a_worker(timeout),
-            ProviderCallMode::Threaded { waker: None } => self.tick_waker.wait_timeout(timeout),
+            ProviderCallMode::Threaded { waker: Some(waker) } => waker.wait_for_the_workers(),
+            // Nobody counts these.
+            ProviderCallMode::Threaded { waker: None } => {
+                self.tick_waker.wait_timeout(Duration::from_millis(5));
+            }
         }
     }
 
@@ -16219,15 +16280,15 @@ mod tests {
             calls.ticks_on_this_thread();
         }
 
-        /// Ticks until `done`, and gives the workers a moment between
-        /// two ticks. Bounded, so a test that fails ends.
+        /// Ticks until `done`, and lets the workers end between two ticks.
+        /// Bounded, so a test that fails ends.
         fn tick_until(&mut self, advance_ms: u64, done: impl Fn(&Self) -> bool) -> bool {
             for _ in 0..2_000 {
                 if done(self) {
                     return true;
                 }
                 self.tick(advance_ms);
-                self.runtime.wait_for_a_worker(Duration::from_millis(5));
+                self.runtime.wait_for_the_workers();
             }
             done(self)
         }
@@ -16666,6 +16727,7 @@ mod tests {
         /// How many more calls may answer; `None`, every one.
         permits: Mutex<Option<usize>>,
         granted: Condvar,
+        waiting: Mutex<HeldWorkers>,
         /// The thread that ticks. A call on it never waits, and counts:
         /// the tick would wait on the provider.
         tick_thread: Mutex<Option<std::thread::ThreadId>>,
@@ -16775,11 +16837,16 @@ mod tests {
         fn grant(&self, calls: usize) {
             let mut permits = self.permits.lock().expect("permits");
             *permits = Some(permits.unwrap_or(0) + calls);
+            if calls > 0 {
+                self.waiting.lock().expect("workers").lets_all_go();
+            }
             self.granted.notify_all();
         }
 
         fn release(&self) {
-            *self.permits.lock().expect("permits") = None;
+            let mut permits = self.permits.lock().expect("permits");
+            *permits = None;
+            self.waiting.lock().expect("workers").lets_all_go();
             self.granted.notify_all();
         }
 
@@ -16795,6 +16862,7 @@ mod tests {
             }
             let mut permits = self.permits.lock().expect("permits");
             while *permits == Some(0) {
+                self.waiting.lock().expect("workers").holds_this_one();
                 permits = self.granted.wait(permits).expect("permits");
             }
             if let Some(left) = permits.as_mut() {
@@ -16828,6 +16896,7 @@ mod tests {
     struct ListingHold {
         held: Mutex<bool>,
         released: Condvar,
+        waiting: Mutex<HeldWorkers>,
         /// Runs one time before a listing, after as many other listings
         /// as the number says.
         first: Mutex<Option<(usize, WorkBeforeAListing)>>,
@@ -16837,7 +16906,11 @@ mod tests {
 
     impl ListingHold {
         fn set(&self, held: bool) {
-            *self.held.lock().expect("hold") = held;
+            let mut now = self.held.lock().expect("hold");
+            *now = held;
+            if !held {
+                self.waiting.lock().expect("workers").lets_all_go();
+            }
             self.released.notify_all();
         }
 
@@ -16855,6 +16928,7 @@ mod tests {
             drop(first);
             let mut held = self.held.lock().expect("hold");
             while *held {
+                self.waiting.lock().expect("workers").holds_this_one();
                 held = self.released.wait(held).expect("hold");
             }
         }
@@ -16866,6 +16940,7 @@ mod tests {
     struct CallHold {
         state: Mutex<HoldState>,
         changed: Condvar,
+        waiting: Mutex<HeldWorkers>,
     }
 
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -16894,6 +16969,8 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             *state = HoldState::Released;
+            let waiting = self.0.waiting.lock();
+            (waiting.unwrap_or_else(|poisoned| poisoned.into_inner())).lets_all_go();
             self.0.changed.notify_all();
         }
     }
@@ -16911,6 +16988,7 @@ mod tests {
             let mut state = self.state.lock().expect("hold");
             assert_eq!(*state, HoldState::Holding, "no call waits");
             *state = HoldState::Released;
+            self.waiting.lock().expect("workers").lets_all_go();
             self.changed.notify_all();
         }
 
@@ -16923,6 +17001,7 @@ mod tests {
             }
             *state = HoldState::Holding;
             while *state == HoldState::Holding {
+                self.waiting.lock().expect("workers").holds_this_one();
                 state = self.changed.wait(state).expect("hold");
             }
             *state = HoldState::Off;
@@ -17218,10 +17297,7 @@ mod tests {
     #[derive(Default)]
     struct Held {
         now: bool,
-        /// How often the gate opened.
-        opened: usize,
-        /// The wakers of the workers in the gate, since it opened last.
-        workers: Vec<Arc<TickWaker>>,
+        workers: HeldWorkers,
     }
 
     impl CallGate {
@@ -17236,11 +17312,7 @@ mod tests {
         pub(super) fn release(&self) {
             let mut held = self.held.lock().expect("lock");
             held.now = false;
-            held.opened += 1;
-            // From here on each of them can end.
-            for waker in held.workers.drain(..) {
-                waker.held_workers.fetch_sub(1, Ordering::SeqCst);
-            }
+            held.workers.lets_all_go();
             self.opened.notify_all();
         }
 
@@ -17248,17 +17320,8 @@ mod tests {
             *self.passes.lock().expect("lock") += 1;
             self.passed.notify_all();
             let mut held = self.held.lock().expect("lock");
-            let mut counted_at = None;
             while held.now {
-                if counted_at != Some(held.opened)
-                    && let Some(waker) = WAKER_OF_THIS_WORKER.with_borrow(Clone::clone)
-                {
-                    waker.held_workers.fetch_add(1, Ordering::SeqCst);
-                    // The test need not wait for this one any more.
-                    waker.notify();
-                    held.workers.push(waker);
-                }
-                counted_at = Some(held.opened);
+                held.workers.holds_this_one();
                 held = self.opened.wait(held).expect("lock");
             }
         }
@@ -18087,7 +18150,7 @@ mod tests {
             if owed.delete_gate.passes() > 0 {
                 break;
             }
-            waker.wait_timeout(Duration::from_millis(100));
+            waker.wait_for_the_workers();
         }
         assert!(
             owed.delete_gate.reached(Duration::from_secs(30)),
@@ -18511,7 +18574,7 @@ mod tests {
             let up = fixture.cloud_root.join("new.txt");
             for _ in 0..3 * check {
                 fixture.tick(1_000);
-                fixture.runtime.wait_for_a_worker(Duration::from_millis(5));
+                fixture.runtime.wait_for_the_workers();
             }
             assert_eq!(up.is_file(), !waits, "{error:?}");
             *root_calls.root_fails.lock().expect("fails") = None;
@@ -22823,7 +22886,7 @@ mod tests {
             // interval, and the hold takes the answer from there.
             for _ in 0..8 {
                 fixture.tick(250);
-                fixture.runtime.wait_for_a_worker(Duration::from_millis(5));
+                fixture.runtime.wait_for_the_workers();
             }
             assert!(
                 fixture
@@ -27026,7 +27089,7 @@ mod tests {
             the_listing_lands(&mut fixture);
             crate::test_wait::until("the hold", || {
                 fixture.tick(1);
-                fixture.runtime.wait_for_a_worker(Duration::from_millis(5));
+                fixture.runtime.wait_for_the_workers();
                 assert_eq!(path_questions(&fixture), asked, "{a_name_of_its_own}");
                 fixture
                     .runtime
@@ -27349,7 +27412,7 @@ mod tests {
         hold.set(false);
         for _ in 0..100 {
             fixture.tick(1);
-            fixture.runtime.wait_for_a_worker(Duration::from_millis(5));
+            fixture.runtime.wait_for_the_workers();
             assert_eq!(path_questions(&fixture), asked);
         }
         fixture.tick(6_000);
@@ -33971,7 +34034,7 @@ mod tests {
         let second = |fixture: &mut BidirectionalFixture| {
             fixture.deliver_local_tree_changes();
             a_second_with(fixture, a_user_at_the_device());
-            fixture.runtime.wait_for_a_worker(Duration::from_millis(5));
+            fixture.runtime.wait_for_the_workers();
         };
         let folder = fixture.watch_root.join("movie");
         std::fs::create_dir_all(&folder).expect("folder");
@@ -35644,7 +35707,7 @@ mod tests {
                     clock.advance(Duration::from_secs(6));
                     clock.advance_system(Duration::from_secs(6));
                     runtime.tick(clock.now_system()).expect("tick");
-                    runtime.wait_for_a_worker(Duration::from_millis(5));
+                    runtime.wait_for_the_workers();
                 }
             };
             let asked = |runtime: &DaemonRuntime| {
@@ -43613,10 +43676,7 @@ mod tests {
                 return true;
             }
             tick_on_the_wall_clock(fixture, ms);
-            fixture
-                .runtime
-                .tick_waker
-                .wait_timeout(Duration::from_millis(5));
+            fixture.runtime.wait_for_the_workers();
         }
         done(fixture)
     }

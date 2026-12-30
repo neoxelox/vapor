@@ -373,7 +373,7 @@ fn a_save_that_goes_out_after_a_sleep_goes_over_no_newer_one() {
     tick_with_workers_until(&mut device, &waker, |device| listings(device) > before);
     for _ in 0..4 {
         device.tick(1_000);
-        waker.wait_timeout(Duration::from_millis(20));
+        waker.wait_for_the_workers();
     }
     sends.release();
     tick_with_workers_until(&mut device, &waker, |device| {

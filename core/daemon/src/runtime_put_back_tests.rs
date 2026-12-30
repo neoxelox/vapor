@@ -122,7 +122,7 @@ fn wait_until(device: &mut Device, waker: &TickWaker, mut done: impl FnMut(&Devi
         device.tick(step);
         let is_done = done(device);
         if !is_done {
-            waker.wait_for_a_worker(Duration::from_millis(100));
+            waker.wait_for_the_workers();
         }
         is_done
     });
@@ -135,7 +135,7 @@ fn the_feed_is_read(device: &mut Device, waker: &TickWaker) {
     let before = reads.passes();
     crate::test_wait::until("two reads of the feed", || {
         device.tick(1_000);
-        waker.wait_for_a_worker(Duration::from_millis(100));
+        waker.wait_for_the_workers();
         reads.passes() >= before + 2
     });
     device.tick(0);
@@ -1226,7 +1226,7 @@ fn wait_with_no_report(
         (running.runtime.tick_with_inputs(now, host)).expect("runtime tick");
         let is_done = done(device);
         if !is_done {
-            waker.wait_for_a_worker(Duration::from_millis(100));
+            waker.wait_for_the_workers();
         }
         is_done
     });
