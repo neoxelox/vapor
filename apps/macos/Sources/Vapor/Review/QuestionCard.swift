@@ -163,11 +163,13 @@ private struct AnswerConfirmation: ViewModifier {
               identifier: AccessibilityID.Decisions.cancelAnswer
             ) { viewModel.cancelAnswer() }
           ) {
-            FileIcon(
-              name: answer.question.path.map(AppShellViewModel.name(of:)) ?? "",
-              isFolder: [
-                VaporConstants.Decision.cloudOnlyFiles, VaporConstants.Decision.folderTwins,
-              ].contains(answer.question.kind), size: 64)
+            ThingOnGlass {
+              FileIcon(
+                name: answer.question.path.map(AppShellViewModel.name(of:)) ?? "",
+                isFolder: [
+                  VaporConstants.Decision.cloudOnlyFiles, VaporConstants.Decision.folderTwins,
+                ].contains(answer.question.kind), size: 64)
+            }
           }
         }
       }

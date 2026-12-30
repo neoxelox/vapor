@@ -19,6 +19,8 @@ const PAGE: &str = "id=page";
 const BACK: &str = "id=settings.back";
 const DAY: &str = "analytics.day";
 const CARD: &str = "id=analytics.card";
+/// The line under the large words of the page, or of the open answer.
+const DETAIL: &str = "id=analytics.detail";
 const STATISTICS: &str = "~/.vapor/state/statistics.sqlite";
 /// The head of a page, and the edge of a card with what is in it.
 const PAGE_HEAD: i64 = 60;
@@ -38,7 +40,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V187",
             name: "a-chart-says-its-value-whole",
-            proves: "in the smallest window, the card with the value under the pointer is whole inside the window and over everything, at the first and the last step of each chart of Analytics, on the page and in each open answer",
+            proves: "in the smallest window, the card with the value under the pointer is whole inside the window and over everything, at the first and the last step of each chart of Analytics, on the page and in each open answer, where it hides no text",
             guest: GuestKind::Shared(Start::Profile),
             run: a_chart_says_its_value_whole,
         },
@@ -84,8 +86,8 @@ fn write_numbers(ctx: &Ctx, change: &str) -> Result<(), Failure> {
 
 /// Fails unless the card of the step at `point` is whole in the window, with
 /// its own ground at each of its sides: nothing lies over it, and nothing cuts
-/// it.
-fn card_is_whole(ctx: &Ctx, point: [i64; 2], what: &str) -> Result<(), Failure> {
+/// it. Gives the area of the card.
+fn card_is_whole(ctx: &Ctx, point: [i64; 2], what: &str) -> Result<[i64; 4], Failure> {
     ui::point_at(ctx.guest, point)?;
     let [x, y, width, height] = ctx
         .app()
@@ -124,7 +126,7 @@ fn card_is_whole(ctx: &Ctx, point: [i64; 2], what: &str) -> Result<(), Failure> 
             || super::places::is_dark_at(ctx, place).unwrap_or(false),
         )?;
     }
-    Ok(())
+    Ok([x, y, width, height])
 }
 
 fn a_chart_says_its_value_whole(ctx: &mut Ctx) -> Result<(), Failure> {
@@ -176,7 +178,14 @@ fn look_at_each_chart(ctx: &mut Ctx) -> Result<(), Failure> {
                 _ => x + width - CARD_EDGE,
             };
             let what = format!("{end}-of-{answer}-open");
-            card_is_whole(ctx, [place, middle], &what)?;
+            let [_, top, ..] = card_is_whole(ctx, [place, middle], &what)?;
+            // The line under the large number stays free.
+            let [_, line, _, height] = ctx.app().wait_for(DETAIL, window)?.area()?;
+            ensure!(
+                top >= line + height,
+                "the card of {what} begins at {top}, and the line over it ends at {}",
+                line + height
+            );
             ctx.shot(&what)?;
         }
         ctx.app().click(BACK, window)?;
@@ -235,7 +244,7 @@ fn numbers_for_a_person(ctx: &mut Ctx) -> Result<(), Failure> {
             .ok()
             .and_then(|answer| serde_json::from_str::<serde_json::Value>(&answer).ok())
             .and_then(|stats| stats["verdict"]["values"]["seconds"].as_u64());
-        let shown = ctx.app().wait_for("id=analytics.detail", window);
+        let shown = ctx.app().wait_for(DETAIL, window);
         seconds.zip(shown.ok()).is_some_and(|(seconds, shown)| {
             let time = duration_text(Duration::from_secs(seconds));
             time.starts_with("2 h ") && shown.text() == sentence.replace("%@", &time)

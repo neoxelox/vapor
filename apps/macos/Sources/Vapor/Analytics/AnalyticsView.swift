@@ -365,6 +365,7 @@ private struct AnswerTile: View {
         AnswerChart(viewModel: viewModel, question: question, answer: answer, summary: summary)
           .frame(maxHeight: 60)
           .frame(maxHeight: .infinity, alignment: .bottom)
+          .environment(\.cardStandsUnder, true)
       }
     case .impact:
       VStack(alignment: .leading, spacing: 0) {
@@ -466,12 +467,13 @@ private struct AnswerPage: View {
           Text(detail)
             .font(.system(size: 14))
             .foregroundStyle(Color.vaporSecondary)
+            .accessibilityIdentifier(AccessibilityID.Analytics.detail)
         }
         AnswerChart(
           viewModel: viewModel, question: question, answer: answer, summary: summary,
           namesPeak: true
         )
-        .padding(.top, Design.Space.large)
+        .padding(.top, ChartCard.room)
         if let first = answer.shownSeries.first {
           StripEnds(
             viewModel: viewModel, summary: summary, first: first.at,
