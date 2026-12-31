@@ -64,6 +64,9 @@ pub struct MemoryTrend {
     pub last_quarter_max_bytes: u64,
     /// The most that the last quarter may hold.
     pub limit_bytes: u64,
+    /// The limit does not come from the second quarter: the run was too slow for that comparison.
+    #[serde(default)]
+    pub too_few_operations: bool,
 }
 
 /// What a run says about the memory of the daemon. The report always holds
@@ -101,10 +104,15 @@ impl std::fmt::Display for MemoryVerdict {
         write!(
             f,
             "{word}: the daemon held {} MiB at most in the last quarter of the run and {} MiB in \
-             the second one; the limit is {} MiB",
+             the second one; the limit is {} MiB{}",
             trend.last_quarter_max_bytes >> 20,
             trend.second_quarter_max_bytes >> 20,
-            trend.limit_bytes >> 20
+            trend.limit_bytes >> 20,
+            if trend.too_few_operations {
+                ", because too few operations for a comparison came in the first half"
+            } else {
+                ""
+            }
         )
     }
 }
@@ -112,7 +120,11 @@ impl std::fmt::Display for MemoryVerdict {
 impl MemoryTrend {
     /// The trend over `run`, from readings of the time and the memory.
     /// `None` with no reading in one of the quarters.
-    fn over(run: Duration, readings: impl Iterator<Item = (f64, u64)> + Clone) -> Option<Self> {
+    fn over(
+        run: Duration,
+        operations_by_half: Option<u64>,
+        readings: impl Iterator<Item = (f64, u64)> + Clone,
+    ) -> Option<Self> {
         let quarter = run.as_secs_f64() / 4.0;
         let highest = |from: f64, to: f64| {
             readings
@@ -122,12 +134,19 @@ impl MemoryTrend {
                 .max()
         };
         let second_quarter_max_bytes = highest(quarter, 2.0 * quarter)?;
+        let too_few_operations =
+            operations_by_half.is_some_and(|count| count < MEMORY_FILLS_FOR_OPERATIONS);
         Some(Self {
             second_quarter_max_bytes,
             last_quarter_max_bytes: highest(3.0 * quarter, f64::INFINITY)?,
-            limit_bytes: second_quarter_max_bytes
-                + second_quarter_max_bytes / 100 * MEMORY_GROWTH_PERCENT
-                + MEMORY_GROWTH_FLOOR_BYTES,
+            too_few_operations,
+            limit_bytes: if too_few_operations {
+                MEMORY_OF_A_SHORT_RUN_BYTES
+            } else {
+                second_quarter_max_bytes
+                    + second_quarter_max_bytes / 100 * MEMORY_GROWTH_PERCENT
+                    + MEMORY_GROWTH_FLOOR_BYTES
+            },
         })
     }
 }
@@ -138,6 +157,14 @@ const MEMORY_TREND_MIN_RUN: Duration = Duration::from_secs(40 * 60);
 /// last one: a larger burst, and a step that a small daemon takes.
 const MEMORY_GROWTH_PERCENT: u64 = 10;
 const MEMORY_GROWTH_FLOOR_BYTES: u64 = 4 * 1024 * 1024;
+/// The lists of the daemon fill with the operations and not with the time: fast for about so many,
+/// then slowly. With fewer in the first half of a run, the second quarter is no measure for the
+/// last one.
+const MEMORY_FILLS_FOR_OPERATIONS: u64 = 17_000;
+/// The most that such a run may hold at its end. A Mac of GitHub makes 7 000 to 11 000 operations
+/// in the first half of 45 minutes, and then holds 40 MiB in the last quarter, as the mean of
+/// seven runs. The same 10% and 4 MiB on top.
+const MEMORY_OF_A_SHORT_RUN_BYTES: u64 = 48 * 1024 * 1024;
 
 /// What a process has used since it started.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -244,7 +271,15 @@ impl HealthMonitor {
 
     /// How the memory went over a run of length `run`, in which faults
     /// killed the daemon `crashes` times, and it ended `by_itself` as often.
-    pub fn memory_verdict(&self, run: Duration, crashes: u32, by_itself: u32) -> MemoryVerdict {
+    /// With `operations_by_half`, a run that had too few of them in its first
+    /// half has a fixed limit. `None` for a run for which nobody measured one.
+    pub fn memory_verdict(
+        &self,
+        run: Duration,
+        operations_by_half: Option<u64>,
+        crashes: u32,
+        by_itself: u32,
+    ) -> MemoryVerdict {
         // Each end starts a new process with fresh memory, and many short
         // ones say nothing about a daemon that runs for long.
         if by_itself > 0 {
@@ -268,7 +303,7 @@ impl HealthMonitor {
             .samples
             .iter()
             .map(|sample| (sample.at_seconds, sample.rss_bytes));
-        match MemoryTrend::over(run, readings) {
+        match MemoryTrend::over(run, operations_by_half, readings) {
             None => MemoryVerdict::not_judged("a quarter of the run has no reading"),
             Some(trend) if trend.last_quarter_max_bytes > trend.limit_bytes => {
                 MemoryVerdict::Grew(trend)
@@ -528,7 +563,7 @@ mod tests {
                     open_files: None,
                 })
                 .collect();
-            health.memory_verdict(Duration::from_secs(minutes * 60), crashes, 0)
+            health.memory_verdict(Duration::from_secs(minutes * 60), None, crashes, 0)
         };
         let is_settled = |mib_at| matches!(verdict(HOUR, 0, mib_at), MemoryVerdict::Settled(_));
         // The caches fill in the first quarter.
@@ -544,6 +579,7 @@ mod tests {
                 second_quarter_max_bytes: 29 * MIB,
                 last_quarter_max_bytes: 59 * MIB,
                 limit_bytes: 29 * MIB + 29 * MIB / 100 * 10 + 4 * MIB,
+                too_few_operations: false,
             })
         );
 
@@ -554,7 +590,7 @@ mod tests {
         );
         assert_eq!(
             HealthMonitor::new()
-                .memory_verdict(Duration::from_secs(3_600), 3, 1)
+                .memory_verdict(Duration::from_secs(3_600), None, 3, 1)
                 .to_string(),
             "not judged, the daemon ended by itself (1 time(s))"
         );
@@ -573,6 +609,59 @@ mod tests {
             serde_json::to_value(verdict(HOUR, 0, |_| 34)).expect("json")["verdict"],
             "settled"
         );
+    }
+
+    #[test]
+    fn a_leak_shows_on_a_slow_host_as_well_as_on_a_fast_one() {
+        // Runs of 45 minutes on machines of GitHub: the operations in the first half, and the
+        // highest memory in the second and in the last quarter, in tenths of a MiB.
+        const MAC: [(u64, u64, u64); 7] = [
+            (10_537, 312, 381),
+            (10_218, 364, 406),
+            (9_970, 344, 421),
+            (7_206, 321, 389),
+            (10_613, 348, 401),
+            (10_612, 328, 415),
+            (10_613, 349, 397),
+        ];
+        const LINUX: [(u64, u64, u64); 5] = [
+            (22_923, 338, 372),
+            (25_924, 354, 379),
+            (23_680, 362, 386),
+            (23_212, 355, 386),
+            (23_476, 362, 391),
+        ];
+        // A leak of so many tenths of a MiB in an hour, on top of a run.
+        let verdict = |(operations, second, last): (u64, u64, u64), leak: u64| {
+            let mut health = HealthMonitor::new();
+            for minute in 0..45 {
+                let held = if minute < 23 { second } else { last };
+                let tenths = held + leak * minute / 60;
+                health.samples.push(HealthSample {
+                    at_seconds: minute as f64 * 60.0,
+                    rss_bytes: tenths * 1024 * 1024 / 10,
+                    ..HealthSample::default()
+                });
+            }
+            health.memory_verdict(Duration::from_secs(45 * 60), Some(operations), 0, 0)
+        };
+        for run in MAC.into_iter().chain(LINUX) {
+            let as_it_was = verdict(run, 0);
+            assert!(
+                matches!(as_it_was, MemoryVerdict::Settled(_)),
+                "{run:?}: {as_it_was}"
+            );
+            let leaks = verdict(run, 160);
+            assert!(matches!(leaks, MemoryVerdict::Grew(_)), "{run:?}: {leaks}");
+        }
+        // A fast host has no ceiling: its second quarter is the measure.
+        assert!(matches!(
+            verdict((17_000, 500, 540), 0),
+            MemoryVerdict::Settled(_)
+        ));
+        let slow = verdict((16_999, 500, 540), 0);
+        assert!(matches!(slow, MemoryVerdict::Grew(_)));
+        assert!(slow.to_string().contains("too few operations"), "{slow}");
     }
 
     #[test]

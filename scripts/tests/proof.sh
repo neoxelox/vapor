@@ -95,7 +95,7 @@ def machines_of_the_soak(text):
     with tempfile.TemporaryDirectory() as here:
         output = pathlib.Path(here, "output")
         given = {"DURATION": "45m", "SHORT": "15m", "SHORT_MACHINES": "", "SEED": "0", "SYSTEMS": "all", "CELL": "all"}
-        given |= {"GITHUB_RUN_ID": "1", "GITHUB_OUTPUT": str(output)}
+        given |= {"GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_OUTPUT": str(output)}
         subprocess.run(["bash", "-c", script], env=os.environ | given, check=True, stdout=subprocess.DEVNULL)
         return json.loads(output.read_text().removeprefix("machines="))
 

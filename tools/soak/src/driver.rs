@@ -1139,9 +1139,13 @@ impl Driver {
         {
             self.violations.push(violation);
         }
-        self.memory =
-            self.health
-                .memory_verdict(self.started.elapsed(), self.crashes, self.ended_by_itself);
+        let run = self.started.elapsed();
+        self.memory = self.health.memory_verdict(
+            run,
+            operations_by_half(run, &self.cfg.load.name, self.drive.is_some(), &self.phases),
+            self.crashes,
+            self.ended_by_itself,
+        );
         self.note(format!("memory: {}", self.memory));
         if matches!(self.memory, MemoryVerdict::Grew(_)) {
             self.violations.push(Violation {
@@ -3041,6 +3045,26 @@ fn too_little_work(least: usize, done: usize, what: &str) -> Option<Violation> {
     })
 }
 
+/// The operations of the phases that were over after half of the run. `None` for a load or a
+/// provider for which nobody measured what a slow host holds: another load has few operations by
+/// its nature, and a daemon on Google Drive can hold more.
+fn operations_by_half(
+    run: Duration,
+    load: &str,
+    on_drive: bool,
+    phases: &[PhaseRecord],
+) -> Option<u64> {
+    if load != "bulk" || on_drive {
+        return None;
+    }
+    let mut left = run.as_secs_f64() / 2.0;
+    let over = phases.iter().take_while(|phase| {
+        left -= phase.seconds;
+        left >= 0.0
+    });
+    Some(over.map(|phase| phase.ops as u64).sum())
+}
+
 /// A run whose plan cuts the route (`planned`) and that judged none of
 /// its cuts has no verdict for SLO-4. A later cut that the end of the
 /// run left unjudged is only a note: an earlier one gave the verdict.
@@ -3321,6 +3345,30 @@ mod tests {
             ["a/one.txt", "a/b/c/three.txt", "d/e/five.txt", "g/six.txt"]
         );
         assert_eq!(cloud, ["a/b/two.txt", "d/four.txt", "f.txt"]);
+    }
+
+    #[test]
+    fn the_operations_of_the_first_half_are_those_of_its_whole_phases() {
+        let phases: Vec<PhaseRecord> = [(100, 10.0), (0, 5.0), (30, 10.0), (7, 5.0)]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (ops, seconds))| {
+                serde_json::from_value(serde_json::json!({
+                    "index": index, "name": "local-churn", "ops": ops, "seconds": seconds,
+                    "converge_seconds": 1.0, "violations": [], "faults": [],
+                    "unexpected_warnings": [],
+                }))
+                .expect("a phase")
+            })
+            .collect();
+        for (seconds, operations) in [(19, 0), (20, 100), (49, 100), (50, 130), (60, 137)] {
+            let run = Duration::from_secs(seconds);
+            let counted = operations_by_half(run, "bulk", false, &phases);
+            assert_eq!(counted, Some(operations), "{seconds} s");
+        }
+        let run = Duration::from_secs(60);
+        assert_eq!(operations_by_half(run, "bulk", true, &phases), None);
+        assert_eq!(operations_by_half(run, "large", false, &phases), None);
     }
 
     #[test]

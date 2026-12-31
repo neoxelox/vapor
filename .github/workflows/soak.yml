@@ -100,7 +100,7 @@ jobs:
           CELL: ${{ inputs.cell || 'all' }}
         run: |
           set -euo pipefail
-          if [[ ! "$SEED" =~ ^(0|[1-9][0-9]{0,15})$ || ! "$SHORT_MACHINES" =~ ^(0|[1-9][0-9]?)?$ ]]; then
+          if [[ ! "$SEED" =~ ^(0|[1-9][0-9]{0,17})$ || ! "$SHORT_MACHINES" =~ ^(0|[1-9][0-9]?)?$ ]]; then
             echo "the seed and the number of machines are plain numbers" >&2
             exit 1
           fi
@@ -115,9 +115,10 @@ jobs:
           fi
           # A machine takes its seeds from its own hundred. The id of a run is
           # its own in the whole of GitHub. The number of a run is not: a run of
-          # prove.yml and one of release.yml can have the same one.
+          # prove.yml and one of release.yml can have the same one. A repeat of this job
+          # keeps the id, and its attempt gives it other seeds, for ten attempts.
           next="$SEED"
-          [[ "$next" != "0" ]] || next=$((${GITHUB_RUN_ID:?} * 10000))
+          [[ "$next" != "0" ]] || next=$(((${GITHUB_RUN_ID:?} * 10 + (${GITHUB_RUN_ATTEMPT:?} - 1) % 10) * 10000))
           machines=()
           machine() { # <runner> <name> <duration> <cells>
             machines+=("$(jq -nc --arg os "$1" --arg name "$2" --arg duration "$3" --arg cells "$4" --arg seed "$next" \
