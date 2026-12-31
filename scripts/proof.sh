@@ -65,15 +65,12 @@ no() {
 # red_jobs <run>[/attempts/<n>] <conclusion>...: the names of its jobs that ended so.
 # Fails when GitHub does not list every job.
 red_jobs() {
-  local answer request="repos/$GITHUB_REPOSITORY/actions/runs/$1/jobs?per_page=100"
+  local lines
+  lines="$(vapor_jobs_of "$1")" || return 1
   shift
-  # The variables are those of jq.
-  # shellcheck disable=SC2016
-  answer="$(VAPOR_ENDS=" $* " "$gh" api "$request" --jq '.total_count as $all | select($all > 0 and $all <= 100)
-    | "all:" + ([.jobs[] | select(.conclusion as $end | env.VAPOR_ENDS | contains(" \($end) ")) | .name] | join(", "))')" || return 1
-  [[ "$answer" == all:* ]] || return 1
-  answer="${answer%$'\r'}"
-  echo "${answer#all:}"
+  VAPOR_ENDS=" $* " awk '/^name:/ { name = substr($0, 6) }
+    /^job:/ { split($0, part, ":"); if (index(ENVIRON["VAPOR_ENDS"], " " part[3] " ")) { list = list between name; between = ", " } }
+    END { print list }' <<<"$lines"
 }
 
 [[ $# -eq 1 && -n "$1" ]] || { echo "usage: $0 <commit> | --jobs" >&2; exit 2; }
@@ -82,7 +79,6 @@ if [[ "$1" == --jobs ]]; then
   exit 0
 fi
 
-gh="${VAPOR_SCOPE_GH:-gh}"
 if [[ -z "${GITHUB_REPOSITORY:-}" ]]; then
   # Outside a workflow. gh puts the repository of the checkout in for these
   # two words.
@@ -94,7 +90,7 @@ tree="$(git -C "$ROOT_DIR" rev-parse --verify --quiet "$1^{tree}")" || no "$1 is
 # One line about the page, then one for each run on this tree, and for each
 # run whose tree GitHub does not know any more. The page has the runs that
 # somebody started last. GitHub writes the end of a run into `updated_at`.
-lines="$(VAPOR_TREE="$tree" "$gh" api \
+lines="$(VAPOR_TREE="$tree" vapor_ask api \
   "repos/$GITHUB_REPOSITORY/actions/workflows/prove.yml/runs?event=workflow_dispatch&per_page=100" \
   --jq '"\(.total_count)|\([.workflow_runs[].created_at | fromdateiso8601] | min // 0)",
     (.workflow_runs[] | select((.head_commit.tree_id // env.VAPOR_TREE) == env.VAPOR_TREE)
@@ -103,9 +99,6 @@ lines="$(VAPOR_TREE="$tree" "$gh" api \
         "\(.event) \(.path) \(.repository.id != null and .repository.id == .head_repository.id)"]
       | map(if . == null then "" else tostring end) | join("|"))')" ||
   no "GitHub did not list the runs of prove.yml"
-# gh on Windows can end a line with a carriage return.
-lines="${lines//$'\r'/}"
-
 number='^(0|[1-9][0-9]*)$'
 now="$(date +%s)"
 IFS='|' read -r total oldest <<<"$lines"
