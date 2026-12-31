@@ -34,7 +34,7 @@ extension AppShellViewModel {
         title: round.done == 0 ? localized("headline_looking") : synced, detail: counting,
         hint: round.stillReason)
     }
-    guard round.done < round.files else {
+    guard !round.isOver else {
       return Headline(title: synced)
     }
     let title =

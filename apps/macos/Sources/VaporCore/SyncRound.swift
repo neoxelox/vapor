@@ -39,6 +39,12 @@ public struct SyncRound: Equatable, Codable, Sendable {
   /// files have a time that is left after the first minute.
   public var isLong: Bool { files >= Self.manyFiles || secondsLeft != nil || stillSince != nil }
 
+  /// Nothing of it is left, and the daemon keeps its numbers for some seconds
+  /// more. In a first sync a file that is done can be on its way again.
+  public var isOver: Bool {
+    !isCounting && done >= files && bytesLeft == 0 && (secondsLeft ?? 0) == 0
+  }
+
   /// How much of it is done, from 0 to 1. `nil` while nobody knows how much
   /// there is, and for one file, which has nothing between none and all.
   public var share: Double? {

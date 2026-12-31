@@ -103,8 +103,9 @@ status --json`. A first sync at full speed says that in place of the
 bytes. In `needsYou` for a question about files, and in
 `filesCannotSync`, the sync of the other files goes on. A sync of any size
 and a scan then have the large words, and what waits stands under them in
-one line with one button (`GlassLine`). With nothing that runs, what waits
-has the large words. Each of the two forms stays for at least 5 seconds. A
+one line with one button (`GlassLine`). The files that cannot sync are in
+that line and not in the numbers. With nothing that runs, what waits has
+the large words. Each of the two forms stays for at least 5 seconds. A
 question that holds the whole profile, a pause, and a cloud out of reach
 stop the files, so the state has the large words alone at once.
 

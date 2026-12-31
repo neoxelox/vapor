@@ -116,17 +116,13 @@ extension ProfileState {
     )
   }
 
-  /// What moves: the files of a sync, or a scan that found none yet.
+  /// What moves: the files of a sync, or a scan that found none yet. The
+  /// daemon counts a file that cannot sync too, and the app says those apart.
   private static func work(of profile: ProfileStatusSnapshot) -> SyncRound? {
     guard var round = profile.round else {
       return profile.scanIsRunning ? .scan : nil
     }
-    if profile.queued == 0, !profile.hasScan {
-      // The daemon keeps the numbers for some seconds after the last file. A
-      // file that is not done then cannot sync, which the app says apart.
-      round.files = round.done
-      round.secondsLeft = nil
-    }
+    round.files = max(round.files - min(profile.blocked, round.files), round.done)
     return round.files > 0 || round.isCounting ? round : nil
   }
 
@@ -209,7 +205,7 @@ extension ProfileState {
     let fullPlace = isInError ? waitForRoom(profile.runReason) : nil
     let filesMove =
       goesOn(profile, in: status, questions: questions)
-      && profile.round.map { $0.isLong && $0.stillSince == nil } ?? false
+      && work(of: profile).map { $0.isLong && $0.stillSince == nil } ?? false
     if isInError, fullPlace == nil || !filesMove {
       // With no list to read, the count is what is left to go by.
       let why =

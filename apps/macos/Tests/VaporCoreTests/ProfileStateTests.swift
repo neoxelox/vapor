@@ -90,7 +90,7 @@ func aSyncGoesOnNextToAQuestionAboutAFile() {
   #expect(asked.round == long)
   #expect(asked.filesMove)
   #expect(asked.worstProfile?.questionCount == 2)
-  #expect(shown(.sample(queued: 9, blocked: 3, round: long)).round == long)
+  #expect(shown(.sample(queued: 9, blocked: 3, round: long)).round?.done == long.done)
   #expect(shown(.sample(queued: 9, round: long), throttle: "throttled").round == long)
 
   // What holds the whole profile stops its files, whatever the numbers say.
@@ -170,13 +170,19 @@ func eachSyncAndEachScanShowsNextToWhatWaitsForTheUser() {
   }
 }
 
-/// The daemon counts a file that cannot sync in the numbers, and it keeps them
-/// for some seconds after the last file, with a time of 0 that is left.
+/// The daemon counts them in the numbers of the sync, and the line under those
+/// says how many they are.
 @Test
-func withNothingLeftToDoWhatIsDoneIsAllOfTheSync() {
-  let over = SyncRound(files: 4, done: 1, secondsLeft: 0)
-  #expect(shown(.sample(blocked: 3, round: over)).round == SyncRound(files: 1, done: 1))
-  #expect(shown(.sample(queued: 1, blocked: 3, round: over)).round == over, "one is on its way")
+func filesThatCannotSyncAreNotInTheNumbers() {
+  func files(_ round: SyncRound, blocked: UInt64) -> UInt64? {
+    shown(.sample(queued: 1, blocked: blocked, round: round)).round?.files
+  }
+  #expect(files(SyncRound(files: 4), blocked: 3) == 1)
+  #expect(files(SyncRound(files: 200, done: 50), blocked: 3) == 197)
+  let over = shown(.sample(blocked: 3, round: SyncRound(files: 4, done: 1, secondsLeft: 0)))
+  #expect(over.round?.isOver == true && over.round?.files == 1)
+  // A folder that cannot sync is no file of the sync.
+  #expect(files(SyncRound(files: 4, done: 3), blocked: 2) == 3)
 
   let refused = shown(.sample(blocked: 1, round: SyncRound(files: 1)))
   #expect(refused.syncState == .filesCannotSync)
@@ -210,6 +216,12 @@ func theLargeWordsChangeOnceInSomeSeconds() {
   #expect(look(scans, 60), "it is there since long, so the scan shows at once")
   #expect(!look(rests, 90))
 
+  // The question of a sync that ran is as new as one at the start.
+  _ = look(.sample(queued: 1), 92)
+  #expect(!look(rests, 93))
+  #expect(!look(scans, 94))
+  #expect(!look(rests, 99))
+
   // Nothing syncs in a pause, so nothing says that it does.
   #expect(look(scans, 100))
   #expect(!look(.sample(runState: "paused", reconcileState: "running", decisions: 1), 101))
@@ -232,6 +244,17 @@ func aShortSyncMovesTheFoldersAndHasNoNumbers() {
   let stands = shown(.sample(queued: 2, round: still))
   #expect(stands.round == still)
   #expect(!stands.filesMove, "nothing moves, so nothing on the screen does")
+}
+
+@Test
+func aSyncIsOverOnlyWithNothingLeft() {
+  #expect(SyncRound(files: 3, done: 3).isOver)
+  #expect(SyncRound(files: 3, done: 3, secondsLeft: 0).isOver)
+  #expect(!SyncRound(files: 3, done: 2).isOver)
+  #expect(!SyncRound(files: 3, done: 3, isCounting: true).isOver)
+  // A file that was done changed in a first sync and is on its way again.
+  #expect(!SyncRound(files: 900, done: 900, bytesLeft: 9).isOver)
+  #expect(!SyncRound(files: 900, done: 900, secondsLeft: 60).isOver)
 }
 
 @Test

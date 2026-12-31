@@ -54,6 +54,9 @@ func aLongSyncSaysHowFarItIsAndWhatIsLeft() throws {
     words(SyncRound(files: 60, done: 1, secondsLeft: 7_500)).detail == "About 2 h 5 min left")
   #expect(words(SyncRound(files: 60, done: 1, secondsLeft: 4)).detail == "About 1 min left")
   #expect(words(SyncRound(files: 60, done: 60)) == Headline(title: "60 files synced"))
+  #expect(
+    words(SyncRound(files: 60, done: 60, bytesLeft: gigabytes))
+      == Headline(title: "60 of 60 files", detail: "18.4 GB left"))
 
   // With a scan that still finds files nobody knows the total.
   #expect(
