@@ -108,6 +108,7 @@ struct State {
     ends_recordings: bool,
     recorder_status: u8,
     hangs: Option<&'static str>,
+    hangs_at: Option<&'static str>,
     panics: Option<&'static str>,
     calls: Vec<Call>,
     /// Each look at the store: whether a process of the tier had the
@@ -168,6 +169,11 @@ impl Mac {
     /// argument.
     pub fn hang(&self, call: Option<&'static str>) {
         self.state().hangs = call;
+    }
+
+    /// Lets each call that holds this text never end.
+    pub fn hang_at(&self, text: &'static str) {
+        self.state().hangs_at = Some(text);
     }
 
     /// Lets the harness panic at each call that holds this text.
@@ -500,10 +506,11 @@ impl Host for Mac {
                 input: input.to_string(),
                 locked,
             });
-            let panics = state
-                .panics
-                .is_some_and(|text| arguments.iter().any(|argument| argument.contains(text)));
-            (state.hangs == Some(arguments[0]), panics)
+            let holds = |text: Option<&str>| {
+                text.is_some_and(|text| arguments.iter().any(|argument| argument.contains(text)))
+            };
+            let hangs = state.hangs == Some(arguments[0]) || holds(state.hangs_at);
+            (hangs, holds(state.panics))
         };
         assert!(!panics, "at a call");
         if hangs {

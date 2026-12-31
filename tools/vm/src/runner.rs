@@ -33,8 +33,8 @@ use crate::host::Load;
 use crate::places::{self, Claim, Files, Place, Places, Processes, Ps};
 use crate::published::{self, Published};
 use crate::scenario::{
-    APP_PATH, Build, CLI_PATH, Copy, Ctx, GuestKind, INSTALLER, PREVIOUS_INSTALLER, SETUP_CANCEL,
-    SETUP_WINDOW, Scenario, Start,
+    APP_PATH, Build, CLI_PATH, Copy, Ctx, GuestKind, INSTALLER, PREVIOUS_INSTALLER, SCREEN_TRACE,
+    SETUP_CANCEL, SETUP_WINDOW, Scenario, Start,
 };
 use crate::scenarios;
 use crate::service_contract;
@@ -930,8 +930,18 @@ fn run_scenario_in(
     if let Err(failure) = outcome {
         result.verdict = Verdict::Fail;
         result.reasons.push(failure.message);
-        let _ = ctx.shot_with_notifications("failure");
-        ctx.dump_controls();
+        if screen_stands_still(ctx.guest) {
+            // A picture and the list of the controls would wait for nothing.
+            ctx.trace_screen();
+            // First, because it is why the scenario waited for something in vain.
+            let cause = format!(
+                "{STANDS_STILL}: `{SCREEN_TRACE}/` in the evidence says what its processes wait for"
+            );
+            result.reasons.insert(0, cause);
+        } else {
+            let _ = ctx.shot_with_notifications("failure");
+            ctx.dump_controls();
+        }
     }
     ctx.collect_logs();
     ctx.stop_video();
@@ -962,14 +972,15 @@ fn or_panicked<T>(run: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failure
 }
 
 const PANICKED: &str = "the harness panicked";
+const STANDS_STILL: &str = "the screen of the guest stands still";
 
-/// Whether the harness panicked in a scenario. What the scenario had to put
-/// back in its guest, such as a process that it stopped, is not put back then.
-fn is_of_a_panic(result: &ScenarioResult) -> bool {
-    result
-        .reasons
-        .iter()
-        .any(|reason| reason.starts_with(PANICKED))
+/// Whether a scenario left its guest in a state that no other one can use. What
+/// it had to put back, such as a process that it stopped, is not put back when
+/// the harness panicked in it. And with a screen that stands still each scenario
+/// waits for its limits and is red.
+fn spoiled_its_guest(result: &ScenarioResult) -> bool {
+    (result.reasons.iter())
+        .any(|reason| reason.starts_with(PANICKED) || reason.starts_with(STANDS_STILL))
 }
 
 // -- The scenarios of the installed app --------------------------------
@@ -1034,7 +1045,7 @@ impl Left {
 struct OfAGuest {
     results: Vec<ScenarioResult>,
     /// The scenario after which the guest took no other one: it gave no
-    /// answer, or the harness panicked in it.
+    /// answer, its screen stood still, or the harness panicked in it.
     ended_after: Option<&'static str>,
 }
 
@@ -1050,6 +1061,18 @@ fn is_alive(guest: &Guest) -> bool {
             .is_ok_and(|output| output.status.success())
     };
     wait_until(AWAY_LIMIT, "the guest to answer", answers).is_ok()
+}
+
+/// How long a guest has to take a picture of its screen. It takes less than a
+/// second, and some seconds on a busy host.
+const PICTURE_LIMIT: Duration = Duration::from_secs(60);
+
+/// Whether the guest runs commands and draws nothing any more. The process that
+/// draws the screen can wait in the kernel for ever, and each process that asks
+/// it for something waits too.
+fn screen_stands_still(guest: &Guest) -> bool {
+    let picture = "screencapture -x /tmp/vapor-vm-screen.png";
+    is_alive(guest) && guest.sh_within(picture, PICTURE_LIMIT).is_err()
 }
 
 /// Whether a run uses the place of the fresh guests: for these, or for a
@@ -1173,7 +1196,7 @@ impl Run<'_> {
                     self.seed,
                 )
             },
-            |result| stop_requested() || (!is_of_a_panic(result) && is_alive(&guest.borrow())),
+            |result| stop_requested() || (!spoiled_its_guest(result) && is_alive(&guest.borrow())),
         );
         let guest = guest.into_inner();
         let any_failed = of.results.iter().any(|result| result.verdict.is_red());
@@ -1303,7 +1326,7 @@ impl Run<'_> {
                     results.extend(of.results);
                     of.ended_after.map(|last| {
                         format!(
-                            "the guest `{guest}` took no scenario after {last}: it gave no answer any more, or the harness panicked"
+                            "the guest `{guest}` took no scenario after {last}: it gave no answer any more, its screen stood still, or the harness panicked"
                         )
                     })
                 }
@@ -2134,7 +2157,7 @@ mod tests_on_a_stand_in {
     use std::sync::Arc;
 
     use super::*;
-    use crate::stand_in::{self, Mac};
+    use crate::stand_in::{self, Call, Mac};
 
     /// Every process runs.
     struct AllRun;
@@ -2529,10 +2552,36 @@ mod tests_on_a_stand_in {
         let result = run_one(&desk, false, |_| panic!("in a scenario"));
         assert_eq!(result.verdict, Verdict::Fail);
         assert_eq!(result.reasons, ["the harness panicked: in a scenario"]);
-        assert!(is_of_a_panic(&result));
+        assert!(spoiled_its_guest(&result));
         assert!(result.guest.is_some(), "its evidence was not collected");
         let result = run_one(&desk, false, |_| Err(Failure::new("plain")));
-        assert!(!is_of_a_panic(&result));
+        assert!(!spoiled_its_guest(&result));
+        assert_eq!(result.reasons, ["plain"]);
+    }
+
+    /// Its trace is taken in place of a picture, and the guest takes no other
+    /// scenario.
+    #[test]
+    fn a_red_scenario_in_a_guest_whose_screen_stands_still_leaves_a_trace() {
+        let traces = |desk: &Desk| -> usize {
+            let calls = desk.mac.calls("exec");
+            let folder = format!("/{SCREEN_TRACE}/");
+            let is_one = |call: &&Call| call.arguments.concat().contains(&folder);
+            calls.iter().filter(is_one).count()
+        };
+        let desk = Desk::with_prepared_guests();
+        desk.mac.hang_at("screencapture -x");
+        let result = run_one(&desk, false, |_| Err(Failure::new("plain")));
+        let [first, second] = &result.reasons[..] else {
+            panic!("two reasons, not {:?}", result.reasons);
+        };
+        assert!(first.starts_with(STANDS_STILL), "{first}");
+        assert_eq!(second, "plain");
+        assert!(spoiled_its_guest(&result));
+        assert_eq!(traces(&desk), 3);
+
+        // A green scenario costs no look at the screen.
+        assert_eq!(run_nothing(&desk, false).verdict, Verdict::Pass);
     }
 
     #[test]

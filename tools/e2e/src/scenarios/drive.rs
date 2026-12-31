@@ -2217,9 +2217,15 @@ fn the_first_folder_goes_in_a_join(ctx: &mut Ctx) -> Result<(), Failure> {
     const FILES: usize = 24;
     /// How long a join takes to begin at most.
     const JOIN_BEGINS: Duration = Duration::from_secs(60);
-    /// Vapor looks for a second folder one time, some seconds after it made
+    /// Vapor looks for a second folder one time, about a second after it made
     /// its own, so the first one has to be there by then.
     const LOOK_AGAIN: Duration = Duration::from_millis(150);
+    /// So many files come at one time, before the first look at the join. One
+    /// after the other they are no faster than the join, and it can be over
+    /// when the first folder goes.
+    const AHEAD: usize = 10;
+    /// Now and then Google Drive answers this test too late for one or the other.
+    const TRIES: usize = 3;
 
     let (home, cloud, mut daemon) = signed_in_device(ctx)?;
     let (cli, drive) = (ctx.cli_for(&home), ctx.drive()?);
@@ -2232,49 +2238,89 @@ fn the_first_folder_goes_in_a_join(ctx: &mut Ctx) -> Result<(), Failure> {
         .ok_or_else(|| Failure::new("the cloud folder has no time"))?;
     ctx.allow_warning("share one name");
 
-    for (folder, stops) in [("docs", false), ("pics", true)] {
-        let name = |number: usize| format!("{number:02}.txt");
-        let path = |number: usize| format!("{folder}/{}", name(number));
-        let names = |id: &str| -> Result<BTreeSet<String>, Failure> {
-            Ok((drive.children(id)?.into_iter())
-                .map(|child| child.name)
-                .collect())
-        };
-        // The one file of this device can go straight into the first folder, and
-        // then it goes with that one. So only the others count.
-        let by_this_device = name(0);
-        write_file(&home.local.join(path(0)), document(&path(0)))?;
-        let mut own = None;
-        ctx.wait_until(TO_THE_CLOUD, "the folder of this device", || {
-            std::thread::sleep(LOOK_AGAIN);
-            own = cloud.id_of(folder).ok().flatten();
-            own.is_some()
-        })?;
-        let own = own.ok_or_else(|| Failure::new("the folder has no id"))?;
-        // Drive made the folder of the other device a moment before.
-        let first = drive.make_folder_of_another_device(&top, folder, &made)?;
-        let started = Instant::now();
-        let joined = || -> Result<usize, Failure> {
-            Ok((names(&first)?.iter())
-                .filter(|name| **name != by_this_device)
-                .count())
-        };
+    let name = |number: usize| format!("{number:02}.txt");
+    let names = |id: &str| -> Result<BTreeSet<String>, Failure> {
+        Ok((drive.children(id)?.into_iter())
+            .map(|child| child.name)
+            .collect())
+    };
+    // The one file of this device can go straight into the first folder, and
+    // then it goes with that one. So only the others count.
+    let by_this_device = name(0);
+    let joined = |first: &str| -> Result<usize, Failure> {
+        Ok((names(first)?.iter())
+            .filter(|name| **name != by_this_device)
+            .count())
+    };
+    for (what, stops) in [("docs", false), ("pics", true)] {
         let enough = if stops { 3 } else { 1 };
-        let mut next = 1;
-        while joined()? < enough {
-            ensure!(
-                started.elapsed() < JOIN_BEGINS,
-                "{folder}: no join began, so this run proves nothing"
-            );
-            if next < FILES {
-                drive.make_file(&own, &name(next), &document(&path(next)))?;
-                next += 1;
+        let mut tries = 0;
+        let (folder, own, first, started, next) = loop {
+            tries += 1;
+            let folder = format!("{what}-{tries}");
+            let path = |number: usize| format!("{folder}/{}", name(number));
+            write_file(&home.local.join(path(0)), document(&path(0)))?;
+            let mut own = None;
+            ctx.wait_until(TO_THE_CLOUD, "the folder of this device", || {
+                std::thread::sleep(LOOK_AGAIN);
+                own = cloud.id_of(&folder).ok().flatten();
+                own.is_some()
+            })?;
+            let own = own.ok_or_else(|| Failure::new("the folder has no id"))?;
+            // Drive made the folder of the other device a moment before.
+            let first = drive.make_folder_of_another_device(&top, &folder, &made)?;
+            let started = Instant::now();
+            std::thread::scope(|scope| -> Result<(), Failure> {
+                let makes: Vec<_> = (1..=AHEAD)
+                    .map(|number| {
+                        let (own, drive) = (&own, &drive);
+                        let (name, text) = (name(number), document(&path(number)));
+                        scope.spawn(move || drive.make_file(own, &name, &text))
+                    })
+                    .collect();
+                for make in makes {
+                    make.join()
+                        .map_err(|_| Failure::new("the harness panicked"))??;
+                }
+                Ok(())
+            })?;
+            let mut next = AHEAD + 1;
+            while started.elapsed() < JOIN_BEGINS && joined(&first)? < enough {
+                if next < FILES {
+                    drive.make_file(&own, &name(next), &document(&path(next)))?;
+                    next += 1;
+                }
             }
-        }
-        if stops {
-            ctx.kill_daemon(daemon)?;
-        }
-        let moved = joined()?;
+            let began = joined(&first)? >= enough;
+            if began && stops {
+                ctx.kill_daemon(daemon)?;
+            }
+            // The end of a join puts the later folder into the trash.
+            let is_over = (drive.object_state(&own)?).is_none_or(|state| state.trashed);
+            if began && !is_over {
+                break (folder, own, first, started, next);
+            }
+            let why = if is_over {
+                "the join was over"
+            } else {
+                "no join began"
+            };
+            ensure!(
+                tries < TRIES,
+                "{what}: {why} in the last of {TRIES} tries, so this run proves nothing"
+            );
+            ctx.note(format!("{folder}: {why}, so another folder follows"));
+            if !is_over {
+                drive.trash(&first)?;
+            }
+            if began && stops {
+                daemon = start(ctx, &home)?;
+            }
+            ctx.settle(FROM_THE_CLOUD)?;
+        };
+        let folder = folder.as_str();
+        let path = |number: usize| format!("{folder}/{}", name(number));
+        let moved = joined(&first)?;
         drive.trash(&first)?;
         ctx.note(format!(
             "{folder}: the first folder went {:.1}s after it was made; files that another device put into the later one: {}, moved by the join by then: {moved}",

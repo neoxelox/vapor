@@ -275,6 +275,8 @@ fn version_in(plist: &str) -> Option<String> {
 
 /// The file with the controls of the screen that a scenario failed at.
 pub const CONTROLS: &str = "controls.json";
+/// The folder of the evidence for a guest whose screen stood still.
+pub const SCREEN_TRACE: &str = "screen";
 
 /// How the line about the end of the screen recorder starts.
 pub const RECORDER_ENDED: &str = "it ended at";
@@ -511,6 +513,25 @@ impl<'a> Ctx<'a> {
             if let Ok(text) = serde_json::to_string_pretty(&lines) {
                 let _ = fs::write(self.host_dir.join(CONTROLS), text);
             }
+        }
+    }
+
+    /// Writes to [`SCREEN_TRACE`] why the guest draws nothing: its processes with
+    /// their state, what each thread waits for, in the kernel too, and what the
+    /// kernel and the process that draws the screen wrote last. Each part has a
+    /// limit of its own, so one that waits too costs no other.
+    pub fn trace_screen(&self) {
+        let _ = fs::create_dir_all(self.host_dir.join(SCREEN_TRACE));
+        let dir = format!("{}/{SCREEN_TRACE}", self.guest_dir);
+        for part in [
+            format!("ps -axo pid,ppid,stat,wchan,etime,comm > '{dir}/processes.txt'"),
+            format!("sudo spindump -notarget 3 50 -noFile -noBinary > '{dir}/stacks.txt'"),
+            format!(
+                "log show --last 15m --style compact --predicate \
+                 'process == \"WindowServer\" OR process == \"kernel\"' > '{dir}/log.txt'"
+            ),
+        ] {
+            let _ = self.guest.sh(&part);
         }
     }
 

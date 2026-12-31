@@ -2,6 +2,7 @@
 //! also while a question waits, and nothing in that window moves under the
 //! pointer.
 
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use vapor_e2e::wait::{hold_for, wait_until};
@@ -48,7 +49,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V205",
             name: "the-menu-keeps-its-place",
-            proves: "the window of the menu bar item, opened when a sync begins, has its full height from the start: no button moves while the last files come into its list",
+            proves: "the window of the menu bar item, opened when a sync begins, has its full height from the start: no button moves when the bar comes, while the last files come into its list, and when the sync ends",
             guest: GuestKind::Shared(Start::Profile),
             run: the_menu_keeps_its_place,
         },
@@ -63,12 +64,25 @@ pub fn scenarios() -> Vec<Scenario> {
 }
 
 fn start_a_long_sync(ctx: &Ctx) -> Result<(), Failure> {
+    add_photos(ctx, 1..=FILES)
+}
+
+fn add_photos(ctx: &Ctx, numbers: RangeInclusive<usize>) -> Result<(), Failure> {
+    let (first, last) = numbers.into_inner();
     ctx.guest
         .sh_ok(&format!(
-            "mkdir -p ~/{LOCAL_ROOT}/photos && for n in $(seq 1 {FILES}); do \
+            "mkdir -p ~/{LOCAL_ROOT}/photos && for n in $(seq {first} {last}); do \
              head -c {FILE_MEGABYTES}000000 /dev/urandom > ~/{LOCAL_ROOT}/photos/photo-$n.jpg; done"
         ))
         .map(drop)
+}
+
+/// Lets the daemon take the whole link, so that a long sync ends soon.
+fn hurry(ctx: &Ctx) -> Result<(), Failure> {
+    ctx.vapor_ok(&format!(
+        "config set {KEY_IDLE_BOOST} '{{\"bandwidthPercent\": 100}}'"
+    ))
+    .map(drop)
 }
 
 fn synced(ctx: &Ctx) -> usize {
@@ -324,9 +338,7 @@ fn a_first_sync_steps(ctx: &mut Ctx) -> Result<(), Failure> {
         "all files were there before the end of the look, so nothing is proved"
     );
 
-    ctx.vapor_ok(&format!(
-        "config set {KEY_IDLE_BOOST} '{{\"bandwidthPercent\": 100}}'"
-    ))?;
+    hurry(ctx)?;
     wait_until(STATUS_TIMEOUT * 3, "all files to be there", || {
         synced_to(ctx, NEW_CLOUD_ROOT) == FILES
     })?;
@@ -334,9 +346,12 @@ fn a_first_sync_steps(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.shot("after-the-sync")
 }
 
+/// So few files get no numbers and no bar in the window.
+const FIRST_FILES: usize = 10;
+
 fn the_menu_keeps_its_place(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.restart_daemon_on_neutral_inputs()?;
-    start_a_long_sync(ctx)?;
+    add_photos(ctx, 1..=FIRST_FILES)?;
     wait_until(PROCESS_TIMEOUT, "the first file to be there", || {
         synced(ctx) > 0
     })?;
@@ -353,27 +368,59 @@ fn the_menu_keeps_its_place(ctx: &mut Ctx) -> Result<(), Failure> {
         std::mem::replace(&mut last, now) == now
     })?;
     ctx.shot("at-the-start")?;
-    let (first, mut moved) = (synced(ctx), None);
-    let held = hold_for(
-        Duration::from_secs(20),
-        "each button of the window to keep its place",
-        || {
-            moved = place(ctx).ok().filter(|now| *now != last);
-            moved.is_none()
-        },
+    let has_numbers = |ctx: &Ctx| {
+        ctx.app()
+            .wait_for(MENU_STATUS, Some(MENU))
+            .is_ok_and(|status| numbers(ctx, status.desc.as_deref().unwrap_or("")).is_some())
+    };
+    ensure!(
+        !has_numbers(ctx),
+        "the window has the numbers from the start, so this run proves nothing"
     );
-    held.map_err(|failure| {
-        Failure::new(format!(
-            "{failure}; Quit was at {last:?} and is at {moved:?}"
-        ))
-    })?;
+    let holds = |ctx: &Ctx, seconds: u64| -> Result<(), Failure> {
+        let mut moved = None;
+        hold_for(
+            Duration::from_secs(seconds),
+            "each button of the window to keep its place",
+            || {
+                moved = place(ctx).ok().filter(|now| *now != last);
+                moved.is_none()
+            },
+        )
+        .map_err(|failure| {
+            Failure::new(format!(
+                "{failure}; Quit was at {last:?} and is at {moved:?}"
+            ))
+        })
+    };
+    let first = synced(ctx);
+    add_photos(ctx, FIRST_FILES + 1..=FILES)?;
+    // The bar comes with the numbers.
+    wait_until(
+        READ_TIMEOUT,
+        "the window to say how many files are done",
+        || has_numbers(ctx),
+    )?;
+    holds(ctx, 20)?;
     let now = synced(ctx);
     ensure!(
         now > first + 4,
         "only {} files came while the window was open",
         now - first
     );
-    ctx.shot("four-files-later")
+    ctx.shot("four-files-later")?;
+
+    hurry(ctx)?;
+    wait_until(STATUS_TIMEOUT * 3, "all files to be there", || {
+        synced(ctx) == FILES
+    })?;
+    wait_until(
+        STATUS_TIMEOUT,
+        "the window to say that the sync is over",
+        || !has_numbers(ctx),
+    )?;
+    holds(ctx, 3)?;
+    ctx.shot("after-the-sync")
 }
 
 /// The disk of the cloud folder in the scenario of a full disk.

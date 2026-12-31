@@ -8,7 +8,7 @@ struct GlassProgressBar: View {
   let share: Double
   /// Somebody looks. The bar moves only then.
   let isSeen: Bool
-  private static let height: CGFloat = 8
+  static let height: CGFloat = 8
 
   var body: some View {
     GlassTrack()
