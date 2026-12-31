@@ -97,7 +97,6 @@ to develop and to release. Updates from inside Vapor (`core.md` P-345) come in
 1. Before the next release: the proof that git repositories stay whole, on the
    device and in the cloud (`core.md` TR-39). Two devices that work in one
    repository come after it (P-395).
-2. For the owner to do: `core.md` D-3, the review of the root `README.md`.
 
 P-345 is the main work of the version after.
 

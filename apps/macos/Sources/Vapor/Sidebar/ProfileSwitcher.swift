@@ -48,6 +48,8 @@ struct ProfileSwitcher: View {
         PlacesLine(viewModel: viewModel, profile: profile)
       }
       .frame(maxWidth: .infinity, alignment: .leading)
+      // The icon has empty room at its sides, and the two names need it.
+      .padding(.trailing, -8)
       IconImage(.choose, size: 14)
         .foregroundStyle(Color.vaporIcon)
         .rotationEffect(.degrees(isOpen ? 180 : 0))

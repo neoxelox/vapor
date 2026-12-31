@@ -14,8 +14,8 @@ status.
 - **Deciding whether a feature belongs in MVP?** Check the non-goals and
   deferred items here before writing a plan.
 - **Communicating with users about status?** The root `README.md`
-  **Features** section surfaces user-facing language; this doc is the
-  source of truth the README draws from.
+  **Features** section surfaces user-facing language and lists only what
+  is available; `status-and-goals.md` has what is planned.
 
 ## Documents
 
@@ -23,7 +23,7 @@ status.
   phase, provider roadmap (filesystem reference → Google Drive →
   additional adapters), product goals, runtime invariants (throttle
   states, user resource ceilings, idle boost, graceful shutdown,
-  crash-loop pause), what an update keeps.
+  crash-loop pause), what an update keeps, and what is planned.
 - `configuration.md`: every `vapor.json` key in detail: when a change
   applies, the edge cases and floors, and how profiles merge. The root
   `README.md` keeps the one-table summary.

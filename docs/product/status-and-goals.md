@@ -9,6 +9,16 @@
 - Primary constraint: do no harm to user workload, battery, and thermal headroom, on every supported OS.
 - Updates: a user can install a newer version at any moment and keeps the files, the settings, and the sync state (`docs/specs/2026-12-29-updates-keep-state.md`). The messages between the app, the CLI, and the daemon, which ship together, can still change.
 
+## Planned
+
+The root `README.md` lists only what is available. What users can expect after that, with the work in `docs/tasks/`:
+
+- **Updates from inside Vapor.** A button in the app, or `vapor update`, finds the newest version, installs it, and restarts Vapor.
+- **Windows and Linux apps.** The same runtime as the Mac app.
+- **Linux packages for servers.** A `.deb` and an `.rpm` that install on a server with no desktop, with Docker and systemd recipes.
+- **Signed releases.** Signed and notarized, and verified on a clean machine every cycle.
+- **More cloud providers,** as demand surfaces. The provider system is pluggable (`docs/architecture/provider-onboarding.md`).
+
 ## Product goals
 
 - Keep one selected local folder bidirectionally synced with one selected provider folder, with durable intent state. The user chooses both folders: nothing syncs, and no folder is created, until a profile has its two roots (`vapor init`, or the app's first-run flow). `~/Vapor` and `/Vapor` are the suggestions the setup offers.
