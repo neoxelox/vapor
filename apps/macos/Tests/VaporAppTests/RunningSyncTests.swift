@@ -9,8 +9,15 @@ import VaporTestSupport
 // What Home and the window of the menu bar item say while a long sync goes
 // on, and next to a question.
 
+/// Each look is a minute after the last one, so no form of Home waits for its
+/// time.
 @MainActor
-private func show(_ row: ProfileStatusSnapshot, in app: AppFixture, questions: Int = 0) {
+private func show(
+  _ row: ProfileStatusSnapshot, in app: AppFixture, questions: Int = 0,
+  after seconds: TimeInterval = 60
+) {
+  let now = app.viewModel.clock().addingTimeInterval(seconds)
+  app.viewModel.clock = { now }
   // The places that the sidebar has while a question waits.
   app.viewModel.panes = [
     AccessibilityID.Sidebar.overview, AccessibilityID.Sidebar.decisions,
@@ -46,7 +53,7 @@ func aLongSyncSaysHowFarItIsAndWhatIsLeft() throws {
   #expect(
     words(SyncRound(files: 60, done: 1, secondsLeft: 7_500)).detail == "About 2 h 5 min left")
   #expect(words(SyncRound(files: 60, done: 1, secondsLeft: 4)).detail == "About 1 min left")
-  #expect(words(SyncRound(files: 60, done: 60)).detail == nil)
+  #expect(words(SyncRound(files: 60, done: 60)) == Headline(title: "60 files synced"))
 
   // With a scan that still finds files nobody knows the total.
   #expect(
@@ -74,9 +81,11 @@ func aLongSyncSaysHowFarItIsAndWhatIsLeft() throws {
 @MainActor
 @Test
 func aSmallSyncNextToAQuestionSaysWhatItDoes() throws {
-  func words(_ round: SyncRound?, scan: String = "running") throws -> Headline {
+  func words(_ round: SyncRound?, scan: String = "running", queued: UInt64 = 0) throws -> Headline {
     let app = try AppFixture()
-    show(.sample(reconcileState: scan, decisions: 160, round: round), in: app, questions: 160)
+    show(
+      .sample(reconcileState: scan, queued: queued, decisions: 160, round: round), in: app,
+      questions: 160)
     #expect(app.viewModel.waitingLine(of: app.viewModel.homeState)?.text == "160 questions for you")
     #expect(app.viewModel.menuContent.waiting?.button == "Review")
     #expect(app.viewModel.menuContent.items[.status]?.title == app.viewModel.headline.title)
@@ -86,10 +95,29 @@ func aSmallSyncNextToAQuestionSaysWhatItDoes() throws {
     try words(SyncRound(files: 3, done: 3, isCounting: true))
       == Headline(title: "3 files synced", detail: "Still finding files"))
   #expect(try words(nil) == Headline(title: "Looking for changes"))
-  #expect(try words(SyncRound(files: 3, done: 1), scan: "").title == "1 of 3 files")
-  #expect(try words(SyncRound(files: 3, done: 3), scan: "").title == "3 files synced")
-  #expect(try words(SyncRound(files: 1), scan: "").title == "Syncing 1 item")
-  #expect(try words(SyncRound(files: 1, done: 1), scan: "").title == "1 file synced")
+  #expect(try words(SyncRound(files: 3, done: 1), scan: "", queued: 2).title == "1 of 3 files")
+  #expect(try words(SyncRound(files: 1), scan: "", queued: 1).title == "Syncing 1 item")
+  for (files, title) in [(1, "1 file synced"), (3, "3 files synced"), (900, "900 files synced")] {
+    let over = SyncRound(files: UInt64(files), done: UInt64(files), secondsLeft: 0)
+    #expect(try words(over, scan: "") == Headline(title: title), "no time is left")
+  }
+}
+
+/// Its title is about the sync, and the words of the question alone stood under
+/// it.
+@MainActor
+@Test
+func helpSaysWhatTheSyncDoesAndWhatWaits() throws {
+  let app = try AppFixture()
+  show(
+    .sample(
+      reconcileState: "running", decisions: 2, round: SyncRound(files: 3, done: 3, isCounting: true)
+    ),
+    in: app, questions: 2)
+  #expect(app.viewModel.statusLine == "3 files synced")
+  #expect(app.viewModel.helpDetail == "Still finding files. 2 questions for you.")
+  show(.sample(decisions: 2), in: app, questions: 2)
+  #expect(app.viewModel.helpDetail == "Which?")
 }
 
 /// "160 questions wait for you" stood over "Show the Question".
@@ -124,10 +152,8 @@ func theButtonUnderSeveralQuestionsSaysReview() throws {
 @Test
 func theAppReadsAgainWhenTheFormHadItsTime() async throws {
   let app = try AppFixture()
-  var now = Date(timeIntervalSince1970: 1_000)
   var waits: [TimeInterval] = []
   var later: (@MainActor () -> Void)?
-  app.viewModel.clock = { now }
   app.viewModel.delay = { seconds, action in
     waits.append(seconds)
     later = action
@@ -137,13 +163,13 @@ func theAppReadsAgainWhenTheFormHadItsTime() async throws {
   show(.sample(reconcileState: "running", decisions: 1), in: app, questions: 1)
   #expect(app.viewModel.headline.title == "Looking for changes" && waits.isEmpty)
 
-  now += 1
-  show(rests, in: app, questions: 1)
-  show(rests, in: app, questions: 1)
+  show(rests, in: app, questions: 1, after: 1)
+  show(rests, in: app, questions: 1, after: 0)
   #expect(app.viewModel.headline.title == "Looking for changes")
   #expect(waits == [4], "one read is enough")
 
-  now += 4
+  let end = app.viewModel.clock().addingTimeInterval(4)
+  app.viewModel.clock = { end }
   app.controller.statuses = [.sample(profiles: [rests])]
   app.controller.questions = [
     OpenQuestion(profileId: rests.id, kind: "conflict", scope: "path", text: "Which?")

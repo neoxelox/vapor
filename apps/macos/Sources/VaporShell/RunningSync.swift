@@ -34,15 +34,13 @@ extension AppShellViewModel {
         title: round.done == 0 ? localized("headline_looking") : synced, detail: counting,
         hint: round.stillReason)
     }
+    guard round.done < round.files else {
+      return Headline(title: synced)
+    }
     let title =
-      if round.files == 1, round.done == 0 {
-        localized("headline_syncing_one")
-      } else if round.done == round.files, !round.isLong {
-        // The numbers of a few files stay for some seconds after the last one.
-        synced
-      } else {
-        localized("round_title_format", done, localization.whole(round.files))
-      }
+      round.files == 1
+      ? localized("headline_syncing_one")
+      : localized("round_title_format", done, localization.whole(round.files))
     return Headline(title: title, detail: whatIsLeft(of: round), hint: round.stillReason)
   }
 

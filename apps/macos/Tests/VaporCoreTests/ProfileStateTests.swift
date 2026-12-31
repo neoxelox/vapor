@@ -170,6 +170,19 @@ func eachSyncAndEachScanShowsNextToWhatWaitsForTheUser() {
   }
 }
 
+/// The daemon counts a file that cannot sync in the numbers, and it keeps them
+/// for some seconds after the last file, with a time of 0 that is left.
+@Test
+func withNothingLeftToDoWhatIsDoneIsAllOfTheSync() {
+  let over = SyncRound(files: 4, done: 1, secondsLeft: 0)
+  #expect(shown(.sample(blocked: 3, round: over)).round == SyncRound(files: 1, done: 1))
+  #expect(shown(.sample(queued: 1, blocked: 3, round: over)).round == over, "one is on its way")
+
+  let refused = shown(.sample(blocked: 1, round: SyncRound(files: 1)))
+  #expect(refused.syncState == .filesCannotSync)
+  #expect(refused.round == nil && !refused.filesMove, "nothing synced, and nothing does")
+}
+
 /// A save next to a question is over in a second. Home would show the question,
 /// the sync, and the question again in that time.
 @Test
@@ -187,15 +200,15 @@ func theLargeWordsChangeOnceInSomeSeconds() {
   var next: Date? { state.worstProfile?.turnsAt }
 
   #expect(!look(rests, 0))
-  #expect(look(scans, 1), "the first change shows at once")
-  #expect(look(rests, 2), "the words of the scan stay after its end")
-  #expect(next == start.addingTimeInterval(6))
-  #expect(!look(rests, 6))
+  #expect(!look(scans, 1), "the question came a moment ago")
+  #expect(next == start.addingTimeInterval(5))
+  #expect(look(scans, 5))
   #expect(next == nil)
-  #expect(!look(scans, 7), "the question stays as long")
-  #expect(look(scans, 11))
-  #expect(look(scans, 60))
-  #expect(!look(rests, 61))
+  #expect(look(rests, 6), "the words of the scan stay after its end")
+  #expect(next == start.addingTimeInterval(10))
+  #expect(!look(rests, 10))
+  #expect(look(scans, 60), "it is there since long, so the scan shows at once")
+  #expect(!look(rests, 90))
 
   // Nothing syncs in a pause, so nothing says that it does.
   #expect(look(scans, 100))

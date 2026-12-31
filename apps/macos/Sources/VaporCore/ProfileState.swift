@@ -25,10 +25,9 @@ public struct ProfileState: Equatable, Identifiable, Codable, Sendable {
   /// and a file that cannot sync hold no other file, so a profile in such a
   /// state has them too.
   public var round: SyncRound?
-  /// When its sync and what waits for the user last took the large words from
-  /// each other.
+  /// Since when its sync, or what waits for the user, has the large words.
   var turnedAt: Date?
-  /// When they do it the next time. `nil` while no such change waits.
+  /// When the other one gets them. `nil` while no such change waits.
   public internal(set) var turnsAt: Date?
 
   public init(
@@ -119,10 +118,16 @@ extension ProfileState {
 
   /// What moves: the files of a sync, or a scan that found none yet.
   private static func work(of profile: ProfileStatusSnapshot) -> SyncRound? {
-    if let round = profile.round, round.files > 0 || round.isCounting {
-      return round
+    guard var round = profile.round else {
+      return profile.scanIsRunning ? .scan : nil
     }
-    return profile.scanIsRunning ? .scan : nil
+    if profile.queued == 0, !profile.hasScan {
+      // The daemon keeps the numbers for some seconds after the last file. A
+      // file that is not done then cannot sync, which the app says apart.
+      round.files = round.done
+      round.secondsLeft = nil
+    }
+    return round.files > 0 || round.isCounting ? round : nil
   }
 
   /// A sync next to a question has the large words, and without one the
@@ -133,7 +138,11 @@ extension ProfileState {
   /// Keeps the form that the profile had `before` until its time is over.
   mutating func keepTheForm(of before: ProfileState?, at now: Date) {
     let waits: Set<SyncSurfaceState> = [.needsYou, .filesCannotSync]
-    guard let before, waits.contains(syncState), waits.contains(before.syncState) else {
+    guard waits.contains(syncState) else {
+      return
+    }
+    guard let before, waits.contains(before.syncState) else {
+      turnedAt = now
       return
     }
     turnedAt = before.turnedAt

@@ -294,6 +294,10 @@ public final class AppShellViewModel: ObservableObject {
     if case .noRoom? = state.cause {
       return statusReason
     }
+    // The title is about the sync then.
+    if let waiting = waitingLine(of: state) {
+      return [headline.detail, waiting.text].compactMap { $0 }.asParagraph()
+    }
     return switch state.syncState {
     case .idle:
       localized("help_watching")

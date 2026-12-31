@@ -101,10 +101,12 @@ a bar: the files that are done and all of them, the bytes and the time
 that are left (`RunningSync.swift`). They come from `round` in `vapor
 status --json`. A first sync at full speed says that in place of the
 bytes. In `needsYou` for a question about files, and in
-`filesCannotSync`, the sync of the other files goes on. The numbers then
-stay, and what waits stands under them in one line with one button
-(`GlassLine`). A question that holds the whole profile, a pause, and a
-cloud out of reach stop the files, so the state has the large words alone.
+`filesCannotSync`, the sync of the other files goes on. A sync of any size
+and a scan then have the large words, and what waits stands under them in
+one line with one button (`GlassLine`). With nothing that runs, what waits
+has the large words. Each of the two forms stays for at least 5 seconds. A
+question that holds the whole profile, a pause, and a cloud out of reach
+stop the files, so the state has the large words alone at once.
 
 The install shows the worst state of its profiles. From the worst to
 the best: `error`, `folderNotFound`, `needsYou`, `paused`, `suspended`,
@@ -154,7 +156,7 @@ is open, and a logic test covers it without a view.
 
    | State | Action |
    |---|---|
-   | a sync folder is not found, or a question waits | Show the Question, which opens the window at it |
+   | a sync folder is not found, or a question waits | Show the Question, which opens the window at it. For one file with two versions it is Choose a Version…, and for several questions Review |
    | a sign-in is needed | the button of the provider, as on Home, which opens its page in the browser |
    | the pause after repeated crashes | Start Again |
    | sync is off, because it was stopped or because Start at Login is off | Turn On Sync |
