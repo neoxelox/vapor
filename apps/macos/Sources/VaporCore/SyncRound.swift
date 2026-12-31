@@ -43,6 +43,7 @@ public struct SyncRound: Equatable, Codable, Sendable {
   /// more. In a first sync a file that is done can be on its way again.
   public var isOver: Bool {
     !isCounting && done >= files && bytesLeft == 0 && (secondsLeft ?? 0) == 0
+      && stillSince == nil
   }
 
   /// How much of it is done, from 0 to 1. `nil` while nobody knows how much

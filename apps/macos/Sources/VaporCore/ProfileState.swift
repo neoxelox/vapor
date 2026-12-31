@@ -122,7 +122,15 @@ extension ProfileState {
     guard var round = profile.round else {
       return profile.scanIsRunning ? .scan : nil
     }
-    round.files = max(round.files - min(profile.blocked, round.files), round.done)
+    if profile.queued == 0, !profile.hasScan {
+      // Nothing goes on. A file that left before its turn is still in the count
+      // of the daemon.
+      round.files = round.done
+    } else {
+      // A folder whose ignore rules cannot be read is in `blocked` too.
+      let blocked = profile.blocked - min(profile.unreadRules ?? 0, profile.blocked)
+      round.files = max(round.files - min(blocked, round.files), round.done)
+    }
     return round.files > 0 || round.isCounting ? round : nil
   }
 

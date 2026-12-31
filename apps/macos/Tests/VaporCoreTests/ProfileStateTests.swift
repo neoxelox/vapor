@@ -174,14 +174,17 @@ func eachSyncAndEachScanShowsNextToWhatWaitsForTheUser() {
 /// says how many they are.
 @Test
 func filesThatCannotSyncAreNotInTheNumbers() {
-  func files(_ round: SyncRound, blocked: UInt64) -> UInt64? {
-    shown(.sample(queued: 1, blocked: blocked, round: round)).round?.files
+  func files(_ round: SyncRound, blocked: UInt64, unreadRules: UInt64 = 0) -> UInt64? {
+    shown(.sample(queued: 1, blocked: blocked, unreadRules: unreadRules, round: round)).round?.files
   }
   #expect(files(SyncRound(files: 4), blocked: 3) == 1)
   #expect(files(SyncRound(files: 200, done: 50), blocked: 3) == 197)
   let over = shown(.sample(blocked: 3, round: SyncRound(files: 4, done: 1, secondsLeft: 0)))
   #expect(over.round?.isOver == true && over.round?.files == 1)
-  // A folder that cannot sync is no file of the sync.
+  #expect(files(SyncRound(files: 1), blocked: 1, unreadRules: 1) == 1, "that is a folder")
+  // The user removed three files before their turn.
+  let left = shown(.sample(blocked: 1, round: SyncRound(files: 100, done: 97, secondsLeft: 0)))
+  #expect(left.round?.isOver == true)
   #expect(files(SyncRound(files: 4, done: 3), blocked: 2) == 3)
 
   let refused = shown(.sample(blocked: 1, round: SyncRound(files: 1)))
@@ -255,6 +258,7 @@ func aSyncIsOverOnlyWithNothingLeft() {
   // A file that was done changed in a first sync and is on its way again.
   #expect(!SyncRound(files: 900, done: 900, bytesLeft: 9).isOver)
   #expect(!SyncRound(files: 900, done: 900, secondsLeft: 60).isOver)
+  #expect(!SyncRound(files: 900, done: 900, stillSince: Date(timeIntervalSince1970: 0)).isOver)
 }
 
 @Test
