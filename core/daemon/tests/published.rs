@@ -199,12 +199,12 @@ fn structure(database: &Path) -> BTreeMap<String, BTreeSet<String>> {
 }
 
 /// What the version stored about the first sync of the profile. `1.0.0-alpha.2`
-/// stored nothing.
+/// stored nothing. The key is the one that the version wrote, whatever this build
+/// calls it.
 fn stored_first_sync(database: &Path) -> Option<String> {
     let entries = rows(database).remove("state_entries").expect("the entries");
-    let is_it =
-        |row: &&BTreeMap<String, Cell>| text(row, "key") == constants::state::FIRST_SYNC_KEY;
-    entries.iter().find(is_it).map(|row| text(row, "value"))
+    let entry = entries.iter().find(|row| text(row, "key") == "first_sync");
+    entry.map(|row| text(row, "value"))
 }
 
 /// Every key of `before` is in `after` with its value. A build may add keys.
@@ -375,12 +375,20 @@ fn a_start_joins_the_two_rows_of_a_file_that_cannot_be_read() {
 #[test]
 fn a_profile_that_synced_goes_on_with_its_first_sync_only_with_many_files_left() {
     for published in Published::all() {
-        for (profile, has_synced) in [("home", true), ("camera", true), ("inbox", false)] {
+        for (profile, has_synced, of_alpha_3) in [
+            ("home", true, "scanned"),
+            ("camera", true, "ended"),
+            ("inbox", false, "open"),
+        ] {
             let database = &published.databases()[profile];
             let case = format!("{} {profile}", published.version);
             let recorded = !rows(database)["sync_index"].is_empty();
             assert_eq!(recorded, has_synced, "{case}: the recorded index");
-            let goes_on = match stored_first_sync(database).as_deref() {
+            let stored = stored_first_sync(database);
+            if published.version == "1.0.0-alpha.3" {
+                assert_eq!(stored.as_deref(), Some(of_alpha_3), "{case}");
+            }
+            let goes_on = match stored.as_deref() {
                 None => !has_synced,
                 Some("open" | "scanned") => true,
                 Some("ended") => false,

@@ -34,7 +34,7 @@ pub fn scenarios() -> Vec<Scenario> {
     vec![Scenario {
         id: "S329",
         name: "state-of-a-published-version",
-        proves: "this build starts on the state that each published version left in the middle of its work, sets no database aside, makes no conflict copy and no deletion of its own, sends no file again that was synced, ends the work that waited, carries over a removal that the user made while no daemon ran, asks the same questions under the same numbers, but for the one of 1.0.0-alpha.2 about a file with a backslash in its name, whose place the question of its folder takes; a skip of the question about that name, given before the update, keeps it away, does what an answer says, gives a file back from the trash, and ends a removal that was not over",
+        proves: "this build starts on the state that each published version left in the middle of its work, sets no database aside, makes no conflict copy and no deletion of its own, sends no file again that was synced, ends the work that waited and the first sync, brings a file that only the cloud folder had, carries over a removal that the user made while no daemon ran, asks the same questions under the same numbers, but for the one of 1.0.0-alpha.2 about a file with a backslash in its name, whose place the question of its folder takes; a skip of the question about that name, given before the update, keeps it away; it does what an answer says, gives a file back from the trash, and ends a removal that was not over",
         needs: &[
             Need::NativeWatcher,
             Need::Filesystem,
@@ -257,6 +257,28 @@ fn an_update_from(ctx: &mut Ctx, version: &Path, name: &str) -> Result<(), Failu
             ensure!(here? == there?, "`{path}` differs between the two sides");
         }
     }
+    // So is what no transfer waited for yet. What lies under a file of this device has a
+    // question, and what Vapor keeps for itself stays in the cloud folder.
+    let [held_here, held_there] = &of_home.held;
+    let is_under_a_file = |path: &str| {
+        let mut above = Path::new(path).ancestors().skip(1);
+        above.any(|folder| held_here.contains_key(&*folder.to_string_lossy()))
+    };
+    let comes = (held_there.keys())
+        .filter(|path| !held_here.contains_key(*path) && !path.starts_with(".vapor"))
+        .filter(|path| !is_under_a_file(path));
+    let comes: Vec<&String> = comes.collect();
+    ensure!(!comes.is_empty(), "the recording holds no file that comes");
+    for path in comes {
+        let [here, there] = of_home.roots().map(|root| fs::read(root.join(path)));
+        ensure!(
+            here.is_ok_and(|here| there.is_ok_and(|there| here == there)),
+            "`{path}`, which only the cloud folder had, did not come"
+        );
+    }
+    wait_until(SETTLE, "the first sync to end", || {
+        database.rows("SELECT value FROM state_entries WHERE key = 'first_sync'") == ["ended"]
+    })?;
 
     // The questions are the same ones under the same numbers. But a version that asked about
     // the file with a backslash in its name has another one now: that one goes, and the one of

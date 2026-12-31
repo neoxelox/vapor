@@ -32,5 +32,7 @@ What `1.0.0-alpha.3` wrote in another way than `1.0.0-alpha.2`:
   `home`, `ended` for `camera`, and `open` for `inbox`.
 - The file with a backslash in its name has the question about the names of
   its folder, and not one of its own.
+- The transfers in hand are all uploads. `film-4.bin` is only in the cloud
+  folder, and the daemon did not know of it yet.
 - Almost all of `home` is in the write-ahead log, and the one of the
   statistics holds rows too.
