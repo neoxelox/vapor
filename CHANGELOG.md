@@ -10,11 +10,153 @@ One line for each change a user can notice. The detail of each one is
 in its pull request and in the documents under `docs/`. The newest lines
 are in files of their own under `.changelogs/` until the next version.
 
+## [1.0.0-alpha.3] - 2026-12-31
+
+**Background cloud sync that won't melt your device.**
+
+The first sync is faster and says how far it is, git repositories sync more safely, and more questions have an answer with one click. **Did you pause sync in `1.0.0-alpha.2`, do you have a one-way mirror, or is one git project on two Macs with Vapor? Read "Before you update" first.**
+
+### What is new
+
+- **A faster first sync.** It runs at full speed until all files are there, also while you work. The setup asks whether you want that. It no longer stands still while folders are scanned. When Google says "too fast", Vapor slows down a little and goes on, where it nearly stopped before.
+- **You see how far it is.** Home, the menu bar, and `vapor status` show the files that are done, what is left, and about how long. When nothing moves for 3 minutes, they say why.
+- **Git repositories sync more safely.** Commits go to the cloud before the branch that names them. While git works in a repository, Vapor changes none of its branches there and not its index. A `git gc` on one device takes nothing from another one, and an older copy in the cloud no longer takes the place of your newer branches.
+- **One click for names that cannot sync.** `plan 3/4.pdf` in Google Drive becomes `plan 3-4.pdf`, with all such files of its folder. `start.S` and `start.s` can both stay too.
+- **Two files of one name in Google Drive.** Equal ones become one. When they differ, you see the size and the date of each, and keep both, one, or the newer.
+- **A pause lasts until you resume,** also after a restart of the Mac. It replaces the switch "Sync this folder".
+- **Awake while files move.** A Mac on its charger no longer falls asleep in the middle of a sync. The switch is in Settings, Performance.
+- **A quicker Mac app.** A change shows within about a second. A click on the Google Drive card opens the folder in your browser, and a click on a deleted file shows it in the Finder.
+- **Less work for many projects.** Hundreds of `.gitignore` files no longer take hundreds of megabytes, and a change in one of them scans only its folder.
+- **Other ignore rules.** A folder `vendor` syncs now. Python's `site-packages`, the lock files of Office, and the worktrees, caches, and sessions of coding tools stay on your Mac.
+- **Two full folders that meet for the first time.** When a file differs, the newer version keeps the name, and the older one stays next to it.
+
+<img src="https://raw.githubusercontent.com/neoxelox/vapor/v1.0.0-alpha.3/assets/github/vapor-home.png" alt="Home of the Mac app in light and dark, with the list of four profiles open, while many files sync between a folder on the Mac and one in Google Drive" width="820">
+
+### Before you update from 1.0.0-alpha.2
+
+**Did you pause sync? Turn that profile off before you update,** with the switch "Sync this folder" in its settings. `1.0.0-alpha.2` forgets a pause when it stops, so the profile starts to sync after the update, and a one-way mirror overwrites with no undo.
+
+**Is a profile `pull-only` or `push-only`? Turn it off before you update too.** Folders named `vendor`, and parts of a `.git`, are no longer hidden. A mirror removes such a folder when the other side has none, and overwrites a file that differs, with no question. Read [what to do](https://github.com/neoxelox/vapor/blob/v1.0.0-alpha.3/docs/product/install.md#from-100-alpha2) before you turn it on again.
+
+**Is one git project on two Macs with Vapor? Follow [the steps](https://github.com/neoxelox/vapor/blob/v1.0.0-alpha.3/docs/product/install.md#one-git-project-on-two-devices) from the start, and update one Mac after the other.** The Mac that you update last can lose stashes and commits from its `.git`. So copy the project on that Mac before you update either of them, to a place that does not sync.
+
+- **Install the new file over the old one.** Your settings, your files, the trash, and what waits to sync stay. The app starts again by itself when its window is closed.
+- **Google Drive asks for a new sign-in,** one time for each profile, because the app is not signed yet. Click Sign In. What you save before that waits.
+- **If macOS asks whether Vapor may use your folder,** allow it. Until then sync waits, and nothing is deleted. When macOS keeps Vapor out, the app says so, and a button opens the right page of System Settings.
+- **More files go up in the first minutes:** folders named `vendor`, and parts of git repositories that an ignore rule had hidden. An older copy of a repository in the cloud does not replace yours.
+
+[What happens after the update](https://github.com/neoxelox/vapor/blob/v1.0.0-alpha.3/docs/product/install.md#from-100-alpha2) has the details.
+
+### Fixed
+
+- **A save in a folder that you remove:** a file that another device saves in it at that moment stays, with its folder, in almost every case. It could end in the trash of Google Drive.
+- **Files that went to the trash by mistake:** a file in Google Drive that got the name of a folder on your Mac, when you kept the folder, `start.s` when you removed `start.S`, a hidden file in the cloud when you moved its folder and then removed it, and an empty folder in the cloud that nobody removed.
+- **Capitals of a folder:** an edit right after you changed `docs` to `Docs` no longer becomes a conflict copy, and a file that you removed there stays removed.
+- **Half a file in the cloud:** a file that a program still writes no longer goes up when macOS reports its changes late.
+- **Twice in Google Drive:** a new folder or file no longer gets a second one of its name when the connection drops.
+- **Removed files that stayed:** what another device removes leaves this one soon, also while a file still comes down. It could take up to a day. What you remove in a folder that just came back leaves the cloud at once.
+- **After a bad moment:** sync goes on about half a minute after the network is back, and one slow moment no longer holds it down for minutes. The same goes for a file whose folder cannot be read for a moment, a file that a program removes and makes again, and a full cloud folder that you replace.
+- **Questions:** a new one-way mirror and a removed folder ask one time, and not two. A question goes sooner when its reason is gone.
+- **A file with an impossible name:** when you rename it in Google Drive, Vapor no longer tries again and again to remove its old name here.
+- **`vapor blocked`** names a file one time. It could be there two times.
+- **Sign-in:** Vapor no longer asks for it again and again when your home folder is reached through a link.
+- **git on a second device** no longer fails with "cannot read commit object": a list that git keeps for one device only (`multi-pack-index`) no longer syncs.
+- **A branch renamed from `Fix/one` to `fix`** on another device comes under its new name when the cloud is a folder on a disk.
+- **A folder that a program empties and makes anew** follows your other devices again. A new version in it left a conflict copy, and a removed file came back.
+- **A conflict whose file or copy gets other capitals** still offers both versions. It offered only the file.
+- **After a crash,** sync comes back also when a `vapord` that you started by hand in a terminal still runs.
+- **Quit** no longer takes up to 5 seconds longer than needed.
+- **The log and `vapor report`** no longer hold ids of Google Drive.
+
+### Good to know
+
+- A large upload to Google Drive now keeps to `bandwidthPercent`, so it can be slower while you work.
+- Activity Monitor shows a process `vapors`. It is the part of Vapor that starts sync again after a crash.
+- `vapor stats`, `vapor status`, and the other commands write long times and large counts as "2 h 5 min" and "122k". A script reads the exact numbers with `--json`.
+- Conflict copies that `1.0.0-alpha.2` made inside a `.git` stay, and so do their questions. Leave both alone for now: a copy can be the only name of a commit. [The details](https://github.com/neoxelox/vapor/blob/v1.0.0-alpha.3/docs/product/install.md#from-100-alpha2) say what to do when `git fetch` stops with "bad object", or git with "cannot read commit object".
+
+### Before the first use
+
+- **Use a test folder with copies of your files.** This is an alpha. The Finder shows it as 1.0.0, and `vapor --version` shows the full version.
+- The installer is not signed, so macOS stops it. Allow it under System Settings > Privacy & Security > Open Anyway.
+- Google Drive works only for accounts on Vapor's test list, and each sign-in ends after 7 days. Sync then waits, and goes on after Sign In in the app.
+- Folders such as `node_modules`, `build`, and `dist` do not sync by default, and `.env` files do ([ignore rules](https://github.com/neoxelox/vapor/blob/v1.0.0-alpha.3/docs/product/ignore-rules.md)). Symbolic links, empty folders, and Finder tags never sync ([what syncs](https://github.com/neoxelox/vapor/blob/v1.0.0-alpha.3/docs/product/what-syncs.md)).
+- When something is wrong, run `vapor report` in a terminal. It writes a folder with the settings, the logs, and the state, and puts codes in place of your file names. A few names can stay, so read it before you add it to an [issue](https://github.com/neoxelox/vapor/issues).
+
+### Known limits
+
+When a file or a text is missing, press Sync Now in the app or run `vapor reconcile` first. Then look in this order: the Trash list in the app or `vapor trash list` (7 days), the trash of Google Drive (30 days), and the older versions of the file in Google Drive (about 30 days, under File information > Manage versions).
+
+- **Two devices that change one folder in the same seconds:** when one of them gives the folder another name or place, a file can be missing here, or stay in the old folder too. It is in the cloud. Sync Now puts it right, and so does the full scan that runs once a day.
+- **A file that you delete can come back** when another device gives its folder another name or place at that moment. Delete it again.
+- **A one-way mirror** makes the other side equal. It asks before it starts. What it overwrites is gone for good. A pause does not stop a transfer that runs: it can still replace a file that you save after the pause.
+- **While other programs write very many files,** macOS can fail to tell Vapor about a file that you changed. That file syncs when you change it again or press Sync Now, and otherwise with the full scan that runs once a day.
+- **Network shares, exFAT, and FAT32:** when another device or program saves a file in the instant in which Vapor writes one with that name, one of the two is lost. The instant is some milliseconds long, and longer on a slow network. Vapor has no copy of the lost one.
+- **Sync with a folder on such a disk:** another device replaces a folder with a new one of the same name while Vapor is off, and you put a backup at its place here. A file of the backup can then get the text of the new one. The old text is still in your backup.
+- **Two devices that work in one git repository:** when both changed it before they synced, the `.git` can get a conflict copy. `git fetch` and `git gc` stop then, and a stash can be missing in the list. A later `git gc` can delete such a stash for good. Vapor asks about each copy in a `.git`: leave these questions open, because an answer removes the other version on both devices. Let one device sync before you go on on the other one. The update from `1.0.0-alpha.2` can do the same (above).
+- **A program that keeps a file open** while Vapor replaces it: what it writes after that is lost with the trash off, or when the program belongs to another user of the Mac.
+
+<details>
+<summary>Rare limits, and what to do</summary>
+
+Each one needs several things to come together, most of them in the same moment.
+
+| When | What you see | What you do |
+|---|---|---|
+| One device gives a file another name, and another one saves it in the same seconds. | Two files: the new text is under the old name, and the old text under the new one. | Keep the one that you want. |
+| You sync with a folder on a network share, exFAT, or FAT32. You give a file another name, and in that instant another device puts a new file under the old name. | Your file has the text of the new one. | Take it from a backup. When Vapor on the other device removed the old file, its text is in the trash of the folder on the disk for 7 days. |
+| You sync with a folder on a network share. You give a file another name, the connection drops at that moment, and you give it the old name back within seconds. | The file is gone on both sides. | Restore it from Vapor's trash on this device. |
+| You copy a synced folder from one network share to another one, and the two servers treat names such as `Straße` and `Strasse` in different ways. | One of the two files has the text of the other one, and one name is gone. | The share that you copied from still has both. The name that is gone is in the trash of the cloud. |
+| The folder is on a network share, exFAT, or FAT32. While Vapor is off, a program changes a file, keeps its size, and sets the old date back. | The change stays on this device, and a new version from the cloud can go over it. | Save the file one more time, and it syncs. A version that was replaced is in Vapor's trash for 7 days, if the disk allows one. |
+| You sync with a folder on a disk. Another device gives a folder two new names in a few seconds, while your new file in it goes up. | Your file is not here any more. On the disk it is in a folder with the first new name. | Press Sync Now, and it comes back in that folder. It is also in Vapor's trash. |
+| You sync with a folder on a disk. Another device moves a folder and then gives it another name, while you put a new file into the folder that stays at the old place here. | Your file is in the folder with the new name, on every device. | Move it back. |
+| Google Drive: you move two files with the same content into another folder, and Vapor has not sent the second one yet. The connection drops or Vapor stops at that moment. | One of the two is gone. Without the drop, the two can swap their older versions, comments, and sharing. | Restore the file from Vapor's trash. A swap stays. |
+| Google Drive: you save a file, and another device removes or replaces its folder right then. You undo the save, and the folder comes back. | The file has the text of the save, not the one that you went back to. | That text is in Vapor's trash, or in the older versions of the file in Google Drive. |
+| Google Drive: you save a file, and in the same seconds a program on another device gives the old file a backup name, writes a new one, and removes the backup. | Your save comes back as a second version, and Vapor asks which one stays. Very rarely it goes with the backup. | Look in the trash of Google Drive and in Vapor's trash. When the program deleted the backup for good, your save is gone. |
+| Google Drive: you save a large file, and while it uploads another device gives it another name. | The file has its old text under the new name, on both sides. | Take your save from the older versions of the file in Google Drive. |
+| Google Drive: you save a file, and in the same seconds somebody gives an older folder the name of its folder. Later somebody removes that older folder. (Not checked again for this version.) | Your save is missing. | Restore it from Vapor's trash. |
+| Two files have the same text, and at the same time, or one after the other, the same name. Then one of the two goes, or gets another text. (Not checked again for this version.) | The other one can go too, or have an older text. | Look in Vapor's trash and in the trash of Google Drive. |
+| You sync with a folder on a disk: another device gives a file the name of a folder on your Mac, and you answer that the folder stays. | The file is gone on your Mac too, where it was under its old name. | Restore it from Vapor's trash. |
+| Google Drive: you answer that a file or a folder of your Mac stays. In the same seconds another device moves an equal file to that name. | The moved file is gone where it was on your Mac. | Restore it from Vapor's trash, or take it out of the trash of Google Drive. |
+| Google Drive: you save one same new text into two files, and in the same seconds another device gives each of them the name of the other. | One of the two can have its older text again. | Take the new text from the other file. |
+| Google Drive: two files have the same text, and you save one of them. Another device lets the two trade their names in the same seconds, and you remove the file that you saved. (Not checked again for this version.) | On the other device one of the two files is gone. Here nothing is missing. | Take it out of the trash of Google Drive. The other file has the same text. |
+| Google Drive: you save a file, and its upload takes long. Meanwhile another device gives it the name of a second file, and then you save that second file too. | The second file has the text of the first one, with no conflict copy. | Take your save of the second file from the older versions of that file in Google Drive. |
+| Google Drive: you give a folder another name and at once make a new one with the old name, and the connection drops at that moment. | A file in the renamed folder has the text of the new file. The new file can be in the renamed folder, or it can be gone. | Look for the new file in the renamed folder, then in Vapor's trash or in the trash of Google Drive. Take the old text from the older versions of the file in Google Drive. |
+| Google Drive: you give a folder another name or place, and at that moment Vapor stops or the connection drops. | A file of the folder can be gone, here and in the cloud. | Restore it from Vapor's trash, or take it out of the trash of Google Drive. |
+| Google Drive: you let two files trade their names, and in the same seconds another device lets them trade too. | One of the two can have the text of the other one. | Take the old text from the older versions of the file in Google Drive. |
+| Google Drive: you and another device make a folder of one name at the same time, somebody removes one of the two right then, and the connection drops. | New files of that folder can be gone. | Restore them from Vapor's trash, or take them out of the trash of Google Drive. They are in the removed folder. |
+| Google Drive: you remove a file, and in the same second another device saves it and replaces its folder. | The save of the other device is not in the folder. | Take it out of the trash of Google Drive. |
+| Google Drive: the connection drops while Vapor moves a file that you renamed, and your Mac then sleeps for some days. Another device replaces the folder meanwhile, and saves the file under its old name. | Your file is there under its new name, with the text that it had on your Mac. The edit of the other device is missing. | Look in the old folder in the trash of Google Drive, and take the file out. |
+| Google Drive: the connection drops while Vapor sends a save, and Google stores that save late, over a newer version of another device. Then the file is saved again before your device is online. | The version of the other device is gone, with no conflict copy. | Take it from the older versions of the file in Google Drive. |
+| Google Drive: the connection drops while Vapor sends a save. The file then gets another name, and within a day somebody puts the older text back by hand. | Vapor puts the newer text over it. | Take the older text from the older versions of the file in Google Drive. After a day it stays. |
+| Google Drive: a program saves a file and keeps the old text in a copy, the connection drops at that moment, and the folder of the file or of the copy gets another name or goes. | The file is not on this device. | Restore it from Vapor's trash. The text is in the cloud too, under the name of the copy or in the trash of Google Drive. |
+| Google Drive: you answer that files which do not sync go together with their folder. Another device changes one of them right then, and Vapor crashes. | The new version is gone. | Take it out of the trash of Google Drive. |
+| You and another device both make a new folder in the place of an old one, and the folder of the other device holds one of the old files. | That file leaves the cloud. | Take it out of the trash of the cloud. |
+| A file whose name starts with `._` comes into a folder at the moment in which Vapor removes that folder. | The file is gone. macOS removes it with the folder. | Nothing brings it back. |
+| You move a new folder into another one, and Vapor or the Mac crashes right then. You save a file of it before Vapor is back. | The file has its old text, and your save is a conflict copy next to it. | Keep your save: with Google Drive, answer the question of Vapor. Otherwise put the text of the copy into the file. |
+| After a `git gc` you go to another branch and delete the old one. | For a moment the copy in the cloud names a branch that is gone, and git says there that it has no commit. | Wait until Vapor is up to date. No commit is lost. |
+| The cloud has an old copy of a git project from before Vapor, and you run `git gc --prune=now` or `git prune` during the first sync. | `git gc` says "bad tree object": an old name came back without its files. Your own branches, commits, and files are whole. | Run `git reflog expire --stale-fix --all`. When the message stays, `git fsck` names the broken commit, and `git branch -a --contains <commit>` the branch to remove. |
+| In the first 15 seconds after the setup you copy the folder that Vapor syncs with to a disk of another kind, and Vapor is off at that time. | A file can be missing, or have the text of another one. | Take it from the folder that you copied. |
+
+In other rare cases a file that you removed comes back. Remove it again: that is enough in almost every case. Or a conflict copy appears that nobody needs, or a question stays open for up to a day when there is nothing left to decide. Or a file keeps its old name here too for up to a day, when another device gives an older file with the same text the name of a file that you just saved. Sync Now removes the old name. Or a file stands at its old place too for some minutes, when another device renames its folder while a program makes a new folder in it here. Or old git objects wait for minutes, very rarely for hours, before they leave the cloud after a `git gc`. Vapor shows waiting work then, and your files sync meanwhile. No text is lost in these cases. The [list of tasks](https://github.com/neoxelox/vapor/blob/v1.0.0-alpha.3/docs/tasks/core.md#after-the-first-release) has these cases too.
+
+</details>
+
+<details>
+<summary>Every change since 1.0.0-alpha.2</summary>
+
 ### Added
 
 - A click on the Google Drive card in the Mac app opens the folder in your browser. `vapor profiles link` prints its address.
 - A file whose name one side cannot save gets a new one with one click, and all of a folder with the same click: `plan 3/4.pdf` in Google Drive becomes `plan 3-4.pdf`. The question shows each old and new name first, and nothing is ever replaced. It also comes now for a name that is too long or has a letter that this device does not know yet. Such a file waited without a word before.
 - A long sync goes on through the night. A Mac on its charger went to sleep in the middle of it. Vapor now keeps it awake while files move. The screen still turns off, a closed lid still means sleep, and on battery nothing changes. `vapor config set keepAwake false` turns it off.
+- Activity and `vapor timeline` show when Vapor moved a file to the trash of Google Drive because another file has its name, and say why: the two were equal, or you chose the other one.
+- Settings, Performance, has the switch "Keep this Mac awake" for the time in which files sync.
+- A click on a deleted file in Trash shows it in the Finder.
+- In the Mac app, the names that cannot sync are one card for each folder, each next to its new name, with one click on Rename. Two files of one name in Google Drive show their dates and sizes: keep both, one of them, or the newer of each.
+- The setup asks for each new profile whether its first sync runs at full speed, and so does `vapor init`. `vapor profiles add` takes `--fast-first-sync`. Home says so while it runs. After an update, a first sync with many files left goes on at full speed too.
+- `vapor status` says how far a sync is: the files that are done, all of them, and the bytes and the time that are left. When nothing moves for 3 minutes, it says why.
+- Home and the window of the menu bar say how far a long sync is: "78,204 of 121,599 files", what is left, and about how long. A question no longer hides these numbers.
 
 ### Changed
 
@@ -24,6 +166,18 @@ are in files of their own under `.changelogs/` until the next version.
 - A change in a `.gitignore` scans only its folder. It scanned everything, which took minutes with Google Drive and many folders.
 - The Mac app and `vapor stats` say a long time as "2 h 5 min" and a large count as "122k". The exact number of files is under the pointer and in `--json`. "Files at once" says that a number there is only a limit.
 - A short text under a title in the Mac app has no full stop at its end, and the logo of Vapor has smooth edges.
+- The first sync runs at full speed while you work, until all files are there. Next to a person it sent one large file at a time and took hours. Heat, the battery, Low Power Mode, and a busy processor still slow it down. `vapor init --fast-first-sync off` keeps the usual pace.
+- A first sync into many new folders of Google Drive is faster.
+- Two equal files of one name in Google Drive become one, with no question. When their content differs, one question for the folder shows the size and the date of each: keep both, one, or the newer of each.
+- When two full folders meet for the first time and a file differs, the newer version keeps the name, and the older one stays next to it. `.crush`, `.playwright-mcp`, and the tag cache of Aider no longer sync.
+- A large upload to Google Drive now keeps to `bandwidthPercent` after its first part. Before, it could take the whole link for many minutes while you work, so it can be slower now.
+- The process that starts sync again after a crash is called `vapors` in Activity Monitor and `ps`, and no longer `vapor`.
+- A pause lasts until you resume, also after a restart of Vapor or of the Mac. It replaces the switch "Sync this folder": a folder that was off counts as paused, and Resume starts it.
+- The button "Continue with Google" has the look of the Mac app, and the browser shows a page of Vapor at the end of a sign-in. The profile then shows the picture of your Google account, which stays on this device and goes when you sign out.
+- Two files whose names differ only in capitals, such as `start.S` and `start.s`, both stay on a Mac: one question shows the name that the second one gets, and one click on Rename gives it. Before, the only answer moved it to the trash.
+- When Google Drive says "too fast", a sync sends a little less and goes on. Before, it nearly stopped for 15 seconds or more each time, and a large first sync gets many such answers. Such an answer never makes a file count as blocked.
+- The Mac app says one thing in one way: a synced file is “new” on Home and in Activity, and Help names the switch “Speed up when you’re away” as Settings does. The value of a bar in Analytics no longer covers the line above the chart.
+- Many small files go up to Google Drive faster when their folders are there already.
 
 ### Fixed
 
@@ -41,6 +195,36 @@ are in files of their own under `.changelogs/` until the next version.
 - The copy of a git repository in the cloud is whole. An ignore rule such as `logs/` or `build/` also hid the reflogs and a branch `build/x` in `.git`. These parts go up after the update. So does the whole `.git` of a project whose `.gitignore` has `*`. A rule that names `.git` still counts, and `*` in a `.vaporignore` too.
 - Old packs leave the cloud soon after a `git gc` or a `git repack` on a Mac. macOS does not report that git removed them, so they stayed there until the next scan of everything.
 - Sync goes on about half a minute after the network is back, or sooner. After a long break a file could wait another quarter of an hour, all waiting files counted as ones that cannot sync, and a first sync ended too early.
+- Vapor no longer asks for a new sign-in to Google Drive again and again when your home folder is reached through a link.
+- A folder that you removed on this device, and that stays in the cloud because it holds files that cannot sync, no longer asks two times about the same files.
+- A new folder or file in Google Drive no longer gets a second one of its name when the connection drops at a bad moment.
+- Quitting Vapor, or updating it, no longer takes up to 5 seconds longer than needed.
+- A file that somebody removed in the cloud while it still came down here stayed on this device, for up to a day. It leaves this device now, about a minute after it came.
+- When you removed one of two files whose names differ only in capitals, such as `start.S` and `start.s`, and kept the other one under its name, that one could go to the trash too, on the Mac and in the cloud. It stays now.
+- A question about two files of one name in Google Drive goes within a minute or two when you remove their folder on this device. It stayed for up to a day.
+- One slow moment of the network or of a disk no longer holds a sync down for minutes: Vapor measures the speed again after half a minute. When only small files go to Google Drive after such a moment, they stay slower until a larger file goes.
+- A file that a program removes and makes again in the same moment, as `git checkout` does, no longer counts as failed for good, and no error goes into the log. Its upload waits a moment and goes on.
+- A file that a program still writes no longer goes to the cloud half written for some seconds when macOS reports its changes late.
+- When you rename a file in Google Drive whose name this Mac cannot save, Vapor no longer tries again and again to remove the old name here.
+- In a git repository the commits go to the cloud before the branch that names them, and they come to your other devices in that order. Before, a stop in the middle of a sync could leave a branch without its commits.
+- A folder that somebody removed in the cloud while a file of it still came down here stayed on this device with that file, for up to a day. Both leave this device now, right after the download ends.
+- Vapor writes nothing into a `.git` while git works there. A change from another device could stop a `git rebase` with an error. It waits now until git is done, and after 10 minutes `vapor blocked` and the app say what is open.
+- A `git gc` on one device no longer takes objects away from another one that still needs them. A copy of a repository after a `git gc` is one that git takes: the folder `refs` could be missing.
+- With a cloud folder on a disk, the files of a folder that another device removed and made again at once leave this device in seconds. They stayed until the next full scan, up to a day later.
+- When somebody gave a file in Google Drive the name of a folder on this device, and you answered that the folder stays, the file was gone on both sides. It stays under its old name now.
+- An old copy of a git repository in the cloud no longer takes the place of the newer branches on this device, and it leaves no conflict copy next to them.
+- When macOS keeps Vapor out of a folder that you sync, such as Documents after an update, Home and the menu say so and a button opens the right page of System Settings. Before, they said only "Something went wrong". `vapor status --json` names the folder and the cause in `refusedFolder`.
+- When you remove a folder and another device saves a file in it in the same moment, that save stays on Google Drive and comes back to this device. Before, it could go into the trash of Google Drive with its folder, with no word about it.
+- A list that git keeps of the packs of one device (`multi-pack-index`) no longer goes to the others, where git could fail over it with "cannot read commit object". If git fails like that already, `docs/product/what-syncs.md` says how to repair it.
+- Sync comes back after a crash also when a `vapord` that somebody started by hand in a terminal still runs. Vapor took that one for its own and said that it was running.
+- On a Mac, a git branch that another device renames from `Fix/one` to `fix` comes under its new name when the cloud is a folder on a disk. Before, it came as a conflict copy inside the `.git`, where git does not find it.
+- A large first sync no longer stands still for many minutes while folders are scanned, or while a large file in a renamed folder goes up.
+- An empty folder in the cloud that nobody removed no longer goes to the trash after a sleep of the device.
+- A folder that a program empties and makes anew, such as its exports or the branches of a git repository, follows your other devices again. Before, a new version of a file in it left a conflict copy, and a file removed on another device came back.
+- When a file that has a conflict copy gets other capitals in its name, or the copy does, the question about its versions still offers both of them. Before, it offered only the file itself.
+- The profile at the bottom of the sidebar shows the names of both its folders whole when there is room. It cut the second one before, such as "Sy…ed" for "Synced".
+
+</details>
 
 ## [1.0.0-alpha.2] - 2026-12-27
 
@@ -303,7 +487,8 @@ This list has no faults that came after 0.2.0-alpha.3 and are repaired already, 
 - Script-first build, lint, test, and packaging workflows.
 - Baseline CI workflows for lint and test on `main` and pull requests.
 
-[Unreleased]: https://github.com/neoxelox/vapor/compare/v1.0.0-alpha.2...HEAD
+[Unreleased]: https://github.com/neoxelox/vapor/compare/v1.0.0-alpha.3...HEAD
+[1.0.0-alpha.3]: https://github.com/neoxelox/vapor/releases/tag/v1.0.0-alpha.3
 [1.0.0-alpha.2]: https://github.com/neoxelox/vapor/releases/tag/v1.0.0-alpha.2
 [0.2.0-alpha.3]: https://github.com/neoxelox/vapor/releases/tag/v0.2.0-alpha.3
 [0.2.0-alpha.2]: https://github.com/neoxelox/vapor/releases/tag/v0.2.0-alpha.2
