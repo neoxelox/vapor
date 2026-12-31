@@ -67,16 +67,17 @@ func aChangeThatFailedIsAnErrorThatDoesNotBorrowTheReasonOfAHealthyRun() {
 /// The state of an install with this one profile.
 private func shown(
   _ row: ProfileStatusSnapshot, throttle: String = "idle", questions: [OpenQuestion]? = [],
-  health: ServiceHealthOutcome = .running
+  health: ServiceHealthOutcome = .running, after before: AppShellState = .initial,
+  at now: Date = Date()
 ) -> AppShellState {
-  var state = AppShellState.initial
+  var state = before
   state.crashLoopPaused = health == .crashLoopPaused
   state.showStates(
     of: DaemonReading(
       service: ServiceStatusSnapshot(health: health, autoLaunchEnabled: true),
       status: .sample(throttleState: throttle, profiles: [row]),
       questions: questions.map { OpenQuestionList(questions: $0) }),
-    copy: shippedCatalog)
+    copy: shippedCatalog, at: now)
   return state
 }
 
@@ -89,7 +90,7 @@ func aSyncGoesOnNextToAQuestionAboutAFile() {
   #expect(asked.round == long)
   #expect(asked.filesMove)
   #expect(asked.worstProfile?.questionCount == 2)
-  #expect(shown(.sample(queued: 9, blocked: 3, round: long)).round == long)
+  #expect(shown(.sample(queued: 9, blocked: 3, round: long)).round?.done == long.done)
   #expect(shown(.sample(queued: 9, round: long), throttle: "throttled").round == long)
 
   // What holds the whole profile stops its files, whatever the numbers say.
@@ -138,11 +139,104 @@ func aFullPlaceIsAnErrorAsSoonAsNothingMoves() {
   }
 }
 
+/// Without them, Home said only that Vapor needs the user while a scan of the
+/// whole folder ran.
+@Test
+func eachSyncAndEachScanShowsNextToWhatWaitsForTheUser() {
+  let file = question("conflict", scope: "path", "Which one stays?")
+  let few = SyncRound(files: 3, done: 3, isCounting: true)
+  func scan(_ state: String, _ runState: String = "running") -> ProfileStatusSnapshot {
+    .sample(runState: runState, reconcileState: state, queued: 1, decisions: 1)
+  }
+  for busy in [
+    shown(.sample(reconcileState: "running", decisions: 1, round: few), questions: [file]),
+    shown(.sample(reconcileState: "running", blocked: 3, round: few)),
+  ] {
+    #expect(busy.round == few && busy.filesMove, "\(busy.syncState)")
+  }
+  let looks = shown(scan("running"), questions: [file])
+  #expect(looks.round == .scan && looks.filesMove && !looks.expectsFiles)
+
+  for rests in [
+    shown(scan("waiting"), questions: [file]),
+    shown(scan("idle"), questions: [file]),
+    shown(scan("running", "paused"), questions: [file]),
+    shown(scan("running"), throttle: "suspended", questions: [file]),
+    shown(.sample(reconcileState: "running", signInRequired: true)),
+    // The first sync of an empty folder has numbers after its scan too.
+    shown(.sample(decisions: 1, round: SyncRound(files: 0)), questions: [file]),
+  ] {
+    #expect(rests.round == nil && !rests.filesMove)
+  }
+}
+
+/// The daemon counts them in the numbers of the sync, and the line under those
+/// says how many they are.
+@Test
+func filesThatCannotSyncAreNotInTheNumbers() {
+  func files(_ round: SyncRound, blocked: UInt64, unreadRules: UInt64 = 0) -> UInt64? {
+    shown(.sample(queued: 1, blocked: blocked, unreadRules: unreadRules, round: round)).round?.files
+  }
+  #expect(files(SyncRound(files: 4), blocked: 3) == 1)
+  #expect(files(SyncRound(files: 200, done: 50), blocked: 3) == 197)
+  let over = shown(.sample(blocked: 3, round: SyncRound(files: 4, done: 1, secondsLeft: 0)))
+  #expect(over.round?.isOver == true && over.round?.files == 1)
+  #expect(files(SyncRound(files: 1), blocked: 1, unreadRules: 1) == 1, "that is a folder")
+  // The user removed three files before their turn.
+  let left = shown(.sample(blocked: 1, round: SyncRound(files: 100, done: 97, secondsLeft: 0)))
+  #expect(left.round?.isOver == true)
+  #expect(files(SyncRound(files: 4, done: 3), blocked: 2) == 3)
+
+  let refused = shown(.sample(blocked: 1, round: SyncRound(files: 1)))
+  #expect(refused.syncState == .filesCannotSync)
+  #expect(refused.round == nil && !refused.filesMove, "nothing synced, and nothing does")
+}
+
+/// A save next to a question is over in a second. Home would show the question,
+/// the sync, and the question again in that time.
+@Test
+func theLargeWordsChangeOnceInSomeSeconds() {
+  let file = question("conflict", scope: "path", "Which one stays?")
+  let start = Date(timeIntervalSince1970: 1_000)
+  let scans = ProfileStatusSnapshot.sample(reconcileState: "running", decisions: 1)
+  let rests = ProfileStatusSnapshot.sample(decisions: 1)
+  var state = AppShellState.initial
+  func look(_ row: ProfileStatusSnapshot, _ seconds: TimeInterval) -> Bool {
+    state = shown(
+      row, questions: [file], after: state, at: start.addingTimeInterval(seconds))
+    return state.round != nil
+  }
+  var next: Date? { state.worstProfile?.turnsAt }
+
+  #expect(!look(rests, 0))
+  #expect(!look(scans, 1), "the question came a moment ago")
+  #expect(next == start.addingTimeInterval(5))
+  #expect(look(scans, 5))
+  #expect(next == nil)
+  #expect(look(rests, 6), "the words of the scan stay after its end")
+  #expect(next == start.addingTimeInterval(10))
+  #expect(!look(rests, 10))
+  #expect(look(scans, 60), "it is there since long, so the scan shows at once")
+  #expect(!look(rests, 90))
+
+  // The question of a sync that ran is as new as one at the start.
+  _ = look(.sample(queued: 1), 92)
+  #expect(!look(rests, 93))
+  #expect(!look(scans, 94))
+  #expect(!look(rests, 99))
+
+  // Nothing syncs in a pause, so nothing says that it does.
+  #expect(look(scans, 100))
+  #expect(!look(.sample(runState: "paused", reconcileState: "running", decisions: 1), 101))
+  #expect(look(scans, 102))
+  // Somebody sets the clock back.
+  #expect(!look(rests, -5_000))
+}
+
 @Test
 func aShortSyncMovesTheFoldersAndHasNoNumbers() {
-  let file = question("conflict", scope: "path", "Which one stays?")
-  let short = shown(
-    .sample(queued: 2, decisions: 1, round: SyncRound(files: 3, done: 1)), questions: [file])
+  let short = shown(.sample(queued: 2, round: SyncRound(files: 3, done: 1)))
+  #expect(short.syncState == .syncing)
   #expect(short.round == nil, "it is over before a person read the numbers")
   #expect(short.filesMove)
   // A few large files take long, and after a minute the daemon knows it.
@@ -156,10 +250,23 @@ func aShortSyncMovesTheFoldersAndHasNoNumbers() {
 }
 
 @Test
+func aSyncIsOverOnlyWithNothingLeft() {
+  #expect(SyncRound(files: 3, done: 3).isOver)
+  #expect(SyncRound(files: 3, done: 3, secondsLeft: 0).isOver)
+  #expect(!SyncRound(files: 3, done: 2).isOver)
+  #expect(!SyncRound(files: 3, done: 3, isCounting: true).isOver)
+  // A file that was done changed in a first sync and is on its way again.
+  #expect(!SyncRound(files: 900, done: 900, bytesLeft: 9).isOver)
+  #expect(!SyncRound(files: 900, done: 900, secondsLeft: 60).isOver)
+  #expect(!SyncRound(files: 900, done: 900, stillSince: Date(timeIntervalSince1970: 0)).isOver)
+}
+
+@Test
 func theShareOfASyncIsKnownOnlyWithItsTotal() {
   #expect(SyncRound(files: 200, done: 50).share == 0.25)
   #expect(SyncRound(files: 200, done: 50, isCounting: true).share == nil)
   #expect(SyncRound(files: 0).share == nil)
+  #expect(SyncRound(files: 1).share == nil, "one file is on its way or there")
   #expect(SyncRound(files: 10, done: 11).share == 1)
 }
 

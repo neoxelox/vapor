@@ -130,7 +130,7 @@ func theAppAsksOnceAndPostsAfterTheWaitThatFollowsTheGrant() async throws {
   let app = try AppFixture.asking([question(of: "work")], notifier: notifier)
   var waits: [TimeInterval] = []
   var afterTheWait: (@MainActor () -> Void)?
-  app.viewModel.notificationDelay = { seconds, action in
+  app.viewModel.delay = { seconds, action in
     waits.append(seconds)
     afterTheWait = action
   }

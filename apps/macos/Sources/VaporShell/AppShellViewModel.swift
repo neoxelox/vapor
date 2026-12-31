@@ -71,9 +71,11 @@ public final class AppShellViewModel: ObservableObject {
   /// The user allowed notifications a moment ago, and macOS shows no
   /// banner yet.
   var waitsAfterTheGrant = false
-  /// The time of the notifications, and how one waits. Tests set both.
-  var notificationClock: () -> Date = Date.init
-  var notificationDelay: (TimeInterval, @escaping @MainActor () -> Void) -> Void = {
+  /// The change of a form that waits (`ProfileState.turnsAt`) has its read.
+  var waitsForTheNextForm = false
+  /// The time, and how something waits. Tests set both.
+  var clock: () -> Date = Date.init
+  var delay: (TimeInterval, @escaping @MainActor () -> Void) -> Void = {
     seconds, action in
     Task { @MainActor in
       try? await Task.sleep(for: .seconds(seconds))
@@ -291,6 +293,10 @@ public final class AppShellViewModel: ObservableObject {
     }
     if case .noRoom? = state.cause {
       return statusReason
+    }
+    // The title is about the sync then.
+    if let waiting = waitingLine(of: state) {
+      return [headline.detail, waiting.text].compactMap { $0 }.asParagraph()
     }
     return switch state.syncState {
     case .idle:

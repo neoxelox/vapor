@@ -34,6 +34,7 @@ enum Design {
     /// The folders of a cloud with their head: six rows show.
     static let folderList: CGFloat = 268
     static let sidebar: CGFloat = 186
+    static let sidebarMargins = EdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 9)
     /// The surface around the page.
     static let panelGap: CGFloat = 8
     /// The surface over the page while the sidebar is hidden: the buttons

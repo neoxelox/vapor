@@ -104,8 +104,7 @@ private struct Sidebar: View {
       ProfileSwitcher(viewModel: viewModel, isOpen: $switcherIsOpen)
         .padding(.bottom, 10)
     }
-    .padding(.leading, 10)
-    .padding(.trailing, 9)
+    .padding(Design.Size.sidebarMargins)
   }
 
   /// The glass under the selected place. The rows of the list are views of

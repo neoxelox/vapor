@@ -136,10 +136,15 @@ extension AppShellViewModel {
   func title(of action: StateAction, in state: AppShellState, inMenu: Bool) -> String {
     switch action {
     case .showQuestion:
-      if case .question(VaporConstants.Decision.conflict, _, 1)? = state.cause {
+      switch state.cause {
+      case .question(VaporConstants.Decision.conflict, _, 1)?:
         return localized("home_choose_version")
+      // A folder that is gone has the words, whatever else waits.
+      case .question(_, _, 2...)? where state.syncState == .needsYou:
+        return localized("nav_review")
+      default:
+        return localized("menubar_show_question")
       }
-      return localized("menubar_show_question")
     case .signIn:
       return signInTitle(ofKind: state.neededSignIn?.providerKind ?? "")
     case .acknowledgeCrashLoop:

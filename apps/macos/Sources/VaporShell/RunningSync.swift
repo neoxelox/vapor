@@ -11,29 +11,37 @@ public struct WaitingLine: Equatable, Sendable {
   public var isQuestion: Bool
 }
 
-/// A long sync says how far it is, and what waits for the user stands next
-/// to that: neither one hides the other.
+/// A sync says how far it is, and what waits for the user stands next to
+/// that: neither one hides the other.
 extension AppShellViewModel {
   /// The numbers are whole. A person watches them move, and "122k" stands
   /// still for a minute.
   func headline(of round: SyncRound) -> Headline {
     let done = localization.whole(round.done)
+    let synced =
+      round.done == 1 ? localized("round_done_one") : localized("round_done_format", done)
     guard !round.isCounting else {
-      // A scan that waits for minutes finds nothing.
-      let isStill = round.stillSince != nil
+      let counting: String? =
+        if round.stillSince != nil {
+          // A scan that waits for minutes finds nothing.
+          whatIsLeft(of: round)
+        } else if round.isAtFullSpeed {
+          localized("round_full_speed_counting")
+        } else {
+          round.files == 0 ? nil : localized("round_counting_detail")
+        }
       return Headline(
-        title: round.done == 0
-          ? localized("headline_looking")
-          : round.done == 1 ? localized("round_done_one") : localized("round_done_format", done),
-        detail: isStill
-          ? whatIsLeft(of: round)
-          : localized(
-            round.isAtFullSpeed ? "round_full_speed_counting" : "round_counting_detail"),
+        title: round.done == 0 ? localized("headline_looking") : synced, detail: counting,
         hint: round.stillReason)
     }
-    return Headline(
-      title: localized("round_title_format", done, localization.whole(round.files)),
-      detail: whatIsLeft(of: round), hint: round.stillReason)
+    guard !round.isOver else {
+      return Headline(title: synced)
+    }
+    let title =
+      round.files == 1
+      ? localized("headline_syncing_one")
+      : localized("round_title_format", done, localization.whole(round.files))
+    return Headline(title: title, detail: whatIsLeft(of: round), hint: round.stillReason)
   }
 
   private func whatIsLeft(of round: SyncRound) -> String? {

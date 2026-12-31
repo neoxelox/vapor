@@ -142,7 +142,8 @@ extension AppShellViewModel {
       state.loginItemRequiresApproval = reading.loginItemIsBlocked
     }
     state.serviceIsStopped = [.stoppedExpected, .notInstalled].contains(reading.service.health)
-    state.showStates(of: reading, copy: localization)
+    state.showStates(of: reading, copy: localization, at: clock())
+    showTheNextForm()
     state.scanIsRunning = status?.scanIsRunning ?? false
     state.restartRequired = status?.restartRequired
     state.pauseProblem = status?.pauseProblem
@@ -174,6 +175,19 @@ extension AppShellViewModel {
     applySignIns(status.signInRequired, isFollowedUp: reading.isFollowedUp)
     if !status.provider.isEmpty {
       state.providerName = VaporConstants.Provider.displayName(forKind: status.provider)
+    }
+  }
+
+  /// The daemon says nothing at the moment when a form had its time, so the
+  /// app reads again then.
+  private func showTheNextForm() {
+    guard !waitsForTheNextForm, let next = state.profiles.compactMap(\.turnsAt).min() else {
+      return
+    }
+    waitsForTheNextForm = true
+    delay(max(next.timeIntervalSince(clock()), 0)) { [weak self] in
+      self?.waitsForTheNextForm = false
+      self?.refresh()
     }
   }
 

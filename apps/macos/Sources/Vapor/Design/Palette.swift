@@ -62,6 +62,10 @@ extension Color {
   /// brand colour. It has 4.5 to 1 on the deepest part of it.
   static let vaporOnTint = theme(
     light: 0xA93300, dark: 0xFFA57E, highContrastLight: 0x7A2500, highContrastDark: 0xFFC4A8)
+  /// Under the clear parts of the picture of an account, and the grey for a
+  /// sign that is lost on it (`PictureGround`).
+  static let vaporPictureGround = theme(light: 0xECEBEA, dark: 0x3D3C3B)
+  static let vaporPictureGrey = Color(nsColor: color(0x8A8988))
   /// The ground of a track, which lies lower than the page.
   static let vaporTrack = theme(light: 0xF1EFEE, dark: 0x100F0F)
 
