@@ -233,6 +233,10 @@ One read is `vapor service status --json` and, when the daemon runs,
 - **When the menu or the main window opens**, so that a person who
   looks sees the state of now.
 - **When the daemon says that something changed** (the section below).
+- **When a form of Home had its time.** While something waits for the
+  user, the large words are those of the sync that runs or, with none,
+  those of what waits. Neither goes before it was there for 5 seconds
+  (`ProfileState.formStays`), and the daemon sends nothing at that moment.
 - **On a timer**, 30 seconds after the last read
   (`VaporConstants.Daemon.healthTickIntervalSeconds`), for what nobody
   tells: a daemon that crashed, a daemon of an earlier build, and a

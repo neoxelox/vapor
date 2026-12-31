@@ -34,7 +34,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "V204",
             name: "a-question-next-to-a-sync",
-            proves: "while 80 files sync and two questions wait, Home and the window of the menu bar item say how many files are done and of how many, with a bar, and next to it that there are 2 questions, with a button that opens Review; all of it is inside the smallest window too; with the files there, the question has the large words again",
+            proves: "while two questions wait, three small files that sync have the large words of Home and of the window of the menu bar item for some seconds, with the 2 questions and the button Review next to them; then the question has them again; while 80 files sync, Home and the window of the menu bar item say how many files are done and of how many, with a bar, and next to it that there are 2 questions, with a button that opens Review; all of it is inside the smallest window too; with the files there, the question has the large words again",
             guest: GuestKind::Shared(Start::Profile),
             run: a_question_next_to_a_sync,
         },
@@ -124,31 +124,81 @@ fn is_inside(ctx: &Ctx, selector: &str) -> Result<(), Failure> {
     Ok(())
 }
 
+/// The daemon ends a sync after some seconds with nothing to do.
+fn wait_large_questions(ctx: &Ctx) -> Result<(), Failure> {
+    let window = Some(MAIN_WINDOW);
+    let large = ctx.copy.get("headline_needs_you")?;
+    ctx.app().wait(
+        OVERVIEW_STATUS,
+        window,
+        STATUS_TIMEOUT,
+        "Home to have the questions in its large words",
+        |node| node.text().starts_with(large),
+    )?;
+    ensure!(
+        ctx.app().lacks(WAITING, window),
+        "the line under the numbers stayed"
+    );
+    ctx.wait_text(OVERVIEW_ACTION, window, "nav_review", READ_TIMEOUT)
+        .map(drop)
+}
+
+fn wait_line(ctx: &Ctx, selector: &str, window: &str, line: &str) -> Result<(), Failure> {
+    ctx.app()
+        .wait(
+            selector,
+            Some(window),
+            READ_TIMEOUT,
+            &format!("`{selector}` to say \"{line}\" next to the sync"),
+            |node| node.text() == line,
+        )
+        .map(drop)
+}
+
+/// The daemon keeps the numbers of a sync for ten seconds after its last file,
+/// which is the time to look.
+fn a_small_sync_next_to_questions(ctx: &mut Ctx, questions: &str) -> Result<(), Failure> {
+    let save = |ctx: &Ctx, notes: &str| {
+        ctx.guest
+            .sh_ok(&format!(
+                "for n in {notes}; do echo \"note $n\" > ~/{LOCAL_ROOT}/note-$n.txt; done"
+            ))
+            .map(drop)
+    };
+    save(ctx, "1 2 3")?;
+    let synced = ctx.copy.get("round_done_format")?.replace("%@", "3");
+    ctx.app().wait(
+        OVERVIEW_STATUS,
+        Some(MAIN_WINDOW),
+        READ_TIMEOUT,
+        &format!("Home to say \"{synced}\""),
+        |node| node.text().starts_with(&synced),
+    )?;
+    wait_line(ctx, WAITING, MAIN_WINDOW, questions)?;
+    ctx.shot("a-small-sync")?;
+    save(ctx, "4")?;
+    ctx.open_menu()?;
+    wait_line(ctx, MENU_WAITING, MENU, questions)?;
+    ctx.shot("a-small-sync-in-the-menu")?;
+    ctx.close_menu()?;
+    wait_large_questions(ctx)
+}
+
 fn a_question_next_to_a_sync(ctx: &mut Ctx) -> Result<(), Failure> {
     let window = Some(MAIN_WINDOW);
-    make_conflicts(ctx, &["budget.txt", "plan.txt"])?;
-    ctx.open_main_window()?;
-    ctx.wait_text(
-        OVERVIEW_ACTION,
-        window,
-        "menubar_show_question",
-        READ_TIMEOUT,
-    )?;
-    start_a_long_sync(ctx)?;
-
-    let (first, _) = wait_numbers(ctx, 0)?;
     let two = ctx.copy.get("questions_format")?.replace("%lld", "2");
     let questions = ctx
         .copy
         .get("waiting_questions_format")?
         .replace("%@", &two);
-    ctx.app().wait(
-        WAITING,
-        window,
-        READ_TIMEOUT,
-        &format!("Home to say \"{questions}\" next to the numbers"),
-        |node| node.text() == questions,
-    )?;
+    make_conflicts(ctx, &["budget.txt", "plan.txt"])?;
+    ctx.open_main_window()?;
+    wait_large_questions(ctx)?;
+    a_small_sync_next_to_questions(ctx, &questions)?;
+    start_a_long_sync(ctx)?;
+
+    let (first, _) = wait_numbers(ctx, 0)?;
+    wait_line(ctx, WAITING, MAIN_WINDOW, &questions)?;
     ctx.app().wait_for(PROGRESS, window)?;
     ctx.shot("home")?;
     let (second, files) = wait_numbers(ctx, first)?;
@@ -178,13 +228,7 @@ fn a_question_next_to_a_sync(ctx: &mut Ctx) -> Result<(), Failure> {
                 .is_some_and(|(_, shown)| shown >= files)
         },
     )?;
-    ctx.app().wait(
-        MENU_WAITING,
-        Some(MENU),
-        READ_TIMEOUT,
-        &format!("the menu to say \"{questions}\""),
-        |node| node.text() == questions,
-    )?;
+    wait_line(ctx, MENU_WAITING, MENU, &questions)?;
     ctx.shot("menu")?;
     ensure!(
         synced(ctx) < FILES,
@@ -197,19 +241,7 @@ fn a_question_next_to_a_sync(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_until(STATUS_TIMEOUT * 3, "all files to be there", || {
         synced(ctx) == FILES
     })?;
-    // The daemon ends a sync after some seconds with nothing to do.
-    let large = ctx.copy.get("headline_needs_you")?;
-    ctx.app().wait(
-        OVERVIEW_STATUS,
-        window,
-        STATUS_TIMEOUT,
-        "Home to have the question in its large words",
-        |node| node.text().starts_with(large),
-    )?;
-    ensure!(
-        ctx.app().lacks(WAITING, window),
-        "the line under the numbers stayed"
-    );
+    wait_large_questions(ctx)?;
     ctx.shot("after-the-sync")
 }
 

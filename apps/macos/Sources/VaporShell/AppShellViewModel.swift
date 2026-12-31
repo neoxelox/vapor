@@ -71,9 +71,11 @@ public final class AppShellViewModel: ObservableObject {
   /// The user allowed notifications a moment ago, and macOS shows no
   /// banner yet.
   var waitsAfterTheGrant = false
-  /// The time of the notifications, and how one waits. Tests set both.
-  var notificationClock: () -> Date = Date.init
-  var notificationDelay: (TimeInterval, @escaping @MainActor () -> Void) -> Void = {
+  /// The change of a form that waits (`ProfileState.turnsAt`) has its read.
+  var waitsForTheNextForm = false
+  /// The time, and how something waits. Tests set both.
+  var clock: () -> Date = Date.init
+  var delay: (TimeInterval, @escaping @MainActor () -> Void) -> Void = {
     seconds, action in
     Task { @MainActor in
       try? await Task.sleep(for: .seconds(seconds))

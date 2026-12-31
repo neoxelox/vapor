@@ -40,20 +40,24 @@ struct ProfileSwitcher: View {
         picture: viewModel.picture(of: profile.id),
         needsUser: viewModel.anotherProfileNeedsUser)
       VStack(alignment: .leading, spacing: 0) {
-        Text(profile.name)
-          .font(.system(size: 13, weight: .semibold))
-          .foregroundStyle(Color.vaporText)
-          .lineLimit(1)
-          .truncationMode(.middle)
+        // The icon stands next to the name of the profile, so that the two
+        // folders have the whole width of the row.
+        HStack(spacing: Design.Space.tight) {
+          Text(profile.name)
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(Color.vaporText)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .frame(maxWidth: .infinity, alignment: .leading)
+          IconImage(.choose, size: 14)
+            .foregroundStyle(Color.vaporIcon)
+            .rotationEffect(.degrees(isOpen ? 180 : 0))
+            .moves(Design.Motion.open, with: isOpen)
+            // It has empty room at its sides.
+            .padding(.trailing, -3)
+        }
         PlacesLine(viewModel: viewModel, profile: profile)
       }
-      .frame(maxWidth: .infinity, alignment: .leading)
-      // The icon has empty room at its sides, and the two names need it.
-      .padding(.trailing, -8)
-      IconImage(.choose, size: 14)
-        .foregroundStyle(Color.vaporIcon)
-        .rotationEffect(.degrees(isOpen ? 180 : 0))
-        .moves(Design.Motion.open, with: isOpen)
     }
     .padding(.horizontal, 7)
     .frame(height: 44)

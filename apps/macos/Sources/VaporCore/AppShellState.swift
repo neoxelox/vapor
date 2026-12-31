@@ -339,11 +339,13 @@ public struct AppShellState: Equatable, Codable, Sendable {
     return counts.contains(nil) ? nil : counts.compactMap { $0 }.reduce(0, +)
   }
 
-  /// The numbers of the sync that goes on in the profile that gives the
-  /// state, when they say more than the state alone. An error comes first.
+  /// The sync that goes on in the profile that gives the state, when its
+  /// numbers are the large words: a long one, and next to something that waits
+  /// for the user each one, and a scan. An error comes first.
   public var round: SyncRound? {
     switch syncState {
-    case .syncing, .throttled, .needsYou, .filesCannotSync: running.flatMap { $0.isLong ? $0 : nil }
+    case .syncing, .throttled: running.flatMap { $0.isLong ? $0 : nil }
+    case .needsYou, .filesCannotSync: running
     case .error, .folderNotFound, .paused, .suspended, .checking, .idle, .notSetUp,
       .stopped:
       nil

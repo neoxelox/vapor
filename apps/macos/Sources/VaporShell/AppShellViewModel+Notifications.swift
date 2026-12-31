@@ -59,7 +59,7 @@ extension AppShellViewModel {
         return
       }
       let plan = NotificationPlanner.plan(
-        for: reading, after: memory.notifications, at: notificationClock(), copy: localization)
+        for: reading, after: memory.notifications, at: clock(), copy: localization)
       if !plan.removals.isEmpty {
         notifier?.remove(plan.removals)
       }
@@ -98,7 +98,7 @@ extension AppShellViewModel {
       // macOS shows no banner for a post at the moment that the user
       // allows, and one a few seconds later.
       waitsAfterTheGrant = true
-      notificationDelay(VaporConstants.Notification.firstPostDelaySeconds) { [weak self] in
+      delay(VaporConstants.Notification.firstPostDelaySeconds) { [weak self] in
         self?.waitsAfterTheGrant = false
         self?.refresh()
       }

@@ -12,10 +12,12 @@ struct Orb: View {
   var size: CGFloat = 24
   /// Something in this profile needs the user.
   var needsUser = false
+  @Environment(\.colorScheme) private var colorScheme
 
   var body: some View {
+    let isDark = colorScheme == .dark
     Group {
-      if let image = picture.flatMap({ Self.image(at: $0, size: size) })
+      if let image = picture.flatMap({ Self.image(at: $0, size: size, isDark: isDark) })
         ?? Self.image(of: colors, size: size)
       {
         Image(nsImage: image)
@@ -41,7 +43,7 @@ struct Orb: View {
 
   private enum Key: Hashable {
     case colors(OrbColors, CGFloat)
-    case picture(String, CGFloat)
+    case picture(String, CGFloat, isDark: Bool)
   }
 
   /// `nil` for a picture that cannot be read, so nobody reads it again.
@@ -50,12 +52,12 @@ struct Orb: View {
   /// The picture of an account, round, with the light of the orbs on it: soft
   /// from the upper left, a little shade at the lower right, and a fine edge.
   @MainActor
-  private static func image(at path: String, size: CGFloat) -> NSImage? {
-    let key = Key.picture(path, size)
+  static func image(at path: String, size: CGFloat, isDark: Bool) -> NSImage? {
+    let key = Key.picture(path, size, isDark: isDark)
     if let known = images[key] {
       return known
     }
-    let image = rounded(path, size: size)
+    let image = rounded(path, size: size, isDark: isDark)
     // One that is not there can come under the same name again.
     if image != nil || FileManager.default.fileExists(atPath: path) {
       images[key] = .some(image)
@@ -79,7 +81,7 @@ struct Orb: View {
     return CGImageSourceCreateImageAtIndex(source, 0, nil)
   }
 
-  private static func rounded(_ path: String, size: CGFloat) -> NSImage? {
+  private static func rounded(_ path: String, size: CGFloat, isDark: Bool) -> NSImage? {
     let pixels = Int(size * 2)
     guard
       let picture = load(path),
@@ -95,7 +97,7 @@ struct Orb: View {
     context.interpolationQuality = .high
     context.addEllipse(in: bounds)
     context.clip()
-    context.setFillColor(CGColor(gray: 0.92, alpha: 1))
+    context.setFillColor(PictureGround.color(under: picture, isDark: isDark))
     context.fill(bounds)
     let scale = side / CGFloat(min(picture.width, picture.height))
     let drawn = CGSize(

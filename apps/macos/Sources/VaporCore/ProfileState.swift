@@ -25,6 +25,11 @@ public struct ProfileState: Equatable, Identifiable, Codable, Sendable {
   /// and a file that cannot sync hold no other file, so a profile in such a
   /// state has them too.
   public var round: SyncRound?
+  /// When its sync and what waits for the user last took the large words from
+  /// each other.
+  var turnedAt: Date?
+  /// When they do it the next time. `nil` while no such change waits.
+  public internal(set) var turnsAt: Date?
 
   public init(
     id: String,
@@ -108,12 +113,44 @@ extension ProfileState {
       hasBlockedFiles: profile.blocked > 0,
       questionCount: questions?.questions(of: profile.id)?.count
         ?? Int(clamping: profile.decisions),
-      round: Self.goesOn(profile, in: status, questions: questions) ? profile.round : nil
+      round: Self.goesOn(profile, in: status, questions: questions) ? Self.work(of: profile) : nil
     )
   }
 
+  /// What moves: the files of a sync, or a scan that found none yet.
+  private static func work(of profile: ProfileStatusSnapshot) -> SyncRound? {
+    if let round = profile.round, round.files > 0 || round.isCounting {
+      return round
+    }
+    return profile.scanIsRunning ? .scan : nil
+  }
+
+  /// A sync next to a question has the large words, and without one the
+  /// question has them. A scan can be over in a moment, and then the page would
+  /// change its form twice in it. So each form stays for this time.
+  static let formStays: TimeInterval = 5
+
+  /// Keeps the form that the profile had `before` until its time is over.
+  mutating func keepTheForm(of before: ProfileState?, at now: Date) {
+    let waits: Set<SyncSurfaceState> = [.needsYou, .filesCannotSync]
+    guard let before, waits.contains(syncState), waits.contains(before.syncState) else {
+      return
+    }
+    turnedAt = before.turnedAt
+    guard (round == nil) != (before.round == nil) else {
+      return
+    }
+    // A clock that somebody set back gives a time before the last change.
+    if let turnedAt, (0..<Self.formStays).contains(now.timeIntervalSince(turnedAt)) {
+      round = before.round
+      turnsAt = turnedAt.addingTimeInterval(Self.formStays)
+    } else {
+      turnedAt = now
+    }
+  }
+
   /// Nothing holds the whole profile, so its files move.
-  private static func goesOn(
+  fileprivate static func goesOn(
     _ profile: ProfileStatusSnapshot, in status: DaemonStatusSnapshot, questions: OpenQuestionList?
   ) -> Bool {
     (profile.runState == VaporConstants.RunState.running
@@ -313,10 +350,18 @@ extension AppShellState {
   /// read of the daemon gives them. When no daemon speaks for the
   /// profiles, the ones that the app knows stay, in the state of the
   /// install.
-  public mutating func showStates(of reading: DaemonReading, copy: VaporLocalizedCatalog) {
+  public mutating func showStates(
+    of reading: DaemonReading, copy: VaporLocalizedCatalog, at now: Date = Date()
+  ) {
+    let before = profiles
     let answered = reading.status.map { status in
-      status.profiles.map {
-        ProfileState($0, in: status, questions: reading.questions, copy: copy)
+      status.profiles.map { row in
+        var profile = ProfileState(row, in: status, questions: reading.questions, copy: copy)
+        // What holds the whole profile ends its sync at once.
+        if ProfileState.goesOn(row, in: status, questions: reading.questions) {
+          profile.keepTheForm(of: before.first { $0.id == row.id }, at: now)
+        }
+        return profile
       }
     }
     let install = InstallState(reading, profiles: answered ?? [], copy: copy)

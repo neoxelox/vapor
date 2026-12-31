@@ -69,6 +69,92 @@ func aLongSyncSaysHowFarItIsAndWhatIsLeft() throws {
     .detail == "First sync at full speed, still finding files")
 }
 
+/// A few files have the large words only next to a question. The owner saw
+/// "Vapor needs you" and nothing of the scan that ran.
+@MainActor
+@Test
+func aSmallSyncNextToAQuestionSaysWhatItDoes() throws {
+  func words(_ round: SyncRound?, scan: String = "running") throws -> Headline {
+    let app = try AppFixture()
+    show(.sample(reconcileState: scan, decisions: 160, round: round), in: app, questions: 160)
+    #expect(app.viewModel.waitingLine(of: app.viewModel.homeState)?.text == "160 questions for you")
+    #expect(app.viewModel.menuContent.waiting?.button == "Review")
+    #expect(app.viewModel.menuContent.items[.status]?.title == app.viewModel.headline.title)
+    return app.viewModel.headline
+  }
+  #expect(
+    try words(SyncRound(files: 3, done: 3, isCounting: true))
+      == Headline(title: "3 files synced", detail: "Still finding files"))
+  #expect(try words(nil) == Headline(title: "Looking for changes"))
+  #expect(try words(SyncRound(files: 3, done: 1), scan: "").title == "1 of 3 files")
+  #expect(try words(SyncRound(files: 3, done: 3), scan: "").title == "3 files synced")
+  #expect(try words(SyncRound(files: 1), scan: "").title == "Syncing 1 item")
+  #expect(try words(SyncRound(files: 1, done: 1), scan: "").title == "1 file synced")
+}
+
+/// "160 questions wait for you" stood over "Show the Question".
+@MainActor
+@Test
+func theButtonUnderSeveralQuestionsSaysReview() throws {
+  func button(_ kind: String, _ count: Int, scope: String = "path") throws -> String? {
+    let app = try AppFixture()
+    let row = ProfileStatusSnapshot.sample(decisions: UInt64(count))
+    let question = OpenQuestion(profileId: row.id, kind: kind, scope: scope, text: "Which?")
+    app.viewModel.apply(
+      DaemonReading(
+        service: ServiceStatusSnapshot(health: .running, autoLaunchEnabled: true),
+        status: .sample(profiles: [row]),
+        questions: OpenQuestionList(questions: Array(repeating: question, count: count))))
+    let state = app.viewModel.homeState
+    let onHome = app.viewModel.headlineAction(of: state).map {
+      app.viewModel.title(of: $0, in: state)
+    }
+    #expect(app.viewModel.menuContent.items[.stateAction]?.title == onHome)
+    return onHome
+  }
+  #expect(try button("conflict", 160) == "Review")
+  #expect(try button("type-mismatch", 2) == "Review")
+  #expect(try button("type-mismatch", 1) == "Show the Question")
+  #expect(try button("conflict", 1) == "Choose a Version…")
+  #expect(try button("root-missing", 2, scope: "profile") == "Show the Question")
+}
+
+/// The daemon says nothing when a form had its time.
+@MainActor
+@Test
+func theAppReadsAgainWhenTheFormHadItsTime() async throws {
+  let app = try AppFixture()
+  var now = Date(timeIntervalSince1970: 1_000)
+  var waits: [TimeInterval] = []
+  var later: (@MainActor () -> Void)?
+  app.viewModel.clock = { now }
+  app.viewModel.delay = { seconds, action in
+    waits.append(seconds)
+    later = action
+  }
+  let rests = ProfileStatusSnapshot.sample(decisions: 1)
+  show(rests, in: app, questions: 1)
+  show(.sample(reconcileState: "running", decisions: 1), in: app, questions: 1)
+  #expect(app.viewModel.headline.title == "Looking for changes" && waits.isEmpty)
+
+  now += 1
+  show(rests, in: app, questions: 1)
+  show(rests, in: app, questions: 1)
+  #expect(app.viewModel.headline.title == "Looking for changes")
+  #expect(waits == [4], "one read is enough")
+
+  now += 4
+  app.controller.statuses = [.sample(profiles: [rests])]
+  app.controller.questions = [
+    OpenQuestion(profileId: rests.id, kind: "conflict", scope: "path", text: "Which?")
+  ]
+  let read = try #require(later)
+  read()
+  await app.settle()
+  #expect(app.viewModel.headline.title == "Vapor needs you")
+  #expect(waits.count == 1)
+}
+
 /// The window of the menu bar item is narrow.
 @MainActor
 @Test
