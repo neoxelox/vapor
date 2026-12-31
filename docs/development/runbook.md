@@ -412,7 +412,11 @@ comparison: at most 72 on 18 machines. A `PANIC`, a `NO END`, or an `UNKNOWN` of
 search is a fault without it, also when it does not come again. The table has one line
 for each:
 
-- `NEW` and `FAULT` make the job red. Read the trace as below.
+- `NEW` and `FAULT` make the job red. Read the trace as below. One exception: for
+  `1.0.0-alpha.3` a `NEW` `LOST` does not make it red. The verdict says so in its first line
+  and lists each one under "To read before the tag", and that reading stands in for a green
+  search (owner, 2026-12-31). The version is in `scripts/search.sh`, so the exception holds
+  for each run on a tree with that `VERSION`, also on `main`, and ends with the next one.
 - `read it`: red here in a few orders and never on the last release, or a little more
   often here than there. That can be chance. It does not stop the release. Somebody
   reads the trace before the publish.

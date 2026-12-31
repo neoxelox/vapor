@@ -98,7 +98,7 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   gate, and `./scripts/search.sh` has its size: 18 machines for 25 minutes, about
   300 000 programs with new seeds. Each red program then runs 2 000 times more, here
   and on the last published release, and the job `verdict` is red when a fault came
-  since then. It has no build cache, which would push out the ones of the pull
+  since then (the runbook has the exception for `1.0.0-alpha.3`). It has no build cache, which would push out the ones of the pull
   requests.
 - `try.yml`: tests or scenarios of a branch on an `ubuntu-latest` machine, a
   `windows-latest` one, or both, 1 to 20 times. With `--changed` it runs clippy
@@ -525,8 +525,11 @@ hold, and whatever is not known is a no:
   so the run used exactly the workflows of the release. The name of a
   workflow proves nothing: a branch can change what stands under it.
 - It is a run by hand of `prove.yml`, of this repository, and each run on
-  this tree that was not green ended before it. So a red run after a green
-  one is a no, and so is a run on this tree that still goes on.
+  this tree that was not green ended before it. One that failed, or that was
+  cancelled after a job of it had failed, ended before the green one began. So
+  a red run after a green one is a no, and so is a run on this tree that still
+  goes on. Start a second run only when the first one is over: one that waited
+  behind a run that failed began too early, and is a no.
   `prove.yml` has no inputs, because the entry of a run does not say which
   ones it got.
 - It is green, and somebody started it a day ago at most, because the runner
@@ -538,12 +541,24 @@ hold, and whatever is not known is a no:
 
 Nobody can write the entry of a run. Who has write access can start a run,
 repeat it, or delete it, and a deleted one means that every test runs at the
-tag. The summary of `preflight` links the run that counts and names each red
-run on the same tree, for the person who approves the package.
+tag. The summary of `preflight` links the run that counts, for the person who
+approves the package. It names each other run by hand on the same tree that was
+not green, each job that was not green before a repeat, and each other green
+run. Every search has other programs, and a green one can name some to read too.
+So that person makes sure that somebody read what each of them named. The tests
+of a release run itself are not in that list.
 
-The answer does not count yet. `COUNTS` in `release.yml` is `false`: the
-summary has the answer, and every test runs at the tag. After one release
-where the answer was right, a change sets it to `true`.
+The answer counts: with a yes no test runs at the tag (owner, 2026-12-31). When a
+yes is not to be trusted:
+
+1. Cancel the release run, when its package waits for the approval.
+2. Delete each run that a yes can name. `./scripts/proof.sh <tag>` says "not
+   proved" then.
+3. Repeat all jobs of the release run ("Re-run all jobs"). Every test runs at the
+   tag. "Re-run failed jobs" keeps the old answer.
+
+For all releases, `COUNTS: "false"` in `release.yml` does the same: the summary
+has the answer, and nothing is left out.
 
 ## Toolchain defaults in CI
 

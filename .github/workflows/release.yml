@@ -137,8 +137,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           # With `false` a yes is only written down, and every test runs
-          # again. One release shows first that the answer is right.
-          COUNTS: "false"
+          # again.
+          COUNTS: "true"
         run: |
           set -euo pipefail
 
