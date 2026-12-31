@@ -3927,23 +3927,17 @@ impl Run {
             Step::WriteNextTo { .. } => false,
             Step::Remove(path) => {
                 let target = self.device.local(path);
+                if target.symlink_metadata().is_err() {
+                    return false;
+                }
                 let gone = self.files_at(&target);
                 let mut paths = vec![target.clone()];
                 paths.extend(local_tree_state(&target).into_keys());
-                let removed = match target.is_dir() {
+                let is_whole = match target.is_dir() {
                     true => std::fs::remove_dir_all(&target).is_ok(),
                     false => std::fs::remove_file(&target).is_ok(),
                 };
-                if removed {
-                    let mut book = self.drive.book();
-                    gone.iter()
-                        .for_each(|(name, body)| book.user_takes(name, body));
-                    drop(book);
-                    for path in paths.iter().rev() {
-                        self.touched(path, FsEventKind::Removed);
-                    }
-                }
-                removed
+                self.user_removed(gone, paths, is_whole)
             }
             Step::Rename(from, to) => {
                 let (from, to) = (self.device.local(from), self.device.local(to));
@@ -4204,6 +4198,36 @@ impl Run {
             }
             Step::WriteInto { .. } | Step::Restart => false,
         }
+    }
+
+    /// The user removed `files`, and `paths` is all that the removal had to take. The removal
+    /// of a folder stops when a worker of Vapor makes a file in it at that moment. What went
+    /// before that is gone all the same. `false` when nothing is.
+    fn user_removed(
+        &mut self,
+        mut files: Vec<(String, Vec<u8>)>,
+        mut paths: Vec<PathBuf>,
+        is_whole: bool,
+    ) -> bool {
+        if !is_whole {
+            let all = files.len();
+            let stays = |path: &Path| path.symlink_metadata().is_ok();
+            files.retain(|(name, _)| !stays(&self.device.local(name)));
+            paths.retain(|path| !stays(path));
+            let went = files.len();
+            self.tell(format!(
+                "     the removal stops: {went} of {all} files went"
+            ));
+        }
+        let mut book = self.drive.book();
+        for (name, body) in &files {
+            book.user_takes(name, body);
+        }
+        drop(book);
+        for path in paths.iter().rev() {
+            self.touched(path, FsEventKind::Removed);
+        }
+        !paths.is_empty()
     }
 
     fn step(&mut self, who: Who, step: &Step) {
@@ -6383,6 +6407,61 @@ fn a_lost_copy_counts_when_a_save_takes_the_version_at_the_name() {
             text,
             &format!("{who:?} saves, the copy is up: {is_up}"),
         );
+    }
+}
+
+/// The user removes a folder, and the removal stops in the middle of it. The files that went are
+/// removed by the user, and those that are still there are not: a loss of one of them counts.
+#[test]
+fn a_removal_that_stops_counts_for_what_went() {
+    for loses_one in [false, true] {
+        let mut run = Run::in_sync();
+        let folder = run.device.local("lib");
+        let files = run.files_at(&folder);
+        let mut paths = vec![folder.clone()];
+        paths.extend(local_tree_state(&folder).into_keys());
+        std::fs::remove_dir_all(folder.join("a")).expect("the first half");
+        assert!(run.user_removed(files, paths, false));
+        if loses_one {
+            lose(&run, "lib/b/index.js");
+            a_file_is_lost(run, "own s00002", "the half that stayed");
+            continue;
+        }
+        assert_eq!(run.judge(), Vec::<String>::new());
+        let (_, there) = run.both_sides();
+        let has = |folder: &str| there.iter().any(|(name, _)| name.starts_with(folder));
+        assert_eq!(["lib/a/", "lib/b/"].map(has), [false, true]);
+    }
+}
+
+/// The same in a step of a program. The folder above takes no change, so the files go and the
+/// folder of them stays.
+#[test]
+#[cfg(unix)]
+fn a_step_whose_removal_stops_counts_for_what_went() {
+    use std::os::unix::fs::PermissionsExt;
+    for loses_one in [false, true] {
+        let mut run = Run::in_sync();
+        let above = run.device.local("lib");
+        let allow = |mode: u32| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&above, mode).expect("its mode");
+        };
+        allow(0o555);
+        run.step(Who::Here, &Step::Remove("lib/b".to_string()));
+        allow(0o755);
+        assert!(run.device.local("lib/b").is_dir());
+        let told = run.told.lock().expect("lines").join("\n");
+        assert!(told.contains("the removal stops: 2 of 2 files went"));
+        if loses_one {
+            lose(&run, "lib/a/index.js");
+            a_file_is_lost(run, "own s00000", "a file next to that folder");
+            continue;
+        }
+        assert_eq!(run.judge(), Vec::<String>::new());
+        let (_, there) = run.both_sides();
+        let has = |folder: &str| there.iter().any(|(name, _)| name.starts_with(folder));
+        assert_eq!(["lib/a/", "lib/b/"].map(has), [true, false]);
     }
 }
 
