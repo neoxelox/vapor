@@ -1223,10 +1223,13 @@ The invariants behind them:
   `docs/tasks/`, one time a day, in one change. A stage names the tasks
   that it closes in its pull request (owner, 2026-12-29).
 - Root `README.md` is product-facing and concise; detailed content
-  belongs under `docs/`. Its **Features** section stays complete and
-  honest (`Available now` vs `In flight and coming next`), one emoji
-  per bullet, user outcomes over internals, provider-agnostic wording,
-  "device" not "laptop", no duplicated section content. Its
+  belongs under `docs/`. Its **Features** and **Providers** sections list
+  only what is available, with no heading over the list, and planned work
+  stands in `docs/product/status-and-goals.md` (owner, 2026-12-31). It has
+  one picture of the app (owner, 2026-12-31). **Features** stays complete
+  and honest, one emoji per bullet, user outcomes over internals,
+  provider-agnostic wording, "device" not "laptop", no duplicated section
+  content. Its
   **Configuration** section stays current for every key, default, and
   `VAPOR_*` variable. Shortened README content moves to `docs/`, never
   disappears.

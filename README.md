@@ -13,27 +13,12 @@
 Vapor is an invisible-first cloud sync app that stays out of your way. It keeps a local and a cloud folder in full bidirectional sync with best-effort real-time updates and durable eventual consistency. It works automatically in the background, from startup to shutdown, syncs opportunistically, and is tuned for speed without draining your device.
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/github/vapor-home-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/github/vapor-home-light.png">
-    <img src="assets/github/vapor-home-light.png" alt="Home in the Mac app: the flame, the state, and the two folders" width="80%">
-  </picture>
-</p>
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/github/vapor-review-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/github/vapor-review-light.png">
-    <img src="assets/github/vapor-review-light.png" alt="Review: two versions of one file, and a button to keep one" width="40%">
-  </picture>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/github/vapor-analytics-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/github/vapor-analytics-light.png">
-    <img src="assets/github/vapor-analytics-light.png" alt="Analytics: sync health, the time to sync, the processor use, and the data synced" width="40%">
-  </picture>
+  <img src="assets/github/vapor-home.png" alt="Home of the Mac app in light and dark, with the list of four profiles open, while many files sync between a folder on the Mac and one in Google Drive" width="80%">
 </p>
 
 ## Install
+
+<div align="center">
 
 | Device | File | Release |
 | --- | --- | --- |
@@ -43,6 +28,8 @@ Vapor is an invisible-first cloud sync app that stays out of your way. It keeps 
 | Linux, x64 | `Vapor-linux-x64.deb` or `.rpm` | Planned |
 | Linux, ARM64 | `Vapor-linux-arm64.deb` or `.rpm` | Planned |
 
+</div>
+
 ### MacOS
 
 - **Install via App.** Open the package file, follow the installer and go through the onboarding.
@@ -50,11 +37,7 @@ Vapor is an invisible-first cloud sync app that stays out of your way. It keeps 
 
 Prereleases are not signed, so macOS blocks the installer the first time. Allow it under System Settings > Privacy & Security > Open Anyway.
 
-To remove Vapor, run `vapor uninstall`, or choose Uninstall Vapor… in the app's Settings. Both ask once, and then for your password; the command also lists what goes and what stays. Your synced folders stay, locally and in the cloud, and so does Vapor's trash unless you add `--empty-trash`. See [Install and first launch](docs/product/install.md) for more info.
-
 ## Features
-
-Available now:
 
 - 🔁 **Two-way sync.** A local folder and a cloud folder stay in step, usually within seconds.
 - 🏁 **Fast first sync.** The first sync can run at full speed until all files are there, also while you work. The setup asks you, and heat or battery power still slows it down. In this and every other long sync you see how many files are done, what is left, and about how long it takes.
@@ -95,28 +78,16 @@ Available now:
 - 🔕 **Menu bar app.** No window unless you ask. The icon has a small sign while sync is in progress or does not run, an orange hand when Vapor needs you, and a red sign for an error.
 - 🔔 **Notifications.** A notification when Vapor needs you, for a question, a sign-in, or files that cannot sync, and a click opens the app right there. A burst stays one notification, never a stream of banners.
 
-In flight and coming next:
-
-- 🖥️ **Windows and Linux apps.** The same runtime as the Mac app.
-- 🐧 **Linux packages for servers.** A `.deb` and an `.rpm` that install on a server with no desktop, with Docker and systemd recipes.
-- 🧾 **Signed releases.** Signed and notarized, and verified on a clean machine every cycle.
-
-Vapor syncs the content of files. What does not travel (symbolic links, empty folders, file attributes) and what that means for a project: [`docs/product/what-syncs.md`](docs/product/what-syncs.md).
-
 ## Providers
-
-Available now:
 
 - [File System](https://github.com/neoxelox/vapor/tree/main/core/providers/src/filesystem): any locally mounted folder (external drives, network mounts, another directory).
 - [Google Drive](https://workspace.google.com/products/drive/): sign in with `vapor auth login`, or Sign In in the app.
 
-In flight and coming next:
-
-- More cloud providers as demand surfaces (the provider system is pluggable; see `docs/architecture/provider-onboarding.md`).
-
 ## Commands
 
 `vapor` does everything the app does, from a terminal or a script. Every command answers `--help`, and `--json` prints machine-readable output where the Flags column lists it.
+
+<div align="center">
 
 | Command | Flags | What it does |
 | --- | --- | --- |
@@ -167,11 +138,15 @@ In flight and coming next:
 | `vapor run` | | Runs the daemon in this terminal, for a server or for debugging. It is the same `vapord` that the service starts. |
 | `vapor version` | | Prints the version and the git commit. |
 
+</div>
+
 ## Configuration
 
 Settings live in `vapor.json` inside the runtime directory (`~/.vapor/vapor.json` by default). Change any of them with `vapor config set <key> <value>` or by editing the file; the app's Settings covers start at login, the language, the device limits, whether a Mac stays awake while files move, the ignore rules, the trash, and each profile. A dotted key changes one field of a group (`vapor config set resourceLimits.cpuPercent 10`), and a list takes JSON (`vapor config set postIgnoreRules '["build/", "*.log"]'`). No environment variable overrides a setting.
 
 The Applies column says when a change takes effect: **live** within a few seconds while the daemon runs; **restart** when the daemon restarts (`vapor service restart`; `vapor status` says one is pending); **app** when the Mac app reads it; **now** in the same command. Edge cases, floors, and how profiles merge: `docs/product/configuration.md`.
+
+<div align="center">
 
 | Key | Default | Applies | What it controls |
 | --- | --- | --- | --- |
@@ -206,6 +181,8 @@ The Applies column says when a change takes effect: **live** within a few second
 | `keepAwake` | `true` | live | Keep a Mac from going to sleep while files move and it is plugged in. The screen can turn off, and a closed lid still means sleep. |
 | `userActivity` | `"auto"` | live | Who counts as someone at the device when Vapor has no keyboard and pointer signal to read, such as on a Linux server: `always` (sync runs slower, as for someone typing, except a first sync, and the idle boost stays off), `never` (the idle boost may run), or `auto` (a device with no desktop counts nobody, a Linux desktop counts someone). On a Mac, Vapor runs in your login session and reads your keyboard and pointer, so the key changes nothing there. |
 
+</div>
+
 Each `profiles` entry has an `id` and optionally `name`, `enabled`, `provider`, `localRoot`, `cloudRoot`, `syncMode`, `resourceLimits`, and `idleBoost`; unset fields inherit the top-level value, and a profile's limits can only be stricter than the top-level ones. `vapor profiles add` writes an entry for you, with the `--provider` and `--mode` you give or `filesystem` and `two-way`; on a terminal it suggests `~/Vapor` and `/Vapor` for the two folders. A profile that is added starts without a restart.
 
 Your first profile lives in the top-level `provider`, `syncMode`, `localRoot`, and `cloudRoot`, unless you add it with a `--name`, which only an entry can hold. The command that puts it into the `profiles` list (a second `add`, or `disable`, `rename`, or `set` of that profile) moves the four keys into its entry, so the entry is the one place that holds them. A top-level value that you write by hand next to the list stays, as the default of an entry that sets none.
@@ -219,6 +196,8 @@ vapor profiles set work --resource-limits-cpu-percent null
 
 ### Environment variables
 
+<div align="center">
+
 | Variable | Default | What it controls |
 | --- | --- | --- |
 | `VAPOR_DIR` | `~/.vapor` | The runtime directory: settings, logs, state, trash. |
@@ -229,6 +208,8 @@ vapor profiles set work --resource-limits-cpu-percent null
 | `VAPOR_SECRETS_COMMAND` | unset | macOS and Linux: a program that keeps Vapor's secrets (`pass`, a vault CLI), used in place of the login keychain or the desktop Secret Service. `vapor doctor` names the store in use. `vapor service install` copies it into the service, so the command line must hold no secret. The daemon gives it 30 s for an answer; the CLI waits for it. |
 | `VAPOR_THROTTLE_INPUTS` | `host` | Test harnesses only: `static` or `file:<path>` replace the device's real load readings. Never set it on a real install. |
 | `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` | unset | The standard proxy variables, for a server or a container, for a proxy reached as `http://host:port`. With none set, Vapor uses the proxy of the system's network settings on macOS, a proxy script (PAC) included. |
+
+</div>
 
 The build, release, and test variables are in `.env.example`.
 

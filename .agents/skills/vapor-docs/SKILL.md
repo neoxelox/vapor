@@ -31,9 +31,11 @@ describe the new behaviour. Do this before the commit, not after.
    file and register it in that group's `README.md`.
 3. Root `README.md`: **Features** whenever a capability, guarantee, or
    supported behaviour changes; **Configuration** whenever a key,
-   default, or `VAPOR_*` variable changes. Move a claim between
-   "Available now" and "In flight and coming next" rather than delete
-   it. Shortened README content moves into `docs/`, never disappears.
+   default, or `VAPOR_*` variable changes. **Features** and
+   **Providers** list only what is available, and planned work stands in
+   `docs/product/status-and-goals.md` (owner, 2026-12-31): a claim moves
+   from there to the README when it ships. Shortened README content
+   moves into `docs/`, never disappears.
 4. `docs/tasks/<surface>.md` and `docs/tasks/README.md`: close or add
    the task, and update the wave orchestrator when a wave opens, closes,
    or changes dependencies. In a coordinated build a stage takes no
@@ -90,7 +92,9 @@ change set as any file added, removed, or renamed there.
   its voice.
 - Root `README.md` is product-facing: concise, scannable, one emoji per
   Features bullet, user outcomes over internals, provider-agnostic
-  wording, "device" not "laptop", no duplicated section content.
+  wording, "device" not "laptop", no duplicated section content, one
+  picture of the app, each table in the middle of the page inside
+  `<div align="center">` (owner, 2026-12-31).
 - Everything else may be technical, but no task ids, wave numbers, or
   spec decision numbers in architecture, operations, development, or
   CI prose; those live in `docs/tasks/` and `docs/specs/`. Pointers to

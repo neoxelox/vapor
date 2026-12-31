@@ -73,12 +73,6 @@ says "design first" has more than one good answer: it goes through the
       update by hand keeps everything but the sign-in of Google Drive, which a version with no
       signature asks for again, and the scenarios V169 to V172 prove it. Done when a Tier VM guest updates from the prerelease before with one button, keeps its folders,
       settings, and sync index, and installs nothing when the signature is wrong. 2026-12-29.
-- [ ] D-3 (decision) The owner reviews the root `README.md`. The owner finds it a little strange
-      and wants to read it again (owner, 2026-12-29). No agent does it in the owner's place, and
-      an agent that prepares a release reminds the owner of it. What stands out in a first look:
-      "Available now" has 35 points, and several have three or more sentences. The heading says
-      "MacOS" and the text "macOS". Done when the owner said what to change, and it is changed.
-      2026-12-29.
 
 ## Sync engine
 

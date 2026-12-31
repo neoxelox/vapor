@@ -49,6 +49,9 @@ to use them.
 ## Quick intent mapping
 
 - "What is Vapor and where is it going?" → `docs/product/README.md`
+- "How do I install, update, or remove Vapor?" → `docs/product/install.md`
+- "What syncs, and what does not?" → `docs/product/what-syncs.md`
+- "Which files stay out of sync?" → `docs/product/ignore-rules.md`
 - "What should I work on next?" → `docs/tasks/README.md`
 - "How does the runtime fit together?" → `docs/architecture/README.md`
 - "How do I build / test / lint locally?" → `docs/development/README.md`
