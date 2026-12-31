@@ -82,14 +82,34 @@ with `vapor profiles disable <id>`. It stays off after the update, the app
 shows it as paused, and Resume starts it. From now on a pause lasts until
 you resume.
 
-**Is one git project on two devices with Vapor? Copy it on the second one
-before you update either of them.** The update can take stashes and
-commits of the second device out of its `.git`. The steps are
-[below](#one-git-project-on-two-devices).
+**Is a profile `pull-only` or `push-only`? Turn it off before you update,**
+in the same way. `1.0.0-alpha.2` hid folders named `vendor`, and the parts
+of a `.git` that an ignore rule names. This version does not. For a mirror
+such a folder is extra when the other side has none, so the mirror removes
+it, with no question. A file that differs is overwritten, with no undo.
+What the mirror removes is in Vapor's trash for 7 days, or in the trash of
+the cloud. Before you turn the profile on again:
 
-Without these two you need no preparation. The update can be in the middle
-of a sync. Your files, your settings, the trash, the open questions, and
-what waited to sync stay. No file that was in sync is sent again.
+1. Hide `vendor` with a rule of your own. In the app, write `vendor/` on a
+   line of its own under Settings > Ignored > Exceptions, and press Save.
+   In a terminal, run `vapor config set postIgnoreRules '["vendor/"]'`,
+   which replaces the list. The rule is for all profiles, and it wins over
+   each ignore file. Turn the profile on only when
+   `vapor config get postIgnoreRules` shows `vendor/`.
+2. On the side that the mirror changes, copy a git project to a place that
+   does not sync when you need the stashes or branches that only this copy
+   has, and one of these is true: its `.gitignore` has a rule such as
+   `logs/` or `*`, or a branch has a name such as `build/first`.
+
+**Is one git project on two devices with Vapor? Follow the steps
+[below](#one-git-project-on-two-devices) from the start, and update one
+device after the other.** The device that you update last can lose stashes
+and commits from its `.git`. So copy the project on that one before you
+update either of them.
+
+Without these three you need no preparation. The update can be in the
+middle of a sync. Your files, your settings, the trash, the open questions,
+and what waited to sync stay. No file that was in sync is sent again.
 
 What is different after the first start:
 
@@ -109,8 +129,9 @@ What is different after the first start:
   each project, `.crush`, `.playwright-mcp`, `.vs`, the worktrees of
   Claude Code, Gemini CLI, and Kilo Code, and the lock files of Office and
   LibreOffice ([ignore rules](ignore-rules.md)). They stay where they are
-  on both sides. When you saved your own `preIgnoreRules`, that list stays
-  as it is, and neither this point nor `vendor` changes anything for you.
+  on both sides, and the copy in the cloud gets no newer version. When you
+  saved your own `preIgnoreRules`, that list stays as it is, and neither
+  this point nor `vendor` changes anything for you.
 - **Names that cannot sync are one question for each folder,** and no
   longer one for each file. What you skipped stays skipped. Two names
   that differ only in capitals are in it too, with an answer that keeps
@@ -123,9 +144,9 @@ What is different after the first start:
 for its `.git` too. A rule such as `logs/` or `build/` hid the reflogs or
 a branch `build/first`, and `*` in a `.gitignore` hid the whole `.git`.
 These parts go up in the first minutes. You can work in git meanwhile:
-Vapor writes nothing into a `.git` while git works there. A repository
-with an old copy in the cloud can wait 2 to 3 minutes before it goes up,
-so let Vapor run for some minutes after the update.
+Vapor changes no branch and no index of a repository while git works
+there. A repository with an old copy in the cloud can wait 2 to 3 minutes
+before it goes up, so let Vapor run for some minutes after the update.
 
 - With Vapor on one device, the branches, the history, the staged files,
   and the stash stay as they are, also when the cloud has an older copy of

@@ -2989,6 +2989,24 @@ Vapor's trash off, such a file is gone at once.
       Done when a forced test with a branch and one with a reflog end with `git fsck` clean here and
       in the cloud, and a normal `git gc` next to a commit of another device brings nothing back
       that is in a pack. 2026-12-30.
+- [ ] P-425 (fault) Let an update take nothing away in a one-way mirror. `1.0.0-alpha.3` took
+      `vendor/` out of the built-in ignore rules, and an ignore rule hides no part of a
+      `.git` any more. A mirror leaves what is hidden alone. After the update these files are
+      not hidden, so they are extra for a mirror: `pull-only` moves the ones that only this
+      device has to the trash, `push-only` removes the ones that only the cloud has, and a
+      file that differs is overwritten. Vapor asks nothing first, because the user confirmed
+      the mirror before. That is against the rule that an update makes no deletion of its own
+      (`AGENTS.md` §1.1).
+      From reading `core/daemon/src/reconcile_walk.rs`. For `push-only` a test expects it
+      after a rule goes (`a_hidden_folder_that_leaves_this_device_stays_in_the_cloud`).
+      Nobody ran it as an update. `docs/product/install.md` tells the user before the update.
+      The same comes with each built-in rule that a later version takes out.
+      A design question for the owner, after each change of the rules that shows more: the
+      one-way profile asks for its confirmation one more time, or it keeps the old rules until
+      the user changes them. The first one also covers a mirror that the user had paused in
+      `1.0.0-alpha.2`, which starts to sync after the update.
+      Done when an update of a mirror with a `vendor` on one side only removes nothing
+      without a yes, in both modes. 2026-12-31.
 - [ ] P-416 (fault) Lose no stash and no commit when two devices with Vapor changed one git
       repository. Each file of the `.git` goes for itself. The version of one device takes the
       name, and the other one becomes a conflict copy, which git does not understand.
