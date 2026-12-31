@@ -173,7 +173,10 @@ the queue".
 Everything of a run is under `.vapor/vm/run-<id>/`. On a `FAIL` read,
 in this order: the reason in `report.json`, the `NN-failure.png`
 screenshot, `controls.json` (every control the app had), then
-`status.txt` and `logs/` from the guest. Look at the screenshots with
+`status.txt` and `logs/` from the guest. A reason "the screen of the
+guest stands still" is a fault of the guest and not of the app:
+`screen/` has the trace in place of a picture, and the scenario runs
+again by name. Look at the screenshots with
 the Read tool; they are the evidence, and a scenario that passes with
 a screen that looks wrong is still a finding.
 

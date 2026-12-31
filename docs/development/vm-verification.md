@@ -233,8 +233,13 @@ Everything of a run is under `.vapor/vm/run-<id>/`, which
 | `<scenario>/scenario.mov` | With `--video` only: a video of the scenario. A scenario that restarts the guest has `scenario-2.mov` for the time after the restart. |
 | `<scenario>/scenario.mov.txt` | What the screen recorder of macOS printed, when it ended, and its exit status. |
 | `<scenario>/controls.json` | Every control of the app, written at a failure. |
+| `<scenario>/screen/` | At a failure in a guest whose screen stands still, in place of a picture and the controls: `processes.txt` with the state of each process, `stacks.txt` with what each thread waits for, in the kernel too, and `log.txt` with the last 15 minutes of the kernel and of `WindowServer`. |
 | `<scenario>/logs/`, `status.txt`, `launchd.txt` | The daemon's logs and state from the guest. |
 | `<guest>.tart.log` | What Tart printed for a guest. |
+
+The run deletes a guest whose screen stood still, as each other guest.
+Its evidence with the trace in `screen/` is what stays, and only `--keep`
+leaves the guest itself.
 
 A run records no video unless it gets `--video`. Most scenarios show a
 screen that does not move, and the screenshots say everything about
@@ -386,7 +391,8 @@ can write a WARNING line.
   its start takes as long as a scenario, and not when the place of the
   fresh guests is not free for it: `--keep` left a guest there, or the
   scenarios of the install got no place. When one of the two shared guests
-  does not come up or stops answering, the other one runs what is left, and
+  does not come up, stops answering, or has a screen that stands still, the
+  other one runs what is left, and
   the run prints a warning, which `report.json` has in `warnings`. A scenario
   that no guest ran is red. A guest
   of another program or of another user counts for Apple's limit and is
@@ -870,7 +876,7 @@ the guest and go away with it. At the end, `drive_probe.py cloud trash
 | V55 `menu-state` | shared | A click on the state in the menu opens the window at Home in front of the other apps, with no window before and with one that shows Settings behind another app, and there is one window. |
 | V56 `menu-two-profiles` | shared | With two profiles the menu shows both and says the state of one: of the one that needs the user when it opens, or of the one of the window. A click on the other one shows that one and leaves the window as it is, a click on the state opens the window on the profile of the menu, and Pause names that profile and holds it alone. |
 | V197 `a-first-sync-at-full-speed` | shared | While a first sync runs, Home and the window of the menu bar item say that it runs at full speed, also in the smallest window, in both themes, and with a question open. The status counts the bytes of all files that wait. A paused profile, and one whose first sync is over, do not say it. |
-| V205 `the-menu-keeps-its-place` | shared | The window of the menu bar item, opened when a sync begins, has its full height from the start: no button moves while the last files come into its list. |
+| V205 `the-menu-keeps-its-place` | shared | The window of the menu bar item, opened when a sync begins, has its full height from the start: no button moves when the bar comes, while the last files come into its list, and when the sync ends. |
 | V57 `menu-failed-click` | shared | A click on Pause Sync that the daemon does not answer shows why in the menu, whole and on the screen, and the button stays on for another try. |
 | V93 `icon-all-in-sync` | shared | With a profile and nothing to do the menu bar item says Vapor, Up to date to assistive tools. |
 | V95 `icon-sync-does-not-run` | shared | After a pause the menu bar item says Vapor, Paused, and after the resume it says Vapor, Up to date again. |

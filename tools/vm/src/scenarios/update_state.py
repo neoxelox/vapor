@@ -278,7 +278,7 @@ def look(name):
         "questions": questions(),
         "trash": answer_of("trash", "list").get("entries", []),
         "transfers": transfers(),
-        "crashes": (answer_of("service", "status").get("crashLoop") or {}).get("consecutiveCrashes"),
+        "last crash": answer_of("service", "status")["crashLoop"]["lastCrashAtMs"],
         "folders": {}, "index": {}, "next to the databases": {},
         "unfinished": sum(os.path.basename(path).startswith(UNFINISHED)
                           for profile in PROFILES for root in roots(profile) for path in paths_in(root)),
@@ -314,7 +314,10 @@ def compare(old_name, new_name):
              [["home", ["rename", "skip"], None, True]],
              [[one["profileId"], [option["key"] for option in one["options"]], one["choice"],
                "with\\backslash.txt" in one["question"]] for one in came])
-    same("the crashes that the service counts", 0, new["crashes"])
+    # The first start of the app of 1.0.0-alpha.2 can count a crash. The service
+    # forgets a crash after a time, so only a later one is of the update.
+    if new["last crash"] is not None:
+        same("the last crash that the service counts", old["last crash"], new["last crash"])
     # A newer version can say more of an entry. What the older one said is still so.
     said = {"originalPath"}.union(*old["trash"])
     before, after = ([{key: entry.get(key) for key in said} for entry in side["trash"]] for side in (old, new))

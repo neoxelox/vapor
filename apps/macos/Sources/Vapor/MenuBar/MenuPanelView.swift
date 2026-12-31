@@ -22,8 +22,9 @@ struct MenuPanelView: View {
 
   /// The control under the arrow keys.
   @State private var marked: MenuPanelControl?
-  /// Files synced while the window is open. The list then has room for all of
-  /// its rows, so that no button moves under the pointer.
+  /// Files synced while the window is open. The state then has room for its
+  /// second line and the bar, and the list for all of its rows, so that no
+  /// button moves under the pointer.
   @State private var keepsRoom = false
   @FocusState private var hasFocus: Bool
 
@@ -202,9 +203,9 @@ struct MenuPanelView: View {
   /// button on it the whole card does.
   @ViewBuilder private func state(_ content: MenuContent) -> some View {
     let status = content.items[.status]
-    if let round = content.round {
-      runningSync(round, status, content)
-    } else if let action = content.items[.stateAction] {
+    if let waiting = content.waiting {
+      runningSync(status, waiting, content)
+    } else if content.round == nil, let action = content.items[.stateAction] {
       VStack(spacing: Design.Space.medium) {
         headline(status) { $0.contentShape(Rectangle()) }
           .buttonStyle(.plain)
@@ -222,8 +223,11 @@ struct MenuPanelView: View {
       .padding(Design.Space.medium)
       .tile()
     } else {
-      headline(status) { $0.padding(Design.Space.medium) }
-        .buttonStyle(.card)
+      headline(status) { words in
+        withBar(of: content.round) { words }
+          .padding(Design.Space.medium)
+      }
+      .buttonStyle(.card)
     }
   }
 
@@ -248,39 +252,49 @@ struct MenuPanelView: View {
   }
 
   /// The numbers of a sync, and under them what waits next to it.
-  @ViewBuilder private func runningSync(
-    _ round: SyncRound, _ status: MenuContent.Item?, _ content: MenuContent
+  private func runningSync(
+    _ status: MenuContent.Item?, _ waiting: WaitingLine, _ content: MenuContent
   ) -> some View {
-    if let waiting = content.waiting {
-      VStack(spacing: Design.Space.medium) {
+    VStack(spacing: Design.Space.medium) {
+      withBar(of: content.round) {
         headline(status) { $0.contentShape(Rectangle()) }
           .buttonStyle(.plain)
-        if let share = round.share {
-          GlassProgressBar(share: share, isSeen: isOpen)
-        }
-        GlassLine(
-          text: waiting.text, isTinted: waiting.isQuestion, identifier: AccessibilityID.menuWaiting
-        ) {
-          Button(waiting.button) { choose(.stateAction) }
-            .disabled(content.items[.stateAction]?.isEnabled != true)
-            .keyMark(marked == .item(.stateAction), radius: Design.Size.button / 2)
-            .accessibilityIdentifier(AccessibilityID.MenuItem.stateAction.rawValue)
-        }
       }
-      .padding(Design.Space.medium)
-      .tile()
-    } else {
-      headline(status) { words in
-        VStack(spacing: Design.Space.medium) {
-          words
-          if let share = round.share {
-            GlassProgressBar(share: share, isSeen: isOpen)
-          }
-        }
-        .padding(Design.Space.medium)
+      GlassLine(
+        text: waiting.text, isTinted: waiting.isQuestion, identifier: AccessibilityID.menuWaiting
+      ) {
+        Button(waiting.button) { choose(.stateAction) }
+          .disabled(content.items[.stateAction]?.isEnabled != true)
+          .keyMark(marked == .item(.stateAction), radius: Design.Size.button / 2)
+          .accessibilityIdentifier(AccessibilityID.MenuItem.stateAction.rawValue)
       }
-      .buttonStyle(.card)
     }
+    .padding(Design.Space.medium)
+    .tile()
+  }
+
+  /// The words of the state, and under them how much of the sync is done. The
+  /// bar has its place before anybody knows how much there is. After the end the
+  /// words stand in the middle of the same room.
+  private func withBar(
+    of round: SyncRound?, @ViewBuilder words: () -> some View
+  ) -> some View {
+    let share = round?.share
+    let waits = share == nil && keepsRoom && viewModel.menuState.filesMove
+    let hasRoomLeft = share == nil && keepsRoom && !waits
+    let room = Design.Space.medium + GlassProgressBar.height
+    return VStack(spacing: Design.Space.medium) {
+      words()
+      if let share {
+        GlassProgressBar(share: share, isSeen: isOpen)
+      } else if waits {
+        GlassTrack()
+          .frame(height: GlassProgressBar.height)
+          .breathes(isOpen)
+          .accessibilityHidden(true)
+      }
+    }
+    .padding(.vertical, hasRoomLeft ? room / 2 : 0)
   }
 
   /// The state in one sentence.
@@ -303,28 +317,38 @@ struct MenuPanelView: View {
             )
             .standsNextToWords()
             .allowsHitTesting(false)
-            VStack(alignment: .leading, spacing: 1) {
-              Text(status?.title ?? "")
-                .font(.system(size: 17, weight: .semibold))
-                .tracking(-0.3)
-                .monospacedDigit()
-              if let detail = status?.detail {
-                Text(detail)
-                  .font(Design.Font.tileDetail)
-                  .foregroundStyle(Color.vaporSecondary)
-                  // The name of a file can have 255 letters.
-                  .lineLimit(4)
-                  .truncationMode(.middle)
+            ZStack(alignment: .leading) {
+              if keepsRoom {
+                // The second line comes with the numbers of the sync.
+                words(" ", detail: " ").hidden()
               }
+              words(status?.title ?? "", detail: status?.detail)
             }
-            .multilineTextAlignment(.leading)
-            .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
           }))
     }
     .help(status?.hint ?? "")
     .accessibilityLabel(spoken(status))
     .accessibilityIdentifier(AccessibilityID.MenuItem.status.rawValue)
+  }
+
+  private func words(_ title: String, detail: String?) -> some View {
+    VStack(alignment: .leading, spacing: 1) {
+      Text(title)
+        .font(.system(size: 17, weight: .semibold))
+        .tracking(-0.3)
+        .monospacedDigit()
+      if let detail {
+        Text(detail)
+          .font(Design.Font.tileDetail)
+          .foregroundStyle(Color.vaporSecondary)
+          // The name of a file can have 255 letters.
+          .lineLimit(4)
+          .truncationMode(.middle)
+      }
+    }
+    .multilineTextAlignment(.leading)
+    .fixedSize(horizontal: false, vertical: true)
   }
 
   /// What waits next to the state: a restart, or a login item that macOS
