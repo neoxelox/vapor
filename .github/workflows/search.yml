@@ -8,7 +8,8 @@ name: search
 # (docs/development/runbook.md, "A red run of the random work on Google Drive").
 # prove.yml calls it for each release. Its size is fixed then
 # (scripts/search.sh), each red program runs again here and on the last release,
-# and the job `verdict` is red when a fault came since then. By hand, `programs` starts
+# and the job `verdict` is red when a fault came since then (for one version it is
+# only named, see the script). By hand, `programs` starts
 # the same comparison for the red programs of other searches, with no new search.
 on:
   workflow_call:

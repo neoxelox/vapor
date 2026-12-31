@@ -427,7 +427,8 @@ for that reason.
   `./scripts/search.sh` judges them. Each red program runs 2 000 times more, here and on
   the last published release. The job is red when a program is red more often here than
   there, by more than chance, and also when far fewer programs are red than usual: a
-  test that sees nothing must not make a release green. A new fault in 1 of 100 000
+  test that sees nothing must not make a release green. For `1.0.0-alpha.3` alone a new
+  loss is named and does not make it red (`docs/development/runbook.md`). A new fault in 1 of 100 000
   programs makes it red in about 85 % of the releases, one in 1 of 500 000 in about
   a third of them.
 - **Between two releases** somebody starts a large search on `main` by hand and reads

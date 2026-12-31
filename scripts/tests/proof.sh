@@ -32,8 +32,8 @@ git -C "$checkout" -c user.name=test -c user.email=test@example.com commit --qui
 TREE="$(git -C "$checkout" rev-parse 'HEAD^{tree}')"
 export TREE
 
-# A `gh` that knows two requests, the runs of prove.yml and the jobs of run
-# 700. It gives the file of the case to the filter that the script sends, as
+# A `gh` that knows four requests: the runs of prove.yml, the jobs of run 700,
+# those of its first attempt, and those of run 701. It gives the file of the case to the filter that the script sends, as
 # the real one does. A name that is no file is a request that fails.
 fake_gh="$fixture/gh"
 cat >"$fake_gh" <<'GH'
@@ -46,6 +46,8 @@ fi
 case "$request $3" in
   "repos/example/vapor/actions/workflows/prove.yml/runs?event=workflow_dispatch&per_page=100 --jq") answer="$RUNS" ;;
   "repos/example/vapor/actions/runs/700/jobs?per_page=100 --jq") answer="$JOBS" ;;
+  "repos/example/vapor/actions/runs/700/attempts/1/jobs?per_page=100 --jq") answer="$FIRST" ;;
+  "repos/example/vapor/actions/runs/701/jobs?per_page=100 --jq") answer="$OTHER" ;;
   *)
     echo "not a read that proof.sh makes: $*" >&2
     exit 1
@@ -229,8 +231,16 @@ each_point_of_the_run_is_checked() {
 a_repeat_does_not_make_a_run_younger() {
   local repeated='.workflow_runs[0].run_attempt = 2 | .workflow_runs[0].run_started_at = (now - 3600 | floor | todate)' out
   refuses "hours ago" "$repeated | .workflow_runs[0].created_at = (now - 5 * 86400 | floor | todate)" .
-  out="$(proof "$repeated" . 2>&1)"
-  [[ "$out" == *"attempt 2"* && "$out" == *$'\n'700 ]] || fail "the second attempt is not named: $out"
+  # A search can be green after a repeat, and what it named before is still to read.
+  jq '(.jobs[] | select(.name == "search / verdict")).conclusion = "failure"
+    | (.jobs[] | select(.name == "perf / fuzz")).conclusion = "skipped"' "$GOOD_JOBS" >"$fixture/first.json"
+  out="$(proof "$repeated" . FIRST="$fixture/first.json" 2>&1)"
+  [[ "$out" == *"attempt 1 of run 700 was not green in: search / verdict. Read what its job"* && "$out" == *$'\n'700 ]] ||
+    fail "what was red before the repeat is not named: $out"
+  refuses "did not list the jobs of attempt 1" "$repeated" . FIRST="$fixture/no-such-file"
+  jq '.total_count = 101' "$GOOD_JOBS" >"$fixture/more.json"
+  refuses "did not list the jobs of attempt 1" "$repeated" . FIRST="$fixture/more.json"
+  refuses "which attempt" '.workflow_runs[0].run_attempt = null' .
 }
 
 # with_another <what is other in run 701>: a second run on the same tree.
@@ -247,6 +257,9 @@ the_run_that_ended_last_decides() {
   # They ended in the same second, or nobody knows when the red one ended.
   refuses "run 701 is not green" "$(with_another "$red + {updated_at: .workflow_runs[0].updated_at}")" .
   refuses "did not describe the run [701]" "$(with_another "$red + {updated_at: null}")" .
+  # The red one ended while the green one ran, and a repeat of one job of the green one
+  # gave that a later end.
+  refuses "run 701 failed" "$(with_another "$red + {updated_at: (now - 2400 | floor | todate)}")" .
   # The red one ended first. It does not stop the green one, and it gets its
   # line. The place in the list says nothing.
   for red in "$(with_another "$red + {updated_at: (now - 5400 | floor | todate)}")" \
@@ -255,9 +268,21 @@ the_run_that_ended_last_decides() {
     [[ "$out" == *"run 701 on this tree ended with: failure"* && "$out" == *$'\n'700 ]] ||
       fail "the red run before the green one is not named: $out"
   done
+  # Two green ones: the one that ended last counts, and the search of the other one had
+  # other programs.
+  out="$(proof "$(with_another '{created_at: (now - 7200 | floor | todate), updated_at: (now - 5400 | floor | todate)}')" . 2>&1)"
+  [[ "$out" == *"run 701 on this tree is green too. Read what its job"* && "$out" != *"run 700 on this tree is green too"* &&
+    "$out" == *"somebody reads what the job \"search / verdict\" of run 700 names"* && "$out" == *$'\n'700 ]] ||
+    fail "the search of the other green run is not named: $out"
   # It waited behind the green one, and somebody took it back.
-  counts "$(with_another '{conclusion: "cancelled", created_at: (now - 3500 | floor | todate),
-    run_started_at: (now - 3500 | floor | todate), updated_at: (now - 3400 | floor | todate)}')" .
+  red="$(with_another '{conclusion: "cancelled", created_at: (now - 3500 | floor | todate),
+    run_started_at: (now - 3500 | floor | todate), updated_at: (now - 3400 | floor | todate)}')"
+  jq '.jobs[].conclusion = "cancelled"' "$GOOD_JOBS" >"$fixture/taken-back.json"
+  counts "$red" . OTHER="$fixture/taken-back.json"
+  # One of its jobs had failed before that.
+  jq '.jobs[3].conclusion = "failure"' "$fixture/taken-back.json" >"$fixture/failed-before.json"
+  refuses "run 701 failed" "$red" . OTHER="$fixture/failed-before.json"
+  refuses "did not list the jobs of run 701" "$red" . OTHER="$fixture/no-such-file"
   # It was red, and somebody repeats it now. GitHub does not say any more
   # that it was red.
   refuses "run 701 on this tree is not over" "$(with_another '{status: "in_progress", conclusion: null, run_attempt: 2,

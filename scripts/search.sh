@@ -10,7 +10,8 @@
 #                                      for a workflow
 #   search.sh verdict <found> [<file>] judges the search. The table goes to
 #                                      stdout, and to <file> too. Status 1:
-#                                      a new fault, or no verdict
+#                                      a new fault, or no verdict. For one
+#                                      version a new loss is only named
 #
 # <found> holds one folder for each machine: `search-<n>` with the seeds,
 # `search-here-<n>` with the red programs again on this tree, and
@@ -71,7 +72,9 @@ case "${1:-}" in
 esac
 
 [[ -z "${VAPOR_SEARCH_PROGRAMS:-}" ]] || AGAIN_MACHINES=$((VAPOR_SEARCH_LIST_MACHINES / 2))
-VAPOR_SEARCH_MACHINES="$MACHINES" VAPOR_SEARCH_AGAIN="$AGAIN_MACHINES" VAPOR_SEARCH_ORDERS="$AGAIN_ORDERS" \
+version="$(cat "$(dirname "${BASH_SOURCE[0]}")/../VERSION")"
+VAPOR_SEARCH_VERSION="$version" \
+  VAPOR_SEARCH_MACHINES="$MACHINES" VAPOR_SEARCH_AGAIN="$AGAIN_MACHINES" VAPOR_SEARCH_ORDERS="$AGAIN_ORDERS" \
   python3 -I - "$@" <<'PY'
 import collections
 import math
@@ -95,6 +98,9 @@ BY_CHANCE = 0.0005
 # programs together are one more case: each can be red a little more often.
 TO_READ = 0.01
 TOGETHER = 0.001
+# For this version alone a NEW loss does not make the job red. Somebody reads it before the
+# tag, and that stands in for a green search (owner, 2026-12-31).
+READ_IN_PLACE_OF_GREEN = "1.0.0-alpha.3"
 # These never come from a program that is only hard to judge.
 NEVER = {"PANIC", "NO END", "UNKNOWN"}
 # A move took the object of an equal file. It is known, and no text is lost.
@@ -171,6 +177,8 @@ searched, rows = read("search", SEARCHED, machines)
 ran = sum(programs for (programs,) in searched.values())
 listed = os.environ.get("VAPOR_SEARCH_PROGRAMS", "").split()
 red = {program(words): (words, {}) for words in listed}
+# A comparison by hand is no gate, so it needs no exception.
+is_read = os.environ["VAPOR_SEARCH_VERSION"] == READ_IN_PLACE_OF_GREEN and not listed
 for words, _, kind, rest in rows:
     if kind not in KNOWN:
         red.setdefault(program(words), (words, {}))[1].setdefault(kind, rest)
@@ -230,7 +238,7 @@ for side in ("here", "last"):
         count[program(words), kind] += times
     counts[side] = count, of_each
 
-table, old = [], []
+table, old, to_stand_in = [], [], []
 for name, (words, kinds) in red.items():
     (here, orders_here), (last, orders_last) = counts["here"], counts["last"]
     of_here, of_last = orders_here.get(name, 0), orders_last.get(name, 0)
@@ -257,12 +265,22 @@ for name, (words, kinds) in red.items():
         if verdict == "in the last release too":
             old.append((on_this, runs_here, on_last, runs_last))
         if verdict in ("FAULT", "NEW"):
-            faults.append(f"{kind} in `{words}`: {on_this} of {runs_here} here, {on_last} of {runs_last} on the last release")
+            reasons = to_stand_in if is_read and verdict == "NEW" and kind == "LOST" else faults
+            reasons.append(f"{kind} in `{words}`: {on_this} of {runs_here} here, {on_last} of {runs_last} on the last release")
         table.append((("FAULT", "NEW", "read it", "not judged", "in the last release too").index(verdict),
                       f"| {verdict} | {kind}{kinds.get(kind, '')} | {on_this} of {runs_here} | {on_last} of {runs_last} | `{words}` |"))
 
 of_it = f"{len(red)} programs of a list" if listed else f"{ran} programs, {len(red)} of them red (about {usual:.0f} are usual)"
-lines = ["## The random search", "", f"{of_it}."]
+lines = ["## The random search", ""]
+if is_read:
+    lines += [
+        f"**For {READ_IN_PLACE_OF_GREEN} alone, a NEW loss does not make this job red. Somebody reads it before the "
+        "tag (owner, 2026-12-31).**",
+        "",
+    ]
+lines += [f"{of_it}."]
+if to_stand_in:
+    lines += ["", "**To read before the tag:**", *[f"- {reason}" for reason in to_stand_in]]
 to_read = []
 if of_it := sum(place == 2 for place, _ in table):
     to_read.append(f'{of_it} of these programs: "read it"')
@@ -275,6 +293,8 @@ if chance < TOGETHER:
 to_read = f"Before the publish, somebody reads {' and '.join(to_read)}." if to_read else ""
 if faults:
     lines += ["", "**Red:**", *[f"- {fault}" for fault in faults], *([f"- {to_read}"] if to_read else [])]
+elif to_stand_in:
+    lines += ["", f"**This is no green search: {len(to_stand_in)} NEW to read before the tag.** {to_read}".rstrip()]
 elif to_read:
     lines += ["", f"**No proof of a new fault. {to_read}**"]
 else:

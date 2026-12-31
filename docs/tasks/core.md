@@ -3005,6 +3005,7 @@ Vapor's trash off, such a file is gone at once.
       one-way profile asks for its confirmation one more time, or it keeps the old rules until
       the user changes them. The first one also covers a mirror that the user had paused in
       `1.0.0-alpha.2`, which starts to sync after the update.
+      The owner accepted this as a limit of `1.0.0-alpha.3` on 2026-12-31.
       Done when an update of a mirror with a `vendor` on one side only removes nothing
       without a yes, in both modes. 2026-12-31.
 - [ ] P-416 (fault) Lose no stash and no commit when two devices with Vapor changed one git
@@ -4059,6 +4060,21 @@ Vapor's trash off, such a file is gone at once.
       release after 2026-11-29 runs `./scripts/release.sh` with the
       leg for real. The gate stops at its start when the sign-in of
       the test account is missing or over.
+- [ ] P-429 (ci) Compare the random search of a release in a way that is fair to a new
+      version. The search takes the programs that are red on the new version and plays them
+      on the last release too. A program that is red only on the last release is never in
+      the list, so each new version looks worse. Three searches of one commit of
+      `1.0.0-alpha.3` named 7 programs as `NEW`, and none was a loss by Vapor. The other way
+      round, 14 programs that an older version had found were red in 12 of 4 200 orders on
+      `1.0.0-alpha.3` and in 82 on `1.0.0-alpha.2`. Repairs since then can be a part of that.
+      Two ways, and nobody has built one: take programs from both versions, or compare the
+      share of red programs. Two others do not work: the test of the last release on both
+      sides (the programs stay `NEW`), and how often a text is gone at the end (a faster
+      sync lets a person meet the text sooner, and remove it).
+      Until then a `NEW` loss stops each release but `1.0.0-alpha.3` (the exception in
+      `scripts/search.sh`, owner, 2026-12-31), which goes with this task.
+      Done when a fault on purpose is `NEW`, when the programs above are not, and when the
+      exception is gone. 2026-12-31.
 - [ ] P-414 (ci) Make a full run of `prove.yml` shorter with no check less. The first
       one took 78 minutes (2026-12-30, run 52816688192), and that was the job `perf`
       alone: 36 minutes for the model tests before its first measurement, 19 of them
@@ -4074,17 +4090,12 @@ Vapor's trash off, such a file is gone at once.
       takes about that. These are estimates. Below that a check has to change. Done when
       a run on `main` shows it, and `scripts/proof.sh` knows the new job. After the first
       release. 2026-12-30.
-- [ ] TR-35 (ci) Let the answer of `scripts/proof.sh` count. In its
-      first form the tag only writes down whether a run of `prove.yml`
-      tested its tree, and then it tests again. After one release where the
-      answer was right, `COUNTS` in `.github/workflows/release.yml` becomes
-      `true`. Right means: a yes names a run of `prove.yml` on the tree of
-      the tag, and the tests at that tag are green too. Done when a tag
-      with such a run builds its package with no second test,
-      `./scripts/version.sh tag` refuses a tree with no such run, and
-      `docs/ci/overview.md`, `docs/ci/required-checks.md`,
-      `docs/operations/release-process.md`, and the skill `vapor-release`
-      no longer say that the answer does not count. 2026-12-27.
+- [ ] TR-35 (ci) Let `./scripts/version.sh tag` refuse a tree that no run of `prove.yml`
+      tested. The answer of `scripts/proof.sh` counts at the tag. A person still has to
+      ask it before the push of the tag, and nothing holds the push when nobody does: the
+      tag then runs every test, and a fault that shows only there costs the version,
+      because a pushed tag does not move. Done when the script asks, with a test for a no.
+      2026-12-27.
 - [ ] TR-40 (speed) Let the release gate leave the latency leg out for a prerelease,
       and run legs next to each other. `./scripts/release.sh` starts with the latency cases
       of Google Drive. They need a link of 60 Mbit/s in each direction, and their budgets

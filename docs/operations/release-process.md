@@ -444,13 +444,16 @@ tests is the tree that merges, and the tag step checks it.
      The job `search / verdict` can be green and name programs to "read":
      each one was red here in a few orders and never on the last release.
      They do not stop the release, and somebody reads their traces before
-     the publish (owner, 2026-12-29). When the job is red by chance, the
+     the publish (owner, 2026-12-29). For `1.0.0-alpha.3` alone the job is
+     green with a `NEW` loss too, and lists it under "To read before the
+     tag". Somebody reads each of these before the tag, and that stands in
+     for a green search (owner, 2026-12-31). A loss by Vapor that the last
+     release does not have stops the release. When the job is red by chance, the
      runbook says how to go on (`docs/development/runbook.md`, "A red run of
      the random work on Google Drive"). When the
      tag comes within a day of the start of the run, it builds the package
      with no second test (`docs/ci/overview.md`, "A tag of a tree that was
-     tested"). The first release with this only writes the answer down, and
-     tests again.
+     tested").
    - The nine required checks run on the pull request. A red check
      stops the release as a red gate does: close the pull request,
      delete the branch, fix in a pull request, and start again.
@@ -493,7 +496,7 @@ tests is the tree that merges, and the tag step checks it.
 
 6. Workflow execution (`.github/workflows/release.yml`)
      - Triggered on `push.tags: ["v*"]`.
-     - Preflight looks for a run of `prove.yml` on the tree of the tag (`./scripts/proof.sh`). With none, and for now with one too (`COUNTS` is `false`), the workflow calls `prove.yml`, which runs `lint.yml`, `test.yml`, `perf.yml`, `soak.yml`, and `search.yml`, a little over an hour. The summary of the job says which one it is, and why.
+     - Preflight looks for a run of `prove.yml` on the tree of the tag (`./scripts/proof.sh`). With one, no test runs again. With none, the workflow calls `prove.yml`, which runs `lint.yml`, `test.yml`, `perf.yml`, `soak.yml`, and `search.yml`, a little over an hour. The summary of the job says which one it is, and why.
      - Preflight verifies the tag ref is valid, exactly matches `VERSION`, the tag commit is reachable from `origin/main`, the tag commit is the release commit (`./scripts/version.sh check-release`: its subject is `release: v<version>`, with or without ` (#N)`; a later commit of `main` holds the same `VERSION` and fails here), `CHANGELOG.md` holds the tag's section, no file is left under `.changelogs/`, and every published release still holds its installers (`./scripts/rollback.sh`, see "Rollback and corrective release policy").
      - `package (<platform>)` runs once per shipping platform (`macos` on `macos-latest` under the `release-macos` environment today; Windows and Linux entries join the matrix when those surfaces ship, each under its own environment) and declares `needs: [preflight, prove]`, so packaging does not begin unless ref validation and every test pass, here or in the run that preflight found.
      - The macOS entry imports the Developer ID certificate into a temporary keychain and creates the `notarytool` profile on-runner when signing/notarization is configured, verifies the imported keychain actually contains `VAPOR_SIGN_IDENTITY` and `VAPOR_INSTALLER_SIGN_IDENTITY` before packaging begins, and passes the temporary keychain path into packaging so `notarytool submit` resolves the stored profile explicitly.
@@ -635,10 +638,10 @@ see a release that a person deleted. So the rules are:
 - [ ] No fix was committed on `main` for this release; every gate fix went through a pull request.
 - [ ] Nothing else merged into `main` between the gate and the merge of the release pull request.
 - [ ] The release pull request merged with its nine checks green.
-- [ ] `prove.yml` is green on the release branch, and each program that its job `search / verdict` names to "read" is read.
+- [ ] `prove.yml` is green on the release branch, and each program that its job `search / verdict` names to "read" is read. What it lists under "To read before the tag" is read before the tag.
 - [ ] `./scripts/version.sh tag` tagged the merged commit, and `./scripts/proof.sh v$(cat VERSION)` printed the id of that run.
 - [ ] The tag alone was pushed: `git push origin refs/tags/v$(cat VERSION)`.
-- [ ] Every test passed at the tag too (the job `prove` of the release run), while `COUNTS` in `release.yml` is `false`.
+- [ ] The summary of `preflight` in the release run names that run of `prove.yml`. When it names none, the job `prove` ran every test at the tag, and it is green. Somebody read what its job `search / verdict` names before the approval below.
 - [ ] Deployment to the platform release environment approved in the Actions
       UI (the run pauses there after the gates pass, before signing).
 - [ ] Release workflow succeeded.

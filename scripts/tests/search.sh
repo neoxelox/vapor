@@ -69,9 +69,14 @@ PY
 }
 
 # verdict <folder> <green | red> <text that the verdict has>
+# In a tree of the version `VERSION_HERE`. The cases run side by side, so each has its own.
+VERSION_HERE=1.0.0-alpha.4
 verdict() {
   local status=0
-  "$ROOT_DIR/scripts/search.sh" verdict "$1" "$1/verdict.md" >"$1/shown" || status=$?
+  mkdir -p "$1.tree/scripts"
+  cp "$ROOT_DIR/scripts/search.sh" "$1.tree/scripts/"
+  echo "$VERSION_HERE" >"$1.tree/VERSION"
+  "$1.tree/scripts/search.sh" verdict "$1" "$1/verdict.md" >"$1/shown" || status=$?
   cat "$1/shown"
   [[ "$status" == "$([[ "$2" == green ]] && echo 0 || echo 1)" ]] || fail "status $status, and $2 is right"
   grep -qF "$3" "$1/shown" || fail "the verdict does not say: $3"
@@ -90,6 +95,41 @@ case_a_new_fault_is_red() {
   # The backticks are a part of the text.
   # shellcheck disable=SC2016
   verdict "$fixture/new" red 'LOST in `70:70:0:false:0,1,0`: 30 of 2000 here, 0 of 2000 on the last release'
+}
+
+# For one version somebody reads a new loss in place of a green search.
+case_for_one_version_a_new_loss_is_read_and_stops_nothing() {
+  local lost='one, two = list(last[0][1])[:2]; del last[0][1][one]; here[0][1][one] = (30, LOST)'
+  VERSION_HERE=1.0.0-alpha.3
+  found "$fixture/read" "$lost"
+  verdict "$fixture/read" green "This is no green search: 1 NEW to read before the tag."
+  [[ "$(sed -n 3p "$fixture/read/shown")" == "**For 1.0.0-alpha.3 alone, a NEW loss does not make this job red."*"(owner, 2026-12-31).**" ]] ||
+    fail "the first line does not say it: $(sed -n 3p "$fixture/read/shown")"
+  # The backticks are a part of the text.
+  # shellcheck disable=SC2016
+  grep -qxF -- '- LOST in `70:70:0:false:0,1,0`: 30 of 2000 here, 0 of 2000 on the last release' "$fixture/read/shown" || fail "it does not name the loss"
+  [[ "$(grep -m1 '^| [^V-]' "$fixture/read/shown")" == "| NEW | LOST"* ]] || fail "the loss is not the first one in the table"
+  # Each other reason stays one, also next to such a loss.
+  found "$fixture/endless" "$lost; here[0][1][two] = (40, 'RESTLESS at rest')"
+  verdict "$fixture/endless" red "RESTLESS in"
+  found "$fixture/differs" "$lost; here[0][1][two] = (40, 'DIFFERENT at the end')"
+  verdict "$fixture/differs" red "DIFFERENT in"
+  found "$fixture/panics" "$lost; seeds[0][1][two] = 'PANIC in a thread'"
+  verdict "$fixture/panics" red "PANIC in"
+  found "$fixture/noend" "$lost; seeds[0][1][two] = 'NO END in two minutes'"
+  verdict "$fixture/noend" red "NO END in"
+  found "$fixture/half" "$lost; seeds[3] = None"
+  verdict "$fixture/half" red "these machines did not end their search: 3"
+  found "$fixture/side" "$lost; last[2] = None"
+  verdict "$fixture/side" red "these machines did not end the red programs again (last): 2"
+  found "$fixture/none" "seeds = [[19_000, {}] for _ in seeds]; here = []; last = []"
+  verdict "$fixture/none" red "the test sees nothing"
+  # And no other version has it, however near its name is.
+  for VERSION_HERE in 1.0.0-alpha.2 1.0.0-alpha.4 1.0.0-alpha.30 1.0.0-alpha.3.1 1.0.0 ""; do
+    found "$fixture/of$VERSION_HERE" "$lost"
+    verdict "$fixture/of$VERSION_HERE" red "| NEW | LOST"
+    if grep -q "owner" "$fixture/of$VERSION_HERE/shown"; then fail "[$VERSION_HERE] has the exception"; fi
+  done
 }
 
 # The last release has the fault, less often.
@@ -282,6 +322,8 @@ case_a_list_is_compared_with_no_search() {
 here, last = ([[4_000, {}], [2_000, {"71:7990:0:false:0,1,1": (100, LOST)}]] for _ in "ab")
 here[0][1]["70:7989:0:false:0,1,0"] = (30, LOST)
 last[1][1]["71:15909:0:false:0,1,1"] = (5, "PANIC in a thread")'
+  # A comparison by hand is no gate, and has no exception.
+  VERSION_HERE=1.0.0-alpha.3
   verdict "$fixture/listed" red "3 programs of a list."
   [[ "$(grep '^- ' "$fixture/listed/shown")" == "- LOST in "*": 30 of 2000 here, 0 of 2000 on the last release"* ]] || fail "another reason too"
   grep -qF "| in the last release too | LOST" "$fixture/listed/shown" || fail "the old one is not in the table"
@@ -362,6 +404,7 @@ case_the_workflow_does_what_the_script_expects() {
 run_cases search "$fixture/logs" \
   case_the_usual_red_programs_are_green \
   case_a_new_fault_is_red \
+  case_for_one_version_a_new_loss_is_read_and_stops_nothing \
   case_a_fault_that_came_much_more_often_is_red \
   case_a_red_verdict_names_what_is_to_read_too \
   case_a_rare_program_is_named_and_stops_nothing \
