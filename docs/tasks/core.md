@@ -4232,6 +4232,44 @@ Vapor's trash off, such a file is gone at once.
       Seen one time in S350 next to an old copy, on a Mac (`main` c5a8cab9d, seed 198739936).
       Done when a test removes the file between the landing and the tag, and the log has no
       warning. The hook `AFTER_THE_LANDING` is at that place. 2026-12-30.
+- [ ] P-423 (test) Count right what the random Drive test still counts wrong. Its ledger is in
+      `core/daemon/src/runtime_drive_model_tests.rs`. No text is lost in the first three, and
+      each one can make the verdict of a release red.
+      1. The other device moves its file away from a name of which Vapor has a conflict copy.
+         The user puts an equal file at the name, and Vapor takes that one with the move. The
+         words: 3169001291530010103, 20 of 700 orders. Five rules for it were tried, and each
+         one hid a real loss. So the way is a change in Vapor, or none.
+      2. One file stands at two places here for some minutes, and the user removes one of them
+         (P-418). An idea, not tried: the user removed the file when it went at the place
+         where its cloud object is.
+      3. The other device puts a backup of a folder in its place, with a conflict copy in it.
+         The test says `LOST`, and the text is on both sides. The cause is not known.
+      In these three a loss would stay hidden:
+      4. A person gives the conflict copy another name, the other device saves over its version
+         or removes it, and Vapor then loses the renamed file.
+      5. The user renames a folder, copies it back to its old name, and removes the renamed one.
+         Vapor then loses the conflict copy in it, first on this device.
+      6. Vapor loses the conflict copy, and then the other device removes its version.
+      Done when each of the six has a test that forces it and the count is right there, or when
+      `docs/architecture/testing-strategy.md` states the limit. 2026-12-31.
+- [ ] P-430 (fault) Send a new file to the cloud when another device removed its folder at that
+      moment. The user removes a synced file and saves a new one under its name. Before that one
+      is in the cloud, another device gives the folder another name and removes it. Here the
+      folder takes the new name, and what was synced in it goes to the trash, as it should. The
+      new file stays in the folder on this device, and it does not go to the cloud. Its work
+      waits with `CLOUD_NAME_WAIT_REASON` ("two entries there have one name, …"), and that is
+      not the cause: the folder is gone there. Vapor asks again after 1, 2, 4, 8, and 16
+      minutes, and then each 30 minutes. Nothing is lost on this device.
+      The wait comes from `stays_in_the_shadow` in `core/daemon/src/executor.rs`. The place that
+      calls it decides: the probe says that no path stands for the cloud object of the old file
+      (`is_shadowed`), or its new place is taken here (`its_new_place_is_taken`). Which of the
+      two holds in this order is not known.
+      Seen in the random Drive test, program 3176886892629019863 (its words are in
+      `core/daemon/tests/drive_model_red_runs.txt`): 4 of 2 000 orders do not come to rest on
+      `1.0.0-alpha.3`, and 2 of 2 000 on `1.0.0-alpha.2`.
+      Not checked: if a restart or the daily scan ends the wait, and what the app shows.
+      Done when a test forces this order, the new file is in the cloud at its end, and each
+      reason that Vapor writes on the way fits. 2026-12-31.
 
 ## Backlog
 

@@ -379,6 +379,8 @@ conflict copy, the user has that version there from then on, also when another f
 same text. A save at the name takes nothing from the copy. The copy is still that copy when
 its folder gets another name, or comes back from a backup. When the user removes it, the
 version is gone as soon as the other device saves over its object or removes it.
+A removal of a folder can stop in the middle, when Vapor makes a file in it at that moment. The
+user removed the files that went, and not the ones that are still there.
 
 Next to the seeds, the file forces the orders in which a file was once lost. Tier 1
 runs a part of its longer tables, and the release gate all of them.
