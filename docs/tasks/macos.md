@@ -41,6 +41,23 @@ The page Help shows, for the selected profile, each file that cannot
 sync, the pace and the limits, and the work in progress, and the page
 Ignored lists the ignored paths.
 
+- [ ] P-437 (gap) Show the memory of Vapor as Activity Monitor shows it. Analytics takes the
+      resident memory of the daemon (`resident_bytes` in
+      `core/platform/src/metrics/macos.rs`), and the column "Memory" of Activity Monitor shows
+      the footprint. On 2026-12-31 one process had 172 MB in Analytics and 102 MB in Activity
+      Monitor. A person who compares the two takes one of them for wrong.
+      The resident memory also counts pages that the system can take back at any moment and
+      pages that programs share. It leaves out what macOS compressed, and the footprint counts
+      that. So on a Mac with little free memory the footprint can be the higher one.
+      Not a change of one number only: the limit `memoryPercent`, the verdict "Too much
+      memory", `vapor status`, the budgets of the performance checks, and the soak use the
+      resident memory too, and so does Linux. When only the chart changes, one page shows two
+      numbers that do not agree. To decide: Analytics alone shows the footprint, or the limit
+      counts it as well. The numbers of the weeks before a change stay what they were, so the
+      average of a week mixes both.
+      Done when Analytics and Activity Monitor show the same number for the daemon, give or
+      take a few megabytes, and when the text says which memory a limit counts. 2026-12-31.
+
 Exit gate:
 
 - User can understand "what is happening" and "why" from the app without

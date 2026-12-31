@@ -73,6 +73,75 @@ says "design first" has more than one good answer: it goes through the
       update by hand keeps everything but the sign-in of Google Drive, which a version with no
       signature asks for again, and the scenarios V169 to V172 prove it. Done when a Tier VM guest updates from the prerelease before with one button, keeps its folders,
       settings, and sync index, and installs nothing when the signature is wrong. 2026-12-29.
+- [ ] P-435 (speed) Let a scan go as fast as the measured limits permit, also while somebody
+      uses the device. A scan asks the cloud for one folder after the other. How many it asks
+      for at one time is a fixed number for each state: 8 in `Idle`, 4 in `Light`, and 1 in
+      `Throttled` (`listings_in_flight` in `core/daemon/src/runtime.rs`). A person at the
+      device gives `Throttled`.
+      Measured on 2026-12-31 on a real install of `1.0.0-alpha.3` with a large folder in
+      Google Drive: about 14 folders a second on an idle Mac, and about 1 a second while
+      somebody used it. The processor was at 1 % then, with a limit of 15 %, and the link
+      carried almost nothing. So a scan of everything takes hours in the time in which a
+      person works. The last third of that scan ran on an idle Mac and still took about 28
+      minutes, so the rate in `Idle` is worth a look too.
+      The ceilings are measured limits, and more room means a higher rate (owner,
+      2026-11-14). A state still makes a scan slower, and never stops it. What to look at:
+      take the number of listings from what the daemon uses of its processor time and of the
+      link, and not from the state alone. The cost of one listing is mostly the wait for the
+      answer. A limit of the provider stays above it: a cloud that asks for fewer requests
+      gets one at a time, as today.
+      From reading the code, and not measured:
+      - The number alone does not help in full. A scan needs a planner place and a read token,
+        and `Throttled` has one of each. After each 500 ms the scan gives them back for a tick
+        at least, and other work can hold them for a whole request. So look at the turns of
+        the scan too.
+      - Only transfers count in the measure of the link (`core/daemon/src/provider_jobs.rs`).
+        Let the listings count first.
+      - `Throttled` also comes from heat, Low Power Mode, a busy processor, a slow link, and
+        errors of the network. More listings are for a user at the device. Decide each other
+        cause alone.
+      Done when a scan in `Throttled` goes several times as fast on a cloud whose answers
+      take a second, with other work in the queue, when the daemon stays under each of its
+      ceilings in that test, and when the rate falls as soon as the processor or the link has
+      less room. 2026-12-31.
+- [ ] P-436 (speed) End a waiting scan of a folder when the scan of everything has compared that
+      folder. What names a commit (a branch, the index, a reflog, `HEAD`) waits until no object
+      of its repository is on its way, and a folder of the repository that a scan has still to
+      list counts as "on its way" (`docs/architecture/data-flow.md`, "The order in a git
+      repository").
+      Seen on the same install as P-435, and read in its log. About 1,900 small files of one
+      repository stood still for about 40 minutes:
+      1. While a scan of everything ran, a burst of changes came in its `.git`. For each
+         folder of `objects` with more events than one folder takes, a scan of that folder went
+         into the queue.
+      2. The transfers of that repository ended. All other files of it waited then "for the
+         other files of its git repository".
+      3. About 5 minutes later the scan of everything passed `objects` there. The files still
+         waited, because the scans of the folders were still in the queue. All were due, and
+         none could start: the queue runs one scan at a time.
+      4. After about 34 minutes more the scan of everything ended. The waiting scans ran in
+         about a minute, and then the files went, about 1,000 in the first minute.
+      So each waiting scan was for a folder that the scan of everything had compared already.
+      **What the order protects comes first.** A branch in the cloud before its commit makes a
+      copy that git refuses to work with. A branch before its index lets the next commit of
+      another device take that commit back.
+      The idea, not tried: when the scan of everything has compared a folder, a scan of that
+      folder that was queued before is done with it. It has to prove:
+      - **A change after that moment keeps its scan.** The time that counts is the one of the
+        last report in the waiting row, and not the one at which the row was made. It must be
+        before the scan asked for the list of the folder, on both sides.
+      - A waiting scan covers a folder with all that is in it. So it ends only when each folder
+        below was compared too, each with no error. A folder that was left out keeps its scan.
+      - The row goes in the same write as the work that the comparison found. Else a stop of
+        Vapor in between forgets both.
+      Two gaps are there today, and this idea does not cause them. The order looks at one
+      `.git`, so it does not know a repository that borrows the objects of another one
+      (`objects/info/alternates`), and a submodule with a `.git` folder of its own counts as
+      another repository.
+      Done when a test queues scans of folders in `objects` during a scan of everything, and
+      the branch goes as soon as that scan passed the repository, and not at its end. The test
+      is red on `main`. A second one writes an object after the scan passed its folder, stops
+      Vapor at each step, and never finds a branch in the cloud without its commit. 2026-12-31.
 
 ## Sync engine
 
@@ -1171,6 +1240,15 @@ Vapor's trash off, such a file is gone at once.
       Done when a test makes such a new file while the other device changes the
       old one, and the new file keeps its text, and a second test renames the
       file for real and still gets the change. 2026-12-25.
+      The known limits of `1.0.0-alpha.3` have no row for it. The one for the next version:
+      - When: Google Drive: you remove a file and make a new one with the same text in
+        another place. Another device had just changed the old file.
+      - What you see: the new file has the text of the other device.
+      - What you do: put your text into the new file again. It is the text of the file that
+        you removed, so look for that one first, in the Trash of the Finder or in a backup. If
+        you gave the old file another name, the text is in that file.
+      Not checked, so the row does not promise it: the older versions of the file in Google
+      Drive. The object had that text at its last sync, so they should hold it.
 - [ ] P-269 (fault) Keep a file that gets its old name back while another
       device makes a new one there. The user gives `src/main.rs` another
       name, and gives it the old name back some seconds later. The first
@@ -1520,6 +1598,9 @@ Vapor's trash off, such a file is gone at once.
       right. The same round again ended with a whole swap, and one file became two too, so
       the seed gives it each time. Why Vapor uploads an unchanged file there is open. Not checked on
       `1.0.0-alpha.2`, and not with Google Drive.
+      The known limits of `1.0.0-alpha.3` say that Sync Now puts it right, and here it does not.
+      A sentence more for the next version: when both sides have the file two times, delete the
+      one that you do not want.
 - [ ] P-252 (fault) Bring the files of a folder to its new place when
       another device moves the folder in the same second as Vapor. The user
       gives a folder another name or place, and Vapor makes the same move in
