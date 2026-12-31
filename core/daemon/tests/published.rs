@@ -198,6 +198,15 @@ fn structure(database: &Path) -> BTreeMap<String, BTreeSet<String>> {
         .collect()
 }
 
+/// What the version stored about the first sync of the profile. `1.0.0-alpha.2`
+/// stored nothing.
+fn stored_first_sync(database: &Path) -> Option<String> {
+    let entries = rows(database).remove("state_entries").expect("the entries");
+    let is_it =
+        |row: &&BTreeMap<String, Cell>| text(row, "key") == constants::state::FIRST_SYNC_KEY;
+    entries.iter().find(is_it).map(|row| text(row, "value"))
+}
+
 /// Every key of `before` is in `after` with its value. A build may add keys.
 fn keeps_every_key(before: &Value, after: &Value) -> bool {
     let (Some(before), Some(after)) = (before.as_object(), after.as_object()) else {
@@ -317,6 +326,13 @@ fn a_start_joins_the_two_rows_of_a_file_that_cannot_be_read() {
     for published in Published::all() {
         let database = &published.databases()["home"];
         let connection = Connection::open(database).expect("the database");
+        let tried: u32 = connection
+            .query_row(
+                "SELECT attempt_count FROM queue_intents WHERE path_text LIKE '%/closed.txt'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("the closed file waits");
         let added = connection
             .execute(
                 "INSERT INTO queue_intents (path_text, kind, state, priority_rank,
@@ -343,7 +359,7 @@ fn a_start_joins_the_two_rows_of_a_file_that_cannot_be_read() {
         let after = queue(&db);
         let is_closed = |(path, _): &&(PathBuf, u32)| path.ends_with("closed.txt");
         let tries: Vec<u32> = after.iter().filter(is_closed).map(|row| row.1).collect();
-        assert_eq!(tries, [5], "{}", published.version);
+        assert_eq!(tries, [tried + 3], "{}", published.version);
         assert_eq!(after.len() + 1, before.len(), "{}", published.version);
         let paths = |rows: &[(PathBuf, u32)]| {
             let paths = rows.iter().map(|(path, _)| path.clone());
@@ -353,17 +369,23 @@ fn a_start_joins_the_two_rows_of_a_file_that_cannot_be_read() {
     }
 }
 
-/// A profile that synced before the update is not in its first sync when few
-/// files are left. One with no synced file is, and so is one with many files
-/// that never synced.
+/// The first sync is where the version before stored it. With nothing stored, a
+/// profile that synced is not in its first sync when few files are left. One with
+/// no synced file is, and so is one with many files that never synced.
 #[test]
 fn a_profile_that_synced_goes_on_with_its_first_sync_only_with_many_files_left() {
     for published in Published::all() {
-        for (profile, goes_on) in [("home", false), ("camera", false), ("inbox", true)] {
+        for (profile, has_synced) in [("home", true), ("camera", true), ("inbox", false)] {
             let database = &published.databases()[profile];
-            let has_synced = !rows(database)["sync_index"].is_empty();
             let case = format!("{} {profile}", published.version);
-            assert_eq!(has_synced, !goes_on, "{case}: the recorded index");
+            let recorded = !rows(database)["sync_index"].is_empty();
+            assert_eq!(recorded, has_synced, "{case}: the recorded index");
+            let goes_on = match stored_first_sync(database).as_deref() {
+                None => !has_synced,
+                Some("open" | "scanned") => true,
+                Some("ended") => false,
+                Some(other) => panic!("{case}: the first sync is `{other}`"),
+            };
             let mut opened =
                 DurableStateDb::open_with_corruption_recovery(database, an_hour_later())
                     .expect("the database");
@@ -383,6 +405,9 @@ fn a_profile_that_synced_goes_on_with_its_first_sync_only_with_many_files_left()
     // As many files as this version synced, and 200 more, were never sent.
     for published in Published::all() {
         let database = &published.databases()["home"];
+        if stored_first_sync(database).is_some() {
+            continue;
+        }
         let mut opened = DurableStateDb::open_with_corruption_recovery(database, an_hour_later())
             .expect("the database");
         let left = opened.sync_index_count().expect("the index") + 200;

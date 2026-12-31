@@ -1173,7 +1173,7 @@ the build the next version for the time of the build. The change to
 
 ```sh
 ./scripts/vm.sh --setup --installers
-printf '1.0.0-alpha.3\n' > VERSION      # the version after the last release
+printf '1.0.0-alpha.4\n' > VERSION      # the version after the last release
 CARGO_NET_OFFLINE=true ./scripts/version.sh sync
 ./scripts/vm.sh --build-only
 git checkout -- VERSION Cargo.toml Cargo.lock

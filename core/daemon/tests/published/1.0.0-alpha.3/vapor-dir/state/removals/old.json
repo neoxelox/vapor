@@ -1,0 +1,11 @@
+{
+  "cloudRoot": "/Users/admin/CloudDrive/Old",
+  "committed": true,
+  "localRoot": "/Users/admin/Old",
+  "name": "Old",
+  "provider": "filesystem",
+  "waitsFor": {
+    "code": "state",
+    "message": "Vapor cannot delete the sync state of the profile: Operation not permitted (os error 1)"
+  }
+}

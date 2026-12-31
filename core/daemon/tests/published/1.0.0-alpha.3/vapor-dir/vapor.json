@@ -1,0 +1,65 @@
+{
+  "autoLaunch": true,
+  "deviceId": "manageds-virtual-machine-55s3",
+  "idleBoost": {
+    "enabled": true,
+    "minIdleSeconds": 600
+  },
+  "language": "es",
+  "postIgnoreRules": [
+    "!keep.old"
+  ],
+  "preIgnoreRules": [
+    "*.old",
+    "build/"
+  ],
+  "profiles": [
+    {
+      "cloudRoot": "/Users/admin/CloudDrive/Vapor",
+      "id": "home",
+      "localRoot": "/Users/admin/Vapor",
+      "name": "Home",
+      "provider": "filesystem",
+      "syncMode": "two-way"
+    },
+    {
+      "cloudRoot": "/Users/admin/CloudDrive/Camera",
+      "id": "camera",
+      "localRoot": "/Users/admin/Camera",
+      "name": "Camera",
+      "provider": "filesystem",
+      "resourceLimits": {
+        "bandwidthPercent": 55
+      },
+      "syncMode": "push-only"
+    },
+    {
+      "cloudRoot": "/Users/admin/CloudDrive/Inbox",
+      "id": "inbox",
+      "localRoot": "/Users/admin/Inbox",
+      "name": "Inbox",
+      "provider": "filesystem",
+      "syncMode": "pull-only"
+    },
+    {
+      "cloudRoot": "/Users/admin/CloudDrive/Away",
+      "id": "away",
+      "localRoot": "/Users/admin/Away",
+      "name": "Away",
+      "provider": "filesystem",
+      "syncMode": "two-way"
+    }
+  ],
+  "resourceLimits": {
+    "concurrentTransfers": 3,
+    "cpuPercent": 40
+  },
+  "timelineLimit": 77,
+  "trash": {
+    "retentionDays": 21,
+    "useSystem": false
+  },
+  "useGitignore": false,
+  "useVaporignore": true,
+  "userActivity": "never"
+}
