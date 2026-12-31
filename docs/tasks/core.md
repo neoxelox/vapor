@@ -1508,6 +1508,18 @@ Vapor's trash off, such a file is gone at once.
       each object an id, so it should not have this; not checked yet. Done
       when a swap of two folders with files, and one of a folder with an
       empty one, end right with no scan. 2026-12-25.
+      Seen in another form on 2026-12-31, in one of 117 rounds of a person on macOS
+      (seed 529481148770005, round 88). Here a scan does not end it. This device swapped
+      two folders, and the other device swapped them again 13 seconds later. After its
+      second rename no folder had the first name in the cloud. Vapor uploaded a file of
+      that folder once more then, and so made the folder new. The third rename found the
+      name taken, so the person on the other device has a swap that stopped half-way, and
+      one file became two, one in each folder. No text was lost, and both sides were the
+      same, so a scan has nothing to repair. The judge calls it `came-back`, because the
+      person had deleted another file with the same text before. That deletion was carried
+      right. The same round again ended with a whole swap, and one file became two too, so
+      the seed gives it each time. Why Vapor uploads an unchanged file there is open. Not checked on
+      `1.0.0-alpha.2`, and not with Google Drive.
 - [ ] P-252 (fault) Bring the files of a folder to its new place when
       another device moves the folder in the same second as Vapor. The user
       gives a folder another name or place, and Vapor makes the same move in

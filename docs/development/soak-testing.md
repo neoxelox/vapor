@@ -280,14 +280,27 @@ driver compares the highest reading of the last quarter of the run with
 the highest of the second quarter; in the first one the daemon fills its
 caches. The last may be 10% and 4 MiB higher, which leaves room for a
 larger burst. More is a `memory-growth` violation, which fails the run
-at its end and freezes nothing. A run of less than 40 minutes is not
-judged, and neither is one in which the daemon ended: a new process
-starts with fresh memory. A daemon that ends with no fault behind it is a
-`daemon-ended` violation. So the `pull-only-bulk` cell judges it
-for a release. The report always holds an answer (`slo.memory`):
-`settled` or `grew` with both figures, or `not-judged` with the reason.
-Each phase holds its highest memory, and the memory and the threads at
-its end.
+at its end and freezes nothing.
+
+The caches fill with the operations and not with the time, fast for
+about 17,000 of them. A Linux machine of GitHub makes 23,000 to 26,000
+in the first half of 45 minutes, and a Mac 7,000 to 11,000. So in a
+`bulk` run with fewer than 17,000 in the first half the second quarter
+is no measure. There the last quarter may hold 48 MiB: the mean of seven
+such runs, 40 MiB, and the same 10% and 4 MiB. The verdict then says
+that too few operations came. The smallest leak that shows in a run is 8
+to 13 MiB in an hour on such a host, and 12 to 15 on a fast one. When
+the daemon needs more memory for a good reason, measure the 40 MiB
+again. Nobody measured it for another load or on Google Drive, so each
+such run is compared with its second quarter.
+
+A run of less than 40 minutes is not judged, and neither is one in which
+the daemon ended: a new process starts with fresh memory. A daemon that
+ends with no fault behind it is a `daemon-ended` violation. So the
+`pull-only-bulk` cell judges it for a release. The report always holds
+an answer (`slo.memory`): `settled` or `grew` with both figures, or
+`not-judged` with the reason. Each phase holds its highest memory, and
+the memory and the threads at its end.
 
 A red `memory-growth` says that the process got larger, and not why. An
 allocator can hold memory that the daemon gave back. Tell the two apart
@@ -743,10 +756,12 @@ root on the runner's default volume, which folds case, and an Ubuntu
 cell on one that does not, so a change of capitals in a name is another
 operation on each runner.
 
-The first seed comes from the id of the run, and each cell of a run takes
-one of its own. The name and the seed of a cell stand at the start of
-each line that it prints, and the last lines of a job say which cells
-are red.
+The first seed comes from the id of the run and its attempt, and each
+cell of a run takes one of its own. A repeat of the failed jobs alone
+keeps the seeds, because the job `plan` does not run again. A repeat of
+`soak / plan` runs every cell with other ones. The name and the seed of
+a cell stand at the start of each line that it prints, and the last
+lines of a job say which cells are red.
 
 The workflow also runs by hand through `workflow_dispatch`, with the
 length of the cells, the number of short machines, a first seed, the

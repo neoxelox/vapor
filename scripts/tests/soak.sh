@@ -114,10 +114,12 @@ start = text.index("        run: |\n", text.index("id: plan")) + len("        ru
 open(sys.argv[2], "w", encoding="utf-8").write(textwrap.dedent(text[start : text.index("\n  soak:\n", start)]))
 PY
 run_id=52088473865
+attempt=1
 plan() { # <systems> <cell> <seed> <short machines> [the time of the long one]
   : >"$fixture/output"
   status=0
-  said="$(GITHUB_OUTPUT="$fixture/output" GITHUB_RUN_ID="$run_id" DURATION="${5:-45m}" SHORT=15m \
+  said="$(GITHUB_OUTPUT="$fixture/output" GITHUB_RUN_ID="$run_id" GITHUB_RUN_ATTEMPT="$attempt" \
+    DURATION="${5:-45m}" SHORT=15m \
     SYSTEMS="$1" CELL="$2" SEED="$3" SHORT_MACHINES="$4" bash "$fixture/plan.sh" 2>&1)" || status=$?
   machines="$(sed -n 's/^machines=//p' "$fixture/output")"
 }
@@ -134,8 +136,8 @@ done
 [[ "$(of_machines '[.[].seed] | unique | length')" == 11 ]] || fail "two machines have one seed: $machines"
 [[ "$(of_machines '[.[] | select(.name != "long") | .duration] | unique | join(" ")')" == 15m ]] ||
   fail "a short machine has another time: $machines"
-# soak.sh takes each list, and no two cells share a seed, in one release or in
-# two that follow each other.
+# soak.sh takes each list, and no two cells share a seed, in one release, in a
+# repeat of it, or in two that follow each other.
 seeds_of_the_plan() {
   local cells first
   while read -r cells first; do
@@ -146,10 +148,18 @@ seeds_of_the_plan() {
 }
 seeds_of_the_plan
 [[ "$(wc -l <"$fixture/seeds")" -eq 111 ]] || fail "a release runs $(wc -l <"$fixture/seeds") cells, not 111"
-run_id=52088473866
-plan all all 0 ""
-seeds_of_the_plan
-[[ "$(wc -l <"$fixture/seeds")" -eq 222 && -z "$(sort "$fixture/seeds" | uniq -d)" ]] || fail "two cells share a seed"
+for other in "52088473865 2" "52088473865 10" "52088473866 1"; do
+  read -r run_id attempt <<<"$other"
+  plan all all 0 ""
+  seeds_of_the_plan
+done
+[[ "$(wc -l <"$fixture/seeds")" -eq 444 && -z "$(sort "$fixture/seeds" | uniq -d)" ]] || fail "two cells share a seed"
+# A person can give the seed of any cell again, also when the ids of the runs
+# are longer.
+for seed in "$(sort -n "$fixture/seeds" | tail -1)" 999999999999999900; do
+  plan linux push-only-mixed "$seed" ""
+  [[ "$status" -eq 0 && "$(of_machines '.[].seed')" == "$seed" ]] || fail "the seed $seed of a cell is refused: $said"
+done
 
 # What a caller with no inputs gets, and what reaches soak.sh.
 workflow="$ROOT_DIR/.github/workflows/soak.yml"
