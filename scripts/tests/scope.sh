@@ -873,7 +873,7 @@ case_ready_repeats_nothing_on_the_same_tree() {
       MAIN_CACHES="" WORKFLOW="$WORKFLOW" PR_HEAD="$(git_in "$repo" rev-parse change)" "$@"
   }
   # The Mac did nothing in the draft.
-  no_mac='del(.jobs[] | select(.name | contains("macos")))'
+  no_mac='del(.jobs[] | select(.name | contains("macos"))) | .total_count = (.jobs | length)'
   for workflow in lint test build; do
     merge_into "$repo" "$base"
     a_tested_main "$workflow"
@@ -950,7 +950,7 @@ case_a_draft_that_is_ready_by_now() {
       later:ubuntu-latest full:ubuntu-latest full:windows-latest
   done
   # It is the run of "ready" then: a tree that the draft tested is not repeated.
-  expect_runners "ready by now, on a tested tree" "$(after_the_push IS_DRAFT=false RUNS=. JOBS='del(.jobs[] | select(.name | contains("macos")))')" \
+  expect_runners "ready by now, on a tested tree" "$(after_the_push IS_DRAFT=false RUNS=. JOBS='del(.jobs[] | select(.name | contains("macos"))) | .total_count = (.jobs | length)')" \
     full:macos-latest tested:ubuntu-latest tested:ubuntu-latest
   # Nobody asks when the message says that it is no draft.
   after_the_push VAPOR_SCOPE_DRAFT=false >/dev/null
@@ -1020,7 +1020,7 @@ case "$2" in
     question=runs json="$(jq "${RUNS:-.}" "$ANSWERS/runs.json")"
     ;;
   repos/example/vapor/pulls/413) question=pull json="{\"draft\": ${IS_DRAFT:-null}}" ;;
-  "$at/runs/201/jobs?per_page=100") question=jobs json="$(jq "${JOBS:-.}" "$ANSWERS/jobs.json")" ;;
+  "$at/runs/201/jobs?per_page=30&page=1") question=jobs json="$(jq "${JOBS:-.}" "$ANSWERS/jobs.json")" ;;
   *) question=unknown json="" ;;
 esac
 if [[ "$question" == "${FAIL_AT:-}" || "$question" == unknown ]]; then
@@ -1075,7 +1075,7 @@ a_tested_main() {
         '{name: $name, status: "completed", conclusion: "success", runner_group_name: "GitHub Actions",
           started_at: $began, steps: [$steps | split("\n")[] | {name: ., conclusion: "success"}]}'
     done < <(vapor_parts_of_job "$WORKFLOW" "${os/ubuntu/linux}")
-  done | jq -s '{total_count: length, jobs: .}' >"$ANSWERS/jobs.json"
+  done | jq -s '{total_count: length, jobs: (to_entries | map(.value + {id: (.key + 1)}))}' >"$ANSWERS/jobs.json"
 }
 
 # The output of the job on that push. Each case changes one thing.
@@ -1138,13 +1138,13 @@ case_main_with_a_run_that_does_not_count() {
 case_main_with_a_job_that_did_not_do_its_work() {
   local step steps
   main_repo main-jobs
-  expect_full_on_main "no such job" JOBS="del($linux)"
+  expect_full_on_main "no such job" JOBS="del($linux) | .total_count -= 1"
   expect_full_on_main "a red job" JOBS="($linux).conclusion = \"failure\""
   expect_full_on_main "a job that still runs" JOBS="($linux) |= (.status = \"in_progress\" | .conclusion = null)"
   expect_full_on_main "a runner that is not of GitHub" JOBS="($linux).runner_group_name = \"Default\""
   expect_full_on_main "an answer with no count of the jobs" JOBS='.total_count = null'
-  expect_full_on_main "more jobs than one page holds" JOBS='.total_count = 101'
-  expect_full_on_main "two jobs of one name" JOBS=".jobs += [($linux | .conclusion = \"failure\")]"
+  expect_full_on_main "more jobs than the answer holds" JOBS='.total_count = 101'
+  expect_full_on_main "two jobs of one name" JOBS=".jobs += [($linux | .conclusion = \"failure\" | .id = 99)] | .total_count += 1"
   # Only the red jobs of a run ran again, days after the green ones.
   expect_full_on_main "a job that is eight days old" JOBS="($linux).started_at = (now - 8 * 86400 | todate)"
   expect_full_on_main "a job with no time" JOBS="($linux).started_at = null"
@@ -1176,7 +1176,7 @@ case_main_with_a_part_that_did_not_do_its_work() {
     SYSTEMS="$os-latest"
     [[ "$(on_main)" == $'mode=tested\n'* ]] || fail "the two parts did their work, got $(on_main)"
     here=".jobs[] | select(.name == \"$part ($os-latest)\")"
-    expect_full_on_main "no part $part" JOBS="del($here)"
+    expect_full_on_main "no part $part" JOBS="del($here) | .total_count -= 1"
     expect_full_on_main "a red part $part" JOBS="($here).conclusion = \"failure\""
     expect_full_on_main "a part $part that somebody cancelled" JOBS="($here).conclusion = \"cancelled\""
     expect_full_on_main "a part $part on another tree" \

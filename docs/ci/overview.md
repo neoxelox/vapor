@@ -548,6 +548,14 @@ run. Every search has other programs, and a green one can name some to read too.
 So that person makes sure that somebody read what each of them named. The tests
 of a release run itself are not in that list.
 
+GitHub gives up on a question after 10 seconds. The script asks for the jobs one
+time, in small pages, and asks again when no answer comes, three times at most.
+A no with "GitHub did not list", "the API did not list", or "not every job of it
+is in the answer" says nothing about the tests: cancel the release run, and
+repeat all its jobs. A run of `prove.yml` that somebody cancelled at once can
+have no job at all. On the tree of the tag it is a no each time, until somebody
+deletes it.
+
 The answer counts: with a yes no test runs at the tag (owner, 2026-12-31). When a
 yes is not to be trusted:
 

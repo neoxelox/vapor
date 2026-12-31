@@ -33,8 +33,11 @@ TREE="$(git -C "$checkout" rev-parse 'HEAD^{tree}')"
 export TREE
 
 # A `gh` that knows four requests: the runs of prove.yml, the jobs of run 700,
-# those of its first attempt, and those of run 701. It gives the file of the case to the filter that the script sends, as
-# the real one does. A name that is no file is a request that fails.
+# those of its first attempt, and those of run 701, in pages of 30. It gives the
+# file of the case to the filter that the script sends, as the real one does. A
+# name that is no file is a request that fails. With NO_ANSWER each request
+# fails so many times first, as GitHub does when it needs too long. COUNT_ON_2
+# is another number of jobs on the second page.
 fake_gh="$fixture/gh"
 cat >"$fake_gh" <<'GH'
 #!/usr/bin/env bash
@@ -43,17 +46,29 @@ of_the_checkout='repos/{owner}/{repo}/'
 if [[ "$request" == "$of_the_checkout"* && "$PWD" -ef "$CHECKOUT" ]]; then
   request="repos/example/vapor/${request#"$of_the_checkout"}"
 fi
+page="${request##*&page=}" pages=.
+if [[ "$request" == */jobs\?per_page=30\&page=* ]]; then
+  request="${request%&page=*}" pages=".jobs |= .[(($page - 1) * 30):($page * 30)]"
+  [[ "$page" != 2 || -z "${COUNT_ON_2:-}" ]] || pages="$pages | .total_count = $COUNT_ON_2"
+fi
+echo "$2" >>"${ASKED:-/dev/null}"
+if [[ -n "${NO_ANSWER:-}" && "$(grep -cxF -- "$2" "$ASKED")" -le "$NO_ANSWER" ]]; then
+  echo '{"message": "Server Error"}'
+  echo "gh: Server Error (HTTP 502)" >&2
+  exit 1
+fi
 case "$request $3" in
   "repos/example/vapor/actions/workflows/prove.yml/runs?event=workflow_dispatch&per_page=100 --jq") answer="$RUNS" ;;
-  "repos/example/vapor/actions/runs/700/jobs?per_page=100 --jq") answer="$JOBS" ;;
-  "repos/example/vapor/actions/runs/700/attempts/1/jobs?per_page=100 --jq") answer="$FIRST" ;;
-  "repos/example/vapor/actions/runs/701/jobs?per_page=100 --jq") answer="$OTHER" ;;
+  "repos/example/vapor/actions/runs/700/jobs?per_page=30 --jq") answer="$JOBS" ;;
+  "repos/example/vapor/actions/runs/700/attempts/1/jobs?per_page=30 --jq") answer="$FIRST" ;;
+  "repos/example/vapor/actions/runs/701/jobs?per_page=30 --jq") answer="$OTHER" ;;
   *)
     echo "not a read that proof.sh makes: $*" >&2
     exit 1
     ;;
 esac
-exec jq -r "$4" "$answer"
+set -o pipefail
+jq "$pages" "$answer" | jq -r "$4"
 GH
 chmod +x "$fake_gh"
 
@@ -134,6 +149,7 @@ for call, block in blocks(read("prove.yml")).items():
             shown = re.sub(r"\$\{\{ matrix\.(?:machine\.)?(\w+) \}\}", lambda found: leg[found[1]], name)
             jobs.append(
                 {
+                    "id": 9000 + len(jobs),
                     "name": f"{call} / {shown}",
                     "status": "completed",
                     "conclusion": "success",
@@ -283,6 +299,18 @@ the_run_that_ended_last_decides() {
   jq '.jobs[3].conclusion = "failure"' "$fixture/taken-back.json" >"$fixture/failed-before.json"
   refuses "run 701 failed" "$red" . OTHER="$fixture/failed-before.json"
   refuses "did not list the jobs of run 701" "$red" . OTHER="$fixture/no-such-file"
+  # A list with no job does not say that none had failed.
+  echo '{"total_count": 0, "jobs": []}' >"$fixture/no-job.json"
+  refuses "did not list the jobs of run 701" "$red" . OTHER="$fixture/no-job.json"
+  # The one that had failed is the first of the second page. That page gives the last
+  # job of the first one again, or says that there is no more.
+  jq '.jobs as $all | .jobs = [range(40) | $all[0] + {id: ., name: "another \(.)"}] | .total_count = 40
+    | .jobs[30].conclusion = "failure"' "$fixture/taken-back.json" >"$fixture/two-pages.json"
+  refuses "run 701 failed" "$red" . OTHER="$fixture/two-pages.json"
+  jq '.jobs[30] = .jobs[29]' "$fixture/two-pages.json" >"$fixture/again.json"
+  refuses "did not list the jobs of run 701" "$red" . OTHER="$fixture/again.json"
+  jq '.jobs |= .[:30]' "$fixture/two-pages.json" >"$fixture/no-more.json"
+  refuses "did not list the jobs of run 701" "$red" . OTHER="$fixture/no-more.json" COUNT_ON_2=30
   # It was red, and somebody repeats it now. GitHub does not say any more
   # that it was red.
   refuses "run 701 on this tree is not over" "$(with_another '{status: "in_progress", conclusion: null, run_attempt: 2,
@@ -315,9 +343,51 @@ a_job_that_is_not_right_is_a_no() {
     '(.steps[] | select(.name == "Run tests") | .conclusion) = "skipped"'; do
     refuses "the job \"$job\"" . ".jobs |= map(if .name == \"$job\" then $change else . end)"
   done
-  refuses "is not one green job" . '.jobs += .jobs'
+  refuses "is not one green job" . '.jobs += (.jobs | map(.id += 1000)) | .total_count *= 2'
+  # The name of a step is no job, whatever stands in it.
+  refuses "the job \"$job\"" . "(.jobs[] | select(.name == \"$job\")) as \$real | .jobs |= map(select(.name != \"$job\"))
+    | .total_count -= 1 | .jobs[0].steps += [\$real | {conclusion: \"success\", name: ([\"x\", \"name:\" + .name,
+      \"job:completed:success:GitHub Actions\", \"began:\(now | floor)\", (.steps[] | \"step:success:\" + .name)] | join(\"\\n\"))}]"
   refuses "not every job of it is in the answer" . '.total_count = 101'
   refuses "did not list the jobs" . . JOBS="$fixture/no-such-file"
+}
+
+# GitHub gives up on a question that takes it more than 10 seconds.
+an_answer_that_does_not_come_is_asked_again() {
+  local asked="$fixture/asked" twice
+  local more='.jobs = [range(30) | {id: ., name: "another \(.)", status: "completed", conclusion: "success", steps: []}] + .jobs
+    | .total_count += 30'
+  : >"$asked"
+  # The jobs are one list for all of them, and here its first page has none that
+  # the script asks about.
+  counts . "$more" ASKED="$asked"
+  twice="$(sort "$asked" | uniq -d)"
+  [[ -z "$twice" ]] || fail "asked more than one time: $twice"
+  grep -qF "runs/700/jobs?per_page=30&page=2" "$asked" || fail "the jobs were one page: $(cat "$asked")"
+  : >"$asked"
+  counts '.workflow_runs[0].run_attempt = 2' . ASKED="$asked" NO_ANSWER=2 FIRST="$GOOD_JOBS"
+  : >"$asked"
+  refuses "did not list the runs" . . ASKED="$asked" NO_ANSWER=3
+  [[ "$(wc -l <"$asked")" -eq 3 ]] || fail "asked $(wc -l <"$asked") times"
+  # A page that is not there is no end of the list.
+  refuses "not every job of it is in the answer" . '.total_count += 1'
+  refuses "not every job of it is in the answer" . "$more | .jobs |= .[:30]"
+}
+
+# The list stays for the next question, and only for the same run.
+each_run_has_its_own_list() {
+  local red="$fixture/red.json" said
+  jq '(.jobs[] | select(.name == "perf / fuzz")).conclusion = "failure"' "$GOOD_JOBS" >"$red"
+  # The variables are for this shell alone.
+  # shellcheck source=scripts/ran.sh disable=SC2030,SC2031
+  said="$(
+    export GITHUB_REPOSITORY=example/vapor VAPOR_SCOPE_GH="$fake_gh" JOBS="$GOOD_JOBS" OTHER="$red"
+    source "$checkout/scripts/ran.sh"
+    for run in 700 701 700; do
+      if vapor_job_did "$run" "perf / fuzz" "Run the fuzz targets" 2>/dev/null; then echo "$run did"; else echo "$run did not"; fi
+    done
+  )"
+  [[ "$said" == $'700 did\n701 did not\n700 did' ]] || fail "the lists of two runs are mixed: $said"
 }
 
 # A list with no job would prove everything.
@@ -480,6 +550,8 @@ run_cases proof-test "$fixture/logs" \
   the_run_that_ended_last_decides \
   each_job_has_to_do_its_work \
   a_job_that_is_not_right_is_a_no \
+  an_answer_that_does_not_come_is_asked_again \
+  each_run_has_its_own_list \
   an_empty_list_is_a_no \
   wrong_arguments_are_no_proof \
   the_list_is_the_one_of_the_workflows \
